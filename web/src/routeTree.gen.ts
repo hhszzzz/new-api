@@ -45,7 +45,9 @@ import { Route as AuthenticatedChannelsAdmissionRouteImport } from './routes/_au
 import { Route as AuthenticatedChatChatIdRouteImport } from './routes/_authenticated/chat/$chatId'
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
+import { Route as AuthenticatedDegradationTestIndexRouteImport } from './routes/_authenticated/degradation-test/index'
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
+import { Route as AuthenticatedFingerprintTestIndexRouteImport } from './routes/_authenticated/fingerprint-test/index'
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
 import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenticated/models/index'
 import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authenticated/models/$section'
@@ -271,10 +273,22 @@ const AuthenticatedDashboardSectionRoute =
     path: '/dashboard/$section',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedDegradationTestIndexRoute =
+  AuthenticatedDegradationTestIndexRouteImport.update({
+    id: '/degradation-test/',
+    path: '/degradation-test/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedErrorsErrorRoute =
   AuthenticatedErrorsErrorRouteImport.update({
     id: '/errors/$error',
     path: '/errors/$error',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedFingerprintTestIndexRoute =
+  AuthenticatedFingerprintTestIndexRouteImport.update({
+    id: '/fingerprint-test/',
+    path: '/fingerprint-test/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedKeysIndexRoute = AuthenticatedKeysIndexRouteImport.update({
@@ -551,6 +565,8 @@ export interface FileRoutesByFullPath {
   '/account-pool/': typeof AuthenticatedAccountPoolIndexRoute
   '/channels/': typeof AuthenticatedChannelsIndexRoute
   '/dashboard/': typeof AuthenticatedDashboardIndexRoute
+  '/degradation-test/': typeof AuthenticatedDegradationTestIndexRoute
+  '/fingerprint-test/': typeof AuthenticatedFingerprintTestIndexRoute
   '/keys/': typeof AuthenticatedKeysIndexRoute
   '/models/': typeof AuthenticatedModelsIndexRoute
   '/playground/': typeof AuthenticatedPlaygroundIndexRoute
@@ -626,6 +642,8 @@ export interface FileRoutesByTo {
   '/account-pool': typeof AuthenticatedAccountPoolIndexRoute
   '/channels': typeof AuthenticatedChannelsIndexRoute
   '/dashboard': typeof AuthenticatedDashboardIndexRoute
+  '/degradation-test': typeof AuthenticatedDegradationTestIndexRoute
+  '/fingerprint-test': typeof AuthenticatedFingerprintTestIndexRoute
   '/keys': typeof AuthenticatedKeysIndexRoute
   '/models': typeof AuthenticatedModelsIndexRoute
   '/playground': typeof AuthenticatedPlaygroundIndexRoute
@@ -705,6 +723,8 @@ export interface FileRoutesById {
   '/_authenticated/account-pool/': typeof AuthenticatedAccountPoolIndexRoute
   '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
   '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
+  '/_authenticated/degradation-test/': typeof AuthenticatedDegradationTestIndexRoute
+  '/_authenticated/fingerprint-test/': typeof AuthenticatedFingerprintTestIndexRoute
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
   '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
   '/_authenticated/playground/': typeof AuthenticatedPlaygroundIndexRoute
@@ -783,6 +803,8 @@ export interface FileRouteTypes {
     | '/account-pool/'
     | '/channels/'
     | '/dashboard/'
+    | '/degradation-test/'
+    | '/fingerprint-test/'
     | '/keys/'
     | '/models/'
     | '/playground/'
@@ -858,6 +880,8 @@ export interface FileRouteTypes {
     | '/account-pool'
     | '/channels'
     | '/dashboard'
+    | '/degradation-test'
+    | '/fingerprint-test'
     | '/keys'
     | '/models'
     | '/playground'
@@ -936,6 +960,8 @@ export interface FileRouteTypes {
     | '/_authenticated/account-pool/'
     | '/_authenticated/channels/'
     | '/_authenticated/dashboard/'
+    | '/_authenticated/degradation-test/'
+    | '/_authenticated/fingerprint-test/'
     | '/_authenticated/keys/'
     | '/_authenticated/models/'
     | '/_authenticated/playground/'
@@ -1248,11 +1274,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedDashboardSectionRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/degradation-test/': {
+      id: '/_authenticated/degradation-test/'
+      path: '/degradation-test'
+      fullPath: '/degradation-test/'
+      preLoaderRoute: typeof AuthenticatedDegradationTestIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/errors/$error': {
       id: '/_authenticated/errors/$error'
       path: '/errors/$error'
       fullPath: '/errors/$error'
       preLoaderRoute: typeof AuthenticatedErrorsErrorRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/fingerprint-test/': {
+      id: '/_authenticated/fingerprint-test/'
+      path: '/fingerprint-test'
+      fullPath: '/fingerprint-test/'
+      preLoaderRoute: typeof AuthenticatedFingerprintTestIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/keys/': {
@@ -1637,6 +1677,8 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedAccountPoolIndexRoute: typeof AuthenticatedAccountPoolIndexRoute
   AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
   AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
+  AuthenticatedDegradationTestIndexRoute: typeof AuthenticatedDegradationTestIndexRoute
+  AuthenticatedFingerprintTestIndexRoute: typeof AuthenticatedFingerprintTestIndexRoute
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
   AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
   AuthenticatedPlaygroundIndexRoute: typeof AuthenticatedPlaygroundIndexRoute
@@ -1673,6 +1715,10 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedAccountPoolIndexRoute: AuthenticatedAccountPoolIndexRoute,
   AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,
   AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
+  AuthenticatedDegradationTestIndexRoute:
+    AuthenticatedDegradationTestIndexRoute,
+  AuthenticatedFingerprintTestIndexRoute:
+    AuthenticatedFingerprintTestIndexRoute,
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
   AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
   AuthenticatedPlaygroundIndexRoute: AuthenticatedPlaygroundIndexRoute,

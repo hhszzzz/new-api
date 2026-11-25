@@ -1,0 +1,171 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { useQuery } from '@tanstack/react-query'
+import { useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
+
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { getUserGroups, getUserModels } from '@/features/playground/api'
+
+export type SelfTestTargetBarProps = {
+  group: string
+  onGroupChange: (group: string) => void
+  model: string
+  onModelChange: (model: string) => void
+  reasoningEffort: string
+  onReasoningEffortChange: (effort: string) => void
+  disabled?: boolean
+}
+
+const EFFORT_OPTIONS = ['', 'low', 'medium', 'high', 'xhigh', 'none'] as const
+const EMPTY_GROUPS: Awaited<ReturnType<typeof getUserGroups>> = []
+const EMPTY_MODELS: Awaited<ReturnType<typeof getUserModels>> = []
+
+export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
+  const { t } = useTranslation()
+  const {
+    group,
+    onGroupChange,
+    model,
+    onModelChange,
+    reasoningEffort,
+    onReasoningEffortChange,
+  } = props
+
+  const groupsQuery = useQuery({
+    queryKey: ['model-lab', 'user-groups'],
+    queryFn: getUserGroups,
+    staleTime: 60_000,
+  })
+
+  const groups = groupsQuery.data ?? EMPTY_GROUPS
+
+  useEffect(() => {
+    if (!group && groups.length > 0) {
+      onGroupChange(groups[0].value)
+    }
+  }, [group, groups, onGroupChange])
+
+  const modelsQuery = useQuery({
+    queryKey: ['model-lab', 'user-models', group],
+    queryFn: () => getUserModels(group),
+    enabled: Boolean(group),
+    staleTime: 60_000,
+  })
+
+  const models = modelsQuery.data ?? EMPTY_MODELS
+
+  useEffect(() => {
+    if (models.length === 0) return
+    const exists = models.some((item) => item.value === model)
+    if (!exists) {
+      onModelChange(models[0].value)
+    }
+  }, [model, models, onModelChange])
+
+  return (
+    <div className='grid gap-4 md:grid-cols-3'>
+      <div className='space-y-1.5'>
+        <Label htmlFor='model-lab-group-select'>{t('Group')}</Label>
+        <Select
+          value={group}
+          onValueChange={(value) => onGroupChange(value ?? '')}
+          disabled={props.disabled || groupsQuery.isLoading}
+        >
+          <SelectTrigger id='model-lab-group-select' className='w-full'>
+            <SelectValue placeholder={t('Select Group')} />
+          </SelectTrigger>
+          <SelectContent>
+            {groups.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
+                {item.desc ? ` (${item.desc})` : ''}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      <div className='space-y-1.5'>
+        <Label htmlFor='model-lab-model-select'>{t('Model')}</Label>
+        {models.length > 0 ? (
+          <Select
+            value={model}
+            onValueChange={(value) => onModelChange(value ?? '')}
+            disabled={props.disabled || modelsQuery.isLoading}
+          >
+            <SelectTrigger id='model-lab-model-select' className='w-full'>
+              <SelectValue placeholder={t('Select Model')} />
+            </SelectTrigger>
+            <SelectContent className='max-h-72'>
+              {models.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : (
+          <Input
+            id='model-lab-model-select'
+            value={model}
+            onChange={(e) => onModelChange(e.target.value)}
+            placeholder={t('Enter model ID')}
+            disabled={props.disabled}
+          />
+        )}
+      </div>
+
+      <div className='space-y-1.5'>
+        <Label htmlFor='model-lab-effort-select'>{t('Reasoning Effort')}</Label>
+        <Select
+          value={reasoningEffort || '__default__'}
+          onValueChange={(value) =>
+            onReasoningEffortChange(
+              value === '__default__' || !value ? '' : value
+            )
+          }
+          disabled={props.disabled}
+        >
+          <SelectTrigger id='model-lab-effort-select' className='w-full'>
+            <SelectValue placeholder={t('Default')} />
+          </SelectTrigger>
+          <SelectContent>
+            {EFFORT_OPTIONS.map((effort) => (
+              <SelectItem
+                key={effort || '__default__'}
+                value={effort || '__default__'}
+              >
+                {effort === '' ? t('Default') : effort}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+    </div>
+  )
+}

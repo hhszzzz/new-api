@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/resource_modules"
 )
 
 const (
@@ -65,6 +66,16 @@ var accountPoolSnapshot atomic.Pointer[Setting]
 func init() {
 	config.GlobalConfig.Register(ConfigName, &accountPoolSetting)
 	accountPoolSetting.PublishConfig()
+	resource_modules.Register(resource_modules.ModuleSpec{
+		Key:        ConfigName,
+		SidebarKey: "accountPool",
+		Order:      10,
+		Evaluate: func(role int, userGroups []string) resource_modules.AccessSnapshot {
+			return resource_modules.AccessSnapshot{
+				Enabled: CanAccess(role, userGroups),
+			}
+		},
+	})
 }
 
 func GetSettingSnapshot() *Setting {

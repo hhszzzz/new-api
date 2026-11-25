@@ -19,11 +19,12 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { AccountPool } from '@/features/account-pool'
+import { canAccessResourceModule } from '@/lib/sidebar-resources-registry'
 import { useAuthStore } from '@/stores/auth-store'
 
 export function ensureAccountPoolAccess() {
   const { auth } = useAuthStore.getState()
-  if (auth.user?.permissions?.account_pool !== true) {
+  if (!canAccessResourceModule(auth.user, 'account_pool')) {
     throw redirect({ to: '/403' })
   }
 }

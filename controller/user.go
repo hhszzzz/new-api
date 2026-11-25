@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/group_rate_limit_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/resource_modules"
 
 	"github.com/QuantumNous/new-api/constant"
 
@@ -614,7 +615,9 @@ func buildSelfUserData(user *model.User) map[string]any {
 // 计算用户权限的辅助函数
 func calculateUserPermissions(userRole int, userGroups []string) map[string]any {
 	permissions := map[string]any{}
-	permissions["account_pool"] = account_pool_setting.CanAccess(userRole, userGroups)
+	resources := resource_modules.EvaluateAll(userRole, userGroups)
+	permissions["resources"] = resources
+	permissions["account_pool"] = resources[account_pool_setting.ConfigName].Enabled
 
 	// 根据用户角色计算权限
 	if userRole == common.RoleRootUser {
@@ -667,6 +670,9 @@ func generateDefaultSidebarConfig(userRole int) string {
 		"topup":    true,
 		"personal": true,
 	}
+
+	// 资源区域 - 由已注册的资源模块动态生成
+	defaultConfig["resources"] = resource_modules.DefaultSidebarConfig()
 
 	// 管理员区域 - 根据角色决定
 	if userRole == common.RoleAdminUser {

@@ -319,6 +319,7 @@ func SetApiRouter(router *gin.Engine) {
 		registerPromptAuditRoutes(apiRouter)
 		registerDistributionRiskRoutes(apiRouter)
 		registerAccountPoolRoutes(apiRouter)
+		registerModelLabRoutes(apiRouter)
 		tokenRoute := apiRouter.Group("/token")
 		tokenRoute.Use(middleware.UserAuth())
 		tokenRoute.Use(middleware.TokenOperationAudit())

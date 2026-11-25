@@ -1013,4 +1013,12 @@ export const STATIC_I18N_KEYS = [
   'redemption code has already been used',
   'invalid redemption status update',
   'redemption status changed concurrently',
+  // Sidebar Resources registry & Model Lab dynamic keys
+  'Degradation Test',
+  'Fingerprint Detection',
+  'Model Lab',
+  'Read-only Codex quota visibility for allowed groups.',
+  'Inspect and self-test model degradation with Pelican SVG, candy, and logic benchmarks.',
+  'Identify the underlying language model using numeric fingerprint distributions and optional tokenizer probes.',
+  'Save Model Lab settings',
 ] as const

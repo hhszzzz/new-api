@@ -23,6 +23,7 @@ const (
 	SystemTaskTypeChannelTest    = "channel_test"
 	SystemTaskTypeModelUpdate    = "model_update"
 	SystemTaskTypeModelRadarSync = "model_radar_sync"
+	SystemTaskTypeModelLabInspect = "model_lab_inspect"
 	SystemTaskTypeMidjourneyPoll = "midjourney_poll"
 	SystemTaskTypeAsyncTaskPoll  = "async_task_poll"
 	SystemTaskTypeChannelBalance = "channel_balance"

@@ -1,0 +1,146 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { describe, expect, test } from 'vitest'
+
+import {
+  parseSidebarModulesAdmin,
+  parseSidebarModulesUser,
+  SIDEBAR_MODULES_DEFAULT,
+  SIDEBAR_URL_TO_CONFIG_MAP,
+} from '@/lib/sidebar-modules-schema'
+import {
+  canAccessResourceModule,
+  getResourceCapability,
+  RESOURCE_MODULES,
+} from '@/lib/sidebar-resources-registry'
+import type { AuthUser } from '@/stores/auth-store'
+
+import { parseModelLabSSEChunk } from '../api'
+import type { ModelLabProgressEvent } from '../types'
+
+describe('parseModelLabSSEChunk', () => {
+  test('parses complete SSE events and returns trailing incomplete fragment', () => {
+    const events: ModelLabProgressEvent[] = []
+    const chunk1 =
+      'event: run_started\r\ndata: {"type":"run_started","run_id":"r1"}\r\n\r\n' +
+      'event: probe_started\ndata: {"type":"probe_started","key":"builtin:pelican_svg"}'
+    const rem1 = parseModelLabSSEChunk(chunk1, (e) => events.push(e))
+    expect(events).toHaveLength(1)
+    expect(events[0]).toEqual({ type: 'run_started', run_id: 'r1' })
+    expect(rem1).toContain('probe_started')
+
+    const rem2 = parseModelLabSSEChunk(
+      `${rem1}\n\ndata: {invalid json}\n\ndata: {"type":"run_done","run_id":"r1"}\n\n`,
+      (e) => events.push(e)
+    )
+    expect(rem2).toBe('')
+    expect(events).toHaveLength(3)
+    expect(events[1]).toEqual({
+      type: 'probe_started',
+      key: 'builtin:pelican_svg',
+    })
+    expect(events[2]).toEqual({ type: 'run_done', run_id: 'r1' })
+  })
+})
+
+describe('Unified Sidebar Resources Registry', () => {
+  test('registers accountPool, degradationTest, and fingerprintTest in schema & URL map', () => {
+    const ids = RESOURCE_MODULES.map((m) => m.id)
+    expect(ids).toEqual(['accountPool', 'degradationTest', 'fingerprintTest'])
+
+    expect(SIDEBAR_MODULES_DEFAULT.resources.accountPool).toBe(true)
+    expect(SIDEBAR_MODULES_DEFAULT.resources.degradationTest).toBe(true)
+    expect(SIDEBAR_MODULES_DEFAULT.resources.fingerprintTest).toBe(true)
+
+    expect(SIDEBAR_URL_TO_CONFIG_MAP['/account-pool']).toEqual({
+      section: 'resources',
+      module: 'accountPool',
+    })
+    expect(SIDEBAR_URL_TO_CONFIG_MAP['/degradation-test']).toEqual({
+      section: 'resources',
+      module: 'degradationTest',
+    })
+    expect(SIDEBAR_URL_TO_CONFIG_MAP['/fingerprint-test']).toEqual({
+      section: 'resources',
+      module: 'fingerprintTest',
+    })
+  })
+
+  test('migrates legacy console.accountPool to resources.accountPool without clobbering explicit value', () => {
+    const migrated = parseSidebarModulesAdmin(
+      JSON.stringify({ console: { enabled: true, accountPool: false } })
+    )
+    expect(migrated.resources.accountPool).toBe(false)
+    expect(migrated.console.accountPool).toBeUndefined()
+
+    const preserved = parseSidebarModulesAdmin(
+      JSON.stringify({
+        console: { enabled: true, accountPool: false },
+        resources: { enabled: true, accountPool: true },
+      })
+    )
+    expect(preserved.resources.accountPool).toBe(true)
+
+    const migratedUser = parseSidebarModulesUser(
+      JSON.stringify({ console: { enabled: true, accountPool: false } })
+    )
+    expect(migratedUser?.resources.accountPool).toBe(false)
+  })
+
+  test('canAccessResourceModule supports new resources permissions and legacy account_pool fallback', () => {
+    const newUser = {
+      id: 1,
+      username: 'u1',
+      role: 1,
+      permissions: {
+        resources: {
+          degradation_test: {
+            enabled: true,
+            capabilities: { board: true, self_test: false },
+          },
+          fingerprint_test: {
+            enabled: false,
+            capabilities: {},
+          },
+        },
+      },
+    } as unknown as AuthUser
+
+    expect(canAccessResourceModule(newUser, 'degradation_test')).toBe(true)
+    expect(canAccessResourceModule(newUser, 'fingerprint_test')).toBe(false)
+    expect(getResourceCapability(newUser, 'degradation_test', 'board')).toBe(
+      true
+    )
+    expect(
+      getResourceCapability(newUser, 'degradation_test', 'self_test')
+    ).toBe(false)
+
+    const legacyUser = {
+      id: 2,
+      username: 'u2',
+      role: 1,
+      permissions: {
+        account_pool: true,
+      },
+    } as unknown as AuthUser
+
+    expect(canAccessResourceModule(legacyUser, 'account_pool')).toBe(true)
+    expect(canAccessResourceModule(legacyUser, 'degradation_test')).toBe(false)
+  })
+})

@@ -28,6 +28,7 @@ import {
   FormLabel,
 } from '@/components/ui/form'
 import { Switch } from '@/components/ui/switch'
+import { RESOURCE_MODULES } from '@/lib/sidebar-resources-registry'
 
 import {
   SettingsControlChildren,
@@ -77,10 +78,25 @@ export function SidebarModulesSection({
       title: t('Personal area'),
       description: t('Wallet management and personal preferences.'),
     },
+    resources: {
+      title: t('Resources'),
+      description: t('Account pool, model diagnostics, and extension tools.'),
+    },
     admin: {
       title: t('Admin area'),
       description: t('Global configuration and administrative tools.'),
     },
+  }
+
+  const resourceModuleMeta: Record<
+    string,
+    { title: string; description: string }
+  > = {}
+  for (const mod of RESOURCE_MODULES) {
+    resourceModuleMeta[mod.id] = {
+      title: t(mod.titleKey),
+      description: t(mod.descriptionKey),
+    }
   }
 
   const moduleMeta: Record<
@@ -101,10 +117,6 @@ export function SidebarModulesSection({
       detail: {
         title: t('Dashboard'),
         description: t('Aggregated usage metrics and trend charts.'),
-      },
-      accountPool: {
-        title: t('Account Pool'),
-        description: t('Read-only Codex quota visibility for allowed groups.'),
       },
       token: {
         title: t('Token management'),
@@ -141,6 +153,7 @@ export function SidebarModulesSection({
         description: t('Manage your security settings and account access'),
       },
     },
+    resources: resourceModuleMeta,
     admin: {
       channel: {
         title: t('Channels'),

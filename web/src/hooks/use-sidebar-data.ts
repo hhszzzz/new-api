@@ -35,7 +35,6 @@ import {
   Settings,
   ShieldCheck,
   Ticket,
-  Timeline,
   User,
   Users,
   Wallet,
@@ -50,6 +49,10 @@ import {
   hasPermission,
 } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
+import {
+  RESOURCE_MODULES,
+  canAccessResourceModule,
+} from '@/lib/sidebar-resources-registry'
 import { useAuthStore } from '@/stores/auth-store'
 
 /**
@@ -61,7 +64,14 @@ import { useAuthStore } from '@/stores/auth-store'
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
   const user = useAuthStore((state) => state.auth.user)
-  const canAccessAccountPool = user?.permissions?.account_pool === true
+  const resourceItems = RESOURCE_MODULES.filter((mod) =>
+    canAccessResourceModule(user, mod.permissionKey)
+  ).map((mod) => ({
+    title: t(mod.titleKey),
+    url: mod.url,
+    activeUrls: mod.activeUrls,
+    icon: mod.icon,
+  }))
   const canReadPromptAudit = hasPermission(
     user,
     ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
@@ -190,18 +200,12 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
           },
         ],
       },
-      ...(canAccessAccountPool
+      ...(resourceItems.length > 0
         ? [
             {
               id: 'resources',
               title: t('Resources'),
-              items: [
-                {
-                  title: t('Account Pool'),
-                  url: '/account-pool',
-                  icon: Timeline,
-                },
-              ],
+              items: resourceItems,
             },
           ]
         : []),

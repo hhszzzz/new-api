@@ -50,6 +50,7 @@ import {
 } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
+import { parseSidebarModulesUser } from '@/lib/sidebar-modules-schema'
 import { Route as AuditLogsRoute } from '@/routes/_authenticated/usage-logs/audit'
 import { useAuthStore, type AuthUser } from '@/stores/auth-store'
 
@@ -363,6 +364,22 @@ describe('audit log route access', () => {
         options: expect.objectContaining({ to: '/403' }),
       })
     )
+  })
+})
+
+describe('legacy resource sidebar settings', () => {
+  it('migrates a legacy resource switch without overwriting the section setting', () => {
+    const userConfig = parseSidebarModulesUser(
+      JSON.stringify({
+        console: { enabled: true, accountPool: false },
+        resources: { enabled: true },
+      })
+    )
+
+    expect(userConfig?.resources).toMatchObject({
+      enabled: true,
+      accountPool: false,
+    })
   })
 })
 
