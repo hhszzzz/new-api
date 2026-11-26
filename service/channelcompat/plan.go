@@ -142,6 +142,15 @@ func PlansForRequest(channel *model.Channel, protocol Protocol, modelName, reque
 		policy.Conversion = hostdto.ProtocolConversionLossy
 		base.Conversion = policy.Conversion
 	}
+	if channel.Type == constant.ChannelTypeAdvancedCustom && policy.Conversion == hostdto.ProtocolConversionSafe {
+		// An advanced custom route declares the upstream protocol of every
+		// request path itself, so the channel is the only place a directive that
+		// protocol cannot carry could be rejected. Best-effort directives are
+		// dropped instead; the request executor records each loss as a
+		// conversion diagnostic. Explicitly stricter policies still apply.
+		policy.Conversion = hostdto.ProtocolConversionLossy
+		base.Conversion = policy.Conversion
+	}
 	base.RequestMode = policy.RequestMode
 	base.StateScope = policy.StateScope
 	base.StateTTLSeconds = policy.StateTTLSeconds

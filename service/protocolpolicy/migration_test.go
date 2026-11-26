@@ -249,3 +249,81 @@ func TestProtocolMigrationImportsPreservePassthroughAndRejectUnknownFields(t *te
 		require.ErrorContains(t, err, "unrecognized fields")
 	}
 }
+
+// A generated rule must not repeat the channel-level conversion: repeating it
+// makes a later edit of the channel policy silently ineffective, because the
+// first matching rule overrides the channel root.
+func TestProtocolMigrationRulesInheritChannelConversion(t *testing.T) {
+	db := migrationDatabase(t, "sqlite")
+	global := model_setting.GetGlobalSettings()
+	previous := *global
+	t.Cleanup(func() { *global = previous })
+	global.ProtocolPolicy = nil
+	global.ProtocolBridgePolicy = model_setting.ProtocolBridgePolicy{Enabled: true, DefaultAllowConversion: true, StateTTLSeconds: 3600, MaxStateTurns: 128, MaxStateBytes: 4 * 1024 * 1024}
+	global.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{AllChannels: true}
+	global.PassThroughRequestEnabled = false
+	bridge, err := common.Marshal(global.ProtocolBridgePolicy)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(&model.Option{Key: "global.protocol_bridge_policy", Value: string(bridge)}).Error)
+	require.NoError(t, db.Create(&model.Channel{
+		Id:            1,
+		Type:          constant.ChannelTypeOpenAI,
+		Key:           "channel-key",
+		Models:        "public",
+		OtherSettings: `{"protocol_capabilities":{"upstream_protocols":["chat"],"allow_lossy_conversion":true,"model_overrides":[{"model_pattern":"^public$","upstream_protocols":["messages"]},{"model_pattern":"^strict$","allow_conversion":false}]}}`,
+	}).Error)
+	manifest, err := Preflight(db)
+	require.NoError(t, err)
+	require.Empty(t, manifest.Blockers)
+	require.NoError(t, Apply(db, manifest))
+	var migrated model.Channel
+	require.NoError(t, db.First(&migrated, 1).Error)
+	var settings hostdto.ChannelOtherSettings
+	require.NoError(t, common.UnmarshalJsonStr(migrated.OtherSettings, &settings))
+	require.NotNil(t, settings.ProtocolPolicy)
+	// The channel opted into lossy conversion, so it becomes the channel
+	// policy and every rule that agreed inherits instead of repeating it.
+	assert.Equal(t, hostdto.ProtocolConversionLossy, settings.ProtocolPolicy.Conversion)
+	require.NotEmpty(t, settings.ProtocolPolicy.Rules)
+	for _, rule := range settings.ProtocolPolicy.Rules {
+		if rule.ModelPattern == "^strict$" {
+			assert.Equal(t, hostdto.ProtocolConversionNative, rule.Conversion)
+			continue
+		}
+		assert.Empty(t, rule.Conversion, "rule %+v repeats the channel conversion", rule)
+	}
+	// Editing only the channel root must take effect: the rules inherit it.
+	var raw map[string]json.RawMessage
+	require.NoError(t, common.UnmarshalJsonStr(migrated.OtherSettings, &raw))
+	var policy hostdto.ProtocolPolicy
+	require.NoError(t, common.UnmarshalJsonStr(string(raw["protocol_policy"]), &policy))
+	policy.Conversion = hostdto.ProtocolConversionNative
+	settings.ProtocolPolicy = &policy
+	encoded, err := common.Marshal(settings)
+	require.NoError(t, err)
+	migrated.OtherSettings = string(encoded)
+	global.ProtocolPolicy = &hostdto.ProtocolPolicy{Version: hostdto.ProtocolPolicyVersion, Conversion: hostdto.ProtocolConversionSafe}
+	plan := channelcompat.PlanForRequest(&migrated, relayconvert.ProtocolMessages, "public", "/v1/messages", channelcompat.RequestFeatureSet{HasContextManagement: true})
+	assert.Equal(t, hostdto.ProtocolConversionNative, plan.Conversion)
+	assert.NotEqual(t, channelcompat.StatusConvertible, plan.Status)
+}
+
+// Advanced custom channels route by their own declared target protocol, so a
+// lossy default is the only setting that lets best-effort directives such as
+// Messages context_management be dropped instead of rejected.
+func TestProtocolMigrationAdvancedCustomDefaultsToLossy(t *testing.T) {
+	global := model_setting.GlobalSettings{ProtocolPolicy: common.GetPointer(hostdto.DefaultProtocolPolicy())}
+	channel := &model.Channel{Type: constant.ChannelTypeAdvancedCustom, Models: "public"}
+	encoded, _, err := NormalizeChannel(channel, global)
+	require.NoError(t, err)
+	var settings hostdto.ChannelOtherSettings
+	require.NoError(t, common.UnmarshalJsonStr(encoded, &settings))
+	require.NotNil(t, settings.ProtocolPolicy)
+	assert.Equal(t, hostdto.ProtocolConversionLossy, settings.ProtocolPolicy.Conversion)
+	strict := &model.Channel{Type: constant.ChannelTypeAdvancedCustom, Models: "public", OtherSettings: `{"tool_loss_policy":"strict"}`}
+	encoded, _, err = NormalizeChannel(strict, global)
+	require.NoError(t, err)
+	require.NoError(t, common.UnmarshalJsonStr(encoded, &settings))
+	require.NotNil(t, settings.ProtocolPolicy)
+	assert.Equal(t, hostdto.ProtocolConversionLossless, settings.ProtocolPolicy.Conversion)
+}

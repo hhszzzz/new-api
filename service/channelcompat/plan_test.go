@@ -509,6 +509,52 @@ func TestPlanForRequestExplicitConversionDisableStillWins(t *testing.T) {
 	assert.Contains(t, plan.Reason, "disabled")
 }
 
+// An advanced custom route owns the upstream protocol of each request path, so
+// the channel is the only place a directive that protocol cannot carry could be
+// rejected. The default policy drops such directives instead; asking for a
+// stricter policy still wins.
+func TestPlanForRequestAdvancedCustomDefaultAllowsDirectiveDrop(t *testing.T) {
+	withProtocolBridgePolicy(t, true, true)
+	route := func() *hostdto.AdvancedCustomConfig {
+		return &hostdto.AdvancedCustomConfig{Routes: []hostdto.AdvancedCustomRoute{{
+			IncomingPath:   "/v1/messages",
+			UpstreamPath:   "/v1beta/models/{model}:generateContent",
+			TargetProtocol: string(relayconvert.ProtocolGemini),
+		}}}
+	}
+	channel := &model.Channel{Type: constant.ChannelTypeAdvancedCustom}
+	channel.SetOtherSettings(hostdto.ChannelOtherSettings{AdvancedCustom: route()})
+	features := RequestFeatureSet{HasContextManagement: true}
+
+	plan := PlanForRequest(channel, ProtocolMessages, "gemini-4-carbon", "/v1/messages", features)
+
+	assert.Equal(t, StatusConvertible, plan.Status, plan.Reason)
+	assert.Equal(t, ProtocolGemini, plan.UpstreamProtocol)
+	assert.Equal(t, hostdto.ProtocolConversionLossy, plan.Conversion)
+	assert.Contains(t, plan.LossyContentTypes, "context_management")
+
+	// "safe" is the value the upgrade starts from, so an explicit "safe" gets
+	// the same treatment; only stricter policies keep rejecting the directive.
+	explicitSafe := &model.Channel{Type: constant.ChannelTypeAdvancedCustom}
+	explicitSafe.SetOtherSettings(hostdto.ChannelOtherSettings{
+		AdvancedCustom: route(),
+		ProtocolPolicy: &hostdto.ProtocolPolicy{Version: hostdto.ProtocolPolicyVersion, Conversion: hostdto.ProtocolConversionSafe},
+	})
+	safePlan := PlanForRequest(explicitSafe, ProtocolMessages, "gemini-4-carbon", "/v1/messages", features)
+	assert.Equal(t, StatusConvertible, safePlan.Status, safePlan.Reason)
+	assert.Contains(t, safePlan.LossyContentTypes, "context_management")
+
+	for _, conversion := range []string{hostdto.ProtocolConversionLossless, hostdto.ProtocolConversionNative} {
+		strict := &model.Channel{Type: constant.ChannelTypeAdvancedCustom}
+		strict.SetOtherSettings(hostdto.ChannelOtherSettings{
+			AdvancedCustom: route(),
+			ProtocolPolicy: &hostdto.ProtocolPolicy{Version: hostdto.ProtocolPolicyVersion, Conversion: conversion},
+		})
+		strictPlan := PlanForRequest(strict, ProtocolMessages, "gemini-4-carbon", "/v1/messages", features)
+		assert.Equal(t, StatusIncompatible, strictPlan.Status, conversion)
+	}
+}
+
 func TestPlanForRequestCompactSupportsSummaryAndKeepsNativePriority(t *testing.T) {
 	withProtocolBridgePolicy(t, true, false)
 	chatChannel := &model.Channel{Type: constant.ChannelTypeOpenAI}

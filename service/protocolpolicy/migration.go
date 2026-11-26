@@ -204,6 +204,13 @@ func NormalizeChannel(channel *model.Channel, global model_setting.GlobalSetting
 	if settings.ProtocolPolicy == nil && global.ProtocolPolicy != nil {
 		if settings.ProtocolCapabilities == nil && settings.ToolLossPolicy == "" {
 			settings.ProtocolPolicy = &hostdto.ProtocolPolicy{Version: hostdto.ProtocolPolicyVersion}
+			if channel.Type == constant.ChannelTypeAdvancedCustom {
+				// An advanced custom route declares the upstream protocol of every
+				// request path itself, so the channel is the only place a directive
+				// that protocol cannot carry would be rejected. Record the lossy
+				// default the planner applies so the stored policy states it.
+				settings.ProtocolPolicy.Conversion = hostdto.ProtocolConversionLossy
+			}
 			if channel.Setting != nil && *channel.Setting != "" {
 				var requestSettings hostdto.ChannelSettings
 				if err := common.UnmarshalJsonStr(*channel.Setting, &requestSettings); err != nil {
@@ -232,6 +239,10 @@ func NormalizeChannel(channel *model.Channel, global model_setting.GlobalSetting
 		policy := hostdto.ProtocolPolicy{Version: hostdto.ProtocolPolicyVersion, Conversion: hostdto.ProtocolConversionSafe}
 		if settings.ToolLossPolicy == "strict" {
 			policy.Conversion = hostdto.ProtocolConversionLossless
+		} else if channel.Type == constant.ChannelTypeAdvancedCustom {
+			// See the branch above: advanced custom routes own their upstream
+			// protocol, so best-effort directives are dropped rather than rejected.
+			policy.Conversion = hostdto.ProtocolConversionLossy
 		}
 		if channel.Setting != nil && *channel.Setting != "" {
 			var setting hostdto.ChannelSettings
@@ -270,7 +281,7 @@ func NormalizeChannel(channel *model.Channel, global model_setting.GlobalSetting
 				}
 				seen[modelName] = true
 				for _, protocol := range relayconvert.Protocols() {
-					policy.Rules = append(policy.Rules, legacyRule(channel, global, settings, protocol, modelName, "^"+regexp.QuoteMeta(modelName)+"$"))
+					policy.Rules = append(policy.Rules, legacyRule(channel, global, settings, protocol, modelName, "^"+regexp.QuoteMeta(modelName)+"$", policy.Conversion))
 				}
 			}
 			if caps != nil && global.ProtocolBridgePolicy.Enabled {
@@ -288,12 +299,16 @@ func NormalizeChannel(channel *model.Channel, global model_setting.GlobalSetting
 						if allowed != nil && !*allowed {
 							conversion = hostdto.ProtocolConversionNative
 						}
-						policy.Rules = append(policy.Rules, hostdto.ProtocolModelRule{ModelPattern: override.ModelPattern, RequestProtocol: protocol, Conversion: conversion, UpstreamProtocols: slices.Clone(upstream)})
+						rule := hostdto.ProtocolModelRule{ModelPattern: override.ModelPattern, RequestProtocol: protocol, UpstreamProtocols: slices.Clone(upstream)}
+						if conversion != policy.Conversion {
+							rule.Conversion = conversion
+						}
+						policy.Rules = append(policy.Rules, rule)
 					}
 				}
 			}
 			for _, protocol := range relayconvert.Protocols() {
-				policy.Rules = append(policy.Rules, legacyRule(channel, global, settings, protocol, "", ""))
+				policy.Rules = append(policy.Rules, legacyRule(channel, global, settings, protocol, "", "", policy.Conversion))
 			}
 		} else if caps != nil && caps.AllowConversion != nil && !*caps.AllowConversion && global.ProtocolBridgePolicy.Enabled {
 			for _, protocol := range []relayconvert.Protocol{relayconvert.ProtocolMessages, relayconvert.ProtocolResponses} {
@@ -362,9 +377,24 @@ func NormalizeChannel(channel *model.Channel, global model_setting.GlobalSetting
 	return string(after), differences, nil
 }
 
-func legacyRule(channel *model.Channel, global model_setting.GlobalSettings, settings hostdto.ChannelOtherSettings, protocol relayconvert.Protocol, modelName, pattern string) hostdto.ProtocolModelRule {
+// legacyRule freezes one legacy route. The generated policy already holds the
+// channel-level conversion, so a rule only repeats it when the legacy route
+// actually diverged: a repeated value would silently shadow a later edit of the
+// channel policy, which is what the sparse rule format exists to avoid.
+func legacyRule(channel *model.Channel, global model_setting.GlobalSettings, settings hostdto.ChannelOtherSettings, protocol relayconvert.Protocol, modelName, pattern, channelConversion string) hostdto.ProtocolModelRule {
 	policy, candidates, err := channelcompat.LegacyPolicyForRequest(channel, protocol, modelName, relayconvert.CanonicalPath(protocol, modelName), settings, global)
-	rule := hostdto.ProtocolModelRule{ModelPattern: pattern, RequestProtocol: protocol, Conversion: policy.Conversion}
+	conversion := policy.Conversion
+	if conversion == hostdto.ProtocolConversionSafe && settings.ProtocolCapabilities.LossyConversionAllowed() {
+		// The planner upgrades a "safe" policy to lossy once the channel opted
+		// into lossy conversion. That opt-in is retired by this migration, so
+		// the generated policy has to carry the upgraded value; inheriting it
+		// from the channel keeps the two in step.
+		conversion = channelConversion
+	}
+	rule := hostdto.ProtocolModelRule{ModelPattern: pattern, RequestProtocol: protocol}
+	if conversion != channelConversion {
+		rule.Conversion = conversion
+	}
 	if err != nil {
 		rule.Deny = true
 		return rule
