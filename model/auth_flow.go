@@ -244,47 +244,63 @@ func ConsumeAuthFlow(token string, match AuthFlowMatch) (*AuthFlow, error) {
 // ConsumeAuthFlowWithAction consumes a flow and runs action in the same
 // database transaction. An action failure rolls the consumption back.
 func ConsumeAuthFlowWithAction(token string, match AuthFlowMatch, action func(tx *gorm.DB, flow *AuthFlow) error) (*AuthFlow, error) {
-	if token == "" || match.Purpose == "" {
-		return nil, ErrAuthFlowInvalid
-	}
 	var consumed AuthFlow
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		// Claim with the first write, rather than upgrading a prior read lock.
-		// SQLite cannot reliably upgrade two concurrent deferred read transactions.
-		now := time.Now()
-		result := applyAuthFlowMatch(tx.Model(&AuthFlow{}), token, match).
-			Where("consumed_at IS NULL AND expires_at > ?", now).
-			Update("consumed_at", now)
-		if result.Error != nil {
-			return result.Error
-		}
-		query := applyAuthFlowMatch(tx, token, match)
-		if err := query.First(&consumed).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrAuthFlowInvalid
-			}
-			return err
-		}
-		if result.RowsAffected != 1 && consumed.ConsumedAt != nil {
-			return ErrAuthFlowConsumed
-		}
-		if !consumed.ExpiresAt.After(time.Now()) {
-			return ErrAuthFlowExpired
-		}
-		if result.RowsAffected != 1 {
-			return ErrAuthFlowInvalid
-		}
-		if action != nil {
-			if err := action(tx, &consumed); err != nil {
-				return err
-			}
-		}
-		return nil
+		return consumeAuthFlowWithTx(tx, token, match, &consumed, action)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &consumed, nil
+}
+
+// ConsumeAuthFlowWithTx consumes a flow and runs action in the caller's
+// transaction. This lets callers commit a protected state change atomically
+// with flow consumption.
+func ConsumeAuthFlowWithTx(tx *gorm.DB, token string, match AuthFlowMatch, action func(tx *gorm.DB, flow *AuthFlow) error) (*AuthFlow, error) {
+	var consumed AuthFlow
+	err := consumeAuthFlowWithTx(tx, token, match, &consumed, action)
+	if err != nil {
+		return nil, err
+	}
+	return &consumed, nil
+}
+
+func consumeAuthFlowWithTx(tx *gorm.DB, token string, match AuthFlowMatch, consumed *AuthFlow, action func(tx *gorm.DB, flow *AuthFlow) error) error {
+	if tx == nil || token == "" || match.Purpose == "" {
+		return ErrAuthFlowInvalid
+	}
+	// Claim with the first write, rather than upgrading a prior read lock.
+	// SQLite cannot reliably upgrade two concurrent deferred read transactions.
+	now := time.Now()
+	result := applyAuthFlowMatch(tx.Model(&AuthFlow{}), token, match).
+		Where("consumed_at IS NULL AND expires_at > ?", now).
+		Update("consumed_at", now)
+	if result.Error != nil {
+		return result.Error
+	}
+	query := applyAuthFlowMatch(tx, token, match)
+	if err := query.First(consumed).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrAuthFlowInvalid
+		}
+		return err
+	}
+	if result.RowsAffected != 1 && consumed.ConsumedAt != nil {
+		return ErrAuthFlowConsumed
+	}
+	if !consumed.ExpiresAt.After(time.Now()) {
+		return ErrAuthFlowExpired
+	}
+	if result.RowsAffected != 1 {
+		return ErrAuthFlowInvalid
+	}
+	if action != nil {
+		if err := action(tx, consumed); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpdateAuthFlowPayload replaces the payload of an unconsumed, unexpired flow

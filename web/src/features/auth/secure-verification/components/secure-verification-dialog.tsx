@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { KeyRound, Loader2, ShieldCheck } from 'lucide-react'
-import { useId } from 'react'
+import { useId, type ComponentProps } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -35,6 +35,7 @@ import type {
 } from '../types'
 
 interface SecureVerificationDialogProps {
+  finalFocus?: ComponentProps<typeof Dialog>['finalFocus']
   state: SecureVerificationState
   passkeyDomains?: PasskeyDomains | null
   onVerify: (input?: VerificationInput) => void | Promise<void>
@@ -115,6 +116,7 @@ export function SecureVerificationDialog(props: SecureVerificationDialogProps) {
           : t('Confirm your identity before accessing this sensitive action.'))
       }
       contentClassName='sm:max-w-md'
+      finalFocus={props.finalFocus}
       contentHeight='auto'
       titleClassName='flex items-center gap-2'
       footer={

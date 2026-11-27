@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -22,6 +24,7 @@ import (
 
 const (
 	oauthAuthFlowTTL          = 10 * time.Minute
+	oauthBrowserFlowCookie    = "__Host-newapi_oauth_flow"
 	maxRegistrationCodeLength = 128
 )
 
@@ -41,6 +44,69 @@ type oauthFlowPayload struct {
 	Telegram               *oauth.TelegramOAuthFlow       `json:"telegram,omitempty"`
 	SessionIdentity        *service.AuthIdentity          `json:"session_identity,omitempty"`
 	Authorization          *model.AuthFlowAuthorization   `json:"authorization,omitempty"`
+}
+
+// ensureOAuthBrowserFlowCookie gives anonymous login and registration flows a
+// browser binding that survives the provider's top-level OAuth redirect. The
+// __Host- prefix, Secure, and Path=/ prevent sibling hosts from planting a
+// matching cookie in browsers that enforce the prefix rules.
+func ensureOAuthBrowserFlowCookie(c *gin.Context) (string, error) {
+	cookies := make([]*http.Cookie, 0, 1)
+	for _, cookie := range c.Request.Cookies() {
+		if cookie.Name == oauthBrowserFlowCookie {
+			cookies = append(cookies, cookie)
+		}
+	}
+	if len(cookies) > 1 {
+		return "", model.ErrAuthFlowInvalid
+	}
+	value := ""
+	if len(cookies) == 1 {
+		decoded, err := base64.RawURLEncoding.DecodeString(cookies[0].Value)
+		if err == nil && len(decoded) == model.AuthFlowTokenBytes {
+			value = cookies[0].Value
+		}
+	}
+	if value == "" {
+		random := make([]byte, model.AuthFlowTokenBytes)
+		if _, err := rand.Read(random); err != nil {
+			return "", err
+		}
+		value = base64.RawURLEncoding.EncodeToString(random)
+	}
+	expiresAt := time.Now().Add(oauthAuthFlowTTL)
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oauthBrowserFlowCookie,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   int(oauthAuthFlowTTL / time.Second),
+		Expires:  expiresAt,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	return value, nil
+}
+
+func readOAuthBrowserFlowCookie(c *gin.Context) (string, bool) {
+	cookies := make([]*http.Cookie, 0, 1)
+	for _, cookie := range c.Request.Cookies() {
+		if cookie.Name == oauthBrowserFlowCookie {
+			cookies = append(cookies, cookie)
+		}
+	}
+	if len(cookies) != 1 {
+		return "", false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(cookies[0].Value)
+	if err != nil || len(decoded) != model.AuthFlowTokenBytes {
+		return "", false
+	}
+	return cookies[0].Value, true
+}
+
+func oauthBrowserFlowSessionID(cookieValue string) string {
+	return common.GenerateHMACWithKey([]byte(common.SessionSecret), "oauth-browser-flow-v1:"+cookieValue)
 }
 
 // providerParams returns the params of messages that name the OAuth provider.
@@ -121,6 +187,13 @@ func GenerateOAuthCode(c *gin.Context) {
 			}
 			flowPayload.Verification = verification
 		}
+	} else {
+		cookieValue, err := ensureOAuthBrowserFlowCookie(c)
+		if err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+		sessionID = oauthBrowserFlowSessionID(cookieValue)
 	}
 	payload, err := common.Marshal(flowPayload)
 	if err != nil {
@@ -172,11 +245,21 @@ func HandleOAuth(c *gin.Context) {
 		writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
 		return
 	}
+	if pendingFlow.Intent == model.AuthFlowIntentLogin || pendingFlow.Intent == model.AuthFlowIntentRegister {
+		cookieValue, ok := readOAuthBrowserFlowCookie(c)
+		if !ok || pendingFlow.SessionId == "" || pendingFlow.SessionId != oauthBrowserFlowSessionID(cookieValue) {
+			writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
+			return
+		}
+	}
 
 	consumeMatch := model.AuthFlowMatch{
 		Purpose:  model.AuthFlowPurposeOAuth,
 		Provider: providerName,
 		Intent:   pendingFlow.Intent,
+	}
+	if pendingFlow.Intent == model.AuthFlowIntentLogin || pendingFlow.Intent == model.AuthFlowIntentRegister {
+		consumeMatch.SessionId = pendingFlow.SessionId
 	}
 	bindSucceeded, notificationFailed := false, false
 	if pendingFlow.Intent == model.AuthFlowIntentBind {

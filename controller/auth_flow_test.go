@@ -351,7 +351,7 @@ func TestSecurityLoginAllPrimaryTransportsRequireAdditionalVerification(t *testi
 			case "telegram":
 				require.NoError(t, model.DB.Model(user).Update("telegram_id", "42").Error)
 				state, code := telegram.authorization(t, "login", service.AuthIdentity{}, "", telegramIdentityClaims(42))
-				response = telegramOAuthCallback(state, code, service.AuthIdentity{})
+				response = telegram.callback(state, code, service.AuthIdentity{})
 			case "wechat":
 				require.NoError(t, model.DB.Model(user).Update("wechat_id", "bound-wechat").Error)
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -384,12 +384,15 @@ func TestSecurityLoginAllPrimaryTransportsRequireAdditionalVerification(t *testi
 					oauth.Register(slug, &boundLoginOAuthProvider{userID: user.Id})
 				}
 				t.Cleanup(func() { oauth.Unregister(slug) })
-				token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{Purpose: model.AuthFlowPurposeOAuth, Provider: slug, Intent: model.AuthFlowIntentLogin, Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute)})
+				cookie, sessionID := newOAuthBrowserFlowCookieForTest(t)
+				token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{Purpose: model.AuthFlowPurposeOAuth, Provider: slug, Intent: model.AuthFlowIntentLogin, SessionId: sessionID, Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute)})
 				require.NoError(t, err)
 				router := gin.New()
 				router.GET("/api/oauth/:provider", HandleOAuth)
 				response = httptest.NewRecorder()
-				router.ServeHTTP(response, httptest.NewRequest("GET", "/api/oauth/"+slug+"?state="+token+"&code=provider-code", nil))
+				request := httptest.NewRequest("GET", "/api/oauth/"+slug+"?state="+token+"&code=provider-code", nil)
+				request.AddCookie(cookie)
+				router.ServeHTTP(response, request)
 			}
 			var result struct {
 				Success bool                   `json:"success"`
@@ -676,6 +679,15 @@ func setupAuthFlowControllerTest(t *testing.T) *authFlowTestOAuthProvider {
 	return provider
 }
 
+func newOAuthBrowserFlowCookieForTest(t *testing.T) (*http.Cookie, string) {
+	t.Helper()
+	random := make([]byte, model.AuthFlowTokenBytes)
+	_, err := rand.Read(random)
+	require.NoError(t, err)
+	cookie := &http.Cookie{Name: oauthBrowserFlowCookie, Value: base64.RawURLEncoding.EncodeToString(random)}
+	return cookie, oauthBrowserFlowSessionID(cookie.Value)
+}
+
 func TestGenerateOAuthCodeCarriesAffiliateInLoginFlow(t *testing.T) {
 	setupAuthFlowControllerTest(t)
 	recorder := httptest.NewRecorder()
@@ -702,7 +714,24 @@ func TestGenerateOAuthCodeCarriesAffiliateInLoginFlow(t *testing.T) {
 	require.NoError(t, common.UnmarshalJsonStr(flow.Payload, &payload))
 	assert.Equal(t, "invite-code", payload.AffiliateCode)
 	assert.Zero(t, flow.UserId)
-	assert.Empty(t, flow.SessionId)
+	cookie := recorder.Result().Cookies()
+	require.Len(t, cookie, 1)
+	assert.Equal(t, oauthBrowserFlowCookie, cookie[0].Name)
+	assert.Equal(t, "/", cookie[0].Path)
+	assert.True(t, cookie[0].Secure)
+	assert.True(t, cookie[0].HttpOnly)
+	assert.Equal(t, http.SameSiteLaxMode, cookie[0].SameSite)
+	assert.Equal(t, oauthBrowserFlowSessionID(cookie[0].Value), flow.SessionId)
+
+	secondRecorder := httptest.NewRecorder()
+	secondContext, _ := gin.CreateTestContext(secondRecorder)
+	secondContext.Request = httptest.NewRequest(http.MethodPost, "/api/oauth/state", strings.NewReader(`{"provider":"auth-flow-test","intent":"login"}`))
+	secondContext.Request.AddCookie(cookie[0])
+	GenerateOAuthCode(secondContext)
+	secondCookies := secondRecorder.Result().Cookies()
+	require.Len(t, secondCookies, 1)
+	assert.Equal(t, cookie[0].Value, secondCookies[0].Value)
+	assert.Equal(t, int(oauthAuthFlowTTL/time.Second), secondCookies[0].MaxAge, "starting another flow must refresh the browser binding TTL")
 }
 
 func TestOAuthRegistrationStateStoresOnlyRegistrationCodeDigest(t *testing.T) {
@@ -985,15 +1014,17 @@ func TestOAuthLoginConsumesFlowOnlyAfterProviderIdentity(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			provider.exchangeErr = test.exchangeErr
 			provider.userInfoErr = test.userInfoErr
+			cookie, sessionID := newOAuthBrowserFlowCookieForTest(t)
 			token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
 				Purpose: model.AuthFlowPurposeOAuth, Provider: "auth-flow-test", Intent: model.AuthFlowIntentLogin,
-				Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute),
+				SessionId: sessionID, Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute),
 			})
 			require.NoError(t, err)
 
 			router := gin.New()
 			router.GET("/api/oauth/:provider", HandleOAuth)
 			request := httptest.NewRequest(http.MethodGet, "/api/oauth/auth-flow-test?state="+token+"&code=test", nil)
+			request.AddCookie(cookie)
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, request)
 
@@ -1011,14 +1042,16 @@ func TestOAuthLoginConsumesFlowAfterProviderIdentityAndOnProviderError(t *testin
 
 	provider.exchangeErr = nil
 	provider.userInfoErr = nil
+	cookie, sessionID := newOAuthBrowserFlowCookieForTest(t)
 	successToken, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
 		Purpose: model.AuthFlowPurposeOAuth, Provider: "auth-flow-test", Intent: model.AuthFlowIntentLogin,
-		Payload: `{invalid`, ExpiresAt: time.Now().Add(time.Minute),
+		SessionId: sessionID, Payload: `{invalid`, ExpiresAt: time.Now().Add(time.Minute),
 	})
 	require.NoError(t, err)
 	router := gin.New()
 	router.GET("/api/oauth/:provider", HandleOAuth)
 	request := httptest.NewRequest(http.MethodGet, "/api/oauth/auth-flow-test?state="+successToken+"&code=test", nil)
+	request.AddCookie(cookie)
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
 	_, err = model.GetAuthFlow(successToken, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeOAuth})
@@ -1028,16 +1061,67 @@ func TestOAuthLoginConsumesFlowAfterProviderIdentityAndOnProviderError(t *testin
 
 	providerErrorToken, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
 		Purpose: model.AuthFlowPurposeOAuth, Provider: "auth-flow-test", Intent: model.AuthFlowIntentLogin,
-		Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute),
+		SessionId: sessionID, Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute),
 	})
 	require.NoError(t, err)
 	request = httptest.NewRequest(http.MethodGet, "/api/oauth/auth-flow-test?state="+providerErrorToken+"&error=access_denied", nil)
+	request.AddCookie(cookie)
 	response = httptest.NewRecorder()
 	router.ServeHTTP(response, request)
 	_, err = model.GetAuthFlow(providerErrorToken, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeOAuth})
 	assert.ErrorIs(t, err, model.ErrAuthFlowConsumed)
 	assert.Equal(t, 1, provider.exchangeCalls)
 	assert.Equal(t, 1, provider.userInfoCalls)
+}
+
+func TestOAuthLoginRequiresMatchingBrowserFlowCookieBeforeProviderExchange(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		cookie        func(*http.Cookie) []*http.Cookie
+		legacySession bool
+		wantExchange  bool
+	}{
+		{name: "missing cookie", cookie: func(*http.Cookie) []*http.Cookie { return nil }},
+		{name: "mismatched cookie", cookie: func(cookie *http.Cookie) []*http.Cookie {
+			return []*http.Cookie{{Name: cookie.Name, Value: "different-browser"}}
+		}},
+		{name: "duplicate cookies", cookie: func(cookie *http.Cookie) []*http.Cookie {
+			return []*http.Cookie{cookie, &http.Cookie{Name: cookie.Name, Value: cookie.Value}}
+		}},
+		{name: "malformed cookie", cookie: func(cookie *http.Cookie) []*http.Cookie {
+			return []*http.Cookie{{Name: cookie.Name, Value: "malformed"}}
+		}},
+		{name: "matching cookie", cookie: func(cookie *http.Cookie) []*http.Cookie { return []*http.Cookie{cookie} }, wantExchange: true},
+		{name: "legacy unbound flow", cookie: func(cookie *http.Cookie) []*http.Cookie { return []*http.Cookie{cookie} }, legacySession: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			provider := setupAuthFlowControllerTest(t)
+			provider.exchangeErr = errors.New("exchange failure")
+			cookie, sessionID := newOAuthBrowserFlowCookieForTest(t)
+			if test.legacySession {
+				sessionID = ""
+			}
+			token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
+				Purpose: model.AuthFlowPurposeOAuth, Provider: "auth-flow-test", Intent: model.AuthFlowIntentLogin,
+				SessionId: sessionID, Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute),
+			})
+			require.NoError(t, err)
+			request := httptest.NewRequest(http.MethodGet, "/api/oauth/auth-flow-test?state="+token+"&code=test", nil)
+			for _, requestCookie := range test.cookie(cookie) {
+				request.AddCookie(requestCookie)
+			}
+			response := httptest.NewRecorder()
+			router := gin.New()
+			router.GET("/api/oauth/:provider", HandleOAuth)
+			router.ServeHTTP(response, request)
+			assert.Equal(t, test.wantExchange, provider.exchangeCalls == 1)
+			if !test.wantExchange {
+				assert.Equal(t, http.StatusForbidden, response.Code)
+			}
+			_, err = model.GetAuthFlow(token, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeOAuth})
+			require.NoError(t, err, "rejected browser binding must not consume the flow")
+		})
+	}
 }
 
 func TestOAuthBindProviderErrorConsumesSessionBoundFlow(t *testing.T) {
@@ -1106,12 +1190,15 @@ func legacyGitHubOAuthLogin(t *testing.T, provider *legacyGitHubOAuthProvider) *
 	const slug = "github-legacy-login-test"
 	oauth.Register(slug, provider)
 	t.Cleanup(func() { oauth.Unregister(slug) })
-	token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{Purpose: model.AuthFlowPurposeOAuth, Provider: slug, Intent: model.AuthFlowIntentLogin, Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute)})
+	cookie, sessionID := newOAuthBrowserFlowCookieForTest(t)
+	token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{Purpose: model.AuthFlowPurposeOAuth, Provider: slug, Intent: model.AuthFlowIntentLogin, SessionId: sessionID, Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute)})
 	require.NoError(t, err)
 	router := gin.New()
 	router.GET("/api/oauth/:provider", HandleOAuth)
 	response := httptest.NewRecorder()
-	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/oauth/"+slug+"?state="+token+"&code=provider-code", nil))
+	request := httptest.NewRequest(http.MethodGet, "/api/oauth/"+slug+"?state="+token+"&code=provider-code", nil)
+	request.AddCookie(cookie)
+	router.ServeHTTP(response, request)
 	return response
 }
 
@@ -1373,7 +1460,14 @@ func TestOAuthBindIgnoresLegacyGitHubUsernames(t *testing.T) {
 }
 
 func TestOAuthRegistrationPersistsInviter(t *testing.T) {
-	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Log{})
+	db, dialect := openTaskDialectDatabase(
+		t,
+		&model.User{},
+		&model.Log{},
+		&model.UserGroupMembership{},
+		&model.UserModelPermission{},
+		&model.UserModelBlock{},
+	)
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldRegister := common.RedisEnabled, common.RegisterEnabled

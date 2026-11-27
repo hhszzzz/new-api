@@ -3,6 +3,7 @@ package common
 import (
 	"crypto/rand"
 	"crypto/subtle"
+	_ "embed"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -22,10 +23,24 @@ const (
 	accountPasswordKeyBytes  = 32
 )
 
+// This list contains the first 3,000 passwords of at least eight characters
+// from Dropbox's ranked zxcvbn password corpus.
+//
+//go:embed common_passwords.txt
+var commonAccountPasswords string
+
 var (
 	ErrAccountPasswordLength = errors.New("Password must contain between 8 and 128 characters.")
+	ErrAccountPasswordCommon = errors.New("This password is too common. Choose a different password.")
 	ErrAccountPasswordSame   = errors.New("New password must be different from current password")
 	ErrPasswordLegacyLimit   = errors.New("Long passwords are unavailable until the password storage upgrade is complete.")
+	commonAccountPasswordSet = func() map[string]struct{} {
+		set := make(map[string]struct{}, 3000)
+		for password := range strings.FieldsSeq(commonAccountPasswords) {
+			set[password] = struct{}{}
+		}
+		return set
+	}()
 )
 
 // ValidateNewAccountPassword applies only when a user chooses a new password.
@@ -34,6 +49,9 @@ var (
 func ValidateNewAccountPassword(password string) error {
 	if !utf8.ValidString(password) || utf8.RuneCountInString(password) < MinAccountPasswordLength || utf8.RuneCountInString(password) > MaxAccountPasswordLength {
 		return ErrAccountPasswordLength
+	}
+	if _, common := commonAccountPasswordSet[strings.ToLower(password)]; common {
+		return ErrAccountPasswordCommon
 	}
 	return nil
 }

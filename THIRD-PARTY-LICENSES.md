@@ -6,14 +6,21 @@ It is an engineering compliance artifact and should be kept with Docker images, 
 Scope: direct dependencies from `go.mod` (including the in-repo `relaykit` and `tokenkit` modules), `web/package.json`, and `electron/package.json`.
 Transitive dependencies should be audited before a final external release.
 
+The bundled password blocklist is selected in source rank order from Dropbox's
+[`zxcvbn` password corpus](https://github.com/dropbox/zxcvbn/tree/67c4ece9efc40c9d0a1d7d995b2b22a91be500c2/data).
+Upstream acknowledges Mark Burnett's password corpus. The MIT license text
+below applies to this data as distributed by `zxcvbn`.
+
 ## Dependency Inventory
 
 | Area     | Scope       | Ecosystem | Dependency                                              | Version                              | License                 |
 |----------|-------------|-----------|---------------------------------------------------------|--------------------------------------|-------------------------|
+| backend  | bundled data | data      | `dropbox/zxcvbn` `data/passwords.txt` (top 3,000 entries of at least 8 characters) | `67c4ece9efc40c9d0a1d7d995b2b22a91be500c2` | MIT |
 | backend  | production  | Go        | `github.com/Azure/go-ntlmssp`                           | `v0.1.1`                             | MIT                     |
 | backend  | production  | Go        | `github.com/Calcium-Ion/go-epay`                        | `v0.0.6`                             | MIT                     |
 | backend  | production  | Go        | `github.com/ClickHouse/clickhouse-go/v2`                | `v2.46.0`                            | Apache-2.0              |
 | backend  | production  | Go        | `github.com/HugoSmits86/nativewebp`                     | `v1.3.0`                             | MIT                     |
+| backend  | production  | Go        | `github.com/Ikaleio/lm-detector/sdk/go`                 | `v0.2.0`                             | MIT                     |
 | backend  | production  | Go        | `github.com/MoeForge/moego`                             | `v0.1.0-alpha.3`                     | MIT                     |
 | backend  | production  | Go        | `github.com/MoeForge/moejs`                             | `v0.1.0`                             | Apache-2.0              |
 | backend  | production  | Go        | `github.com/abema/go-mp4`                               | `v1.4.1`                             | MIT                     |
