@@ -29,8 +29,7 @@ import {
   MessageSquare,
   PlugZap,
   Radio,
-  ScanSearch,
-  ShieldAlert,
+  Route,
   ServerCog,
   Settings,
   ShieldCheck,
@@ -92,6 +91,74 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
     ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK,
     ADMIN_PERMISSION_ACTIONS.MANAGE
   )
+  const canManageRequestPlugins = user?.role === ROLE.SUPER_ADMIN
+  const requestProcessingItems = [
+    ...(canManageRequestPlugins
+      ? [{ title: t('Request plugins'), url: '/request-processing' }]
+      : []),
+    ...(canManageRequestPlugins
+      ? [
+          {
+            title: t('Request policies'),
+            url: '/system-settings/request-policies',
+            icon: Route,
+            configUrls: ['/system-settings/request-policies'],
+          },
+        ]
+      : []),
+    ...(canManageRequestPlugins
+      ? [
+          {
+            title: t('Client policies'),
+            url: '/system-settings/security/client-policy',
+            configUrls: ['/system-settings/security/client-policy'],
+          },
+        ]
+      : []),
+    ...(canReadPromptAudit || canManagePromptAudit
+      ? [
+          {
+            title: t('Prompt logs'),
+            url: canReadPromptAudit
+              ? '/prompt-audit'
+              : '/prompt-audit/settings',
+            activeUrls: [
+              '/prompt-audit',
+              '/prompt-audit/settings',
+              '/prompt-audit/wordlists',
+              '/prompt-audit/storage',
+            ],
+            configUrls: [
+              '/prompt-audit',
+              '/prompt-audit/settings',
+              '/prompt-audit/wordlists',
+              '/prompt-audit/storage',
+            ],
+          },
+        ]
+      : []),
+    ...(canReadDistributionRisk
+      ? [
+          {
+            title: t('Risk logs'),
+            url: '/distribution-risk',
+            configUrls: ['/distribution-risk'],
+          },
+        ]
+      : []),
+    ...(canManageDistributionRisk
+      ? [
+          {
+            title: t('Risk detection settings'),
+            url: '/distribution-risk/settings',
+            configUrls: [
+              '/distribution-risk/settings',
+              '/system-settings/security/distribution-risk',
+            ],
+          },
+        ]
+      : []),
+  ]
 
   return {
     navGroups: [
@@ -135,31 +202,6 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/usage-logs/common',
             icon: FileText,
           },
-          ...(canReadDistributionRisk || canManageDistributionRisk
-            ? [
-                {
-                  title: t('Risk logs'),
-                  url: '/distribution-risk',
-                  icon: ShieldAlert,
-                },
-              ]
-            : []),
-          ...(canReadPromptAudit || canManagePromptAudit
-            ? [
-                {
-                  title: t('Prompt audit'),
-                  url: canReadPromptAudit
-                    ? '/prompt-audit'
-                    : '/prompt-audit/settings',
-                  activeUrls: [
-                    '/prompt-audit',
-                    '/prompt-audit/settings',
-                    '/prompt-audit/wordlists',
-                  ],
-                  icon: ScanSearch,
-                },
-              ]
-            : []),
           {
             title: t('Audit Logs'),
             url: '/usage-logs/audit',
@@ -250,12 +292,22 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             icon: PlugZap,
             requiredRole: ROLE.SUPER_ADMIN,
           },
-          {
-            title: t('Request processing'),
-            url: '/request-processing',
-            icon: Workflow,
-            requiredRole: ROLE.SUPER_ADMIN,
-          },
+          ...(requestProcessingItems.length > 0
+            ? [
+                {
+                  title: t('Request processing'),
+                  icon: Workflow,
+                  activeUrls: [
+                    '/request-processing',
+                    '/prompt-audit',
+                    '/distribution-risk',
+                    '/system-settings/security/distribution-risk',
+                    '/system-settings/security/client-policy',
+                  ],
+                  items: requestProcessingItems,
+                },
+              ]
+            : []),
           {
             title: t('System Settings'),
             url: '/system-settings/site',

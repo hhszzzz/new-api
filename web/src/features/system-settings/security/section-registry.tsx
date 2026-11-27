@@ -1,5 +1,3 @@
-import { DistributionRiskSettingsSection } from '@/features/distribution-risk/settings-section'
-
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -123,11 +121,6 @@ const SECURITY_SECTIONS = [
         }}
       />
     ),
-  },
-  {
-    id: 'distribution-risk',
-    titleKey: 'Distribution risk detection',
-    build: () => <DistributionRiskSettingsSection />,
   },
 ] as const
 

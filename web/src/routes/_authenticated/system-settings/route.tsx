@@ -23,7 +23,13 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/system-settings')({
-  beforeLoad: () => {
+  beforeLoad: ({ location }) => {
+    if (
+      location.pathname.replace(/\/$/, '') ===
+      '/system-settings/security/distribution-risk'
+    ) {
+      throw redirect({ to: '/distribution-risk/settings', replace: true })
+    }
     const { auth } = useAuthStore.getState()
 
     if (auth.user?.role !== ROLE.SUPER_ADMIN) {

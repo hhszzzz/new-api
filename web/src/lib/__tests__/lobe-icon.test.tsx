@@ -52,7 +52,7 @@ describe('getLobeIcon', () => {
     )
 
     expect(screen.getByLabelText('Claude')).toHaveStyle({
-      background: '#D97757',
+      backgroundColor: '#D97757',
       borderRadius: '50%',
       height: '32px',
       width: '32px',
@@ -66,7 +66,7 @@ describe('getLobeIcon', () => {
     render(getLobeIcon('OpenAI.Avatar.type={"platform"}', 20))
 
     expect(screen.getByLabelText('OpenAI')).toHaveStyle({
-      background: '#0000FE',
+      backgroundColor: '#0000FE',
     })
   })
 
@@ -85,7 +85,9 @@ describe('getLobeIcon', () => {
       getLobeIcon("Gemini.Avatar.type={'platform'}", 20)
     )
 
-    expect(screen.getByLabelText('Gemini')).toHaveStyle({ background: '#fff' })
+    expect(screen.getByLabelText('Gemini')).toHaveStyle({
+      backgroundColor: '#fff',
+    })
     expect(container.querySelector('svg')).toHaveAttribute(
       'fill',
       'currentColor'

@@ -30,10 +30,12 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { resolveSidebarView } from '@/components/layout/lib/sidebar-view-registry'
 import { checkIsActive } from '@/components/layout/lib/url-utils'
 import { invalidateModelPricing } from '@/features/model-pricing/api'
 import {
@@ -51,6 +53,9 @@ import {
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { parseSidebarModulesUser } from '@/lib/sidebar-modules-schema'
+import { Route as DistributionRiskRoute } from '@/routes/_authenticated/distribution-risk'
+import { Route as DistributionRiskSettingsRoute } from '@/routes/_authenticated/distribution-risk_.settings'
+import { Route as SystemSettingsRoute } from '@/routes/_authenticated/system-settings/route'
 import { Route as AuditLogsRoute } from '@/routes/_authenticated/usage-logs/audit'
 import { useAuthStore, type AuthUser } from '@/stores/auth-store'
 
@@ -233,93 +238,203 @@ describe('audit log sidebar entry', () => {
   })
 })
 
-describe('prompt audit sidebar entry', () => {
-  it('places the entry between risk logs and audit logs', () => {
+describe('request processing sidebar entry', () => {
+  it('groups request policy pages and request logs in one navigation item', () => {
     const { result } = sidebarFor(undefined, undefined, true, {
       role: ROLE.SUPER_ADMIN,
     })
-    const general = result.current.find((group) => group.id === 'general')
-    const titles = general?.items.map((item) => item.title) ?? []
-    const logsIndex = titles.indexOf('Logs')
-
-    expect(logsIndex).toBeGreaterThanOrEqual(0)
-    expect(titles.slice(logsIndex, logsIndex + 4)).toEqual([
-      'Logs',
-      'Risk logs',
-      'Prompt audit',
-      'Audit Logs',
+    const admin = result.current.find((group) => group.id === 'admin')
+    const item = admin?.items.find(
+      (navItem) => navItem.title === 'Request processing'
+    )
+    expect(
+      item && 'items' in item
+        ? (item.items ?? []).map(({ title, url }) => ({ title, url }))
+        : []
+    ).toEqual([
+      { title: 'Request plugins', url: '/request-processing' },
+      {
+        title: 'Request policies',
+        url: '/system-settings/request-policies',
+      },
+      {
+        title: 'Client policies',
+        url: '/system-settings/security/client-policy',
+      },
+      { title: 'Prompt logs', url: '/prompt-audit' },
+      { title: 'Risk logs', url: '/distribution-risk' },
+      {
+        title: 'Risk detection settings',
+        url: '/distribution-risk/settings',
+      },
     ])
   })
 
-  it.each([
-    [ADMIN_PERMISSION_ACTIONS.READ, '/prompt-audit'],
-    [ADMIN_PERMISSION_ACTIONS.MANAGE, '/prompt-audit/settings'],
-  ])(
-    'uses one entry for an administrator with %s permission',
-    (action, url) => {
-      const { result } = sidebarFor(undefined, undefined, true, {
-        role: ROLE.ADMIN,
-        permissions: {
-          admin_permissions: {
-            [ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT]: { [action]: true },
+  it('shows prompt settings to an administrator with prompt manage permission', () => {
+    const { result } = sidebarFor(undefined, undefined, true, {
+      role: ROLE.ADMIN,
+      permissions: {
+        admin_permissions: {
+          [ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT]: {
+            [ADMIN_PERMISSION_ACTIONS.MANAGE]: true,
           },
         },
-      })
-      const promptItems = result.current
-        .flatMap((group) => group.items)
-        .filter((item) => item.title === 'Prompt audit')
-      expect(promptItems).toHaveLength(1)
-      expect(promptItems[0]).toMatchObject({ url })
-    }
-  )
+      },
+    })
+    const item = result.current
+      .find((group) => group.id === 'admin')
+      ?.items.find((navItem) => navItem.title === 'Request processing')
+    expect(item).toMatchObject({
+      items: [{ title: 'Prompt logs', url: '/prompt-audit/settings' }],
+    })
+  })
 
-  it('hides the entry without prompt-audit read or manage permission', () => {
+  it('hides request processing when the administrator has no access to any page', () => {
     const { result } = sidebarFor(undefined, undefined, true, {
       role: ROLE.ADMIN,
     })
-    expect(
-      result.current
-        .flatMap((group) => group.items)
-        .some((item) => item.title === 'Prompt audit')
-    ).toBe(false)
+    const item = result.current
+      .find((group) => group.id === 'admin')
+      ?.items.find((navItem) => navItem.title === 'Request processing')
+    expect(item).toBeUndefined()
+  })
+
+  it('shows the risk log link to an administrator with risk-read permission', () => {
+    const { result } = sidebarFor(undefined, undefined, true, {
+      role: ROLE.ADMIN,
+      permissions: {
+        admin_permissions: {
+          [ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK]: {
+            [ADMIN_PERMISSION_ACTIONS.READ]: true,
+          },
+        },
+      },
+    })
+    const item = result.current
+      .find((group) => group.id === 'admin')
+      ?.items.find((navItem) => navItem.title === 'Request processing')
+    expect(item).toMatchObject({
+      items: [{ title: 'Risk logs', url: '/distribution-risk' }],
+    })
+  })
+
+  it('shows risk settings, but not risk logs, to an administrator with manage-only permission', () => {
+    const { result } = sidebarFor(undefined, undefined, true, {
+      role: ROLE.ADMIN,
+      permissions: {
+        admin_permissions: {
+          [ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK]: {
+            [ADMIN_PERMISSION_ACTIONS.MANAGE]: true,
+          },
+        },
+      },
+    })
+    const item = result.current
+      .find((group) => group.id === 'admin')
+      ?.items.find((navItem) => navItem.title === 'Request processing')
+    expect(item).toMatchObject({
+      items: [
+        {
+          title: 'Risk detection settings',
+          url: '/distribution-risk/settings',
+        },
+      ],
+    })
+  })
+
+  it('uses the shared workspace sidebar on the existing module routes', () => {
+    for (const path of [
+      '/request-processing',
+      '/prompt-audit',
+      '/prompt-audit/storage',
+      '/prompt-audit/settings',
+      '/distribution-risk',
+      '/system-settings/security/client-policy',
+      '/distribution-risk/settings',
+      '/system-settings/request-policies/routing',
+      '/system-settings/request-policies/health',
+    ]) {
+      expect(resolveSidebarView(path)?.id).toBe('request-processing')
+    }
+  })
+
+  it('allows a risk manager to open settings without access to the log or root settings', () => {
+    useAuthStore.getState().auth.setUser({
+      id: 4,
+      username: 'risk-manager',
+      role: ROLE.ADMIN,
+      permissions: {
+        admin_permissions: {
+          [ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK]: {
+            [ADMIN_PERMISSION_ACTIONS.MANAGE]: true,
+          },
+        },
+      },
+    })
+    expect(() =>
+      DistributionRiskRoute.options.beforeLoad?.({} as never)
+    ).toThrow(
+      expect.objectContaining({
+        options: expect.objectContaining({ to: '/403' }),
+      })
+    )
+    expect(() =>
+      DistributionRiskSettingsRoute.options.beforeLoad?.({} as never)
+    ).not.toThrow()
+    expect(() =>
+      SystemSettingsRoute.options.beforeLoad?.({
+        location: { pathname: '/system-settings/security/distribution-risk' },
+      } as never)
+    ).toThrow(
+      expect.objectContaining({
+        options: expect.objectContaining({ to: '/distribution-risk/settings' }),
+      })
+    )
+    expect(() =>
+      SystemSettingsRoute.options.beforeLoad?.({
+        location: { pathname: '/system-settings/security/ssrf' },
+      } as never)
+    ).toThrow(
+      expect.objectContaining({
+        options: expect.objectContaining({ to: '/403' }),
+      })
+    )
+  })
+
+  it('keeps risk settings unavailable for a read-only administrator', () => {
+    useAuthStore.getState().auth.setUser({
+      id: 5,
+      username: 'risk-reader',
+      role: ROLE.ADMIN,
+      permissions: {
+        admin_permissions: {
+          [ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK]: { read: true },
+        },
+      },
+    })
+    expect(() =>
+      DistributionRiskSettingsRoute.options.beforeLoad?.({} as never)
+    ).toThrow(
+      expect.objectContaining({
+        options: expect.objectContaining({ to: '/403' }),
+      })
+    )
   })
 })
 
-describe('distribution risk sidebar entry', () => {
-  it.each([ADMIN_PERMISSION_ACTIONS.READ, ADMIN_PERMISSION_ACTIONS.MANAGE])(
-    'shows the entry with distribution-risk %s permission',
-    (action) => {
-      const { result } = sidebarFor(undefined, undefined, true, {
-        role: ROLE.ADMIN,
-        permissions: {
-          admin_permissions: {
-            [ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK]: { [action]: true },
-          },
-        },
+describe('legacy resource sidebar settings', () => {
+  it('migrates a legacy resource switch without overwriting the section setting', () => {
+    const userConfig = parseSidebarModulesUser(
+      JSON.stringify({
+        console: { enabled: true, accountPool: false },
+        resources: { enabled: true },
       })
+    )
 
-      const generalItems =
-        result.current.find((group) => group.id === 'general')?.items ?? []
-      const adminItems =
-        result.current.find((group) => group.id === 'admin')?.items ?? []
-      expect(
-        generalItems.find((item) => item.title === 'Risk logs')
-      ).toMatchObject({ url: '/distribution-risk' })
-      expect(adminItems.some((item) => item.url === '/distribution-risk')).toBe(
-        false
-      )
-    }
-  )
-
-  it('hides the entry without distribution-risk read or manage permission', () => {
-    const { result } = sidebarFor(undefined, undefined, true, {
-      role: ROLE.ADMIN,
+    expect(userConfig?.resources).toMatchObject({
+      enabled: true,
+      accountPool: false,
     })
-    expect(
-      result.current
-        .flatMap((group) => group.items)
-        .some((item) => item.title === 'Risk logs')
-    ).toBe(false)
   })
 })
 
@@ -367,22 +482,6 @@ describe('audit log route access', () => {
   })
 })
 
-describe('legacy resource sidebar settings', () => {
-  it('migrates a legacy resource switch without overwriting the section setting', () => {
-    const userConfig = parseSidebarModulesUser(
-      JSON.stringify({
-        console: { enabled: true, accountPool: false },
-        resources: { enabled: true },
-      })
-    )
-
-    expect(userConfig?.resources).toMatchObject({
-      enabled: true,
-      accountPool: false,
-    })
-  })
-})
-
 describe('model pricing badge', () => {
   function issue(modelName: string, pluginKey: string): ModelPricingIssue {
     return {
@@ -409,10 +508,26 @@ describe('model pricing badge', () => {
     )
   }
 
+  function SidebarEntries() {
+    const { navGroups } = useSidebarView()
+    const entries = navGroups
+      .flatMap((group) => group.items)
+      .flatMap((item) => [item, ...(item.items ?? [])])
+    return (
+      <ul aria-label='Sidebar entries'>
+        {entries.map((item) => (
+          <li key={item.title}>{item.title}</li>
+        ))}
+      </ul>
+    )
+  }
+
   async function renderSidebar(
     path: string,
     role: number,
-    issues: () => ModelPricingIssue[]
+    issues: () => ModelPricingIssue[],
+    adminConfig?: object,
+    Sidebar = BadgedEntries
   ) {
     const get = vi.spyOn(api, 'get').mockImplementation(async (url) => ({
       data: {
@@ -423,10 +538,12 @@ describe('model pricing badge', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
-    client.setQueryData(['status'], { SidebarModulesAdmin: '' })
+    client.setQueryData(['status'], {
+      SidebarModulesAdmin: adminConfig ? JSON.stringify(adminConfig) : '',
+    })
     useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role })
     const router = createRouter({
-      routeTree: createRootRoute({ component: BadgedEntries }),
+      routeTree: createRootRoute({ component: Sidebar }),
       history: createMemoryHistory({ initialEntries: [path] }),
     })
     await router.load()
@@ -499,5 +616,82 @@ describe('model pricing badge', () => {
     ).toBeInTheDocument()
     expect(get).not.toHaveBeenCalledWith('/api/option/model_pricing/issues')
     expect(badgedEntries()).toHaveLength(0)
+  })
+
+  it('honors prompt and risk module visibility inside the request-processing sidebar', async () => {
+    await renderSidebar(
+      '/request-processing',
+      ROLE.SUPER_ADMIN,
+      () => [],
+      {
+        admin: {
+          enabled: true,
+          promptAudit: false,
+          distributionRisk: false,
+        },
+      },
+      SidebarEntries
+    )
+
+    const entries = screen.getByRole('list', { name: 'Sidebar entries' })
+    expect(within(entries).getByText('Request plugins')).toBeInTheDocument()
+    expect(within(entries).getByText('Client policies')).toBeInTheDocument()
+    expect(within(entries).queryByText('Prompt logs')).not.toBeInTheDocument()
+    expect(within(entries).queryByText('Risk logs')).not.toBeInTheDocument()
+    expect(
+      within(entries).queryByText('Risk detection settings')
+    ).not.toBeInTheDocument()
+  })
+
+  it('honors the settings module toggle for client policies in this workspace', async () => {
+    await renderSidebar(
+      '/request-processing',
+      ROLE.SUPER_ADMIN,
+      () => [],
+      { admin: { enabled: true, setting: false } },
+      SidebarEntries
+    )
+
+    const entries = screen.getByRole('list', { name: 'Sidebar entries' })
+    expect(within(entries).getByText('Request plugins')).toBeInTheDocument()
+    expect(
+      within(entries).queryByText('Client policies')
+    ).not.toBeInTheDocument()
+    expect(
+      within(entries).queryByText('Request policies')
+    ).not.toBeInTheDocument()
+  })
+
+  it('honors the request-processing module toggle without hiding other tools', async () => {
+    await renderSidebar(
+      '/request-processing',
+      ROLE.SUPER_ADMIN,
+      () => [],
+      { admin: { enabled: true, requestProcessing: false } },
+      SidebarEntries
+    )
+
+    const entries = screen.getByRole('list', { name: 'Sidebar entries' })
+    expect(
+      within(entries).queryByText('Request plugins')
+    ).not.toBeInTheDocument()
+    expect(within(entries).getByText('Request policies')).toBeInTheDocument()
+  })
+
+  it('opens request policy sections in the shared request-processing workspace', async () => {
+    await renderSidebar(
+      '/system-settings/request-policies/routing',
+      ROLE.SUPER_ADMIN,
+      () => [],
+      undefined,
+      SidebarEntries
+    )
+
+    const entries = screen.getByRole('list', { name: 'Sidebar entries' })
+    expect(within(entries).getByText('Request policies')).toBeInTheDocument()
+    expect(
+      within(entries).getByText('Sessions and retries')
+    ).toBeInTheDocument()
+    expect(within(entries).getByText('Channel health')).toBeInTheDocument()
   })
 })

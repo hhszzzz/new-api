@@ -179,9 +179,19 @@ export function SidebarModulesSection({
         title: t('Subscription Management'),
         description: t('Manage subscription plans and pricing.'),
       },
+      requestProcessing: {
+        title: t('Request plugins'),
+        description: t(
+          'Manage request processing plugins and transformations.'
+        ),
+      },
       promptAudit: {
-        title: t('Prompt audit'),
+        title: t('Prompt logs'),
         description: t('Review prompt risks and configure audit enforcement.'),
+      },
+      distributionRisk: {
+        title: t('Risk logs'),
+        description: t('Review distribution risk events and evidence.'),
       },
     },
   }

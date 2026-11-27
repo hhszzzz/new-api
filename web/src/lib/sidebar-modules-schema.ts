@@ -67,8 +67,9 @@ export const SIDEBAR_MODULES_DEFAULT: SidebarModulesAdminConfig = {
     user: true,
     setting: true,
     subscription: true,
-    distributionRisk: true,
+    requestProcessing: true,
     promptAudit: true,
+    distributionRisk: true,
   },
 }
 
@@ -98,9 +99,36 @@ function buildUrlToConfigMap(): Record<
     '/users': { section: 'admin', module: 'user' },
     '/redemption-codes': { section: 'admin', module: 'redemption' },
     '/subscriptions': { section: 'admin', module: 'subscription' },
+    '/request-processing': { section: 'admin', module: 'requestProcessing' },
     '/distribution-risk': { section: 'admin', module: 'distributionRisk' },
+    '/distribution-risk/settings': {
+      section: 'admin',
+      module: 'distributionRisk',
+    },
+    '/system-settings/security/distribution-risk': {
+      section: 'admin',
+      module: 'distributionRisk',
+    },
+    '/system-settings/security/client-policy': {
+      section: 'admin',
+      module: 'setting',
+    },
+    '/system-settings/request-policies': {
+      section: 'admin',
+      module: 'setting',
+    },
+    '/system-settings/request-policies/routing': {
+      section: 'admin',
+      module: 'setting',
+    },
+    '/system-settings/request-policies/health': {
+      section: 'admin',
+      module: 'setting',
+    },
     '/prompt-audit': { section: 'admin', module: 'promptAudit' },
     '/prompt-audit/settings': { section: 'admin', module: 'promptAudit' },
+    '/prompt-audit/wordlists': { section: 'admin', module: 'promptAudit' },
+    '/prompt-audit/storage': { section: 'admin', module: 'promptAudit' },
     '/system-settings': { section: 'admin', module: 'setting' },
     '/system-settings/site': { section: 'admin', module: 'setting' },
   }

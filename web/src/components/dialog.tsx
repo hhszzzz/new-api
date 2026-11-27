@@ -43,6 +43,8 @@ type DialogProps = React.ComponentProps<typeof DialogRoot> & {
   bodyClassName?: string
   footerClassName?: string
   initialFocus?: React.ComponentProps<typeof DialogContent>['initialFocus']
+  finalFocus?: React.ComponentProps<typeof DialogContent>['finalFocus']
+  contentRef?: React.Ref<HTMLDivElement>
   showCloseButton?: boolean
   scrollResetKey?: React.Key
 }
@@ -64,6 +66,8 @@ export function Dialog({
   bodyClassName,
   footerClassName,
   initialFocus,
+  finalFocus,
+  contentRef,
   showCloseButton,
   scrollResetKey,
   ...dialogProps
@@ -89,12 +93,14 @@ export function Dialog({
     <DialogRoot {...dialogProps}>
       {trigger ? <DialogTrigger render={trigger} /> : null}
       <DialogContent
+        ref={contentRef}
         className={cn(
           'flex w-full flex-col gap-4 overflow-x-hidden overflow-y-auto p-4 sm:max-w-2xl sm:p-6',
           contentClassName,
           dialogContentMotionClassName
         )}
         initialFocus={initialFocus ?? headerRef}
+        finalFocus={finalFocus}
         showCloseButton={showCloseButton}
         style={
           {

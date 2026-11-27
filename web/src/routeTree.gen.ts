@@ -46,6 +46,7 @@ import { Route as AuthenticatedChatChatIdRouteImport } from './routes/_authentic
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
 import { Route as AuthenticatedDegradationTestIndexRouteImport } from './routes/_authenticated/degradation-test/index'
+import { Route as AuthenticatedDistributionRiskSettingsRouteImport } from './routes/_authenticated/distribution-risk_.settings'
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
 import { Route as AuthenticatedFingerprintTestIndexRouteImport } from './routes/_authenticated/fingerprint-test/index'
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
@@ -277,6 +278,12 @@ const AuthenticatedDegradationTestIndexRoute =
   AuthenticatedDegradationTestIndexRouteImport.update({
     id: '/degradation-test/',
     path: '/degradation-test/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedDistributionRiskSettingsRoute =
+  AuthenticatedDistributionRiskSettingsRouteImport.update({
+    id: '/distribution-risk_/settings',
+    path: '/distribution-risk/settings',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedErrorsErrorRoute =
@@ -555,6 +562,7 @@ export interface FileRoutesByFullPath {
   '/channels/admission': typeof AuthenticatedChannelsAdmissionRoute
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
+  '/distribution-risk/settings': typeof AuthenticatedDistributionRiskSettingsRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
   '/prompt-audit/settings': typeof AuthenticatedPromptAuditSettingsRoute
@@ -632,6 +640,7 @@ export interface FileRoutesByTo {
   '/channels/admission': typeof AuthenticatedChannelsAdmissionRoute
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
+  '/distribution-risk/settings': typeof AuthenticatedDistributionRiskSettingsRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
   '/prompt-audit/settings': typeof AuthenticatedPromptAuditSettingsRoute
@@ -713,6 +722,7 @@ export interface FileRoutesById {
   '/_authenticated/channels/admission': typeof AuthenticatedChannelsAdmissionRoute
   '/_authenticated/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/_authenticated/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
+  '/_authenticated/distribution-risk_/settings': typeof AuthenticatedDistributionRiskSettingsRoute
   '/_authenticated/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/_authenticated/models/$section': typeof AuthenticatedModelsSectionRoute
   '/_authenticated/prompt-audit/settings': typeof AuthenticatedPromptAuditSettingsRoute
@@ -793,6 +803,7 @@ export interface FileRouteTypes {
     | '/channels/admission'
     | '/chat/$chatId'
     | '/dashboard/$section'
+    | '/distribution-risk/settings'
     | '/errors/$error'
     | '/models/$section'
     | '/prompt-audit/settings'
@@ -870,6 +881,7 @@ export interface FileRouteTypes {
     | '/channels/admission'
     | '/chat/$chatId'
     | '/dashboard/$section'
+    | '/distribution-risk/settings'
     | '/errors/$error'
     | '/models/$section'
     | '/prompt-audit/settings'
@@ -950,6 +962,7 @@ export interface FileRouteTypes {
     | '/_authenticated/channels/admission'
     | '/_authenticated/chat/$chatId'
     | '/_authenticated/dashboard/$section'
+    | '/_authenticated/distribution-risk_/settings'
     | '/_authenticated/errors/$error'
     | '/_authenticated/models/$section'
     | '/_authenticated/prompt-audit/settings'
@@ -1032,7 +1045,7 @@ declare module '@tanstack/react-router' {
     '/(auth)': {
       id: '/(auth)'
       path: ''
-      fullPath: ''
+      fullPath: '/'
       preLoaderRoute: typeof authRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
@@ -1279,6 +1292,13 @@ declare module '@tanstack/react-router' {
       path: '/degradation-test'
       fullPath: '/degradation-test/'
       preLoaderRoute: typeof AuthenticatedDegradationTestIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/distribution-risk_/settings': {
+      id: '/_authenticated/distribution-risk_/settings'
+      path: '/distribution-risk/settings'
+      fullPath: '/distribution-risk/settings'
+      preLoaderRoute: typeof AuthenticatedDistributionRiskSettingsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/errors/$error': {
@@ -1667,6 +1687,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedChannelsAdmissionRoute: typeof AuthenticatedChannelsAdmissionRoute
   AuthenticatedChatChatIdRoute: typeof AuthenticatedChatChatIdRoute
   AuthenticatedDashboardSectionRoute: typeof AuthenticatedDashboardSectionRoute
+  AuthenticatedDistributionRiskSettingsRoute: typeof AuthenticatedDistributionRiskSettingsRoute
   AuthenticatedErrorsErrorRoute: typeof AuthenticatedErrorsErrorRoute
   AuthenticatedModelsSectionRoute: typeof AuthenticatedModelsSectionRoute
   AuthenticatedPromptAuditSettingsRoute: typeof AuthenticatedPromptAuditSettingsRoute
@@ -1704,6 +1725,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedChannelsAdmissionRoute: AuthenticatedChannelsAdmissionRoute,
   AuthenticatedChatChatIdRoute: AuthenticatedChatChatIdRoute,
   AuthenticatedDashboardSectionRoute: AuthenticatedDashboardSectionRoute,
+  AuthenticatedDistributionRiskSettingsRoute:
+    AuthenticatedDistributionRiskSettingsRoute,
   AuthenticatedErrorsErrorRoute: AuthenticatedErrorsErrorRoute,
   AuthenticatedModelsSectionRoute: AuthenticatedModelsSectionRoute,
   AuthenticatedPromptAuditSettingsRoute: AuthenticatedPromptAuditSettingsRoute,

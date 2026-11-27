@@ -91,6 +91,7 @@ function Combobox(
         popupClassName={props.popupClassName}
         allowCustomValue={props.allowCustomValue}
         openOnFocus={props.openOnFocus}
+        disabled={props.disabled}
       />
     )
   }
@@ -252,6 +253,7 @@ function ComboboxInput({
       <InputGroupAddon align='inline-end'>
         {showTrigger && (
           <InputGroupButton
+            nativeButton
             size='icon-xs'
             variant='ghost'
             render={<ComboboxTrigger aria-label={triggerAriaLabel} />}

@@ -46,9 +46,9 @@ const ROOT_VIEW_KEY = '__root'
  *     · admin-only group visibility (role-based);
  *     · `useSidebarConfig` (admin × user `sidebar_modules` overlay).
  *
- * Nested views are intentionally NOT passed through `useSidebarConfig`
- * — those filters target known dashboard URLs only, and gating is
- * already enforced at the route level (`beforeLoad` redirects).
+ * System settings keeps its own section list. The request-processing view
+ * also uses `useSidebarConfig` so the prompt and risk module toggles apply
+ * consistently inside this workspace.
  */
 export function useSidebarView(): ResolvedSidebarView {
   const { t } = useTranslation()
@@ -58,6 +58,11 @@ export function useSidebarView(): ResolvedSidebarView {
   const badges: SidebarBadges = { modelPricing: modelPricingBadge }
   const rootSidebarData = useSidebarData(badges)
   const configFilteredRoot = useSidebarConfig(rootSidebarData.navGroups)
+  const view = resolveSidebarView(pathname)
+  const viewNavGroups = view ? view.getNavGroups(t, badges) : []
+  const configFilteredView = useSidebarConfig(
+    view?.id === 'request-processing' ? viewNavGroups : []
+  )
 
   const rootNavGroups = useMemo<NavGroup[]>(() => {
     const role = user?.role ?? ROLE.GUEST
@@ -85,13 +90,12 @@ export function useSidebarView(): ResolvedSidebarView {
       })
   }, [configFilteredRoot, user])
 
-  const view = resolveSidebarView(pathname)
-
   if (view) {
     return {
       key: view.id,
       view,
-      navGroups: view.getNavGroups(t, badges),
+      navGroups:
+        view.id === 'request-processing' ? configFilteredView : viewNavGroups,
     }
   }
 

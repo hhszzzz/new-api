@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { REQUEST_PROCESSING_VIEW } from '../config/request-processing.config'
 import { SYSTEM_SETTINGS_VIEW } from '../config/system-settings.config'
 import type { SidebarView } from '../types'
 
@@ -28,7 +29,10 @@ import type { SidebarView } from '../types'
  *
  * Match priority is array order; the first matching `pathPattern` wins.
  */
-const SIDEBAR_VIEWS: readonly SidebarView[] = [SYSTEM_SETTINGS_VIEW]
+const SIDEBAR_VIEWS: readonly SidebarView[] = [
+  REQUEST_PROCESSING_VIEW,
+  SYSTEM_SETTINGS_VIEW,
+]
 
 /**
  * Resolve the active nested view for the given path.
