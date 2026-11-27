@@ -47,6 +47,58 @@ func TestBuildChannelCandidateFilterCombinesProtocolAndClientPolicy(t *testing.T
 	assert.False(t, filter(allowed))
 }
 
+func TestBuildChannelCandidateFilterAllowsAntigravityGeminiRequests(t *testing.T) {
+	clientPolicySetting := operation_setting.GetClientPolicySetting()
+	previousClientPolicySetting := *operation_setting.GetClientPolicySettingSnapshot()
+	clientPolicySetting.GroupPolicies = map[string]operation_setting.ClientAccessPolicy{
+		"agy-only": {
+			Mode:    operation_setting.ClientPolicyModeAllow,
+			Clients: []string{clientpolicy.ClientAntigravity},
+		},
+	}
+	operation_setting.NormalizeClientPolicySetting()
+	t.Cleanup(func() {
+		*clientPolicySetting = previousClientPolicySetting
+		operation_setting.NormalizeClientPolicySetting()
+	})
+
+	settings := hostdto.ChannelOtherSettings{
+		ClientPolicy: operation_setting.ClientAccessPolicy{
+			Mode:    operation_setting.ClientPolicyModeAllow,
+			Clients: []string{clientpolicy.ClientAntigravity},
+		},
+	}
+	encoded, err := common.Marshal(settings)
+	require.NoError(t, err)
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(
+		http.MethodPost,
+		"/v1beta/models/gemini-4-neon:streamGenerateContent",
+		nil,
+	)
+	context.Request.Header.Set(
+		"User-Agent",
+		"google-genai-sdk/1.79.1 gl-go/go1.28-20261102-RC01 "+
+			"cl/1012564305 +298f53e483 X:fieldtrack,boringcrypto,nogolistexportnewformat",
+	)
+	filter := BuildChannelCandidateFilter(context, "gemini-4-neon")
+	require.NotNil(t, filter)
+	channel := &model.Channel{Type: constant.ChannelTypeGemini, OtherSettings: string(encoded)}
+
+	assert.True(t, filter(channel))
+	assert.Equal(
+		t,
+		clientpolicy.ClientAntigravity,
+		common.GetContextKeyString(context, constant.ContextKeyClientName),
+	)
+	assert.Equal(
+		t,
+		"builtin:antigravity_sdk",
+		common.GetContextKeyString(context, constant.ContextKeyClientDetectionRule),
+	)
+	assert.True(t, groupAllowsRequestClient(context, "agy-only"))
+}
+
 func TestGroupAllowsRequestClientEnforcesAllowAndDenyModes(t *testing.T) {
 	setting := operation_setting.GetClientPolicySetting()
 	original := *operation_setting.GetClientPolicySettingSnapshot()

@@ -108,8 +108,15 @@ func Identify(request *http.Request) Identity {
 		strings.HasPrefix(userAgent, "codex ") {
 		return Identity{Client: ClientCodex, Rule: "builtin:codex"}
 	}
-	if strings.Contains(userAgent, "antigravity/") || hasAntigravityClientMetadata(request.Header.Get("Client-Metadata")) {
-		return Identity{Client: ClientAntigravity, Rule: "builtin:antigravity"}
+	antigravitySDK := hasAntigravitySDKUserAgent(userAgent) ||
+		hasAntigravitySDKUserAgent(request.Header.Get("X-Goog-Api-Client"))
+	if strings.Contains(userAgent, "antigravity/") || antigravitySDK ||
+		hasAntigravityClientMetadata(request.Header.Get("Client-Metadata")) {
+		rule := "builtin:antigravity"
+		if antigravitySDK {
+			rule = "builtin:antigravity_sdk"
+		}
+		return Identity{Client: ClientAntigravity, Rule: rule}
 	}
 	if strings.HasPrefix(userAgent, "cline-vscode-extension") || strings.HasPrefix(userAgent, "cline/") ||
 		strings.EqualFold(strings.TrimSpace(request.Header.Get("X-Title")), "Cline") {
@@ -258,4 +265,19 @@ func hasAntigravityClientMetadata(value string) bool {
 	}
 	ideType, ok := metadata["ideType"].(string)
 	return ok && strings.EqualFold(strings.TrimSpace(ideType), "ANTIGRAVITY")
+}
+
+// Antigravity CLI's Gemini API path identifies itself through the Go GenAI
+// SDK rather than an Antigravity product User-Agent. The SDK prefix alone is
+// shared by ordinary applications, so require the client ID and build tags
+// observed on AGY requests as well. Google sends this fingerprint in both
+// User-Agent and X-Goog-Api-Client; check either header.
+func hasAntigravitySDKUserAgent(userAgent string) bool {
+	userAgent = strings.ToLower(strings.TrimSpace(userAgent))
+	return strings.HasPrefix(userAgent, "google-genai-sdk/") &&
+		strings.Contains(userAgent, " gl-go/") &&
+		strings.Contains(userAgent, " cl/1012564305 ") &&
+		strings.Contains(userAgent, "fieldtrack") &&
+		strings.Contains(userAgent, "boringcrypto") &&
+		strings.Contains(userAgent, "nogolistexportnewformat")
 }

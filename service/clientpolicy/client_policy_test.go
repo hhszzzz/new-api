@@ -139,6 +139,71 @@ func TestDisplayNameUsesProductNames(t *testing.T) {
 	assert.Equal(t, "custom_agent", DisplayName("custom_agent"))
 }
 
+func TestIdentifyAntigravityGeminiAPIRequests(t *testing.T) {
+	replaceClientPolicySettingForTest(t, operation_setting.ClientPolicySetting{
+		GroupPolicies: map[string]operation_setting.ClientAccessPolicy{
+			"stable": {Mode: operation_setting.ClientPolicyModeAllow, Clients: []string{ClientAntigravity}},
+		},
+	})
+	for _, test := range []struct {
+		name      string
+		path      string
+		userAgent string
+		apiClient string
+		want      Identity
+	}{
+		{
+			name: "AGY CLI SDK fingerprint observed in production", path: "/v1beta/models/gemini-4-neon:streamGenerateContent",
+			userAgent: "google-genai-sdk/1.79.1 gl-go/go1.28-20261102-RC01 cl/1012564305 +298f53e483 X:fieldtrack,boringcrypto,nogolistexportnewformat",
+			want:      Identity{Client: ClientAntigravity, Rule: "builtin:antigravity_sdk"},
+		},
+		{
+			name: "AGY fingerprint in Google API client header", path: "/v1beta/models/gemini-4-neon:streamGenerateContent",
+			userAgent: "Go-http-client/1.1",
+			apiClient: "google-genai-sdk/1.79.1 gl-go/go1.28-20261102-RC01 cl/1012564305 +298f53e483 X:fieldtrack,boringcrypto,nogolistexportnewformat",
+			want:      Identity{Client: ClientAntigravity, Rule: "builtin:antigravity_sdk"},
+		},
+		{
+			name: "SDK versions and Google build identifiers may change", path: "/v1/models/gemini-example:generateContent",
+			userAgent: "google-genai-sdk/2.0.0 gl-go/go1.29-20270101-RC01 cl/1012564305 +abc123 X:boringcrypto,nogolistexportnewformat,fieldtrack",
+			want:      Identity{Client: ClientAntigravity, Rule: "builtin:antigravity_sdk"},
+		},
+		{
+			name: "ordinary Go GenAI SDK is not AGY", path: "/v1beta/models/gemini-example:streamGenerateContent",
+			userAgent: "google-genai-sdk/1.79.1 gl-go/go1.26.1", want: Identity{Client: ClientUnknown},
+		},
+		{
+			name: "ordinary Python GenAI SDK is not AGY", path: "/v1beta/models/gemini-example:generateContent",
+			userAgent: "google-genai-sdk/1.79.1 gl-python/3.14.0", want: Identity{Client: ClientUnknown},
+		},
+		{
+			name: "internal build number alone is not AGY", path: "/v1beta/models/gemini-example:generateContent",
+			userAgent: "google-genai-sdk/1.79.1 gl-go/go1.28 cl/1012564305", want: Identity{Client: ClientUnknown},
+		},
+		{
+			name: "AGY product user agent remains recognized", path: "/v1beta/models/gemini-example:generateContent",
+			userAgent: "antigravity/cli/1.5.15 (aidev_client; os_type=darwin; arch=arm64)", want: Identity{Client: ClientAntigravity, Rule: "builtin:antigravity"},
+		},
+		{
+			name: "AGY CLI enterprise gateway user agent remains recognized", path: "/v1beta/models/gemini-example:streamGenerateContent",
+			userAgent: "antigravity/1.2.15 (aidev_client; auth_method=gateway)", want: Identity{Client: ClientAntigravity, Rule: "builtin:antigravity"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, test.path, nil)
+			request.Header.Set("User-Agent", test.userAgent)
+			if test.apiClient != "" {
+				request.Header.Set("X-Goog-Api-Client", test.apiClient)
+			}
+			identity := Identify(request)
+			assert.Equal(t, test.want, identity)
+			if test.name == "AGY CLI SDK fingerprint observed in production" {
+				assert.True(t, IsGroupAllowed("stable", identity.Client))
+			}
+		})
+	}
+}
+
 func TestAllowedClientsOnlyDescribesAllowPolicies(t *testing.T) {
 	assert.Equal(t,
 		[]string{"Claude Code", "DeepSeek Harness"},
