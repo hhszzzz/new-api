@@ -172,6 +172,7 @@ const (
 
 	MsgUserPolicyGroupInvalid                = "user.policy_group_invalid"
 	MsgUserPolicyGroupRequired               = "user.policy_group_required"
+	MsgUserPolicyNoGroupsConfigured          = "user.policy_no_groups_configured"
 	MsgUserPolicyPrimaryGroupInvalid         = "user.policy_primary_group_invalid"
 	MsgUserPolicyTopupGroupInvalid           = "user.policy_topup_group_invalid"
 	MsgUserRateLimitRange                    = "user.rate_limit_range"
