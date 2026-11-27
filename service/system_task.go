@@ -317,6 +317,10 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	done := make(chan struct{})
+	// Stop renewing the lease if a handler panics as well as when it returns.
+	// The runner's pool recovers handler panics; without this defer the heartbeat
+	// would outlive that recovery and keep the task locked forever.
+	defer close(done)
 
 	go func() {
 		for {
@@ -333,7 +337,6 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 	}()
 
 	fn(ctx)
-	close(done)
 }
 
 func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID string) {

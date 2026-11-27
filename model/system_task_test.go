@@ -17,7 +17,7 @@ import (
 	"gorm.io/gorm/schema"
 )
 
-// useSystemTaskMatrixDB points DB at a fresh system_tasks table on dialect,
+// useSystemTaskMatrixDB points DB at fresh system task tables on dialect,
 // skipping MySQL and PostgreSQL unless TEST_MYSQL_DSN / TEST_POSTGRES_DSN are set.
 func useSystemTaskMatrixDB(t *testing.T, dialect string) *gorm.DB {
 	t.Helper()
@@ -47,10 +47,10 @@ func useSystemTaskMatrixDB(t *testing.T, dialect string) *gorm.DB {
 	DB = db
 	t.Cleanup(func() {
 		DB = previousDB
-		require.NoError(t, db.Migrator().DropTable(&SystemTask{}))
+		require.NoError(t, db.Migrator().DropTable(&SystemTask{}, &SystemTaskLock{}))
 		require.NoError(t, sqlDB.Close())
 	})
-	require.NoError(t, db.AutoMigrate(&SystemTask{}))
+	require.NoError(t, db.AutoMigrate(&SystemTask{}, &SystemTaskLock{}))
 	var version string
 	versionQuery := "SELECT version()"
 	if dialect == "sqlite" {
@@ -59,6 +59,29 @@ func useSystemTaskMatrixDB(t *testing.T, dialect string) *gorm.DB {
 	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 	t.Logf("database version: %s", version)
 	return db
+}
+
+func TestBumpSyncTopicReservesFirstRevisionLock(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			for range 2 {
+				require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+					return bumpSyncTopic(tx, SyncTopicOAuthProviders)
+				}))
+			}
+
+			var tasks []SystemTask
+			require.NoError(t, db.Where("type = ?", SyncTaskType(SyncTopicOAuthProviders)).Order("id").Find(&tasks).Error)
+			require.Len(t, tasks, 2)
+			assert.Less(t, tasks[0].ID, tasks[1].ID)
+
+			var lock SystemTaskLock
+			require.NoError(t, db.First(&lock, "type = ?", SyncTaskType(SyncTopicOAuthProviders)).Error)
+			assert.Equal(t, "sync-topic", lock.LockedBy)
+			assert.Equal(t, int64(1<<63-1), lock.LockedUntil)
+		})
+	}
 }
 
 func TestSystemTaskHistoryDatabaseMatrix(t *testing.T) {

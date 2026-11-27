@@ -23,7 +23,10 @@ const nodeSyncInterval = 3 * time.Second
 // holds 64 KiB on MySQL.
 const (
 	nodeSyncMessageLimit = 300
-	nodeSyncErrorsLimit  = 50
+	// Keep each detailed item short enough that the capped error map remains
+	// below MySQL's 64 KiB TEXT limit even when JSON HTML-escapes every rune.
+	nodeSyncDetailLimit = 100
+	nodeSyncErrorsLimit = 50
 )
 
 // NodeSyncTopicState is what this node has applied of one topic: every write
@@ -70,7 +73,7 @@ func SetSyncTopicErrors(topic string, errors map[string]string) {
 		keys = keys[:min(len(keys), nodeSyncErrorsLimit)]
 		capped = make(map[string]string, len(keys))
 		for _, key := range keys {
-			capped[key] = capSyncMessage(errors[key])
+			capped[key] = capSyncDetail(errors[key])
 		}
 	}
 	nodeSync.mu.Lock()
@@ -212,6 +215,13 @@ func capSyncMessage(message string) string {
 		return message
 	}
 	return string([]rune(message)[:nodeSyncMessageLimit])
+}
+
+func capSyncDetail(message string) string {
+	if utf8.RuneCountInString(message) <= nodeSyncDetailLimit {
+		return message
+	}
+	return string([]rune(message)[:nodeSyncDetailLimit])
 }
 
 // NodeSyncTopic is the newest sync task of a topic: its id, when it was

@@ -37,6 +37,9 @@ func TestMain(m *testing.M) {
 	sqlDB.SetMaxOpenConns(1)
 
 	if err := db.AutoMigrate(
+		&Group{},
+		&GroupNameHistory{},
+		&Option{},
 		&Task{},
 		&User{},
 		&UserSession{},
@@ -63,6 +66,9 @@ func TestMain(m *testing.M) {
 		&UserAccessToken{},
 	); err != nil {
 		panic("failed to migrate: " + err.Error())
+	}
+	if err := SyncGroupRegistryFromSettings(); err != nil {
+		panic("failed to sync test group registry: " + err.Error())
 	}
 
 	os.Exit(m.Run())
@@ -354,4 +360,30 @@ func TestUpdateWithStatus_PersistsPluginStateAndPollFailures(t *testing.T) {
 	assert.EqualValues(t, TaskStatusInProgress, reloaded.Status)
 	assert.JSONEq(t, `{"req_key":"new"}`, string(reloaded.PrivateData.PluginState))
 	assert.Equal(t, 4, reloaded.PrivateData.PollFailures)
+}
+
+func TestUpdateWithStatusPreservesConcurrentGroupRatioSnapshot(t *testing.T) {
+	truncateTables(t)
+
+	task := &Task{
+		TaskID: "task_cas_group_ratio_snapshot",
+		Group:  "default",
+		Status: TaskStatusQueued,
+	}
+	insertTask(t, task)
+
+	var stale Task
+	require.NoError(t, DB.First(&stale, task.ID).Error)
+	require.NoError(t, SnapshotUnfinishedTaskGroupRatiosWithTx(DB, "default", 1.75))
+
+	stale.Status = TaskStatusInProgress
+	won, err := stale.UpdateWithStatus(TaskStatusQueued)
+	require.NoError(t, err)
+	require.True(t, won)
+
+	var reloaded Task
+	require.NoError(t, DB.First(&reloaded, task.ID).Error)
+	require.NotNil(t, reloaded.PrivateData.BillingContext)
+	assert.True(t, reloaded.PrivateData.BillingContext.GroupRatioSnapshot)
+	assert.Equal(t, 1.75, reloaded.PrivateData.BillingContext.GroupRatio)
 }
