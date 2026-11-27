@@ -256,6 +256,8 @@ func TestEnsureEmailAvailableRejectsExistingEmailCaseInsensitive(t *testing.T) {
 
 func TestInsertRejectsDuplicateEmailWithoutUniqueIndex(t *testing.T) {
 	setupUserUpdateTestState(t)
+	require.NoError(t, DB.Where("name = ?", defaultUserGroup).
+		FirstOrCreate(&Group{Name: defaultUserGroup, Description: "Default group", Ratio: 1}).Error)
 
 	require.NoError(t, DB.Create(&User{
 		Username: "existing",
@@ -281,6 +283,8 @@ func TestInsertRejectsDuplicateEmailWithoutUniqueIndex(t *testing.T) {
 
 func TestInsertKeepsBlankPasswordForPasswordlessUser(t *testing.T) {
 	setupUserUpdateTestState(t)
+	require.NoError(t, DB.Where("name = ?", defaultUserGroup).
+		FirstOrCreate(&Group{Name: defaultUserGroup, Description: "Default group", Ratio: 1}).Error)
 
 	user := &User{
 		Username: "passwordless-user",

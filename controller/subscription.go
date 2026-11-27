@@ -206,7 +206,12 @@ func AdminCreateSubscriptionPlan(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgSubscriptionResetCycleGtZero)
 		return
 	}
-	err := model.DB.Create(&req.Plan).Error
+	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := model.LockRegisteredGroupsWithTx(tx, req.Plan.UpgradeGroup, req.Plan.DowngradeGroup); err != nil {
+			return err
+		}
+		return tx.Create(&req.Plan).Error
+	})
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -286,6 +291,9 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 	}
 
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := model.LockRegisteredGroupsWithTx(tx, req.Plan.UpgradeGroup, req.Plan.DowngradeGroup); err != nil {
+			return err
+		}
 		// update plan (allow zero values updates with map)
 		updateMap := map[string]any{
 			"title":                      req.Plan.Title,

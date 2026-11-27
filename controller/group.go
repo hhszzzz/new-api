@@ -3,29 +3,23 @@ package controller
 import (
 	"errors"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 )
 
 func GetGroups(c *gin.Context) {
-	groupNames := make([]string, 0)
-	for groupName := range ratio_setting.GetGroupRatioCopy() {
-		groupNames = append(groupNames, groupName)
+	groupNames, err := model.GetGroupNames()
+	if err != nil {
+		common.ApiError(c, err)
+		return
 	}
-	sort.Strings(groupNames)
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    groupNames,
-	})
+	common.ApiSuccess(c, groupNames)
 }
 
 type groupMutationRequest struct {
@@ -56,11 +50,11 @@ func GetGroupHistory(c *gin.Context) {
 
 func CreateGroup(c *gin.Context) {
 	var request groupMutationRequest
-	if err := c.ShouldBindJSON(&request); err != nil {
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if err := model.UpsertGroup(model.Group{
+	if err := model.CreateGroup(model.Group{
 		Name:        request.Name,
 		Description: request.Description,
 		Ratio:       request.Ratio,
@@ -74,7 +68,7 @@ func CreateGroup(c *gin.Context) {
 
 func UpdateGroup(c *gin.Context) {
 	var request groupMutationRequest
-	if err := c.ShouldBindJSON(&request); err != nil {
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -89,7 +83,7 @@ func UpdateGroup(c *gin.Context) {
 	if oldName != "" && oldName != strings.TrimSpace(request.Name) {
 		err = model.RenameGroup(oldName, group)
 	} else {
-		err = model.UpsertGroup(group)
+		err = model.UpdateGroup(group)
 	}
 	if err != nil {
 		writeGroupMutationError(c, err)
@@ -112,10 +106,30 @@ func DeleteGroup(c *gin.Context) {
 
 func writeGroupMutationError(c *gin.Context, err error) {
 	status := http.StatusBadRequest
-	if errors.Is(err, model.ErrGroupNameExists) || errors.Is(err, model.ErrGroupHasSubscriptions) {
+	message := ""
+	switch {
+	case errors.Is(err, model.ErrGroupNameExists):
 		status = http.StatusConflict
+		message = model.ErrGroupNameExists.Error()
+	case errors.Is(err, model.ErrGroupHasSubscriptions):
+		status = http.StatusConflict
+		message = model.ErrGroupHasSubscriptions.Error()
+	case errors.Is(err, model.ErrGroupNotFound):
+		message = model.ErrGroupNotFound.Error()
+	case errors.Is(err, model.ErrGroupNameInvalid):
+		message = model.ErrGroupNameInvalid.Error()
+	case errors.Is(err, model.ErrGroupRemovalRequiresRegistry):
+		message = model.ErrGroupRemovalRequiresRegistry.Error()
+	case errors.Is(err, model.ErrGroupRatioInvalid):
+		message = model.ErrGroupRatioInvalid.Error()
+	case errors.Is(err, model.ErrGroupDescriptionTooLong):
+		message = model.ErrGroupDescriptionTooLong.Error()
+	default:
+		common.SysError(common.LogText("group mutation failed: %v", err))
+		status = http.StatusInternalServerError
+		message = "Update failed"
 	}
-	c.JSON(status, gin.H{"success": false, "message": err.Error()})
+	common.ApiErrorStatus(c, status, common.NewMessage(message))
 }
 
 func GetUserGroups(c *gin.Context) {

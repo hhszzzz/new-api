@@ -2,11 +2,12 @@ package model
 
 import (
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -444,7 +445,7 @@ func replaceUserGroupsWithTx(tx *gorm.DB, userId int, groups []string) error {
 		if activeGrantCount > 0 {
 			// 该分组由活跃订阅授予，管理员不能直接移除；必须先取消订阅，
 			// 由订阅到期/取消流程回收成员，避免订阅仍在却丢失分组。
-			return fmt.Errorf("分组 %s 由活跃订阅授予，无法从该用户移除；请先取消对应订阅", membership.GroupName)
+			return common.NewMessage("Cancel the active subscription before removing group {{group}} from this user.", map[string]any{"group": membership.GroupName})
 		}
 		if err := tx.Delete(&membership).Error; err != nil {
 			return err
@@ -510,9 +511,10 @@ func replaceUserPolicyWithTx(tx *gorm.DB, userId int, update UserPolicyUpdate) (
 	if tx == nil || userId <= 0 {
 		return 0, errors.New("invalid user policy update")
 	}
-	// Policy and subscription membership mutations share the same lock order:
-	// user first, then group memberships. This prevents concurrent admin edits
-	// and subscription grants from waiting on each other in reverse order.
+	if err := lockGroupNamesWithTx(tx, update.Groups); err != nil {
+		return 0, err
+	}
+	// Policy mutations lock registry groups before user and membership rows.
 	var user User
 	if err := lockForUpdate(tx).Select("id").Where("id = ?", userId).First(&user).Error; err != nil {
 		return 0, err
@@ -738,7 +740,17 @@ func initializeUserPolicyWithTx(tx *gorm.DB, user *User) error {
 	if membershipCount == 0 {
 		group := strings.TrimSpace(user.Group)
 		if group == "" || group == "auto" {
-			group = defaultUserGroup
+			return i18n.NewError(i18n.MsgUserPolicyNoGroupsConfigured, nil)
+		}
+		groupExists, err := groupExistsWithTx(tx, group)
+		if err != nil {
+			return err
+		}
+		if !groupExists {
+			return ErrGroupNotFound
+		}
+		if err := lockGroupNamesWithTx(tx, []string{group}); err != nil {
+			return err
 		}
 		manual := true
 		membership := UserGroupMembership{UserId: user.Id, GroupName: group, SortOrder: 0, Manual: &manual}
@@ -774,6 +786,39 @@ func initializeUserPolicyWithTx(tx *gorm.DB, user *User) error {
 
 func InitializeUserPolicies() error {
 	const batchSize = 500
+	registeredGroups := make(map[string]struct{})
+	hasRegistry := DB.Migrator().HasTable(&Group{})
+	if hasRegistry {
+		var groupNames []string
+		if err := DB.Model(&Group{}).Order("name asc").Pluck("name", &groupNames).Error; err != nil {
+			return err
+		}
+		for _, groupName := range groupNames {
+			registeredGroups[groupName] = struct{}{}
+		}
+	}
+	if hasRegistry && len(registeredGroups) == 0 && DB.Migrator().HasTable(&Option{}) {
+		// On first upgrade the schema exists before InitOptionMap imports
+		// groups. Read the persisted settings, including an intentionally empty
+		// map left after deleting the last group.
+		aliases, err := readGroupOptionWithTx(DB, "group_ratio_setting.group_ratio", ratio_setting.GetGroupRatioCopy())
+		if err != nil {
+			return err
+		}
+		ratios, err := readGroupOptionWithTx(DB, "GroupRatio", aliases)
+		if err != nil {
+			return err
+		}
+		for group := range ratios {
+			if canonical, err := validateGroupName(group); err == nil && canonical == group {
+				registeredGroups[group] = struct{}{}
+			}
+		}
+	}
+	_, hasDefaultGroup := registeredGroups[defaultUserGroup]
+	if !hasRegistry {
+		hasDefaultGroup = ratio_setting.ContainsGroupRatio(defaultUserGroup)
+	}
 
 	// Existing installations only need one membership row per legacy user. Do
 	// this in batches instead of querying every account individually on every
@@ -782,7 +827,7 @@ func InitializeUserPolicies() error {
 	for {
 		var users []User
 		if err := DB.Table("users").
-			Select("users.id, users."+commonGroupCol).
+			Select("users.id, users."+commonGroupCol+", users.policy_version").
 			Joins("LEFT JOIN user_group_memberships ON user_group_memberships.user_id = users.id").
 			Where("users.id > ? AND user_group_memberships.id IS NULL", lastMembershipUserId).
 			Order("users.id asc").
@@ -798,7 +843,17 @@ func InitializeUserPolicies() error {
 		for i := range users {
 			group := strings.TrimSpace(users[i].Group)
 			if group == "" || group == "auto" {
+				// Group deletion bumps the policy version. An empty group after
+				// that change is an explicit decision, even across a restart.
+				if !hasDefaultGroup || group == "" && users[i].PolicyVersion > 1 {
+					continue
+				}
 				group = defaultUserGroup
+			}
+			if hasRegistry {
+				if _, ok := registeredGroups[group]; !ok {
+					continue
+				}
 			}
 			memberships = append(memberships, UserGroupMembership{
 				UserId:    users[i].Id,
@@ -807,8 +862,10 @@ func InitializeUserPolicies() error {
 				Manual:    &manual,
 			})
 		}
-		if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&memberships).Error; err != nil {
-			return err
+		if len(memberships) > 0 {
+			if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&memberships).Error; err != nil {
+				return err
+			}
 		}
 		lastMembershipUserId = users[len(users)-1].Id
 	}
@@ -825,7 +882,7 @@ func InitializeUserPolicies() error {
 	var lastTopupUserId int
 	for {
 		var users []User
-		if err := DB.Select("id, "+commonGroupCol).
+		if err := DB.Select("id, "+commonGroupCol+", policy_version").
 			Where("id > ? AND (topup_group = ? OR topup_group IS NULL)", lastTopupUserId, "").
 			Order("id asc").
 			Limit(batchSize).
@@ -840,7 +897,15 @@ func InitializeUserPolicies() error {
 		for i := range users {
 			topupGroup := strings.TrimSpace(users[i].Group)
 			if topupGroup == "" || topupGroup == "auto" {
+				if !hasDefaultGroup || topupGroup == "" && users[i].PolicyVersion > 1 {
+					continue
+				}
 				topupGroup = defaultUserGroup
+			}
+			if hasRegistry {
+				if _, ok := registeredGroups[topupGroup]; !ok {
+					continue
+				}
 			}
 			userIdsByTopupGroup[topupGroup] = append(userIdsByTopupGroup[topupGroup], users[i].Id)
 		}

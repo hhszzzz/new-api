@@ -173,6 +173,9 @@ func lockRedemptionGroupWithTx(tx *gorm.DB, groupName string) error {
 		}
 		return err
 	}
+	if group.Name != groupName {
+		return errors.New("redemption target group does not exist")
+	}
 	return nil
 }
 
@@ -476,8 +479,6 @@ func (user *User) InsertWithRegistrationCodeTx(tx *gorm.DB, digest string, invit
 	}
 	if redemption.TargetGroup != "" {
 		user.Group = redemption.TargetGroup
-	} else if strings.TrimSpace(user.Group) == "" || strings.TrimSpace(user.Group) == "auto" {
-		user.Group = defaultUserGroup
 	}
 	if redemption.InitialRPMLimit != nil {
 		user.RpmLimit = common.GetPointer(*redemption.InitialRPMLimit)

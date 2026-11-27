@@ -64,9 +64,8 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	autoGroups, err := token.GetAutoGroups()
 	if err != nil {
 		common.SysError(common.LogText("failed to parse auto groups for token %d: %v", token.Id, err))
-		autoGroups = nil
-	}
-	if len(autoGroups) == 0 {
+		autoGroups = []string{}
+	} else if len(autoGroups) == 0 && token.AutoGroups == "" {
 		autoGroups = nil
 	}
 	return &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups}
@@ -393,7 +392,8 @@ func AddToken(c *gin.Context) {
 		})
 		return
 	}
-	if strings.TrimSpace(token.Group) == "" {
+	token.Group = strings.TrimSpace(token.Group)
+	if token.Group == "" {
 		user, err := model.GetUserCache(c.GetInt("id"))
 		if err != nil {
 			common.ApiError(c, err)
@@ -532,6 +532,7 @@ func UpdateToken(c *gin.Context) {
 	if statusOnly != "" {
 		cleanToken.Status = token.Status
 	} else {
+		token.Group = strings.TrimSpace(token.Group)
 		if !validateTokenGroup(c, userId, token.Group) {
 			return
 		}
@@ -566,7 +567,11 @@ func UpdateToken(c *gin.Context) {
 			}
 		}
 	}
-	err = cleanToken.Update()
+	if statusOnly != "" {
+		err = cleanToken.UpdateStatus()
+	} else {
+		err = cleanToken.UpdateGroupPolicy()
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

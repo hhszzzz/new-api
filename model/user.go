@@ -732,6 +732,24 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 
 func (user *User) prepareForInsert(tx *gorm.DB) error {
 	user.Email = NormalizeEmail(user.Email)
+	user.Group = strings.TrimSpace(user.Group)
+	if user.Group == "" || user.Group == "auto" {
+		group, err := initialUserGroupWithTx(tx)
+		if err != nil {
+			return err
+		}
+		user.Group = group
+	}
+	if err := lockGroupNamesWithTx(tx, []string{user.Group}); err != nil {
+		return err
+	}
+	groupExists, groupErr := groupExistsWithTx(tx, user.Group)
+	if groupErr != nil {
+		return groupErr
+	}
+	if !groupExists {
+		return ErrGroupNotFound
+	}
 	if err := ensureEmailAvailableWithTx(tx, user.Email, 0); err != nil {
 		return err
 	}
@@ -1463,8 +1481,8 @@ func GetUserTopupGroup(id int, fromDB bool) (string, error) {
 		return topupGroup, nil
 	}
 	group := strings.TrimSpace(user.Group)
-	if group == "" || group == "auto" {
-		group = defaultUserGroup
+	if group == "auto" {
+		return "", nil
 	}
 	return group, nil
 }

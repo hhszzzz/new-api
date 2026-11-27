@@ -2,6 +2,7 @@ package ratio_setting
 
 import (
 	"errors"
+	"math"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
@@ -149,8 +150,23 @@ func CheckGroupRatio(jsonStr string) error {
 		return err
 	}
 	for name, ratio := range checkGroupRatio {
-		if ratio < 0 {
+		if ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
 			return errors.New("group ratio must be not less than 0: " + name)
+		}
+	}
+	return nil
+}
+
+func CheckGroupGroupRatio(jsonStr string) error {
+	checkGroupGroupRatio := make(map[string]map[string]float64)
+	if err := common.UnmarshalJsonStr(jsonStr, &checkGroupGroupRatio); err != nil {
+		return err
+	}
+	for primaryGroup, overrides := range checkGroupGroupRatio {
+		for group, ratio := range overrides {
+			if ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+				return errors.New("group ratio must be not less than 0: " + primaryGroup + " -> " + group)
+			}
 		}
 	}
 	return nil

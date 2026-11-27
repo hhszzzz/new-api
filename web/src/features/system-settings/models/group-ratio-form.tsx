@@ -58,6 +58,7 @@ export const GroupRatioForm = memo(function GroupRatioForm({
 }: GroupRatioFormProps) {
   const { t } = useTranslation()
   const values = useWatch({ control: form.control })
+  const hasUnsavedChanges = form.formState.isDirty
   const [section, setSection] = useState<GroupSettingsSection>('groups')
 
   const handleFieldChange = useCallback(
@@ -68,6 +69,14 @@ export const GroupRatioForm = memo(function GroupRatioForm({
       })
     },
     [form]
+  )
+
+  const handleSave = useCallback(
+    async (savedValues: GroupFormValues) => {
+      await onSave(savedValues)
+      form.reset(savedValues)
+    },
+    [form, onSave]
   )
 
   const refreshGroupSettings = useCallback(async () => {
@@ -120,7 +129,7 @@ export const GroupRatioForm = memo(function GroupRatioForm({
           <Button
             type='button'
             size='sm'
-            onClick={form.handleSubmit(onSave)}
+            onClick={form.handleSubmit(handleSave)}
             disabled={isSaving}
           >
             {isSaving ? t('Saving...') : t('Save group settings')}
@@ -157,6 +166,8 @@ export const GroupRatioForm = memo(function GroupRatioForm({
           groupGroupRatio={values.GroupGroupRatio ?? ''}
           groupSpecialUsableGroup={values.GroupSpecialUsableGroup ?? ''}
           onRegistryChanged={refreshGroupSettings}
+          registryDisabled={isSaving || hasUnsavedChanges}
+          registryHasUnsavedChanges={hasUnsavedChanges}
           onChange={(field, value) =>
             handleFieldChange(field as keyof GroupFormValues, value)
           }

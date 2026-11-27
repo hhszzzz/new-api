@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/group_rate_limit_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
 )
@@ -233,6 +234,7 @@ func publishPersistedOptions(options []*Option) {
 			pricingValues[option.Key] = option.Value
 		}
 	}
+	normalizeGroupRatioOptionKeys(values)
 	if _, hasProviderGroups := values[account_pool_setting.ProviderGroupsOptionKey]; !hasProviderGroups {
 		if legacyValue, hasLegacyGroups := values[account_pool_setting.LegacyAllowedGroupsOptionKey]; hasLegacyGroups {
 			var legacyGroups []string
@@ -413,6 +415,7 @@ func updateOptionsBulk(values map[string]string, preview bool, confirmation stri
 	optionUpdateMu.Lock()
 	defer optionUpdateMu.Unlock()
 	values = maps.Clone(values)
+	normalizeGroupRatioOptionKeys(values)
 
 	pricingValues := pricingOptionsFrom(values)
 	if err := ratio_setting.ValidatePricingOptionsByJSONString(pricingValues); err != nil {
@@ -480,32 +483,9 @@ func updateOptionsBulk(values map[string]string, preview bool, confirmation stri
 
 	// Legacy GroupRatio options can import groups, but group deletion must run
 	// through the registry so live references are rewritten transactionally.
-	removedGroups := make([]string, 0)
-	if value, ok := values["GroupRatio"]; ok {
-		var next map[string]float64
-		if err := common.UnmarshalJsonStr(value, &next); err != nil {
-			return nil, err
-		}
-		for group := range ratio_setting.GetGroupRatioSetting().GroupRatio.ReadAll() {
-			if _, kept := next[group]; !kept {
-				return nil, ErrGroupRemovalRequiresRegistry
-			}
-		}
-	}
-	if value, ok := values["UserUsableGroups"]; ok {
-		var next map[string]string
-		if err := common.UnmarshalJsonStr(value, &next); err != nil {
-			return nil, err
-		}
-		for group := range setting.GetUserUsableGroupsCopy() {
-			if _, kept := next[group]; !kept {
-				removedGroups = append(removedGroups, group)
-			}
-		}
-	}
-	if err := EnsureNoActiveSubscriptionsForGroups(removedGroups); err != nil {
-		return nil, err
-	}
+	_, changesGroupRatios := values["GroupRatio"]
+	_, changesGroupOverrides := values["GroupGroupRatio"]
+	_, changesGroupDescriptions := values["UserUsableGroups"]
 
 	var passkeyChange *PasskeyDomainChange
 	hasPasskeyChange := false
@@ -518,6 +498,25 @@ func updateOptionsBulk(values map[string]string, preview bool, confirmation stri
 		}
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		registry := (changesGroupRatios || changesGroupOverrides || changesGroupDescriptions) && tx.Migrator().HasTable(&Group{})
+		if registry {
+			if err := lockGroupSettingsWithTx(tx); err != nil {
+				return err
+			}
+		}
+		if rawInstances, changesRequestPluginInstances := values[request_plugin_setting.InstancesOption]; changesRequestPluginInstances {
+			var instances []request_plugin_setting.Instance
+			if err := common.UnmarshalJsonStr(rawInstances, &instances); err != nil {
+				return err
+			}
+			groups := make([]string, 0)
+			for _, instance := range instances {
+				groups = append(groups, instance.Groups...)
+			}
+			if err := lockGroupNamesWithTx(tx, groups); err != nil {
+				return err
+			}
+		}
 		if hasPasskeyChange {
 			var err error
 			passkeyChange, err = preparePasskeyDomainOptions(tx, values, preview, confirmation)
@@ -525,10 +524,50 @@ func updateOptionsBulk(values map[string]string, preview bool, confirmation stri
 				return err
 			}
 		}
+		if changesGroupRatios {
+			var next map[string]float64
+			if err := common.UnmarshalJsonStr(values["GroupRatio"], &next); err != nil {
+				return err
+			}
+			current, err := readGroupOptionWithTx(tx, "GroupRatio", ratio_setting.GetGroupRatioCopy())
+			if err != nil {
+				return err
+			}
+			for group := range current {
+				if _, kept := next[group]; !kept {
+					return ErrGroupRemovalRequiresRegistry
+				}
+			}
+		}
+		if changesGroupDescriptions {
+			var next map[string]string
+			if err := common.UnmarshalJsonStr(values["UserUsableGroups"], &next); err != nil {
+				return err
+			}
+			current, err := readGroupOptionWithTx(tx, "UserUsableGroups", setting.GetUserUsableGroupsCopy())
+			if err != nil {
+				return err
+			}
+			removed := make([]string, 0)
+			for group := range current {
+				if _, kept := next[group]; !kept {
+					removed = append(removed, group)
+				}
+			}
+			if err := ensureNoActiveSubscriptionsForGroupsWithTx(tx, removed); err != nil {
+				return err
+			}
+		}
 		if err := SnapshotChangedTaskGroupRatiosWithTx(tx, values); err != nil {
 			return err
 		}
-		return persistOptionsWithTx(tx, values)
+		if err := persistOptionsWithTx(tx, values); err != nil {
+			return err
+		}
+		if changesGroupRatios && registry {
+			return syncGroupRegistryWithTx(tx)
+		}
+		return nil
 	})
 	if errors.Is(err, errPasskeyDomainPreview) {
 		return passkeyChange, nil
@@ -588,10 +627,23 @@ func updateOptionsBulk(values map[string]string, preview bool, confirmation stri
 	if policySnapshot != nil {
 		requestPolicySnapshot.Store(policySnapshot)
 	}
-	if err := SyncGroupRegistryFromSettings(); err != nil {
-		common.SysLog(common.LogText("failed to synchronize group registry: %s", err.Error()))
-	}
 	return passkeyChange, nil
+}
+
+// The legacy and modular option names address the same group ratio maps.
+// Always persist and publish the canonical keys used by the registry.
+func normalizeGroupRatioOptionKeys(values map[string]string) {
+	for canonical, alias := range map[string]string{
+		"GroupRatio":      "group_ratio_setting.group_ratio",
+		"GroupGroupRatio": "group_ratio_setting.group_group_ratio",
+	} {
+		if value, exists := values[alias]; exists {
+			if _, canonicalExists := values[canonical]; !canonicalExists {
+				values[canonical] = value
+			}
+			delete(values, alias)
+		}
+	}
 }
 
 func UpdateClientPolicySetting(setting operation_setting.ClientPolicySetting) error {
@@ -616,6 +668,17 @@ func UpdateClientPolicySetting(setting operation_setting.ClientPolicySetting) er
 	defer optionUpdateMu.Unlock()
 
 	if err := DB.Transaction(func(tx *gorm.DB) error {
+		groups := make([]string, 0, len(prepared.GroupPolicies))
+		for group := range prepared.GroupPolicies {
+			groups = append(groups, group)
+		}
+		// Validate and lock references after acquiring the option update lock.
+		// A group rename rewrites this option under the same lock, so checking
+		// here prevents a policy prepared against the old registry from restoring
+		// stale group names after that rename commits.
+		if err := lockGroupNamesWithTx(tx, groups); err != nil {
+			return err
+		}
 		return persistOptionsWithTx(tx, values)
 	}); err != nil {
 		return err
@@ -632,6 +695,7 @@ func UpdateClientPolicySetting(setting operation_setting.ClientPolicySetting) er
 		common.OptionMap[key] = value
 	}
 	common.OptionMapRWMutex.Unlock()
+	BumpSyncTopic(SyncTopicOptions)
 	return nil
 }
 
@@ -1136,8 +1200,7 @@ func validateLegacyOptionUpdate(key, value string) error {
 	case "GroupRatio":
 		return ratio_setting.CheckGroupRatio(value)
 	case "GroupGroupRatio":
-		var candidate map[string]map[string]float64
-		return common.UnmarshalJsonStr(value, &candidate)
+		return ratio_setting.CheckGroupGroupRatio(value)
 	case "UserUsableGroups":
 		var candidate map[string]string
 		return common.UnmarshalJsonStr(value, &candidate)

@@ -104,8 +104,12 @@ func (token *Token) GetAutoGroups() ([]string, error) {
 }
 
 func (token *Token) SetAutoGroups(groups []string) error {
-	if len(groups) == 0 {
+	if groups == nil {
 		token.AutoGroups = ""
+		return nil
+	}
+	if len(groups) == 0 {
+		token.AutoGroups = "[]"
 		return nil
 	}
 	data, err := common.Marshal(groups)
@@ -114,6 +118,29 @@ func (token *Token) SetAutoGroups(groups []string) error {
 	}
 	token.AutoGroups = string(data)
 	return nil
+}
+
+func (token *Token) registeredGroupReferences() ([]string, error) {
+	token.Group = strings.TrimSpace(token.Group)
+	groups := make([]string, 0, 1)
+	if token.Group != "" && token.Group != "auto" {
+		groups = append(groups, token.Group)
+	}
+	autoGroups, err := token.GetAutoGroups()
+	if err != nil {
+		return nil, err
+	}
+	autoGroups = normalizeOrderedPolicyValues(autoGroups)
+	// Preserve the blank value that marks a pre-snapshot Auto token as inheriting
+	// the user's current groups. An explicit empty slice is stored as [] and
+	// must continue to fail closed after group deletion.
+	if token.AutoGroups != "" {
+		if err := token.SetAutoGroups(autoGroups); err != nil {
+			return nil, err
+		}
+	}
+	groups = append(groups, autoGroups...)
+	return groups, nil
 }
 
 func (token *Token) Clean() {
@@ -369,9 +396,16 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 }
 
 func (token *Token) Insert() error {
-	var err error
-	err = DB.Create(token).Error
-	return err
+	groups, err := token.registeredGroupReferences()
+	if err != nil {
+		return err
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockGroupNamesWithTx(tx, groups); err != nil {
+			return err
+		}
+		return tx.Create(token).Error
+	})
 }
 
 // Update Make sure your token's fields is completed, because this will update non-zero values
@@ -380,7 +414,29 @@ func (token *Token) Update() (err error) {
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before update: %s", cacheErr.Error()))
 	}
-	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
+	return token.updateFields(DB)
+}
+
+// UpdateGroupPolicy serializes a token group assignment with registry rename
+// and deletion so a validated group cannot disappear before the token write.
+func (token *Token) UpdateGroupPolicy() error {
+	groups, err := token.registeredGroupReferences()
+	if err != nil {
+		return err
+	}
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog(common.LogText("failed to invalidate token cache before update: %s", cacheErr.Error()))
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockGroupNamesWithTx(tx, groups); err != nil {
+			return err
+		}
+		return token.updateFields(tx)
+	})
+}
+
+func (token *Token) updateFields(db *gorm.DB) error {
+	return db.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
 		"allow_user_quota_query").Updates(token).Error
 }
@@ -391,6 +447,13 @@ func (token *Token) SelectUpdate() (err error) {
 	}
 	// This can update zero values
 	return DB.Model(token).Select("accessed_time", "status").Updates(token).Error
+}
+
+func (token *Token) UpdateStatus() error {
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog(common.LogText("failed to invalidate token cache before status update: %s", cacheErr.Error()))
+	}
+	return DB.Model(token).Select("status").Updates(token).Error
 }
 
 func (token *Token) Delete() (err error) {

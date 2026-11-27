@@ -432,11 +432,27 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 			names[record.ModelName] = struct{}{}
 		}
 		if removeFromChannels {
+			var groupSnapshots []Channel
+			if err := tx.Model(&Channel{}).Select("id, " + commonGroupCol).Find(&groupSnapshots).Error; err != nil {
+				return err
+			}
+			groupNames := make([]string, 0)
+			for i := range groupSnapshots {
+				groupNames = append(groupNames, groupSnapshots[i].GetGroups()...)
+			}
+			if err := lockGroupNamesWithTx(tx, groupNames); err != nil {
+				return err
+			}
 			var channels []Channel
 			// Read only routing fields. Lock channels in a consistent order, then
 			// update models and abilities in the same transaction as metadata.
-			if err := lockForUpdate(tx).Select("id", "models", "status", "group", "priority", "weight", "tag").Order("id").Find(&channels).Error; err != nil {
+			if err := lockForUpdate(tx).Select("id, models, status, priority, weight, tag, " + commonGroupCol).Order("id").Find(&channels).Error; err != nil {
 				return err
+			}
+			for i := range channels {
+				if !groupNamesCovered(groupNames, channels[i].GetGroups()) {
+					return errors.New("channel groups changed during model deletion; retry the operation")
+				}
 			}
 			for _, channel := range channels {
 				models := channel.GetModels()

@@ -285,7 +285,14 @@ function GroupSection(props: GroupSectionProps) {
                 <div className='col-start-1 row-start-2 flex min-w-0 items-center gap-1.5 sm:col-start-auto sm:row-start-auto'>
                   <GroupSelect
                     className='min-w-0 flex-1'
-                    options={props.groupOptions}
+                    options={props.groupOptions.filter(
+                      (name) =>
+                        name === rule.targetGroup ||
+                        !props.items.some(
+                          (other) =>
+                            other._id !== rule._id && other.targetGroup === name
+                        )
+                    )}
                     value={rule.targetGroup}
                     placeholder={t('Group name')}
                     onValueChange={(v) =>

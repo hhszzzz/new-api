@@ -25,9 +25,11 @@ import {
   type RenderResult,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import type { TFunction } from 'i18next'
 import { afterEach, describe, expect, test } from 'vitest'
 
 import {
+  getRedemptionFormSchema,
   transformFormDataToPayload,
   type RedemptionFormValues,
 } from '../../lib/redemption-form'
@@ -126,6 +128,20 @@ describe('redemption form payloads', () => {
       initial_concurrency_limit: 0,
       quota: 0,
     })
+  })
+
+  test('trims names and validates the backend 64-character limit by Unicode code point', () => {
+    const schema = getRedemptionFormSchema(((key: string) => key) as TFunction)
+    const accepted = schema.safeParse({ ...base, name: '  batch  ' })
+    expect(accepted.success).toBe(true)
+    if (accepted.success) expect(accepted.data.name).toBe('batch')
+
+    expect(schema.safeParse({ ...base, name: '😀'.repeat(64) }).success).toBe(
+      true
+    )
+    expect(schema.safeParse({ ...base, name: '😀'.repeat(65) }).success).toBe(
+      false
+    )
   })
 })
 

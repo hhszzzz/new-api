@@ -134,11 +134,12 @@ export function UsersMutateDrawer({
     useLatestAsyncTask(submitScope)
 
   // Fetch groups
-  const { data: groupsData } = useQuery({
+  const groupsQuery = useQuery({
     queryKey: ['groups'],
     queryFn: async () => requireServerSuccess(await getGroups()),
     staleTime: 5 * 60 * 1000,
   })
+  const groupsData = groupsQuery.data
 
   const { data: pricingData } = useQuery({
     queryKey: ['pricing'],
@@ -242,6 +243,36 @@ export function UsersMutateDrawer({
     const values = new Set([...(groupsData?.data || []), ...selectedGroups])
     return [...values].map((group) => ({ value: group, label: group }))
   }, [groupsData?.data, selectedGroups])
+  useEffect(() => {
+    if (!open || isUpdate || !groupsData?.data) return
+
+    const registeredGroups = groupsData.data
+    const firstRegisteredGroup = registeredGroups[0]
+    const currentGroups = form.getValues('groups') ?? []
+    const validGroups = currentGroups.filter((group) =>
+      registeredGroups.includes(group)
+    )
+    let nextGroups = validGroups
+    if (registeredGroups.length === 0) {
+      nextGroups = []
+    } else if (nextGroups.length === 0 && firstRegisteredGroup) {
+      nextGroups = [firstRegisteredGroup]
+    }
+    const currentPrimaryGroup = form.getValues('primary_group') ?? ''
+    const nextPrimaryGroup = nextGroups.includes(currentPrimaryGroup)
+      ? currentPrimaryGroup
+      : (nextGroups[0] ?? '')
+
+    if (currentGroups.join('\0') !== nextGroups.join('\0')) {
+      form.setValue('groups', nextGroups, { shouldDirty: false })
+    }
+    if (currentPrimaryGroup !== nextPrimaryGroup) {
+      form.setValue('primary_group', nextPrimaryGroup, { shouldDirty: false })
+    }
+    if (form.getValues('group') !== nextPrimaryGroup) {
+      form.setValue('group', nextPrimaryGroup, { shouldDirty: false })
+    }
+  }, [form, groupsData?.data, isUpdate, open])
   const modelOptions = useMemo(() => {
     const values = new Set([
       ...(Array.isArray(pricingData?.data) ? pricingData.data : []).map(
@@ -258,6 +289,18 @@ export function UsersMutateDrawer({
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
 
   const onSubmit = async (data: UserFormValues) => {
+    if (
+      !isUpdate &&
+      (!groupsData?.data?.length ||
+        !groupsData.data.includes(data.primary_group ?? ''))
+    ) {
+      form.setError('groups', {
+        type: 'manual',
+        message: t('No user groups are configured for new accounts'),
+      })
+      return
+    }
+
     if (!data.groups?.length) {
       form.setError('groups', {
         type: 'manual',
@@ -553,6 +596,20 @@ export function UsersMutateDrawer({
                           maxVisibleChips={5}
                         />
                       </FormControl>
+                      {!isUpdate && groupsQuery.isError && (
+                        <FormDescription role='alert'>
+                          {t('Failed to load')}
+                        </FormDescription>
+                      )}
+                      {!isUpdate &&
+                        groupsQuery.isSuccess &&
+                        !groupsData?.data?.length && (
+                          <FormDescription role='alert'>
+                            {t(
+                              'No user groups are configured for new accounts'
+                            )}
+                          </FormDescription>
+                        )}
                       <FormMessage />
                     </FormItem>
                   )}
@@ -1124,7 +1181,11 @@ export function UsersMutateDrawer({
             <Button
               form='user-form'
               type='submit'
-              disabled={isSubmitting || isUserLoading}
+              disabled={
+                isSubmitting ||
+                isUserLoading ||
+                (!isUpdate && !groupsData?.data?.length)
+              }
             >
               {isSubmitting ? t('Saving...') : t('Save changes')}
             </Button>

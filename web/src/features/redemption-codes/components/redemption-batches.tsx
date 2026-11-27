@@ -41,7 +41,8 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { formatTimestampToDate } from '@/lib/format'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -56,7 +57,8 @@ import { isRedemptionExpired } from '../lib'
 import type { RedemptionBatch } from '../types'
 
 export function RedemptionBatches() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
   const [pendingBatch, setPendingBatch] = useState<RedemptionBatch | null>(null)
@@ -169,10 +171,18 @@ export function RedemptionBatches() {
                       <TableCell>
                         {formatTimestampToDate(batch.created_at)}
                       </TableCell>
-                      <TableCell>{batch.available_count}</TableCell>
-                      <TableCell>{batch.used_count}</TableCell>
-                      <TableCell>{batch.disabled_count}</TableCell>
-                      <TableCell>{batch.expired_count}</TableCell>
+                      <TableCell>
+                        {formatNumber(batch.available_count, locale)}
+                      </TableCell>
+                      <TableCell>
+                        {formatNumber(batch.used_count, locale)}
+                      </TableCell>
+                      <TableCell>
+                        {formatNumber(batch.disabled_count, locale)}
+                      </TableCell>
+                      <TableCell>
+                        {formatNumber(batch.expired_count, locale)}
+                      </TableCell>
                       <TableCell>
                         <div className='flex justify-end gap-1'>
                           <Button
@@ -223,9 +233,9 @@ export function RedemptionBatches() {
             <div className='flex flex-wrap items-center justify-between gap-3 border-t pt-3'>
               <span className='text-muted-foreground text-xs'>
                 {t('{{total}} records · Page {{page}} of {{pages}}', {
-                  total: totalBatches,
-                  page,
-                  pages: totalPages,
+                  total: formatNumber(totalBatches, locale),
+                  page: formatNumber(page, locale),
+                  pages: formatNumber(totalPages, locale),
                 })}
               </span>
               <Pagination className='mx-0 w-auto justify-end'>
@@ -299,7 +309,7 @@ export function RedemptionBatches() {
             {detailResult?.data && (
               <div className='flex flex-wrap gap-x-5 gap-y-2 border-b pb-3 text-sm'>
                 <span>
-                  {t('Count')}: {detailResult.data.count}
+                  {t('Count')}: {formatNumber(detailResult.data.count, locale)}
                 </span>
                 <span>
                   {t('Expires')}:{' '}
@@ -308,16 +318,20 @@ export function RedemptionBatches() {
                     : formatTimestampToDate(detailResult.data.expired_time)}
                 </span>
                 <span>
-                  {t('Available')}: {detailResult.data.available_count}
+                  {t('Available')}:{' '}
+                  {formatNumber(detailResult.data.available_count, locale)}
                 </span>
                 <span>
-                  {t('Used')}: {detailResult.data.used_count}
+                  {t('Used')}:{' '}
+                  {formatNumber(detailResult.data.used_count, locale)}
                 </span>
                 <span>
-                  {t('Disabled')}: {detailResult.data.disabled_count}
+                  {t('Disabled')}:{' '}
+                  {formatNumber(detailResult.data.disabled_count, locale)}
                 </span>
                 <span>
-                  {t('Expired')}: {detailResult.data.expired_count}
+                  {t('Expired')}:{' '}
+                  {formatNumber(detailResult.data.expired_count, locale)}
                 </span>
               </div>
             )}
@@ -334,7 +348,7 @@ export function RedemptionBatches() {
                 <TableBody>
                   {(detailResult?.data?.redemptions ?? []).map((code) => (
                     <TableRow key={code.id}>
-                      <TableCell>{code.id}</TableCell>
+                      <TableCell>{formatNumber(code.id, locale)}</TableCell>
                       <TableCell className='font-mono text-xs'>
                         {code.key}
                       </TableCell>
@@ -346,7 +360,11 @@ export function RedemptionBatches() {
                                 'Unknown'
                             )}
                       </TableCell>
-                      <TableCell>{code.used_user_id || '-'}</TableCell>
+                      <TableCell>
+                        {code.used_user_id
+                          ? formatNumber(code.used_user_id, locale)
+                          : '-'}
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

@@ -56,6 +56,8 @@ type GroupRatioVisualEditorProps = {
   groupGroupRatio: string
   groupSpecialUsableGroup: string
   onRegistryChanged: () => void
+  registryDisabled: boolean
+  registryHasUnsavedChanges: boolean
   onChange: (field: string, value: string) => void
 }
 
@@ -126,6 +128,8 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
   groupGroupRatio,
   groupSpecialUsableGroup,
   onRegistryChanged,
+  registryDisabled,
+  registryHasUnsavedChanges,
   onChange,
 }: GroupRatioVisualEditorProps) {
   const { t } = useTranslation()
@@ -165,7 +169,11 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
       <TabsContent value='groups' keepMounted>
         <Card className={sectionCardClassName}>
           <CardContent className='pt-4'>
-            <GroupRegistryEditor onChanged={onRegistryChanged} />
+            <GroupRegistryEditor
+              onChanged={onRegistryChanged}
+              disabled={registryDisabled}
+              hasUnsavedChanges={registryHasUnsavedChanges}
+            />
             <div className='mt-5 border-t pt-4'>{defaultUseAutoGroupField}</div>
           </CardContent>
         </Card>
@@ -533,6 +541,11 @@ function GroupOverrideRules({
       </Dialog>
 
       <GroupOverrideDialog
+        key={
+          overrideDialogOpen
+            ? `open:${overrideEditData?.targetGroup ?? 'new'}`
+            : 'closed'
+        }
         open={overrideDialogOpen}
         onOpenChange={setOverrideDialogOpen}
         onSave={handleOverrideSave}
@@ -565,36 +578,23 @@ function GroupOverrideDialog({
   baseRatioByName,
 }: GroupOverrideDialogProps) {
   const { t } = useTranslation()
-  const [targetGroup, setTargetGroup] = useState<string | null>(null)
-  const [ratio, setRatio] = useState('')
-  const [dialogScope, setDialogScope] = useState<
-    { open: boolean; editData: GroupOverride | null } | undefined
-  >(undefined)
-  if (
-    !dialogScope ||
-    dialogScope.open !== open ||
-    dialogScope.editData !== editData
-  ) {
-    setDialogScope({ open, editData })
-    if (!open) {
-      setTargetGroup(null)
-      setRatio('')
-    } else {
-      setTargetGroup(editData?.targetGroup ?? null)
-      setRatio(editData ? String(editData.ratio) : '')
-    }
-  }
+  const [targetGroup, setTargetGroup] = useState<string | null>(
+    editData?.targetGroup ?? null
+  )
+  const [ratio, setRatio] = useState(editData ? String(editData.ratio) : '')
+  const [ratioInvalid, setRatioInvalid] = useState(false)
 
   const baseRatio = targetGroup ? baseRatioByName.get(targetGroup) : undefined
 
   const handleSave = () => {
-    if (!targetGroup || !ratio.trim()) return
-    const parsedRatio = Number.parseFloat(ratio)
-    if (Number.isNaN(parsedRatio)) return
+    if (!targetGroup) return
+    const parsedRatio = Number(ratio)
+    if (!ratio.trim() || !Number.isFinite(parsedRatio) || parsedRatio < 0) {
+      setRatioInvalid(true)
+      return
+    }
 
     onSave(targetGroup, parsedRatio, editData?.targetGroup)
-    setTargetGroup(null)
-    setRatio('')
   }
 
   return (
@@ -640,17 +640,29 @@ function GroupOverrideDialog({
           </p>
         </div>
         <div className='space-y-2'>
-          <Label>{t('Ratio')}</Label>
+          <Label htmlFor='group-override-ratio'>{t('Ratio')}</Label>
           <Input
+            id='group-override-ratio'
             value={ratio}
+            aria-invalid={ratioInvalid}
+            aria-describedby={
+              ratioInvalid ? 'group-override-ratio-error' : undefined
+            }
             onChange={(e) => {
-              const val = e.target.value
-              if (val === '' || !Number.isNaN(Number.parseFloat(val))) {
-                setRatio(val)
-              }
+              setRatio(e.target.value)
+              setRatioInvalid(false)
             }}
             placeholder={baseRatio === undefined ? '0.9' : String(baseRatio)}
           />
+          {ratioInvalid && (
+            <p
+              id='group-override-ratio-error'
+              role='alert'
+              className='text-destructive text-xs'
+            >
+              {t('The ratio must be a finite non-negative number.')}
+            </p>
+          )}
           <p className='text-muted-foreground text-xs'>
             {baseRatio !== undefined
               ? t('(instead of {{ratio}})', { ratio: baseRatio })

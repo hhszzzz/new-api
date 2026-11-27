@@ -1,15 +1,21 @@
 package model
 
 import (
+	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/model_lab_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -65,6 +71,7 @@ func setupGroupRegistryDB(
 		&UserModelRouteExecutionGroup{},
 		&SubscriptionPlan{},
 		&UserSubscription{},
+		&SystemTask{},
 		&Redemption{},
 		&RedemptionBatch{},
 	}
@@ -124,7 +131,8 @@ func TestGroupRegistrySyncIsIdempotent(t *testing.T) {
 		"description": "Curated description",
 		"sort_order":  20,
 	}).Error)
-	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2.5,"team":3}`))
+	require.NoError(t, db.Model(&Option{}).Where(commonKeyCol+" = ?", "GroupRatio").
+		Update("value", `{"default":1,"vip":2.5,"team":3}`).Error)
 	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"Legacy description","team":"Team"}`))
 
 	require.NoError(t, db.AutoMigrate(&Group{}, &GroupNameHistory{}))
@@ -137,6 +145,149 @@ func TestGroupRegistrySyncIsIdempotent(t *testing.T) {
 	assert.Equal(t, "Curated description", groups[2].Description)
 	assert.Equal(t, 20, groups[2].SortOrder)
 	assert.Equal(t, 2.5, groups[2].Ratio)
+}
+
+func TestGroupRegistryLengthLimitsCountUnicodeCharacters(t *testing.T) {
+	db := setupGroupRegistryTestDB(t)
+	seedGroupRegistryTestGroups(t)
+
+	group := Group{
+		Name:        strings.Repeat("组", 64),
+		Description: strings.Repeat("描述", 127) + "组",
+		Ratio:       1,
+	}
+	require.NoError(t, CreateGroup(group))
+
+	var stored Group
+	require.NoError(t, db.Where("name = ?", group.Name).First(&stored).Error)
+	assert.Equal(t, 64, utf8.RuneCountInString(stored.Name))
+	assert.Equal(t, 255, utf8.RuneCountInString(stored.Description))
+}
+
+func TestRequestPluginInstanceOptionsRejectUnregisteredGroups(t *testing.T) {
+	db := setupGroupRegistryTestDB(t)
+	seedGroupRegistryTestGroups(t)
+
+	err := UpdateOptionsBulk(map[string]string{
+		request_plugin_setting.InstancesOption: `[{"id":"rp_test","name":"Scoped","plugin":"rp-test","groups":["removed"]}]`,
+	})
+	require.ErrorIs(t, err, ErrGroupNotFound)
+
+	var option Option
+	err = db.Where(commonKeyCol+" = ?", request_plugin_setting.InstancesOption).First(&option).Error
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+}
+
+func TestLockRegisteredGroupsWithTxRejectsMissingOrCaseMismatchedNames(t *testing.T) {
+	db := setupGroupRegistryTestDB(t)
+	seedGroupRegistryTestGroups(t)
+
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return LockRegisteredGroupsWithTx(tx, "vip", "default")
+	}))
+	require.ErrorIs(t, db.Transaction(func(tx *gorm.DB) error {
+		return LockRegisteredGroupsWithTx(tx, "vip", "missing")
+	}), ErrGroupNotFound)
+	require.ErrorIs(t, db.Transaction(func(tx *gorm.DB) error {
+		return LockRegisteredGroupsWithTx(tx, "VIP")
+	}), ErrGroupNotFound)
+}
+
+func TestTokenGroupWritesRequireRegisteredGroups(t *testing.T) {
+	db := setupGroupRegistryTestDB(t)
+	seedGroupRegistryTestGroups(t)
+
+	missing := Token{
+		UserId: 7,
+		Key:    "token-missing-registered-group",
+		Name:   "missing group",
+		Group:  "removed",
+		Status: common.TokenStatusEnabled,
+	}
+	require.ErrorIs(t, missing.Insert(), ErrGroupNotFound)
+
+	missingAutoGroup := Token{
+		UserId:     7,
+		Key:        "token-missing-registered-auto-group",
+		Name:       "missing auto group",
+		Group:      "auto",
+		AutoGroups: `["removed"]`,
+		Status:     common.TokenStatusEnabled,
+	}
+	require.ErrorIs(t, missingAutoGroup.Insert(), ErrGroupNotFound)
+
+	whitespaceGroup := Token{
+		UserId:     7,
+		Key:        "token-whitespace-registered-group",
+		Name:       "whitespace group",
+		Group:      " vip ",
+		AutoGroups: `[" vip ","vip"]`,
+		Status:     common.TokenStatusEnabled,
+	}
+	require.NoError(t, whitespaceGroup.Insert())
+	var storedWhitespaceGroup Token
+	require.NoError(t, db.First(&storedWhitespaceGroup, whitespaceGroup.Id).Error)
+	assert.Equal(t, "vip", storedWhitespaceGroup.Group)
+	assert.JSONEq(t, `["vip"]`, storedWhitespaceGroup.AutoGroups)
+
+	token := Token{
+		UserId: 7,
+		Key:    "token-registered-group-update",
+		Name:   "registered group",
+		Group:  "default",
+		Status: common.TokenStatusEnabled,
+	}
+	require.NoError(t, token.Insert())
+
+	token.Group = "removed"
+	token.Name = "rejected group update"
+	require.ErrorIs(t, token.UpdateGroupPolicy(), ErrGroupNotFound)
+
+	token.Status = common.TokenStatusExpired
+	require.NoError(t, token.UpdateStatus())
+	var stored Token
+	require.NoError(t, db.First(&stored, token.Id).Error)
+	assert.Equal(t, "default", stored.Group, "status-only updates must not restore a stale group reference")
+	assert.Equal(t, "registered group", stored.Name, "rejected group updates must not mutate token fields")
+	assert.Equal(t, common.TokenStatusExpired, stored.Status)
+}
+
+func TestChannelGroupWritesRequireRegisteredGroups(t *testing.T) {
+	db := setupGroupRegistryTestDB(t)
+	seedGroupRegistryTestGroups(t)
+
+	invalidInsert := []Channel{{Name: "invalid group", Group: "removed", Models: "gpt-4"}}
+	require.ErrorIs(t, BatchInsertChannels(invalidInsert), ErrGroupNotFound)
+	var channelCount int64
+	require.NoError(t, db.Model(&Channel{}).Count(&channelCount).Error)
+	assert.Zero(t, channelCount)
+
+	channelTag := "group-registry-test"
+	channels := []Channel{{Name: "canonical group", Group: " vip ,vip ", Models: "gpt-4", Status: common.ChannelStatusEnabled, Tag: &channelTag}}
+	require.NoError(t, BatchInsertChannels(channels))
+	require.Len(t, channels, 1)
+	assert.Equal(t, "vip", channels[0].Group)
+	var ability Ability
+	require.NoError(t, db.Where("channel_id = ?", channels[0].Id).First(&ability).Error)
+	assert.Equal(t, "vip", ability.Group)
+
+	channels[0].Group = "removed"
+	require.ErrorIs(t, channels[0].UpdateWithAggregateLinkAndNullableLimits(false, false), ErrGroupNotFound)
+	var stored Channel
+	require.NoError(t, db.First(&stored, channels[0].Id).Error)
+	assert.Equal(t, "vip", stored.Group)
+
+	_, err := BatchUpdateChannels([]int{channels[0].Id}, ChannelBatchUpdate{
+		Group: &ChannelBatchListUpdate{Mode: ChannelBatchListReplace, Values: []string{"removed"}},
+	})
+	require.ErrorIs(t, err, ErrGroupNotFound)
+	require.NoError(t, db.First(&stored, channels[0].Id).Error)
+	assert.Equal(t, "vip", stored.Group)
+
+	invalidGroup := "removed"
+	require.ErrorIs(t, EditChannelByTag(channelTag, nil, nil, nil, &invalidGroup, nil, nil, nil, nil), ErrGroupNotFound)
+	require.NoError(t, db.First(&stored, channels[0].Id).Error)
+	assert.Equal(t, "vip", stored.Group)
 }
 
 func TestGroupRegistryImportsGroupsAfterPersistedOptionsLoad(t *testing.T) {
@@ -206,6 +357,50 @@ func TestGroupRegistryMigratesLegacySchemaAndMutatesGroupsOnSQLDialects(t *testi
 			require.NoError(t, db.AutoMigrate(&Group{}, &GroupNameHistory{}))
 			require.NoError(t, db.AutoMigrate(&Group{}, &GroupNameHistory{}))
 			loadOptionsFromDatabase()
+			newGroup := Group{Name: "priority", Description: "Priority group", Ratio: 4, SortOrder: -1}
+			require.ErrorIs(t, UpdateGroup(newGroup), ErrGroupNotFound)
+			require.NoError(t, CreateGroup(newGroup))
+			require.ErrorIs(t, UpdateGroup(Group{Name: "VIP", Description: "Wrong target", Ratio: 3}), ErrGroupNotFound)
+			require.ErrorIs(t, RenameGroup("VIP", Group{Name: "renamed-vip", Ratio: 2}), ErrGroupNotFound)
+			require.ErrorIs(t, DeleteGroup("VIP"), ErrGroupNotFound)
+			exists, err := groupExistsWithTx(db, "VIP")
+			require.NoError(t, err)
+			assert.False(t, exists)
+			require.Error(t, lockRedemptionGroupWithTx(db, "VIP"))
+			var preservedGroup Group
+			require.NoError(t, db.Where("name = ?", "vip").First(&preservedGroup).Error)
+			assert.Equal(t, "vip", preservedGroup.Name)
+			groupNames, err := GetGroupNames()
+			require.NoError(t, err)
+			assert.Equal(t, []string{"priority", "default", "team", "vip"}, groupNames)
+			require.ErrorIs(t, CreateGroup(Group{Name: "negative", Ratio: -1}), ErrGroupRatioInvalid)
+			require.ErrorIs(t, CreateGroup(Group{Name: "nan", Ratio: math.NaN()}), ErrGroupRatioInvalid)
+			require.ErrorIs(t, CreateGroup(Group{Name: "infinity", Ratio: math.Inf(1)}), ErrGroupRatioInvalid)
+			require.ErrorIs(t, CreateGroup(Group{Name: "long-description", Ratio: 1, Description: strings.Repeat("x", 256)}), ErrGroupDescriptionTooLong)
+			require.ErrorIs(t, CreateGroup(Group{Name: "priority", Ratio: 0}), ErrGroupNameExists)
+			assert.Equal(t, 4.0, ratio_setting.GetGroupRatio("priority"))
+			if test.database == common.DatabaseTypeMySQL {
+				require.ErrorIs(t, CreateGroup(Group{Name: "VIP", Ratio: 1}), ErrGroupNameExists)
+			}
+			newGroup.Ratio = 5
+			require.NoError(t, UpdateGroup(newGroup))
+			assert.Equal(t, 5.0, ratio_setting.GetGroupRatio("priority"))
+			// A second gateway can still have a snapshot taken before priority
+			// was created. It must not recreate deleted names or erase priority.
+			staleRatios := `{"default":1,"vip":2,"team":3}`
+			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(staleRatios))
+			require.ErrorIs(t, UpdateOptionsBulk(map[string]string{"GroupRatio": staleRatios}), ErrGroupRemovalRequiresRegistry)
+			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(staleRatios))
+			require.NoError(t, CreateGroup(Group{Name: "other-node", Ratio: 1, SortOrder: 30}))
+			assert.Equal(t, 5.0, ratio_setting.GetGroupRatio("priority"))
+			require.NoError(t, DeleteGroup("other-node"))
+			require.ErrorIs(t, UpdateOptionsBulk(map[string]string{
+				"group_ratio_setting.group_ratio": `{"default":1,"vip":2,"team":3,"priority":5,"other-node":1}`,
+			}), ErrGroupNameInvalid)
+			require.NoError(t, SyncGroupRegistryFromSettings())
+			groupNames, err = GetGroupNames()
+			require.NoError(t, err)
+			assert.Equal(t, []string{"priority", "default", "team", "vip"}, groupNames)
 			user := User{
 				Username:   "group-dialect-user",
 				Password:   "unused-password-hash",
@@ -216,6 +411,23 @@ func TestGroupRegistryMigratesLegacySchemaAndMutatesGroupsOnSQLDialects(t *testi
 				AffCode:    "dialect1",
 			}
 			require.NoError(t, db.Create(&user).Error)
+			expiredActiveSubscription := UserSubscription{
+				UserId: user.Id, Status: SubscriptionStatusActive,
+				EndTime: GetDBTimestamp() - 1, UpgradeGroup: "team", PrevUserGroup: "default",
+			}
+			require.NoError(t, db.Create(&expiredActiveSubscription).Error)
+			require.ErrorIs(t, DeleteGroup("team"), ErrGroupHasSubscriptions, "expired rows still marked active must be reconciled before deleting their group")
+			require.NoError(t, db.Model(&UserSubscription{}).Where("id = ?", expiredActiveSubscription.Id).
+				Update("status", SubscriptionStatusExpired).Error)
+			routeExecutionTasks := make([]Task, 251)
+			for i := range routeExecutionTasks {
+				routeExecutionTasks[i] = Task{
+					TaskID: fmt.Sprintf("group-dialect-route-execution-%03d", i), UserId: user.Id, Group: "vip", Status: TaskStatusQueued,
+					PrivateData: TaskPrivateData{RouteExecutionGroup: "vip"},
+				}
+			}
+			require.NoError(t, db.Create(&routeExecutionTasks).Error)
+			routeExecutionTask := routeExecutionTasks[len(routeExecutionTasks)-1]
 			manual := true
 			require.NoError(t, db.Create(&UserGroupMembership{
 				UserId:    user.Id,
@@ -281,6 +493,21 @@ func TestGroupRegistryMigratesLegacySchemaAndMutatesGroupsOnSQLDialects(t *testi
 				PlanSnapshot: string(issuedPlanSnapshot), Count: 1, CreatedAt: common.GetTimestamp(),
 			}
 			require.NoError(t, db.Create(&subscriptionBatch).Error)
+			require.NoError(t, db.Create(&[]Option{
+				{Key: "Chats", Value: `[{"Public":"https://public.example"},{"Team only":{"url":"https://team.example","groups":[" team "]}},{"Shared":{"url":"https://shared.example","groups":["vip","team"]}}]`},
+				{Key: "prompt_audit.groups", Value: `["team"]`},
+				{Key: "prompt_audit.all_groups", Value: "false"},
+				{Key: "prompt_audit.mode", Value: "blocking"},
+				{Key: "prompt_audit.output_mode", Value: "async_audit"},
+			}).Error)
+			requestPluginInstances, err := common.Marshal(request_plugin_setting.Instances{{
+				ID: "rp_group_dialect", Name: "Dialect policy", Plugin: "request-filter", Enabled: true,
+				Groups: []string{"vip", "team"}, Models: []string{}, Config: []byte(`{}`),
+			}})
+			require.NoError(t, err)
+			require.NoError(t, db.Create(&Option{
+				Key: request_plugin_setting.InstancesOption, Value: string(requestPluginInstances),
+			}).Error)
 
 			require.NoError(t, RenameGroup("vip", Group{
 				Name:        "premium",
@@ -288,6 +515,9 @@ func TestGroupRegistryMigratesLegacySchemaAndMutatesGroupsOnSQLDialects(t *testi
 				Ratio:       2.5,
 				SortOrder:   1,
 			}))
+			var renamedRouteExecutionTask Task
+			require.NoError(t, db.First(&renamedRouteExecutionTask, routeExecutionTask.ID).Error)
+			assert.Equal(t, "premium", renamedRouteExecutionTask.PrivateData.RouteExecutionGroup)
 			var renamedRegistrationCode Redemption
 			require.NoError(t, db.First(&renamedRegistrationCode, renameRegistrationCode.Id).Error)
 			assert.Equal(t, "premium", renamedRegistrationCode.TargetGroup)
@@ -300,29 +530,80 @@ func TestGroupRegistryMigratesLegacySchemaAndMutatesGroupsOnSQLDialects(t *testi
 			require.NoError(t, common.UnmarshalJsonStr(subscriptionBatch.PlanSnapshot, &renamedPlan))
 			assert.Equal(t, "premium", renamedPlan.UpgradeGroup)
 			require.Equal(t, "team", renamedPlan.DowngradeGroup)
+			var chats Option
+			require.NoError(t, db.First(&chats, commonKeyCol+" = ?", "Chats").Error)
+			assert.JSONEq(t, `[{"Public":"https://public.example"},{"Team only":{"url":"https://team.example","groups":[" team "]}},{"Shared":{"url":"https://shared.example","groups":["premium","team"]}}]`, chats.Value)
+			var requestPluginOption Option
+			require.NoError(t, db.First(&requestPluginOption, commonKeyCol+" = ?", request_plugin_setting.InstancesOption).Error)
+			var renamedRequestPluginInstances request_plugin_setting.Instances
+			require.NoError(t, common.UnmarshalJsonStr(requestPluginOption.Value, &renamedRequestPluginInstances))
+			require.Len(t, renamedRequestPluginInstances, 1)
+			assert.Equal(t, []string{"premium", "team"}, renamedRequestPluginInstances[0].Groups)
 			require.ErrorIs(t, DeleteGroup("team"), ErrGroupHasSubscriptions)
 			require.NoError(t, db.Unscoped().Delete(&subscriptionCode).Error)
-			require.ErrorIs(t, DeleteGroup("team"), ErrGroupHasSubscriptions)
-			require.NoError(t, db.Unscoped().Delete(&disabledRegistrationCode).Error)
 			require.NoError(t, DeleteGroup("team"))
+			require.ErrorIs(t, UpdateGroup(Group{Name: "team", Ratio: 3}), ErrGroupNotFound)
+			// Older releases allowed deletion after an active subscription's end
+			// time even if the expiration worker had not reconciled its status yet.
+			// Such a row must still expire cleanly after its historic group is gone.
+			require.NoError(t, db.Model(&UserSubscription{}).Where("id = ?", expiredActiveSubscription.Id).
+				Update("status", SubscriptionStatusActive).Error)
+			expiredCount, err := ExpireDueSubscriptions(10)
+			require.NoError(t, err)
+			assert.Equal(t, 1, expiredCount)
+			var reconciledSubscription UserSubscription
+			require.NoError(t, db.First(&reconciledSubscription, expiredActiveSubscription.Id).Error)
+			assert.Equal(t, SubscriptionStatusExpired, reconciledSubscription.Status)
+			_, err = AdminDeleteUserSubscription(expiredActiveSubscription.Id)
+			require.NoError(t, err, "historical subscription references must not prevent cleanup after its group is deleted")
+			limitedSubscriptions := []UserSubscription{
+				{UserId: user.Id, Status: SubscriptionStatusActive, EndTime: GetDBTimestamp() - 2},
+				{UserId: user.Id, Status: SubscriptionStatusActive, EndTime: GetDBTimestamp() - 1},
+			}
+			require.NoError(t, db.Create(&limitedSubscriptions).Error)
+			expiredCount, err = ExpireDueSubscriptions(1)
+			require.NoError(t, err)
+			assert.Equal(t, 1, expiredCount, "the expiration batch limit applies even when one user has multiple due subscriptions")
+			var limitedExpiredCount int64
+			require.NoError(t, db.Model(&UserSubscription{}).
+				Where("id IN ? AND status = ?", []int{limitedSubscriptions[0].Id, limitedSubscriptions[1].Id}, SubscriptionStatusExpired).
+				Count(&limitedExpiredCount).Error)
+			assert.EqualValues(t, 1, limitedExpiredCount)
+			var limitedActiveCount int64
+			require.NoError(t, db.Model(&UserSubscription{}).
+				Where("id IN ? AND status = ?", []int{limitedSubscriptions[0].Id, limitedSubscriptions[1].Id}, SubscriptionStatusActive).
+				Count(&limitedActiveCount).Error)
+			assert.EqualValues(t, 1, limitedActiveCount)
+			require.NoError(t, db.First(&chats, commonKeyCol+" = ?", "Chats").Error)
+			assert.JSONEq(t, `[{"Public":"https://public.example"},{"Shared":{"url":"https://shared.example","groups":["premium"]}}]`, chats.Value)
+			assert.Equal(t, []map[string]string{{"Public": "https://public.example"}}, setting.GetChats())
+			for _, mode := range []string{"prompt_audit.mode", "prompt_audit.output_mode"} {
+				var option Option
+				require.NoError(t, db.First(&option, commonKeyCol+" = ?", mode).Error)
+				assert.Equal(t, "off", option.Value)
+			}
+			require.NoError(t, db.First(&requestPluginOption, commonKeyCol+" = ?", request_plugin_setting.InstancesOption).Error)
+			require.NoError(t, common.UnmarshalJsonStr(requestPluginOption.Value, &renamedRequestPluginInstances))
+			assert.Equal(t, []string{"premium"}, renamedRequestPluginInstances[0].Groups)
 			groups, err := ListGroups()
 			require.NoError(t, err)
-			assert.Equal(t, []string{"default", "premium"}, []string{groups[0].Name, groups[1].Name})
+			require.Len(t, groups, 3)
+			assert.Equal(t, []string{"priority", "default", "premium"}, []string{groups[0].Name, groups[1].Name, groups[2].Name})
 			history, err := GroupHistoryNames()
 			require.NoError(t, err)
-			assert.Len(t, history, 2)
+			assert.Len(t, history, 3)
 			var updatedUser User
 			require.NoError(t, db.First(&updatedUser, user.Id).Error)
-			assert.Equal(t, "default", updatedUser.Group)
-			assert.Equal(t, "default", updatedUser.TopupGroup)
+			assert.Empty(t, updatedUser.Group)
+			assert.Empty(t, updatedUser.TopupGroup)
 			var updatedToken Token
 			require.NoError(t, db.First(&updatedToken, token.Id).Error)
-			assert.Equal(t, "default", updatedToken.Group)
+			assert.Equal(t, "team", updatedToken.Group)
 			var updatedAutoToken Token
 			require.NoError(t, db.First(&updatedAutoToken, autoToken.Id).Error)
 			autoGroups, err := updatedAutoToken.GetAutoGroups()
 			require.NoError(t, err)
-			assert.Equal(t, []string{"default"}, autoGroups)
+			assert.Empty(t, autoGroups)
 			var updatedRenameOnlyUser User
 			require.NoError(t, db.First(&updatedRenameOnlyUser, renameOnlyUser.Id).Error)
 			assert.Greater(t, updatedRenameOnlyUser.PolicyVersion, renameOnlyPolicyVersion)
@@ -338,7 +619,7 @@ func TestGroupRegistryMigratesLegacySchemaAndMutatesGroupsOnSQLDialects(t *testi
 			require.NoError(t, db.First(&updatedDeleteOnlyToken, deleteOnlyToken.Id).Error)
 			autoGroups, err = updatedDeleteOnlyToken.GetAutoGroups()
 			require.NoError(t, err)
-			assert.Equal(t, []string{"default"}, autoGroups)
+			assert.Empty(t, autoGroups)
 		})
 	}
 }
@@ -399,6 +680,10 @@ func TestGroupRegistryUpgradeFromLatestReleaseDatabase(t *testing.T) {
 			var user User
 			require.NoError(t, db.First(&user, 777).Error)
 			assert.Equal(t, "release-team", user.Group)
+			assert.Equal(t, "release-team", user.TopupGroup)
+			memberships, err := GetUserGroups(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"release-team"}, memberships)
 			require.NoError(t, migrateDB())
 			groups, err = ListGroups()
 			require.NoError(t, err)
@@ -423,6 +708,8 @@ func TestUpdateOptionsBulkRequiresRegistryForGroupRemoval(t *testing.T) {
 
 func TestRenameGroupUpdatesLiveReferencesAndSnapshotsTaskRatio(t *testing.T) {
 	db := setupGroupRegistryTestDB(t)
+	previousModelLabSetting := model_lab_setting.GetSettingSnapshot()
+	t.Cleanup(func() { require.NoError(t, UpdateModelLabSetting(*previousModelLabSetting)) })
 	seedGroupRegistryTestOptions(t, db)
 	seedGroupRegistryTestGroups(t)
 
@@ -459,7 +746,10 @@ func TestRenameGroupUpdatesLiveReferencesAndSnapshotsTaskRatio(t *testing.T) {
 	require.NoError(t, db.Create(&route).Error)
 	require.NoError(t, db.Create(&[]UserModelRouteGroup{{RouteId: route.Id, GroupName: "vip"}, {RouteId: route.Id, GroupName: "default"}}).Error)
 	require.NoError(t, db.Create(&UserModelRouteExecutionGroup{RouteId: route.Id, GroupName: "vip", Position: 0}).Error)
-	task := Task{TaskID: "group-rename-task", UserId: user.Id, Group: "vip", Status: TaskStatusQueued}
+	task := Task{
+		TaskID: "group-rename-task", UserId: user.Id, Group: "vip", Status: TaskStatusQueued,
+		PrivateData: TaskPrivateData{RouteExecutionGroup: "vip"},
+	}
 	require.NoError(t, db.Create(&task).Error)
 	registrationCode := Redemption{
 		Name: "group-rename-registration", Key: "00000000000000000000000000000071",
@@ -487,8 +777,31 @@ func TestRenameGroupUpdatesLiveReferencesAndSnapshotsTaskRatio(t *testing.T) {
 		PlanSnapshot: string(issuedPlanSnapshot), Count: 1, CreatedAt: common.GetTimestamp(),
 	}
 	require.NoError(t, db.Create(&subscriptionBatch).Error)
+	requestPluginInstances, err := common.Marshal(request_plugin_setting.Instances{{
+		ID: "rp_group_rename", Name: "VIP policy", Plugin: "request-filter", Enabled: true,
+		Groups: []string{"vip", "default"}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	require.NoError(t, err)
+	modelLabBoardGroups, err := common.Marshal([]string{"vip"})
+	require.NoError(t, err)
+	modelLabSelfTestGroups, err := common.Marshal([]string{"vip", "default"})
+	require.NoError(t, err)
+	modelLabTargets, err := common.Marshal([]model_lab_setting.InspectionTarget{{
+		PublicID: "group-target", Model: "model", Mode: model_lab_setting.TargetModeGroup,
+		Group: "vip", VisibleGroups: []string{"vip", "default"}, Enabled: true,
+	}})
+	require.NoError(t, err)
+	require.NoError(t, db.Create(&[]Option{
+		{Key: request_plugin_setting.InstancesOption, Value: string(requestPluginInstances)},
+		{Key: model_lab_setting.BoardAllowedGroupsOptionKey, Value: string(modelLabBoardGroups)},
+		{Key: model_lab_setting.SelfTestAllowedGroupsOptionKey, Value: string(modelLabSelfTestGroups)},
+		{Key: model_lab_setting.InspectionTargetsOptionKey, Value: string(modelLabTargets)},
+		{Key: model_lab_setting.JudgeGroupOptionKey, Value: "vip"},
+	}).Error)
 
-	require.NoError(t, RenameGroup("vip", Group{Name: "pro", Description: "Professional", Ratio: 2, SortOrder: 2}))
+	require.NoError(t, RenameGroup("vip", Group{Name: " pro ", Description: "Professional", Ratio: 2, SortOrder: 2}))
+	assert.Equal(t, 2.0, ratio_setting.GetGroupRatio("pro"))
+	assert.False(t, ratio_setting.ContainsGroupRatio(" pro "))
 
 	var updatedUser User
 	require.NoError(t, db.First(&updatedUser, user.Id).Error)
@@ -527,6 +840,7 @@ func TestRenameGroupUpdatesLiveReferencesAndSnapshotsTaskRatio(t *testing.T) {
 	var updatedTask Task
 	require.NoError(t, db.First(&updatedTask, task.ID).Error)
 	assert.Equal(t, "pro", updatedTask.Group)
+	assert.Equal(t, "pro", updatedTask.PrivateData.RouteExecutionGroup)
 	require.NotNil(t, updatedTask.PrivateData.BillingContext)
 	assert.True(t, updatedTask.PrivateData.BillingContext.GroupRatioSnapshot)
 	assert.Equal(t, 0.7, updatedTask.PrivateData.BillingContext.GroupRatio)
@@ -547,9 +861,9 @@ func TestRenameGroupUpdatesLiveReferencesAndSnapshotsTaskRatio(t *testing.T) {
 	assert.Equal(t, "pro", updatedIssuedPlan.UpgradeGroup)
 
 	var ratioOption, topupOption, overrideOption Option
-	require.NoError(t, db.First(&ratioOption, "key = ?", "GroupRatio").Error)
-	require.NoError(t, db.First(&topupOption, "key = ?", "TopupGroupRatio").Error)
-	require.NoError(t, db.First(&overrideOption, "key = ?", "GroupGroupRatio").Error)
+	require.NoError(t, db.First(&ratioOption, commonKeyCol+" = ?", "GroupRatio").Error)
+	require.NoError(t, db.First(&topupOption, commonKeyCol+" = ?", "TopupGroupRatio").Error)
+	require.NoError(t, db.First(&overrideOption, commonKeyCol+" = ?", "GroupGroupRatio").Error)
 	var ratios map[string]float64
 	var topupRatios map[string]float64
 	var overrides map[string]map[string]float64
@@ -561,6 +875,19 @@ func TestRenameGroupUpdatesLiveReferencesAndSnapshotsTaskRatio(t *testing.T) {
 	assert.Equal(t, 0.7, overrides["pro"]["pro"])
 	assert.NotContains(t, ratios, "vip")
 	assert.NotContains(t, overrides, "vip")
+	var updatedRequestPluginOption Option
+	require.NoError(t, db.First(&updatedRequestPluginOption, commonKeyCol+" = ?", request_plugin_setting.InstancesOption).Error)
+	var updatedRequestPluginInstances request_plugin_setting.Instances
+	require.NoError(t, common.UnmarshalJsonStr(updatedRequestPluginOption.Value, &updatedRequestPluginInstances))
+	require.Len(t, updatedRequestPluginInstances, 1)
+	assert.Equal(t, []string{"pro", "default"}, updatedRequestPluginInstances[0].Groups)
+	updatedModelLab := model_lab_setting.GetSettingSnapshot()
+	assert.Equal(t, []string{"pro"}, updatedModelLab.BoardAllowedGroups)
+	assert.Equal(t, []string{"default", "pro"}, updatedModelLab.SelfTestAllowedGroups)
+	require.Len(t, updatedModelLab.InspectionTargets, 1)
+	assert.Equal(t, "pro", updatedModelLab.InspectionTargets[0].Group)
+	assert.Equal(t, []string{"default", "pro"}, updatedModelLab.InspectionTargets[0].VisibleGroups)
+	assert.Equal(t, "pro", updatedModelLab.JudgeGroup)
 	var history GroupNameHistory
 	require.NoError(t, db.First(&history, "old_name = ?", "vip").Error)
 	assert.Equal(t, "pro", history.NewName)
@@ -568,6 +895,8 @@ func TestRenameGroupUpdatesLiveReferencesAndSnapshotsTaskRatio(t *testing.T) {
 
 func TestDeleteGroupBlocksSubscriptionsAndCleansAssignments(t *testing.T) {
 	db := setupGroupRegistryTestDB(t)
+	previousModelLabSetting := model_lab_setting.GetSettingSnapshot()
+	t.Cleanup(func() { require.NoError(t, UpdateModelLabSetting(*previousModelLabSetting)) })
 	seedGroupRegistryTestOptions(t, db)
 	seedGroupRegistryTestGroups(t)
 	user := User{Username: "group-delete-user", Password: "unused-password-hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "team", TopupGroup: "team", AffCode: "team1"}
@@ -616,14 +945,34 @@ func TestDeleteGroupBlocksSubscriptionsAndCleansAssignments(t *testing.T) {
 		Status: common.RedemptionCodeStatusEnabled,
 	}
 	require.NoError(t, db.Create(&subscriptionCode).Error)
+	requestPluginInstances, err := common.Marshal(request_plugin_setting.Instances{{
+		ID: "rp_group_delete", Name: "Team policy", Plugin: "request-filter", Enabled: true,
+		Groups: []string{"team", "default"}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	require.NoError(t, err)
+	modelLabBoardGroups, err := common.Marshal([]string{"team"})
+	require.NoError(t, err)
+	modelLabSelfTestGroups, err := common.Marshal([]string{"team"})
+	require.NoError(t, err)
+	modelLabTargets, err := common.Marshal([]model_lab_setting.InspectionTarget{{
+		PublicID: "team-target", Model: "model", Mode: model_lab_setting.TargetModeGroup,
+		Group: "team", VisibleGroups: []string{"team"}, Enabled: true,
+	}})
+	require.NoError(t, err)
+	require.NoError(t, db.Create(&[]Option{
+		{Key: request_plugin_setting.InstancesOption, Value: string(requestPluginInstances)},
+		{Key: model_lab_setting.BoardAllowedGroupsOptionKey, Value: string(modelLabBoardGroups)},
+		{Key: model_lab_setting.SelfTestAllowedGroupsOptionKey, Value: string(modelLabSelfTestGroups)},
+		{Key: model_lab_setting.InspectionTargetsOptionKey, Value: string(modelLabTargets)},
+		{Key: model_lab_setting.JudgeGroupOptionKey, Value: "team"},
+	}).Error)
 
 	require.ErrorIs(t, DeleteGroup("team"), ErrGroupHasSubscriptions)
 	require.NoError(t, db.Delete(&plan).Error)
-	require.ErrorIs(t, DeleteGroup("team"), ErrGroupHasSubscriptions, "unused registration codes retain their target group")
 	require.ErrorIs(t, DeleteGroup("team"), ErrGroupHasSubscriptions, "unused subscription codes retain snapshot group permissions")
-	require.NoError(t, db.Delete(&registrationCode).Error)
 	require.NoError(t, db.Delete(&subscriptionCode).Error)
-	for _, code := range []Redemption{
+	registrationCodes := []Redemption{
+		registrationCode,
 		{
 			Name: "team-disabled-registration", Key: "00000000000000000000000000000073",
 			Type: RedemptionTypeRegistration, TargetGroup: "team", Status: common.RedemptionCodeStatusDisabled,
@@ -633,10 +982,11 @@ func TestDeleteGroupBlocksSubscriptionsAndCleansAssignments(t *testing.T) {
 			Type: RedemptionTypeRegistration, TargetGroup: "team", Status: common.RedemptionCodeStatusEnabled,
 			ExpiredTime: common.GetTimestamp() - 1,
 		},
-	} {
-		require.NoError(t, db.Create(&code).Error)
-		require.ErrorIs(t, DeleteGroup("team"), ErrGroupHasSubscriptions, "unused registration codes can be re-enabled")
-		require.NoError(t, db.Delete(&code).Error)
+	}
+	for index := range registrationCodes {
+		if registrationCodes[index].Id == 0 {
+			require.NoError(t, db.Create(&registrationCodes[index]).Error)
+		}
 	}
 	plan.UpgradeGroup = ""
 	plan.Id = 0
@@ -652,27 +1002,47 @@ func TestDeleteGroupBlocksSubscriptionsAndCleansAssignments(t *testing.T) {
 	require.NoError(t, db.Create(&subscription).Error)
 	require.ErrorIs(t, DeleteGroup("team"), ErrGroupHasSubscriptions)
 	require.NoError(t, db.Delete(&subscription).Error)
+	pausedSubscription := UserSubscription{
+		UserId: user.Id, PlanId: plan.Id, Status: SubscriptionStatusPaused,
+		EndTime: GetDBTimestamp() - int64(time.Hour.Seconds()), UpgradeGroup: "team",
+	}
+	require.NoError(t, db.Create(&pausedSubscription).Error)
+	require.ErrorIs(t, DeleteGroup("team"), ErrGroupHasSubscriptions, "paused subscriptions must retain their groups so they can resume")
+	require.NoError(t, db.Delete(&pausedSubscription).Error)
+	registrationBatch := RedemptionBatch{
+		Name: "team-registration-batch", Type: RedemptionTypeRegistration, CreatedBy: user.Id,
+		CreatedAt: common.GetTimestamp(), Count: 1, TargetGroup: "team",
+	}
+	require.NoError(t, db.Create(&registrationBatch).Error)
 
 	require.NoError(t, DeleteGroup("team"))
+	for _, code := range registrationCodes {
+		var updatedCode Redemption
+		require.NoError(t, db.First(&updatedCode, code.Id).Error)
+		assert.Empty(t, updatedCode.TargetGroup)
+	}
+	var updatedRegistrationBatch RedemptionBatch
+	require.NoError(t, db.First(&updatedRegistrationBatch, registrationBatch.Id).Error)
+	assert.Empty(t, updatedRegistrationBatch.TargetGroup)
 	var updatedUser User
 	require.NoError(t, db.First(&updatedUser, user.Id).Error)
 	assert.Equal(t, "default", updatedUser.Group)
 	assert.Equal(t, "default", updatedUser.TopupGroup)
 	var unchangedToken Token
 	require.NoError(t, db.First(&unchangedToken, token.Id).Error)
-	assert.Equal(t, "default", unchangedToken.Group)
+	assert.Equal(t, "team", unchangedToken.Group)
 	autoGroups, err := unchangedToken.GetAutoGroups()
 	require.NoError(t, err)
 	assert.Empty(t, autoGroups)
 	var updatedLegacyToken Token
 	require.NoError(t, db.First(&updatedLegacyToken, legacyToken.Id).Error)
-	assert.Equal(t, "default", updatedLegacyToken.Group)
+	assert.Equal(t, "team", updatedLegacyToken.Group)
 	var updatedAutoToken Token
 	require.NoError(t, db.First(&updatedAutoToken, autoToken.Id).Error)
 	assert.Equal(t, "auto", updatedAutoToken.Group)
 	autoGroups, err = updatedAutoToken.GetAutoGroups()
 	require.NoError(t, err)
-	assert.Equal(t, []string{"default"}, autoGroups)
+	assert.Empty(t, autoGroups)
 	var updatedAutoOnlyUser User
 	require.NoError(t, db.First(&updatedAutoOnlyUser, autoOnlyUser.Id).Error)
 	assert.Greater(t, updatedAutoOnlyUser.PolicyVersion, initialPolicyVersion)
@@ -680,7 +1050,7 @@ func TestDeleteGroupBlocksSubscriptionsAndCleansAssignments(t *testing.T) {
 	require.NoError(t, db.First(&updatedAutoOnlyToken, autoOnlyToken.Id).Error)
 	autoGroups, err = updatedAutoOnlyToken.GetAutoGroups()
 	require.NoError(t, err)
-	assert.Equal(t, []string{"default"}, autoGroups)
+	assert.Empty(t, autoGroups)
 	var updatedChannel Channel
 	require.NoError(t, db.First(&updatedChannel, channel.Id).Error)
 	assert.Empty(t, updatedChannel.GetGroups())
@@ -692,18 +1062,91 @@ func TestDeleteGroupBlocksSubscriptionsAndCleansAssignments(t *testing.T) {
 	var history GroupNameHistory
 	require.NoError(t, db.First(&history, "old_name = ?", "team").Error)
 	assert.Empty(t, history.NewName)
+	var updatedRequestPluginOption Option
+	require.NoError(t, db.First(&updatedRequestPluginOption, commonKeyCol+" = ?", request_plugin_setting.InstancesOption).Error)
+	var updatedRequestPluginInstances request_plugin_setting.Instances
+	require.NoError(t, common.UnmarshalJsonStr(updatedRequestPluginOption.Value, &updatedRequestPluginInstances))
+	require.Len(t, updatedRequestPluginInstances, 1)
+	assert.Equal(t, []string{"default"}, updatedRequestPluginInstances[0].Groups)
+	updatedModelLab := model_lab_setting.GetSettingSnapshot()
+	assert.Empty(t, updatedModelLab.BoardAllowedGroups)
+	assert.Empty(t, updatedModelLab.SelfTestAllowedGroups)
+	require.Len(t, updatedModelLab.InspectionTargets, 1)
+	assert.False(t, updatedModelLab.InspectionTargets[0].Enabled)
+	assert.Equal(t, "team", updatedModelLab.InspectionTargets[0].Group)
+	assert.Equal(t, []string{"team"}, updatedModelLab.InspectionTargets[0].VisibleGroups)
+	assert.Empty(t, updatedModelLab.JudgeGroup)
 }
 
-func TestDefaultGroupCannotBeRenamedOrDeleted(t *testing.T) {
+func TestDefaultGroupCanBeRenamedAndDeleted(t *testing.T) {
 	setupGroupRegistryTestDB(t)
 	seedGroupRegistryTestGroups(t)
 
-	err := RenameGroup("default", Group{Name: "base", Description: "Base", Ratio: 1})
-	require.ErrorIs(t, err, ErrDefaultGroupProtected)
-	require.ErrorIs(t, DeleteGroup("default"), ErrDefaultGroupProtected)
+	require.NoError(t, RenameGroup("default", Group{Name: "base", Description: "Base", Ratio: 1}))
+	require.NoError(t, DeleteGroup("base"))
 	groups, err := ListGroups()
 	require.NoError(t, err)
-	assert.Contains(t, []string{groups[0].Name, groups[1].Name, groups[2].Name}, "default")
+	assert.Equal(t, []string{"team", "vip"}, []string{groups[0].Name, groups[1].Name})
+	var renamed GroupNameHistory
+	require.NoError(t, DB.First(&renamed, "old_name = ?", "default").Error)
+	assert.Equal(t, "base", renamed.NewName)
+	var deleted GroupNameHistory
+	require.NoError(t, DB.First(&deleted, "old_name = ?", "base").Error)
+	assert.Empty(t, deleted.NewName)
+}
+
+func TestNewUsersUseFirstRegisteredGroupWhenDefaultWasRemoved(t *testing.T) {
+	db := setupGroupRegistryTestDB(t)
+	seedGroupRegistryTestOptions(t, db)
+	seedGroupRegistryTestGroups(t)
+	require.NoError(t, DeleteGroup("default"))
+
+	user := User{
+		Username: "new-user-without-default", Password: "unused-password-hash",
+		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "newgrp",
+	}
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return user.InsertWithTx(tx, 0)
+	}))
+	assert.Equal(t, "team", user.Group)
+	assert.Equal(t, "team", user.TopupGroup)
+	assert.Equal(t, []string{"team"}, user.Groups)
+}
+
+func TestDeletingLastUserGroupDoesNotRebindTokensOrAutoGroups(t *testing.T) {
+	db := setupGroupRegistryTestDB(t)
+	seedGroupRegistryTestOptions(t, db)
+	seedGroupRegistryTestGroups(t)
+	user := User{Username: "last-group-user", Password: "unused-password-hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "vip", TopupGroup: "vip", AffCode: "last1"}
+	require.NoError(t, db.Create(&user).Error)
+	manual := true
+	require.NoError(t, db.Create(&UserGroupMembership{UserId: user.Id, GroupName: "vip", Manual: &manual}).Error)
+	explicitToken := Token{UserId: user.Id, Key: "last-group-explicit-token", Group: "vip"}
+	require.NoError(t, db.Create(&explicitToken).Error)
+	autoToken := Token{UserId: user.Id, Key: "last-group-auto-token", Group: "auto"}
+	require.NoError(t, autoToken.SetAutoGroups([]string{"vip"}))
+	require.NoError(t, db.Create(&autoToken).Error)
+
+	require.NoError(t, DeleteGroup("vip"))
+	require.NoError(t, InitializeUserPolicies())
+	require.NoError(t, InitializeUserPolicies())
+	var unassigned User
+	require.NoError(t, db.First(&unassigned, user.Id).Error)
+	assert.Empty(t, unassigned.Group)
+	assert.Empty(t, unassigned.TopupGroup)
+	groups, err := GetUserGroups(user.Id)
+	require.NoError(t, err)
+	assert.Empty(t, groups)
+	var unchangedExplicitToken Token
+	require.NoError(t, db.First(&unchangedExplicitToken, explicitToken.Id).Error)
+	assert.Equal(t, "vip", unchangedExplicitToken.Group)
+	var unchangedAutoToken Token
+	require.NoError(t, db.First(&unchangedAutoToken, autoToken.Id).Error)
+	assert.Equal(t, "auto", unchangedAutoToken.Group)
+	assert.JSONEq(t, `[]`, unchangedAutoToken.AutoGroups, "deleting the last candidate must preserve an explicit fail-closed snapshot")
+	autoGroups, err := unchangedAutoToken.GetAutoGroups()
+	require.NoError(t, err)
+	assert.Empty(t, autoGroups)
 }
 
 func TestSnapshotUnfinishedTaskGroupRatioPreservesZero(t *testing.T) {
@@ -711,13 +1154,59 @@ func TestSnapshotUnfinishedTaskGroupRatioPreservesZero(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{}`))
 	user := User{Username: "zero-ratio-user", Password: "unused-password-hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "vip"}
 	require.NoError(t, db.Create(&user).Error)
-	task := Task{TaskID: "zero-ratio-task", UserId: user.Id, Group: "vip", Status: TaskStatusQueued}
-	require.NoError(t, db.Create(&task).Error)
+	const unfinishedCount = 251
+	tasks := make([]Task, unfinishedCount+1)
+	for i := range unfinishedCount {
+		tasks[i] = Task{TaskID: fmt.Sprintf("zero-ratio-task-%d", i), UserId: user.Id, Group: "vip", Status: TaskStatusQueued}
+	}
+	tasks[unfinishedCount] = Task{TaskID: "zero-ratio-complete-task", UserId: user.Id, Group: "vip", Status: TaskStatusSuccess}
+	require.NoError(t, db.Create(&tasks).Error)
 
 	require.NoError(t, SnapshotUnfinishedTaskGroupRatiosWithTx(db, "vip", 0))
-	var updated Task
-	require.NoError(t, db.First(&updated, task.ID).Error)
-	require.NotNil(t, updated.PrivateData.BillingContext)
-	assert.True(t, updated.PrivateData.BillingContext.GroupRatioSnapshot)
-	assert.Zero(t, updated.PrivateData.BillingContext.GroupRatio)
+	var updatedTasks []Task
+	require.NoError(t, db.Where("status = ?", TaskStatusQueued).Find(&updatedTasks).Error)
+	assert.Len(t, updatedTasks, unfinishedCount)
+	for i := range updatedTasks {
+		require.NotNil(t, updatedTasks[i].PrivateData.BillingContext)
+		assert.True(t, updatedTasks[i].PrivateData.BillingContext.GroupRatioSnapshot)
+		assert.Zero(t, updatedTasks[i].PrivateData.BillingContext.GroupRatio)
+	}
+	var completedTask Task
+	require.NoError(t, db.Where("task_id = ?", "zero-ratio-complete-task").First(&completedTask).Error)
+	assert.Nil(t, completedTask.PrivateData.BillingContext)
+}
+
+func TestSnapshotUnfinishedTaskGroupRatioReturnsUserLookupErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		env       string
+		database  common.DatabaseType
+		dialector func(string) gorm.Dialector
+	}{
+		{name: "sqlite", database: common.DatabaseTypeSQLite, dialector: func(_ string) gorm.Dialector {
+			return sqlite.Open(filepath.Join(t.TempDir(), "snapshot-user-error.db"))
+		}},
+		{name: "mysql", env: "TEST_MYSQL_DSN", database: common.DatabaseTypeMySQL, dialector: mysql.Open},
+		{name: "postgres", env: "TEST_POSTGRES_DSN", database: common.DatabaseTypePostgreSQL, dialector: postgres.Open},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dsn := ""
+			if test.env != "" {
+				dsn = os.Getenv(test.env)
+				if dsn == "" {
+					t.Skipf("set %s to run the real %s database test", test.env, test.name)
+				}
+			}
+			db := setupGroupRegistryDB(t, test.dialector(dsn), test.database, true)
+			user := User{Username: "snapshot-read-error-user", Password: "unused-password-hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "vip"}
+			require.NoError(t, db.Create(&user).Error)
+			task := Task{TaskID: "snapshot-read-error-task", UserId: user.Id, Group: "vip", Status: TaskStatusQueued}
+			require.NoError(t, db.Create(&task).Error)
+			require.NoError(t, db.Migrator().DropTable(&User{}))
+
+			err := SnapshotUnfinishedTaskGroupRatiosWithTx(db, "vip", 2)
+			require.Error(t, err)
+		})
+	}
 }

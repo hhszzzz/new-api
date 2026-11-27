@@ -37,8 +37,14 @@ export function getRedemptionFormSchema(t: TFunction) {
     .object({
       name: z
         .string()
-        .min(REDEMPTION_VALIDATION.NAME_MIN_LENGTH, msg.NAME_LENGTH_INVALID)
-        .max(REDEMPTION_VALIDATION.NAME_MAX_LENGTH, msg.NAME_LENGTH_INVALID),
+        .trim()
+        .refine((name) => {
+          const length = [...name].length
+          return (
+            length >= REDEMPTION_VALIDATION.NAME_MIN_LENGTH &&
+            length <= REDEMPTION_VALIDATION.NAME_MAX_LENGTH
+          )
+        }, msg.NAME_LENGTH_INVALID),
       type: z.enum(['balance', 'subscription', 'rate_limit', 'registration']),
       quota_dollars: z.number().min(0, t('Quota must be a positive number')),
       expired_time: z.date().nullable(),

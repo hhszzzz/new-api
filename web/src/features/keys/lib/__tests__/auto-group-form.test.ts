@@ -80,6 +80,29 @@ describe('API key Auto group configuration', () => {
     ])
   })
 
+  test('hydrates legacy Auto tokens from the authorized candidates', () => {
+    const defaults = transformApiKeyToFormDefaults(
+      { ...baseApiKey, auto_groups: null },
+      ['default', 'vip']
+    )
+
+    expect(defaults.auto_groups).toEqual(['default', 'vip'])
+    expect(transformFormDataToPayload(defaults).auto_groups).toEqual([
+      'default',
+      'vip',
+    ])
+  })
+
+  test('keeps an explicit empty Auto snapshot fail-closed', () => {
+    const defaults = transformApiKeyToFormDefaults(
+      { ...baseApiKey, auto_groups: [] },
+      ['default', 'vip']
+    )
+
+    expect(defaults.auto_groups).toEqual([])
+    expect(getApiKeyFormSchema(t).safeParse(defaults).success).toBe(false)
+  })
+
   test('filters groups that are no longer authorized and requires a candidate', () => {
     const defaults = transformApiKeyToFormDefaults(
       { ...baseApiKey, auto_groups: ['revoked'] },

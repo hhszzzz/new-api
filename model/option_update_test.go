@@ -25,6 +25,23 @@ type persistedAtomicConfig struct {
 	publishCount int
 }
 
+func TestUpdateOptionsBulkRejectsNegativeGroupBillingOverrides(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	previous := ratio_setting.GroupGroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(previous))
+	})
+
+	err := UpdateOptionsBulk(map[string]string{
+		"GroupGroupRatio": `{"vip":{"default":-0.5}}`,
+	})
+
+	require.ErrorContains(t, err, "group ratio must be not less than 0")
+	var option Option
+	assert.ErrorIs(t, db.Where(commonKeyCol+" = ?", "GroupGroupRatio").First(&option).Error, gorm.ErrRecordNotFound)
+	assert.JSONEq(t, previous, ratio_setting.GroupGroupRatio2JSONString())
+}
+
 func TestUpdateOptionsBulkValidatesMixedPasskeyPricingAtomically(t *testing.T) {
 	db := useFrontendOptionMigrationDB(t)
 	previousAddress := system_setting.ServerAddress
@@ -268,6 +285,38 @@ func TestUpdateClientPolicySettingRollsBackWithoutPublishing(t *testing.T) {
 	assert.Equal(t, operation_setting.ClientPolicyModeAllow, snapshot.GroupPolicies["default"].Mode)
 	assert.JSONEq(t, `[{"name":"before","matches":[{"source":"user_agent","mode":"prefix","value":"before/"}]}]`, requireOptionValue(t, db, operation_setting.ClientPolicyRulesOptionKey))
 	assert.JSONEq(t, `{"default":{"mode":"allow","clients":["before"]}}`, requireOptionValue(t, db, operation_setting.ClientPolicyGroupsOptionKey))
+}
+
+func TestUpdateClientPolicySettingRejectsGroupsRemovedBeforePersistence(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	require.NoError(t, db.AutoMigrate(&Group{}))
+	require.NoError(t, db.Create(&Group{Name: "current", Ratio: 1}).Error)
+	previous := *operation_setting.GetClientPolicySettingSnapshot()
+	t.Cleanup(func() { require.NoError(t, operation_setting.PublishClientPolicySetting(previous)) })
+
+	err := UpdateClientPolicySetting(operation_setting.ClientPolicySetting{
+		GroupPolicies: map[string]operation_setting.ClientAccessPolicy{
+			"renamed-away": {Mode: operation_setting.ClientPolicyModeDeny},
+		},
+	})
+
+	require.ErrorIs(t, err, ErrGroupNotFound)
+	requireOptionMissing(t, db, operation_setting.ClientPolicyRulesOptionKey)
+	requireOptionMissing(t, db, operation_setting.ClientPolicyGroupsOptionKey)
+	assert.Equal(t, previous, *operation_setting.GetClientPolicySettingSnapshot())
+}
+
+func TestUpdateClientPolicySettingBumpsOptionSyncTopic(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	require.NoError(t, db.AutoMigrate(&SystemTask{}, &SystemTaskLock{}))
+	previous := *operation_setting.GetClientPolicySettingSnapshot()
+	t.Cleanup(func() { require.NoError(t, operation_setting.PublishClientPolicySetting(previous)) })
+
+	require.NoError(t, UpdateClientPolicySetting(operation_setting.ClientPolicySetting{}))
+
+	var count int64
+	require.NoError(t, db.Model(&SystemTask{}).Where("type = ? AND status = ?", SyncTaskType(SyncTopicOptions), SystemTaskStatusPending).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
 }
 
 func TestUpdateOptionRejectsInvalidRateLimitBeforePersistence(t *testing.T) {

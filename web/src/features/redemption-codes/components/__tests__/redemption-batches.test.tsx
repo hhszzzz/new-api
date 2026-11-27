@@ -41,6 +41,7 @@ vi.mock('../../api', () => apiMocks)
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
+    i18n: { language: 'en', resolvedLanguage: 'en' },
     t: (key: string, params?: Record<string, string | number>) =>
       Object.entries(params ?? {}).reduce(
         (result, [name, value]) => result.replace(`{{${name}}}`, String(value)),

@@ -55,3 +55,24 @@ func TestLegacyGroupRatioUpdatePublishesSnapshot(t *testing.T) {
 	assert.True(t, exists)
 	assert.Equal(t, 0.5, ratio)
 }
+
+func TestCheckGroupGroupRatioRejectsNegativeValues(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		json string
+		ok   bool
+	}{
+		{name: "non-negative overrides", json: `{"vip":{"default":0,"team":1.5}}`, ok: true},
+		{name: "negative override", json: `{"vip":{"default":-0.5}}`},
+		{name: "invalid JSON", json: `{"vip":{"default":`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := CheckGroupGroupRatio(test.json)
+			if test.ok {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}

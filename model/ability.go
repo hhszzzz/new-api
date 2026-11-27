@@ -399,8 +399,19 @@ func filterAbilitiesByRequestPathAndModel(abilities []Ability, requestPath strin
 }
 
 func (channel *Channel) AddAbilities(tx *gorm.DB) error {
+	if tx == nil {
+		return DB.Transaction(func(tx *gorm.DB) error {
+			if err := lockGroupNamesWithTx(tx, channel.GetGroups()); err != nil {
+				return err
+			}
+			return channel.AddAbilities(tx)
+		})
+	}
+	if err := lockGroupNamesWithTx(tx, channel.GetGroups()); err != nil {
+		return err
+	}
 	models_ := strings.Split(channel.Models, ",")
-	groups_ := strings.Split(channel.Group, ",")
+	groups_ := channel.GetGroups()
 	disabledSet := channel.disabledModelKeySet()
 	abilitySet := make(map[string]struct{})
 	abilities := make([]Ability, 0, len(models_))
@@ -461,6 +472,12 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 			}
 		}()
 	}
+	if err := lockGroupNamesWithTx(tx, channel.GetGroups()); err != nil {
+		if isNewTx {
+			tx.Rollback()
+		}
+		return err
+	}
 
 	// First delete all abilities of this channel
 	err := tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
@@ -473,7 +490,7 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 
 	// Then add new abilities
 	models_ := channel.GetModels()
-	groups_ := strings.Split(channel.Group, ",")
+	groups_ := channel.GetGroups()
 	disabledSet := channel.disabledModelKeySet()
 	abilitySet := make(map[string]struct{})
 	abilities := make([]Ability, 0, len(models_))

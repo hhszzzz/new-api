@@ -160,9 +160,9 @@ export function RedemptionsTable() {
       const hasFilter = globalFilter?.trim()
       const hasStatusFilter = statusFilterValue !== ''
       const hasTypeFilter = typeFilterValue !== ''
-      const batchIdValue = Number.parseInt(batchIdFilter, 10)
+      const batchIdValue = Number(batchIdFilter)
       const batchId =
-        Number.isInteger(batchIdValue) && batchIdValue > 0
+        Number.isSafeInteger(batchIdValue) && batchIdValue > 0
           ? batchIdValue
           : undefined
       const hasBatchFilter = batchId !== undefined

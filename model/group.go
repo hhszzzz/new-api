@@ -3,23 +3,28 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
 	ErrGroupNotFound                = errors.New("group not found")
 	ErrGroupNameExists              = errors.New("group name already exists")
-	ErrGroupHasSubscriptions        = errors.New("group is referenced by a subscription plan, active subscription, or unused redemption code")
+	ErrGroupHasSubscriptions        = errors.New("group is referenced by a subscription plan, active or paused subscription, or unused subscription code")
 	ErrGroupRemovalRequiresRegistry = errors.New("groups can only be removed through the group registry")
-	ErrDefaultGroupProtected        = errors.New("default group cannot be removed or renamed")
 	ErrGroupNameInvalid             = errors.New("group name is invalid")
+	ErrGroupRatioInvalid            = errors.New("group ratio must be non-negative")
+	ErrGroupDescriptionTooLong      = errors.New("group description is too long")
 )
 
 // Group is the durable registry for user-facing groups. Legacy pricing options
@@ -43,7 +48,7 @@ type GroupNameHistory struct {
 
 func validateGroupName(name string) (string, error) {
 	name = strings.TrimSpace(name)
-	if name == "" || name == "auto" || len(name) > 64 || strings.ContainsAny(name, ",\r\n") {
+	if name == "" || name == "auto" || utf8.RuneCountInString(name) > 64 || strings.ContainsAny(name, ",\r\n") {
 		return "", ErrGroupNameInvalid
 	}
 	return name, nil
@@ -70,65 +75,227 @@ func GetGroupNames() ([]string, error) {
 	return names, nil
 }
 
+func groupExistsWithTx(tx *gorm.DB, name string) (bool, error) {
+	if tx != nil && tx.Migrator().HasTable(&Group{}) {
+		var group Group
+		if err := tx.Select("name").Where("name = ?", name).First(&group).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		return group.Name == name, nil
+	}
+	return ratio_setting.ContainsGroupRatio(name), nil
+}
+
+// lockGroupNamesWithTx reserves exact registry rows before user policy rows.
+// This keeps assignment writes in the same group -> user -> membership order
+// used by registry rename and delete transactions, and avoids MySQL's default
+// case-insensitive comparison from authorizing a differently-cased key.
+func lockGroupNamesWithTx(tx *gorm.DB, names []string) error {
+	missing, err := lockGroupNamesIfPresentWithTx(tx, names)
+	if err != nil {
+		return err
+	}
+	if missing {
+		return ErrGroupNotFound
+	}
+	return nil
+}
+
+// lockGroupNamesIfPresentWithTx serializes references to any registered group
+// while allowing callers that only clean historical references to tolerate
+// names removed by an earlier registry change.
+func lockGroupNamesIfPresentWithTx(tx *gorm.DB, names []string) (bool, error) {
+	names = normalizeOrderedPolicyValues(names)
+	if len(names) == 0 || !tx.Migrator().HasTable(&Group{}) {
+		return false, nil
+	}
+	slices.Sort(names)
+
+	var groups []Group
+	if err := lockForUpdate(tx).
+		Select("name").
+		Where("name IN ?", names).
+		Order("name asc").
+		Find(&groups).Error; err != nil {
+		return false, err
+	}
+	registeredNames := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		registeredNames[group.Name] = struct{}{}
+	}
+	missing := false
+	for _, name := range names {
+		if _, exists := registeredNames[name]; !exists {
+			missing = true
+		}
+	}
+	return missing, nil
+}
+
+// LockRegisteredGroupsWithTx reserves the exact registry rows named by a
+// transaction before it writes a group reference. The shared lock order is
+// group -> user -> membership, also used by registry rename and deletion.
+func LockRegisteredGroupsWithTx(tx *gorm.DB, names ...string) error {
+	if tx == nil {
+		return errors.New("transaction is not initialized")
+	}
+	return lockGroupNamesWithTx(tx, names)
+}
+
+func groupNamesCovered(lockedNames, referencedNames []string) bool {
+	locked := make(map[string]struct{}, len(lockedNames))
+	for _, name := range normalizeOrderedPolicyValues(lockedNames) {
+		locked[name] = struct{}{}
+	}
+	for _, name := range normalizeOrderedPolicyValues(referencedNames) {
+		if _, exists := locked[name]; !exists {
+			return false
+		}
+	}
+	return true
+}
+
+func initialUserGroupWithTx(tx *gorm.DB) (string, error) {
+	if tx != nil && tx.Migrator().HasTable(&Group{}) {
+		var groups []Group
+		if err := tx.Order("sort_order asc, name asc").Find(&groups).Error; err != nil {
+			return "", err
+		}
+		if slices.ContainsFunc(groups, func(group Group) bool { return group.Name == defaultUserGroup }) {
+			return defaultUserGroup, nil
+		}
+		if len(groups) == 0 {
+			return "", i18n.NewError(i18n.MsgUserPolicyNoGroupsConfigured, nil)
+		}
+		return groups[0].Name, nil
+	}
+	if ratio_setting.ContainsGroupRatio(defaultUserGroup) {
+		return defaultUserGroup, nil
+	}
+	groupNames := make([]string, 0)
+	for name := range ratio_setting.GetGroupRatioCopy() {
+		if name != "" && name != "auto" {
+			groupNames = append(groupNames, name)
+		}
+	}
+	slices.Sort(groupNames)
+	if len(groupNames) == 0 {
+		return "", i18n.NewError(i18n.MsgUserPolicyNoGroupsConfigured, nil)
+	}
+	return groupNames[0], nil
+}
+
 // SyncGroupRegistryFromSettings imports the pre-registry ratio and description
 // maps. It is safe to run on every startup and does not remove registered rows.
 func SyncGroupRegistryFromSettings() error {
-	if DB == nil {
+	if DB == nil || !DB.Migrator().HasTable(&Group{}) {
 		return nil
 	}
-	ratios := ratio_setting.GetGroupRatioCopy()
-	descriptions := setting.GetUserUsableGroupsCopy()
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockGroupSettingsWithTx(tx); err != nil {
+			return err
+		}
+		return syncGroupRegistryWithTx(tx)
+	})
+}
+
+func syncGroupRegistryWithTx(tx *gorm.DB) error {
+	ratios, err := readGroupOptionWithTx(tx, "GroupRatio", ratio_setting.GetGroupRatioCopy())
+	if err != nil {
+		return err
+	}
+	descriptions, err := readGroupOptionWithTx(tx, "UserUsableGroups", setting.GetUserUsableGroupsCopy())
+	if err != nil {
+		return err
+	}
 	names := make([]string, 0, len(ratios))
 	for name := range ratios {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	return DB.Transaction(func(tx *gorm.DB) error {
-		for position, name := range names {
-			if _, err := validateGroupName(name); err != nil {
-				return fmt.Errorf("import group %q: %w", name, err)
+	for position, name := range names {
+		canonical, err := validateGroupName(name)
+		if err != nil || canonical != name {
+			return fmt.Errorf("import group %q: %w", name, ErrGroupNameInvalid)
+		}
+		group := Group{Name: name}
+		if err := tx.Where("name = ?", name).First(&group).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
 			}
-			description := strings.TrimSpace(descriptions[name])
-			if description == "" {
-				description = name
+			if err := ensureGroupNameNotHistorical(tx, name); err != nil {
+				return err
 			}
-			group := Group{Name: name}
-			if err := tx.Where("name = ?", name).First(&group).Error; err != nil {
-				if !errors.Is(err, gorm.ErrRecordNotFound) {
-					return err
-				}
-				now := time.Now().Unix()
-				group = Group{Name: name, Description: description, Ratio: ratios[name], SortOrder: position, CreatedAt: now, UpdatedAt: now}
-				if err := tx.Create(&group).Error; err != nil {
-					return err
-				}
-				continue
+			now := time.Now().Unix()
+			group = Group{Name: name, Description: groupDescription(descriptions[name], name), Ratio: ratios[name], SortOrder: position, CreatedAt: now, UpdatedAt: now}
+			if err := tx.Create(&group).Error; err != nil {
+				return err
 			}
-			if group.Ratio != ratios[name] {
-				if err := tx.Model(&Group{}).Where("name = ?", name).Updates(map[string]any{
-					"ratio":      ratios[name],
-					"updated_at": time.Now().Unix(),
-				}).Error; err != nil {
-					return err
-				}
+			continue
+		}
+		if group.Ratio != ratios[name] {
+			if err := tx.Model(&Group{}).Where("name = ?", name).Updates(map[string]any{
+				"ratio":      ratios[name],
+				"updated_at": time.Now().Unix(),
+			}).Error; err != nil {
+				return err
 			}
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
-// UpsertGroup writes one registry entry and keeps the legacy option snapshot in sync.
-func UpsertGroup(group Group) error {
+// All group registry writers lock the same option row before reading the
+// shared maps. The insert also reserves the write transaction on SQLite.
+func lockGroupSettingsWithTx(tx *gorm.DB) error {
+	option := Option{Key: "GroupRatio", Value: ratio_setting.GroupRatio2JSONString()}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&option).Error; err != nil {
+		return err
+	}
+	return lockForUpdate(tx).Where(commonKeyCol+" = ?", option.Key).First(&Option{}).Error
+}
+
+func readGroupOptionWithTx[V any](tx *gorm.DB, key string, fallback map[string]V) (map[string]V, error) {
+	var option Option
+	if err := tx.Where(commonKeyCol+" = ?", key).First(&option).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fallback, nil
+		}
+		return nil, err
+	}
+	values := make(map[string]V)
+	if err := common.UnmarshalJsonStr(option.Value, &values); err != nil {
+		return nil, err
+	}
+	if values == nil {
+		values = make(map[string]V)
+	}
+	return values, nil
+}
+
+func CreateGroup(group Group) error {
+	return writeGroup(group, true)
+}
+
+func UpdateGroup(group Group) error {
+	return writeGroup(group, false)
+}
+
+// writeGroup changes one registry entry and keeps the legacy option snapshot in sync.
+func writeGroup(group Group, create bool) error {
 	name, err := validateGroupName(group.Name)
 	if err != nil {
 		return err
 	}
-	if group.Ratio < 0 {
-		return errors.New("group ratio must be non-negative")
+	if group.Ratio < 0 || math.IsNaN(group.Ratio) || math.IsInf(group.Ratio, 0) {
+		return ErrGroupRatioInvalid
 	}
 	description := strings.TrimSpace(group.Description)
-	if len(description) > 255 {
-		return errors.New("group description is too long")
+	if utf8.RuneCountInString(description) > 255 {
+		return ErrGroupDescriptionTooLong
 	}
 	if description == "" {
 		description = name
@@ -142,8 +309,11 @@ func UpsertGroup(group Group) error {
 	}
 	if err := withGroupRegistryTransaction(func(tx *gorm.DB) error {
 		var existing Group
-		err := tx.Where("name = ?", name).First(&existing).Error
+		err := lockForUpdate(tx).Where("name = ?", name).First(&existing).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if !create {
+				return ErrGroupNotFound
+			}
 			if err := ensureGroupNameNotHistorical(tx, name); err != nil {
 				return err
 			}
@@ -154,6 +324,15 @@ func UpsertGroup(group Group) error {
 		}
 		if err != nil {
 			return err
+		}
+		if existing.Name != name {
+			if create {
+				return ErrGroupNameExists
+			}
+			return ErrGroupNotFound
+		}
+		if create {
+			return ErrGroupNameExists
 		}
 		if existing.Ratio != group.Ratio {
 			if err := SnapshotUnfinishedTaskGroupRatiosWithTx(tx, name, existing.Ratio); err != nil {
@@ -173,6 +352,7 @@ func UpsertGroup(group Group) error {
 		return err
 	}
 	loadOptionsFromDatabase()
+	BumpSyncTopic(SyncTopicOptions)
 	return nil
 }
 
@@ -180,58 +360,94 @@ func SnapshotUnfinishedTaskGroupRatiosWithTx(tx *gorm.DB, groupName string, rati
 	if tx == nil || !tx.Migrator().HasTable(&Task{}) {
 		return nil
 	}
-	var tasks []Task
-	if err := tx.Where(commonGroupCol+" = ? AND status NOT IN ?", groupName, []TaskStatus{TaskStatusSuccess, TaskStatusFailure}).Find(&tasks).Error; err != nil {
+	overrides, err := readGroupOptionWithTx(tx, "GroupGroupRatio", ratio_setting.GetGroupRatioSetting().GroupGroupRatio.ReadAll())
+	if err != nil {
 		return err
 	}
-	for i := range tasks {
-		task := &tasks[i]
-		billing := task.PrivateData.BillingContext
-		if billing != nil && (billing.GroupRatioSnapshot || billing.GroupRatio > 0) {
-			continue
-		}
-		primaryGroup := ""
-		var user User
-		if err := tx.Select("id, "+commonGroupCol).Where("id = ?", task.UserId).First(&user).Error; err == nil {
-			primaryGroup = user.Group
-		}
-		groupRatio := ratio
-		if specialRatio, ok := ratio_setting.GetGroupGroupRatio(primaryGroup, groupName); ok {
-			groupRatio = specialRatio
-		}
-		if billing == nil {
-			billing = &TaskBillingContext{}
-			task.PrivateData.BillingContext = billing
-		}
-		billing.GroupRatio = groupRatio
-		billing.GroupRatioSnapshot = true
-		if err := tx.Model(&Task{}).Where("id = ?", task.ID).Update("private_data", task.PrivateData).Error; err != nil {
-			return err
-		}
-	}
-	return nil
+	const batchSize = 250
+	var tasks []Task
+	// Lock task rows while adding the ratio snapshot. Task status updates lock
+	// the same rows and preserve this snapshot when their in-memory Task value
+	// was loaded before the group-setting transaction.
+	return lockForUpdate(tx).Model(&Task{}).
+		Select("id, user_id, private_data").
+		Where(commonGroupCol+" = ? AND status NOT IN ?", groupName, []TaskStatus{TaskStatusSuccess, TaskStatusFailure}).
+		FindInBatches(&tasks, batchSize, func(batchTx *gorm.DB, _ int) error {
+			userIDs := make([]int, 0, len(tasks))
+			seenUserIDs := make(map[int]struct{}, len(tasks))
+			for i := range tasks {
+				if _, exists := seenUserIDs[tasks[i].UserId]; exists {
+					continue
+				}
+				seenUserIDs[tasks[i].UserId] = struct{}{}
+				userIDs = append(userIDs, tasks[i].UserId)
+			}
+			userGroups := make(map[int]string, len(userIDs))
+			if len(userIDs) > 0 {
+				var users []User
+				if err := batchTx.Select("id, "+commonGroupCol).Where("id IN ?", userIDs).Find(&users).Error; err != nil {
+					return err
+				}
+				for i := range users {
+					userGroups[users[i].Id] = users[i].Group
+				}
+			}
+			for i := range tasks {
+				task := &tasks[i]
+				billing := task.PrivateData.BillingContext
+				if billing != nil && (billing.GroupRatioSnapshot || billing.GroupRatio > 0) {
+					continue
+				}
+				groupRatio := ratio
+				if specialRatio, ok := overrides[userGroups[task.UserId]][groupName]; ok {
+					groupRatio = specialRatio
+				}
+				if billing == nil {
+					billing = &TaskBillingContext{}
+					task.PrivateData.BillingContext = billing
+				}
+				billing.GroupRatio = groupRatio
+				billing.GroupRatioSnapshot = true
+				if err := batchTx.Model(&Task{}).Where("id = ?", task.ID).Update("private_data", task.PrivateData).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}).Error
 }
 
 func SnapshotChangedTaskGroupRatiosWithTx(tx *gorm.DB, values map[string]string) error {
+	rawRatios, changesRatios := values["GroupRatio"]
+	rawOverrides, changesOverrides := values["GroupGroupRatio"]
+	if !changesRatios && !changesOverrides {
+		return nil
+	}
+	ratios, err := readGroupOptionWithTx(tx, "GroupRatio", ratio_setting.GetGroupRatioCopy())
+	if err != nil {
+		return err
+	}
 	changedGroups := make(map[string]struct{})
-	if raw, ok := values["GroupRatio"]; ok {
+	if changesRatios {
 		var updated map[string]float64
-		if err := common.UnmarshalJsonStr(raw, &updated); err != nil {
+		if err := common.UnmarshalJsonStr(rawRatios, &updated); err != nil {
 			return err
 		}
-		for name, currentRatio := range ratio_setting.GetGroupRatioCopy() {
+		for name, currentRatio := range ratios {
 			updatedRatio, exists := updated[name]
 			if !exists || updatedRatio != currentRatio {
 				changedGroups[name] = struct{}{}
 			}
 		}
 	}
-	if raw, ok := values["GroupGroupRatio"]; ok {
+	if changesOverrides {
 		var updated map[string]map[string]float64
-		if err := common.UnmarshalJsonStr(raw, &updated); err != nil {
+		if err := common.UnmarshalJsonStr(rawOverrides, &updated); err != nil {
 			return err
 		}
-		current := ratio_setting.GetGroupRatioSetting().GroupGroupRatio.ReadAll()
+		current, err := readGroupOptionWithTx(tx, "GroupGroupRatio", ratio_setting.GetGroupRatioSetting().GroupGroupRatio.ReadAll())
+		if err != nil {
+			return err
+		}
 		for primary, groups := range current {
 			for group, currentRatio := range groups {
 				updatedRatio, exists := updated[primary][group]
@@ -250,7 +466,11 @@ func SnapshotChangedTaskGroupRatiosWithTx(tx *gorm.DB, values map[string]string)
 		}
 	}
 	for group := range changedGroups {
-		if err := SnapshotUnfinishedTaskGroupRatiosWithTx(tx, group, ratio_setting.GetGroupRatio(group)); err != nil {
+		ratio, exists := ratios[group]
+		if !exists {
+			ratio = 1
+		}
+		if err := SnapshotUnfinishedTaskGroupRatiosWithTx(tx, group, ratio); err != nil {
 			return err
 		}
 	}
@@ -260,7 +480,12 @@ func SnapshotChangedTaskGroupRatiosWithTx(tx *gorm.DB, values map[string]string)
 func withGroupRegistryTransaction(update func(tx *gorm.DB) error) error {
 	optionUpdateMu.Lock()
 	defer optionUpdateMu.Unlock()
-	return DB.Transaction(update)
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockGroupSettingsWithTx(tx); err != nil {
+			return err
+		}
+		return update(tx)
+	})
 }
 
 // RenameGroup applies a registry rename and the live database references in a
@@ -272,21 +497,19 @@ func RenameGroup(oldName string, updated Group) error {
 	if err != nil {
 		return err
 	}
+	updated.Name = newName
 	if oldName == "" || oldName == "auto" {
 		return ErrGroupNameInvalid
 	}
 	if newName == oldName {
-		return UpsertGroup(updated)
+		return UpdateGroup(updated)
 	}
-	if oldName == "default" {
-		return ErrDefaultGroupProtected
-	}
-	if updated.Ratio < 0 {
-		return errors.New("group ratio must be non-negative")
+	if updated.Ratio < 0 || math.IsNaN(updated.Ratio) || math.IsInf(updated.Ratio, 0) {
+		return ErrGroupRatioInvalid
 	}
 	updated.Description = strings.TrimSpace(updated.Description)
-	if len(updated.Description) > 255 {
-		return errors.New("group description is too long")
+	if utf8.RuneCountInString(updated.Description) > 255 {
+		return ErrGroupDescriptionTooLong
 	}
 	users := make([]int, 0)
 	policyVersions := make(map[int]int64)
@@ -297,6 +520,9 @@ func RenameGroup(oldName string, updated Group) error {
 				return ErrGroupNotFound
 			}
 			return err
+		}
+		if group.Name != oldName {
+			return ErrGroupNotFound
 		}
 		var collision Group
 		if err := tx.Where("name = ?", newName).First(&collision).Error; err == nil {
@@ -318,6 +544,9 @@ func RenameGroup(oldName string, updated Group) error {
 			return err
 		}
 		users = uniqueInts(append(users, legacyUsers...))
+		if err := lockGroupPolicyUsersWithTx(tx, users); err != nil {
+			return err
+		}
 		if err := renameGroupReferencesWithTx(tx, oldName, newName, &users); err != nil {
 			return err
 		}
@@ -348,6 +577,12 @@ func RenameGroup(oldName string, updated Group) error {
 	finishGroupReferenceUpdates(users, policyVersions)
 	loadOptionsFromDatabase()
 	InitChannelCache()
+	if err := PurgeSubscriptionPlanCache(); err != nil {
+		common.SysError(common.LogText("failed to purge subscription plan cache: %v", err))
+	}
+	BumpSyncTopic(SyncTopicOptions)
+	BumpSyncTopic(SyncTopicChannels)
+	BumpSyncTopic(SyncTopicSubscriptionPlans)
 	return nil
 }
 
@@ -364,9 +599,6 @@ func DeleteGroup(name string) error {
 	if _, err := validateGroupName(name); err != nil {
 		return err
 	}
-	if name == "default" {
-		return ErrDefaultGroupProtected
-	}
 	users := make([]int, 0)
 	policyVersions := make(map[int]int64)
 	if err := withGroupRegistryTransaction(func(tx *gorm.DB) error {
@@ -376,6 +608,9 @@ func DeleteGroup(name string) error {
 				return ErrGroupNotFound
 			}
 			return err
+		}
+		if group.Name != name {
+			return ErrGroupNotFound
 		}
 		if err := ensureGroupHasNoPlanOrActiveSubscription(tx, name); err != nil {
 			return err
@@ -391,6 +626,9 @@ func DeleteGroup(name string) error {
 			return err
 		}
 		users = uniqueInts(append(users, legacyUsers...))
+		if err := lockGroupPolicyUsersWithTx(tx, users); err != nil {
+			return err
+		}
 		if err := deleteGroupReferencesWithTx(tx, name, &users); err != nil {
 			return err
 		}
@@ -418,6 +656,8 @@ func DeleteGroup(name string) error {
 	finishGroupReferenceUpdates(users, policyVersions)
 	loadOptionsFromDatabase()
 	InitChannelCache()
+	BumpSyncTopic(SyncTopicOptions)
+	BumpSyncTopic(SyncTopicChannels)
 	return nil
 }
 
@@ -430,19 +670,17 @@ func ensureGroupHasNoPlanOrActiveSubscription(tx *gorm.DB, groupName string) err
 		return ErrGroupHasSubscriptions
 	}
 	var subscriptions int64
-	if err := tx.Model(&UserSubscription{}).Where("status = ? AND end_time > ? AND (upgrade_group = ? OR downgrade_group = ? OR prev_user_group = ?)", SubscriptionStatusActive, GetDBTimestamp(), groupName, groupName, groupName).Count(&subscriptions).Error; err != nil {
+	if err := tx.Model(&UserSubscription{}).Where("status = ? AND (upgrade_group = ? OR downgrade_group = ? OR prev_user_group = ?)", SubscriptionStatusActive, groupName, groupName, groupName).Count(&subscriptions).Error; err != nil {
 		return err
 	}
 	if subscriptions > 0 {
 		return ErrGroupHasSubscriptions
 	}
-	var registrationCodes int64
-	if err := tx.Model(&Redemption{}).
-		Where("type = ? AND target_group = ? AND status IN ?", RedemptionTypeRegistration, groupName, []int{common.RedemptionCodeStatusEnabled, common.RedemptionCodeStatusDisabled}).
-		Count(&registrationCodes).Error; err != nil {
+	var pausedSubscriptions int64
+	if err := tx.Model(&UserSubscription{}).Where("status = ? AND (upgrade_group = ? OR downgrade_group = ? OR prev_user_group = ?)", SubscriptionStatusPaused, groupName, groupName, groupName).Count(&pausedSubscriptions).Error; err != nil {
 		return err
 	}
-	if registrationCodes > 0 {
+	if pausedSubscriptions > 0 {
 		return ErrGroupHasSubscriptions
 	}
 	hasSnapshotReference, err := groupHasUnconsumedSubscriptionRedemptionSnapshotReference(tx, groupName)

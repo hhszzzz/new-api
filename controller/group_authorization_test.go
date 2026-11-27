@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,8 +16,8 @@ import (
 )
 
 type userGroupsResponse struct {
-	Success bool                              `json:"success"`
-	Data    map[string]map[string]interface{} `json:"data"`
+	Success bool                      `json:"success"`
+	Data    map[string]map[string]any `json:"data"`
 }
 
 func getUserGroupsResponse(t *testing.T, userId int) userGroupsResponse {
@@ -96,4 +97,43 @@ func TestGetUserGroupsUsesDefaultAssignmentForAnonymousRequests(t *testing.T) {
 	assert.Contains(t, response.Data, "auto")
 	assert.NotContains(t, response.Data, "vip")
 	assert.NotContains(t, response.Data, "staff")
+}
+
+func TestWriteGroupMutationErrorHidesDatabaseDetails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+
+	writeGroupMutationError(context, errors.New("dial tcp db.internal:5432: password authentication failed for user admin"))
+
+	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+	assert.NotContains(t, recorder.Body.String(), "db.internal")
+	assert.NotContains(t, recorder.Body.String(), "password authentication")
+	assert.Contains(t, recorder.Body.String(), "Update failed")
+}
+
+func TestWriteGroupMutationErrorReturnsValidationErrorsAsBadRequest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+
+	writeGroupMutationError(context, model.ErrGroupRatioInvalid)
+
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), "group ratio must be non-negative")
+}
+
+func TestNormalizeUserPolicyAllowsAnUnassignedExistingUser(t *testing.T) {
+	update, err := normalizeUserPolicyUpdate(model.UserPolicyUpdate{
+		ModelLimitsEnabled: true,
+		ModelLimits:        []string{},
+	}, true)
+	require.NoError(t, err)
+	assert.Empty(t, update.Groups)
+	assert.Empty(t, update.PrimaryGroup)
+	assert.Empty(t, update.TopupGroup)
+
+	_, err = normalizeUserPolicyUpdate(model.UserPolicyUpdate{}, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Select at least one user group")
 }

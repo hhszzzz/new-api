@@ -27,6 +27,7 @@ import { UsersMutateDrawer } from '../users-mutate-drawer'
 
 const {
   createUserMock,
+  getGroupsMock,
   getUserMock,
   getUserPolicyMock,
   triggerRefreshMock,
@@ -34,6 +35,7 @@ const {
   updateUserMock,
 } = vi.hoisted(() => ({
   createUserMock: vi.fn(),
+  getGroupsMock: vi.fn(),
   getUserMock: vi.fn(),
   getUserPolicyMock: vi.fn(),
   triggerRefreshMock: vi.fn(),
@@ -43,7 +45,7 @@ const {
 
 vi.mock('../../api', () => ({
   createUser: createUserMock,
-  getGroups: vi.fn().mockResolvedValue({ success: true, data: ['default'] }),
+  getGroups: getGroupsMock,
   getPermissionCatalog: vi.fn().mockResolvedValue({ success: true, data: {} }),
   getUser: getUserMock,
   getUserPolicy: getUserPolicyMock,
@@ -149,6 +151,7 @@ describe('user drawer load lifecycle', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     createUserMock.mockReset()
+    getGroupsMock.mockResolvedValue({ success: true, data: ['default'] })
     getUserMock.mockReset()
     getUserPolicyMock.mockReset()
     updateUserMock.mockReset()
@@ -299,5 +302,110 @@ describe('user drawer load lifecycle', () => {
 
     expect(onOpenChange).not.toHaveBeenCalled()
     expect(triggerRefreshMock).not.toHaveBeenCalled()
+  })
+
+  test('uses the first registered group when default is no longer available', async () => {
+    const userEventSession = userEvent.setup()
+    getGroupsMock.mockResolvedValue({ success: true, data: ['team', 'vip'] })
+    createUserMock.mockResolvedValue({ success: true })
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <UsersMutateDrawer open onOpenChange={vi.fn()} />
+      </QueryClientProvider>
+    )
+
+    await userEventSession.type(screen.getByLabelText('Username'), 'new-user')
+    await userEventSession.type(
+      screen.getByLabelText('Password'),
+      'password-123'
+    )
+    await userEventSession.click(
+      screen.getByRole('button', { name: 'Save changes' })
+    )
+
+    await waitFor(() => expect(createUserMock).toHaveBeenCalledOnce())
+    expect(createUserMock.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        groups: ['team'],
+        primary_group: 'team',
+        group: 'team',
+      })
+    )
+  })
+
+  test('waits for registered groups before creating a user', async () => {
+    const userEventSession = userEvent.setup()
+    const groups = deferred<{ success: boolean; data: string[] }>()
+    getGroupsMock.mockReturnValue(groups.promise)
+    createUserMock.mockResolvedValue({ success: true })
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <UsersMutateDrawer open onOpenChange={vi.fn()} />
+      </QueryClientProvider>
+    )
+
+    await userEventSession.type(screen.getByLabelText('Username'), 'new-user')
+    await userEventSession.type(
+      screen.getByLabelText('Password'),
+      'password-123'
+    )
+    const save = screen.getByRole('button', { name: 'Save changes' })
+    expect(save).toBeDisabled()
+    expect(createUserMock).not.toHaveBeenCalled()
+
+    await act(async () => {
+      groups.resolve({ success: true, data: ['team'] })
+      await groups.promise
+    })
+    await waitFor(() => expect(save).toBeEnabled())
+    await userEventSession.click(save)
+
+    await waitFor(() => expect(createUserMock).toHaveBeenCalledOnce())
+    expect(createUserMock.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        groups: ['team'],
+        primary_group: 'team',
+        group: 'team',
+      })
+    )
+  })
+
+  test('shows group loading errors beside the group selector', async () => {
+    getGroupsMock.mockRejectedValue(new Error('groups unavailable'))
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <UsersMutateDrawer open onOpenChange={vi.fn()} />
+      </QueryClientProvider>
+    )
+
+    const error = await screen.findByRole('alert')
+    const groupsField = screen
+      .getByText('User Groups')
+      .closest('[data-slot="form-item"]')
+    const usernameField = screen
+      .getByLabelText('Username')
+      .closest('[data-slot="form-item"]')
+
+    expect(error).toHaveTextContent('Failed to load')
+    expect(groupsField).toContainElement(error)
+    expect(usernameField).not.toContainElement(error)
   })
 })

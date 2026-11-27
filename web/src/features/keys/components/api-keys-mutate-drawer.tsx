@@ -235,10 +235,7 @@ export function ApiKeysMutateDrawer({
     if (isUpdate && currentRow) {
       if (apiKeyData?.success && apiKeyData.data) {
         form.reset(
-          transformApiKeyToFormDefaults(
-            apiKeyData.data,
-            availableAutoGroupNames
-          )
+          transformApiKeyToFormDefaults(apiKeyData.data, autoGroupCandidates)
         )
         resetTargetRef.current = formTarget
       }
@@ -260,11 +257,10 @@ export function ApiKeysMutateDrawer({
     isUpdate,
     currentRow,
     apiKeyData,
-    availableAutoGroupNames,
+    autoGroupCandidates,
     defaultUseAutoGroup,
     backendHasAuto,
     primaryGroup,
-    autoGroupCandidates,
   ])
 
   const isFormInitialized = dataReady

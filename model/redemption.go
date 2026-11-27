@@ -287,78 +287,123 @@ func redeemRedemptionCode(key string, userId int, allowedTypes ...string) (resul
 	redemption := &Redemption{}
 	keyDigest := RedemptionCodeDigest(key)
 	common.RandomSleep()
-	err = DB.Transaction(func(tx *gorm.DB) error {
-		err := lockForUpdate(tx).Where("key_hash = ?", keyDigest).First(redemption).Error
-		if err != nil {
-			return errors.New("invalid redemption code")
+	// Subscription redemption stores an immutable plan snapshot. Read its
+	// referenced groups before locking the code row so this transaction uses
+	// the same group -> code -> user order as registry rename operations.
+	const maxSnapshotRetries = 3
+	var retrySnapshot bool
+	for attempt := range maxSnapshotRetries {
+		var preflight struct {
+			Type         string
+			PlanSnapshot string
 		}
-		if redemption.Status != common.RedemptionCodeStatusEnabled {
-			return errors.New("redemption code already used")
+		if err = DB.Model(&Redemption{}).
+			Select("type", "plan_snapshot").
+			Where("key_hash = ?", keyDigest).
+			Take(&preflight).Error; err != nil {
+			err = errors.New("invalid redemption code")
+			break
 		}
-		if redemption.ExpiredTime != 0 && redemption.ExpiredTime < common.GetTimestamp() {
-			return errors.New("redemption code expired")
+		groupNames := []string(nil)
+		if preflight.Type == RedemptionTypeSubscription {
+			var plan SubscriptionPlan
+			if err = common.UnmarshalJsonStr(preflight.PlanSnapshot, &plan); err != nil || plan.Id <= 0 {
+				err = errors.New("invalid subscription snapshot")
+				break
+			}
+			groupNames = []string{plan.UpgradeGroup, plan.DowngradeGroup}
 		}
-		if redemption.Type == RedemptionTypeRegistration {
-			return errors.New("registration code cannot be redeemed from wallet")
-		}
-		if redemption.Type != RedemptionTypeBalance && redemption.Type != RedemptionTypeSubscription && redemption.Type != RedemptionTypeRateLimit {
-			return errors.New("unsupported redemption code type")
-		}
-		if len(allowedTypes) > 0 && !slices.Contains(allowedTypes, redemption.Type) {
-			return errors.New("unsupported redemption code type")
-		}
-		if redemption.Type == RedemptionTypeRateLimit {
-			if err := validateRateLimitRedemptionWithTx(tx, redemption, userId); err != nil {
+
+		redemption = &Redemption{}
+		retrySnapshot = false
+		err = DB.Transaction(func(tx *gorm.DB) error {
+			if err := lockGroupNamesWithTx(tx, groupNames); err != nil {
+				if errors.Is(err, ErrGroupNotFound) {
+					retrySnapshot = true
+				}
 				return err
 			}
-		}
-		redeemedAt := common.GetTimestamp()
-		var plan *SubscriptionPlan
-		if redemption.Type == RedemptionTypeSubscription {
-			plan = &SubscriptionPlan{}
-			if err := common.UnmarshalJsonStr(redemption.PlanSnapshot, plan); err != nil || plan.Id <= 0 {
-				return errors.New("invalid subscription snapshot")
+			if err := lockForUpdate(tx).Where("key_hash = ?", keyDigest).First(redemption).Error; err != nil {
+				return errors.New("invalid redemption code")
 			}
-		}
-		// Compare-and-swap on status so only one concurrent transaction can
-		// grant an entitlement when the database does not provide row locks.
-		updateResult := tx.Model(&Redemption{}).
-			Where("id = ? AND status = ?", redemption.Id, common.RedemptionCodeStatusEnabled).
-			Updates(map[string]any{
-				"redeemed_time": redeemedAt,
-				"status":        common.RedemptionCodeStatusUsed,
-				"used_user_id":  userId,
-			})
-		if updateResult.Error != nil {
-			return updateResult.Error
-		}
-		if updateResult.RowsAffected == 0 {
-			return errors.New("redemption code already used")
-		}
-		switch redemption.Type {
-		case RedemptionTypeBalance:
-			if err := creditGiftQuota(tx, userId, redemption.Quota); err != nil {
-				return err
+			if redemption.Type != preflight.Type || redemption.PlanSnapshot != preflight.PlanSnapshot {
+				retrySnapshot = true
+				return nil
 			}
-			result = RedemptionResult{Type: redemption.Type, Quota: redemption.Quota}
-		case RedemptionTypeSubscription:
-			subscription, err := CreateUserSubscriptionFromPlanTx(tx, userId, plan, "redemption")
-			if err != nil {
-				return err
+			if redemption.Status != common.RedemptionCodeStatusEnabled {
+				return errors.New("redemption code already used")
 			}
-			result = RedemptionResult{Type: redemption.Type, PlanTitle: plan.Title, SubscriptionEndAt: subscription.EndTime}
-		case RedemptionTypeRateLimit:
-			if _, err := IncrementUserPolicyVersionWithTx(tx, userId); err != nil {
-				return err
+			if redemption.ExpiredTime != 0 && redemption.ExpiredTime < common.GetTimestamp() {
+				return errors.New("redemption code expired")
 			}
-			result = RedemptionResult{
-				Type: redemption.Type, RPMDelta: redemption.RPMDelta,
-				ConcurrencyDelta: redemption.ConcurrencyDelta,
-				ExpiresAt:        redeemedAt + redemption.ValiditySeconds,
+			if redemption.Type == RedemptionTypeRegistration {
+				return errors.New("registration code cannot be redeemed from wallet")
 			}
+			if redemption.Type != RedemptionTypeBalance && redemption.Type != RedemptionTypeSubscription && redemption.Type != RedemptionTypeRateLimit {
+				return errors.New("unsupported redemption code type")
+			}
+			if len(allowedTypes) > 0 && !slices.Contains(allowedTypes, redemption.Type) {
+				return errors.New("unsupported redemption code type")
+			}
+			if redemption.Type == RedemptionTypeRateLimit {
+				if err := validateRateLimitRedemptionWithTx(tx, redemption, userId); err != nil {
+					return err
+				}
+			}
+			redeemedAt := common.GetTimestamp()
+			var plan *SubscriptionPlan
+			if redemption.Type == RedemptionTypeSubscription {
+				plan = &SubscriptionPlan{}
+				if err := common.UnmarshalJsonStr(redemption.PlanSnapshot, plan); err != nil || plan.Id <= 0 {
+					return errors.New("invalid subscription snapshot")
+				}
+			}
+			// Compare-and-swap on status so only one concurrent transaction can
+			// grant an entitlement when the database does not provide row locks.
+			updateResult := tx.Model(&Redemption{}).
+				Where("id = ? AND status = ?", redemption.Id, common.RedemptionCodeStatusEnabled).
+				Updates(map[string]any{
+					"redeemed_time": redeemedAt,
+					"status":        common.RedemptionCodeStatusUsed,
+					"used_user_id":  userId,
+				})
+			if updateResult.Error != nil {
+				return updateResult.Error
+			}
+			if updateResult.RowsAffected == 0 {
+				return errors.New("redemption code already used")
+			}
+			switch redemption.Type {
+			case RedemptionTypeBalance:
+				if err := creditGiftQuota(tx, userId, redemption.Quota); err != nil {
+					return err
+				}
+				result = RedemptionResult{Type: redemption.Type, Quota: redemption.Quota}
+			case RedemptionTypeSubscription:
+				subscription, err := CreateUserSubscriptionFromPlanTx(tx, userId, plan, "redemption")
+				if err != nil {
+					return err
+				}
+				result = RedemptionResult{Type: redemption.Type, PlanTitle: plan.Title, SubscriptionEndAt: subscription.EndTime}
+			case RedemptionTypeRateLimit:
+				if _, err := IncrementUserPolicyVersionWithTx(tx, userId); err != nil {
+					return err
+				}
+				result = RedemptionResult{
+					Type: redemption.Type, RPMDelta: redemption.RPMDelta,
+					ConcurrencyDelta: redemption.ConcurrencyDelta,
+					ExpiresAt:        redeemedAt + redemption.ValiditySeconds,
+				}
+			}
+			return nil
+		})
+		if !retrySnapshot {
+			break
 		}
-		return nil
-	})
+		if attempt == maxSnapshotRetries-1 {
+			err = errors.New("subscription redemption changed during processing")
+		}
+	}
 	if err != nil {
 		if errors.Is(err, ErrQuotaCapExceeded) {
 			return RedemptionResult{}, err

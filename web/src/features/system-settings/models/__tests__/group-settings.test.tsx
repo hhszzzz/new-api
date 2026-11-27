@@ -7,7 +7,7 @@ published by the Free Software Foundation, either version 3 of the
 License, or (at your option) any later version.
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { useForm } from 'react-hook-form'
@@ -15,6 +15,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
 import { GroupRatioForm } from '../group-ratio-form'
+
+const { toastError } = vi.hoisted(() => ({ toastError: vi.fn() }))
+
+vi.mock('sonner', () => ({
+  toast: {
+    error: toastError,
+    success: vi.fn(),
+  },
+}))
 
 const { api } = await import('@/lib/api')
 
@@ -132,6 +141,7 @@ function renderSettings() {
 
 describe('group settings workspace', () => {
   beforeEach(() => {
+    toastError.mockClear()
     registry = [
       {
         name: 'default',
@@ -161,12 +171,28 @@ describe('group settings workspace', () => {
     vi.restoreAllMocks()
   })
 
+  it('rejects an empty billing ratio instead of silently saving zero', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+
+    await screen.findByText('default')
+    await user.click(screen.getByRole('button', { name: 'Add group' }))
+    await user.type(screen.getByRole('textbox', { name: 'Group name' }), 'team')
+    await user.clear(screen.getByLabelText('Billing ratio'))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        'Enter a group name and a non-negative ratio.'
+      )
+    )
+    expect(createPayloads).toHaveLength(0)
+  })
+
   it('organizes registry, primary-group access, and billing override settings', async () => {
     renderSettings()
     expect(await screen.findByText('default')).toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: 'Delete default' })
-    ).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Delete default' })).toBeEnabled()
     expect(screen.getByRole('tab', { name: 'Groups' })).toBeInTheDocument()
     expect(
       screen.getByRole('tab', { name: 'Primary-group access' })
@@ -176,6 +202,97 @@ describe('group settings workspace', () => {
     ).toBeInTheDocument()
     expect(
       screen.getByRole('switch', { name: 'Default new tokens to Auto' })
+    ).toBeInTheDocument()
+  })
+
+  it('allows the default group to be renamed or deleted', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+
+    await screen.findByText('default')
+    expect(screen.getByRole('button', { name: 'Delete default' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: 'Edit default' }))
+    expect(screen.getByRole('textbox', { name: 'Group name' })).toBeEnabled()
+  })
+
+  it('preserves unsaved group settings while the registry cannot be changed', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+
+    await screen.findByText('default')
+    await user.click(
+      screen.getByRole('switch', { name: 'Default new tokens to Auto' })
+    )
+
+    expect(screen.getByRole('button', { name: 'Add group' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Edit default' })).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Delete default' })
+    ).toBeDisabled()
+    expect(
+      screen.getByText(
+        'Save group settings before changing the group registry.'
+      )
+    ).toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole('button', { name: 'Save group settings' })
+    )
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Add group' })).toBeEnabled()
+    )
+  })
+
+  it('rejects negative primary-group billing overrides', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+
+    await screen.findByText('default')
+    await user.click(screen.getByRole('tab', { name: 'Billing overrides' }))
+    await user.click(screen.getByRole('button', { name: 'Add primary group' }))
+    await user.click(screen.getByRole('combobox', { name: 'Select a group' }))
+    await user.click(await screen.findByRole('option', { name: 'vip' }))
+    await user.click(screen.getByRole('button', { name: 'Add' }))
+    await user.click(screen.getByRole('button', { name: 'Add ratio override' }))
+    await user.click(screen.getByRole('combobox', { name: 'Select a group' }))
+    await user.click(await screen.findByRole('option', { name: 'default' }))
+    const overrideDialog = screen.getByRole('dialog', {
+      name: 'Add ratio override',
+    })
+    const ratio = within(overrideDialog).getByRole('textbox', { name: 'Ratio' })
+    await user.type(ratio, '-0.5')
+    await user.click(
+      within(overrideDialog).getByRole('button', { name: 'Add' })
+    )
+
+    expect(
+      await within(overrideDialog).findByText(
+        'The ratio must be a finite non-negative number.'
+      )
+    ).toHaveAttribute('role', 'alert')
+  })
+
+  it('explains how deleting a group changes registration codes and the last group', async () => {
+    const user = userEvent.setup()
+    registry = [registry[0]]
+    renderSettings()
+
+    await screen.findByText('default')
+    await user.click(screen.getByRole('button', { name: 'Delete default' }))
+
+    expect(
+      screen.getByText(
+        (content) =>
+          content.includes('Delete default from active assignments?') &&
+          content.includes(
+            'Unused subscription redemption codes that reference this group'
+          )
+      )
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Deleting the last group blocks new user creation and registration until a new group is added.'
+      )
     ).toBeInTheDocument()
   })
 
@@ -201,5 +318,24 @@ describe('group settings workspace', () => {
       sort_order: 2,
     })
     expect(await screen.findByText('team')).toBeInTheDocument()
+  })
+
+  it('places a new group after the highest existing display order', async () => {
+    const user = userEvent.setup()
+    registry = [
+      {
+        name: 'default',
+        description: 'Default access',
+        ratio: 1,
+        sort_order: 10,
+      },
+      { name: 'vip', description: 'Priority access', ratio: 2, sort_order: 30 },
+    ]
+    renderSettings()
+
+    await screen.findByText('default')
+    await user.click(screen.getByRole('button', { name: 'Add group' }))
+
+    expect(screen.getByLabelText('Display order')).toHaveValue(31)
   })
 })

@@ -649,7 +649,7 @@ func TokenAuth() func(c *gin.Context) {
 			return
 		}
 		if tokenGroup == "auto" {
-			autoGroups, err := token.GetAutoGroups()
+			autoGroups, err := requestTokenAutoGroups(token, userCache.Groups)
 			if err != nil || len(autoGroups) == 0 || len(service.FilterUserTokenAutoGroupsForGroups(userCache.Groups, autoGroups)) == 0 {
 				abortWithProtocolMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenNoValidGroup))
 				return
@@ -711,7 +711,7 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 	common.SetContextKey(c, constant.ContextKeyTokenGroup, token.Group)
 	common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, token.CrossGroupRetry)
 	if token.Group == "auto" || token.AutoGroups != "" {
-		autoGroups, err := token.GetAutoGroups()
+		autoGroups, err := requestTokenAutoGroups(token, common.GetContextKeyStringSlice(c, constant.ContextKeyUserGroups))
 		if err != nil {
 			common.SysError(common.LogText("failed to parse auto groups for token %d: %v", token.Id, err))
 			autoGroups = []string{}
@@ -741,4 +741,19 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 		}
 	}
 	return nil
+}
+
+// requestTokenAutoGroups preserves the inherited group list for tokens created
+// before per-token Auto group snapshots were introduced. New tokens always
+// store a snapshot; an explicit empty array remains an empty, fail-closed
+// configuration.
+func requestTokenAutoGroups(token *model.Token, userGroups []string) ([]string, error) {
+	autoGroups, err := token.GetAutoGroups()
+	if err != nil {
+		return nil, err
+	}
+	if token.Group == "auto" && token.AutoGroups == "" {
+		return service.GetUserAutoGroups(userGroups), nil
+	}
+	return autoGroups, nil
 }

@@ -853,6 +853,9 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 	if source == "" {
 		source = "order"
 	}
+	if err := lockGroupNamesWithTx(tx, []string{plan.UpgradeGroup, plan.DowngradeGroup}); err != nil {
+		return nil, err
+	}
 	if plan.MaxPurchasePerUser > 0 && source != "admin" && source != "redemption" {
 		var count int64
 		if err := tx.Model(&UserSubscription{}).
@@ -994,6 +997,9 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		}
 		// 锁定用户行：并发完成同一用户的不同订单（包括多实例部署下）时，
 		// 使 CreateUserSubscriptionFromPlanTx 的 MaxPurchasePerUser 检查按用户串行。
+		if err := lockGroupNamesWithTx(tx, []string{plan.UpgradeGroup, plan.DowngradeGroup}); err != nil {
+			return err
+		}
 		var userRow User
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", order.UserId).First(&userRow).Error; err != nil {
 			return err
@@ -1122,6 +1128,9 @@ func AdminBindSubscription(userId int, planId int, sourceNote string) (*common.M
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		// Match normal subscription purchases: serialize the user row before
 		// checking purchase limits or changing memberships.
+		if err := lockGroupNamesWithTx(tx, []string{plan.UpgradeGroup, plan.DowngradeGroup}); err != nil {
+			return err
+		}
 		var userRow User
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", userId).First(&userRow).Error; err != nil {
 			return err
@@ -1223,6 +1232,9 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 			return err
 		}
 
+		if err := lockGroupNamesWithTx(tx, []string{plan.UpgradeGroup, plan.DowngradeGroup}); err != nil {
+			return err
+		}
 		var user User
 		if err := lockForUpdate(tx).Where("id = ?", userId).First(&user).Error; err != nil {
 			return err
@@ -1340,6 +1352,10 @@ func GetActiveSubscriptionGroupGrant(userId int, group string) (granted bool, al
 // that a live subscription is funding, leaving the user with a granted group that no
 // longer routes. Cancelling the subscription first releases the group.
 func EnsureNoActiveSubscriptionsForGroups(groups []string) error {
+	return ensureNoActiveSubscriptionsForGroupsWithTx(DB, groups)
+}
+
+func ensureNoActiveSubscriptionsForGroupsWithTx(tx *gorm.DB, groups []string) error {
 	if len(groups) == 0 {
 		return nil
 	}
@@ -1347,9 +1363,12 @@ func EnsureNoActiveSubscriptionsForGroups(groups []string) error {
 	if len(normalized) == 0 {
 		return nil
 	}
-	now := GetDBTimestamp()
+	if !tx.Migrator().HasTable(&UserSubscription{}) {
+		return nil
+	}
+	now := getDBTimestamp(tx)
 	var used []string
-	err := DB.Model(&UserSubscription{}).
+	err := tx.Model(&UserSubscription{}).
 		Distinct("upgrade_group").
 		Where("status = ? AND end_time > ? AND upgrade_group IN ?", "active", now, normalized).
 		Pluck("upgrade_group", &used).Error
@@ -1446,6 +1465,67 @@ func buildSubscriptionSummaries(subs []UserSubscription) []SubscriptionSummary {
 	return result
 }
 
+type subscriptionGroupMutationSnapshot struct {
+	UserId         int
+	Status         string
+	UpgradeGroup   string
+	DowngradeGroup string
+	PrevUserGroup  string
+}
+
+func withLockedSubscriptionGroupMutation(userSubscriptionId int, update func(tx *gorm.DB, sub *UserSubscription) error) error {
+	const maxRetries = 3
+	for attempt := range maxRetries {
+		var snapshot subscriptionGroupMutationSnapshot
+		if err := DB.Model(&UserSubscription{}).
+			Select("user_id", "status", "upgrade_group", "downgrade_group", "prev_user_group").
+			Where("id = ?", userSubscriptionId).
+			Take(&snapshot).Error; err != nil {
+			return err
+		}
+
+		retrySnapshot := false
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			groupNames := []string{snapshot.UpgradeGroup, snapshot.DowngradeGroup, snapshot.PrevUserGroup}
+			missingGroups, err := lockGroupNamesIfPresentWithTx(tx, groupNames)
+			if err != nil {
+				return err
+			}
+			if missingGroups && (snapshot.Status == SubscriptionStatusActive || snapshot.Status == SubscriptionStatusPaused) {
+				retrySnapshot = true
+				return ErrGroupNotFound
+			}
+			var user User
+			if err := lockForUpdate(tx).Select("id").Where("id = ?", snapshot.UserId).First(&user).Error; err != nil {
+				return err
+			}
+			var sub UserSubscription
+			if err := lockForUpdate(tx).Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
+				return err
+			}
+			if sub.UserId != snapshot.UserId || sub.Status != snapshot.Status || sub.UpgradeGroup != snapshot.UpgradeGroup ||
+				sub.DowngradeGroup != snapshot.DowngradeGroup || sub.PrevUserGroup != snapshot.PrevUserGroup {
+				retrySnapshot = true
+				return nil
+			}
+			return update(tx, &sub)
+		})
+		if errors.Is(err, ErrGroupNotFound) && retrySnapshot {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !retrySnapshot {
+			return nil
+		}
+		if attempt == maxRetries-1 {
+			return ErrGroupNotFound
+		}
+	}
+	return ErrGroupNotFound
+}
+
 // AdminInvalidateUserSubscription marks a user subscription as cancelled and ends it immediately.
 func AdminInvalidateUserSubscription(userSubscriptionId int) (*common.Message, error) {
 	if userSubscriptionId <= 0 {
@@ -1455,21 +1535,16 @@ func AdminInvalidateUserSubscription(userSubscriptionId int) (*common.Message, e
 	cacheGroup := ""
 	policyChanged := false
 	var userId int
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		var sub UserSubscription
-		if err := lockForUpdate(tx).
-			Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
-			return err
-		}
+	err := withLockedSubscriptionGroupMutation(userSubscriptionId, func(tx *gorm.DB, sub *UserSubscription) error {
 		userId = sub.UserId
-		if err := tx.Model(&sub).Updates(map[string]any{
+		if err := tx.Model(sub).Updates(map[string]any{
 			"status":     "cancelled",
 			"end_time":   now,
 			"updated_at": now,
 		}).Error; err != nil {
 			return err
 		}
-		target, changed, err := reconcileSubscriptionGroupMembershipTx(tx, &sub, now)
+		target, changed, err := reconcileSubscriptionGroupMembershipTx(tx, sub, now)
 		if err != nil {
 			return err
 		}
@@ -1502,24 +1577,19 @@ func AdminPauseUserSubscription(userSubscriptionId int) (*common.Message, error)
 	cacheGroup := ""
 	policyChanged := false
 	var userId int
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		var sub UserSubscription
-		if err := lockForUpdate(tx).
-			Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
-			return err
-		}
+	err := withLockedSubscriptionGroupMutation(userSubscriptionId, func(tx *gorm.DB, sub *UserSubscription) error {
 		userId = sub.UserId
 		if sub.Status != SubscriptionStatusActive || sub.EndTime <= now {
 			return ErrSubscriptionNotActive
 		}
-		if err := tx.Model(&sub).Updates(map[string]any{
+		if err := tx.Model(sub).Updates(map[string]any{
 			"status":     SubscriptionStatusPaused,
 			"paused_at":  now,
 			"updated_at": common.GetTimestamp(),
 		}).Error; err != nil {
 			return err
 		}
-		target, changed, err := reconcileSubscriptionGroupMembershipTx(tx, &sub, now)
+		target, changed, err := reconcileSubscriptionGroupMembershipTx(tx, sub, now)
 		if err != nil {
 			return err
 		}
@@ -1551,12 +1621,7 @@ func AdminResumeUserSubscription(userSubscriptionId int) (*common.Message, error
 	policyChanged := false
 	var groupMessage *common.Message
 	var userId int
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		var sub UserSubscription
-		if err := lockForUpdate(tx).
-			Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
-			return err
-		}
+	err := withLockedSubscriptionGroupMutation(userSubscriptionId, func(tx *gorm.DB, sub *UserSubscription) error {
 		userId = sub.UserId
 		if sub.Status != SubscriptionStatusPaused {
 			return ErrSubscriptionNotPaused
@@ -1572,7 +1637,7 @@ func AdminResumeUserSubscription(userSubscriptionId int) (*common.Message, error
 		if endTime <= now {
 			return i18n.NewError(i18n.MsgSubscriptionExpiredCannotResume, nil)
 		}
-		if err := tx.Model(&sub).Updates(map[string]any{
+		if err := tx.Model(sub).Updates(map[string]any{
 			"status":     SubscriptionStatusActive,
 			"paused_at":  0,
 			"end_time":   endTime,
@@ -1583,10 +1648,6 @@ func AdminResumeUserSubscription(userSubscriptionId int) (*common.Message, error
 		upgradeGroup := strings.TrimSpace(sub.UpgradeGroup)
 		if upgradeGroup == "" {
 			return nil
-		}
-		// Lock the user row first to keep the account-policy lock order.
-		if _, err := getUserGroupByIdTx(tx, sub.UserId); err != nil {
-			return err
 		}
 		membershipChanged, policyTablesAvailable, err := addSubscriptionGroupMembershipTx(tx, sub.UserId, upgradeGroup)
 		if err != nil {
@@ -1630,14 +1691,9 @@ func AdminDeleteUserSubscription(userSubscriptionId int) (*common.Message, error
 	cacheGroup := ""
 	policyChanged := false
 	var userId int
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		var sub UserSubscription
-		if err := lockForUpdate(tx).
-			Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
-			return err
-		}
+	err := withLockedSubscriptionGroupMutation(userSubscriptionId, func(tx *gorm.DB, sub *UserSubscription) error {
 		userId = sub.UserId
-		target, changed, err := reconcileSubscriptionGroupMembershipTx(tx, &sub, now)
+		target, changed, err := reconcileSubscriptionGroupMembershipTx(tx, sub, now)
 		if err != nil {
 			return err
 		}
@@ -1856,44 +1912,92 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 		return 0, nil
 	}
 	expiredCount := 0
-	userIds := make(map[int]struct{}, len(subs))
+	subscriptionIDsByUser := make(map[int][]int, len(subs))
 	for _, sub := range subs {
 		if sub.UserId > 0 {
-			userIds[sub.UserId] = struct{}{}
+			subscriptionIDsByUser[sub.UserId] = append(subscriptionIDsByUser[sub.UserId], sub.Id)
 		}
 	}
-	for userId := range userIds {
+	userIDs := make([]int, 0, len(subscriptionIDsByUser))
+	for userId := range subscriptionIDsByUser {
+		userIDs = append(userIDs, userId)
+	}
+	slices.Sort(userIDs)
+	for _, userId := range userIDs {
+		selectedSubscriptionIDs := subscriptionIDsByUser[userId]
 		cacheGroup := ""
 		policyChanged := false
-		err := DB.Transaction(func(tx *gorm.DB) error {
-			var due []UserSubscription
-			if err := lockForUpdate(tx).
-				Where("user_id = ? AND status = ? AND end_time > 0 AND end_time <= ?", userId, "active", now).
-				Order("end_time asc, id asc").Find(&due).Error; err != nil {
-				return err
-			}
-			for i := range due {
-				sub := &due[i]
-				sub.Status = "expired"
-				sub.UpdatedAt = common.GetTimestamp()
-				if err := tx.Save(sub).Error; err != nil {
+		userExpiredCount := 0
+		var err error
+		for attempt := range 3 {
+			retryGroupSnapshot := false
+			err = DB.Transaction(func(tx *gorm.DB) error {
+				var candidates []UserSubscription
+				if err := tx.
+					Where("user_id = ? AND id IN ? AND status = ? AND end_time > 0 AND end_time <= ?", userId, selectedSubscriptionIDs, "active", now).
+					Order("end_time asc, id asc").Find(&candidates).Error; err != nil {
 					return err
 				}
-				expiredCount++
-				target, changed, err := reconcileSubscriptionGroupMembershipTx(tx, sub, now)
-				if err != nil {
+				candidateByID := make(map[int]UserSubscription, len(candidates))
+				groupNames := make([]string, 0, len(candidates)*3)
+				for _, candidate := range candidates {
+					candidateByID[candidate.Id] = candidate
+					groupNames = append(groupNames, candidate.UpgradeGroup, candidate.DowngradeGroup, candidate.PrevUserGroup)
+				}
+				if _, err := lockGroupNamesIfPresentWithTx(tx, groupNames); err != nil {
 					return err
 				}
-				policyChanged = policyChanged || changed
-				if target != "" {
-					cacheGroup = target
+				var user User
+				if err := lockForUpdate(tx).Select("id").Where("id = ?", userId).First(&user).Error; err != nil {
+					return err
 				}
+				var due []UserSubscription
+				if err := lockForUpdate(tx).
+					Where("user_id = ? AND id IN ? AND status = ? AND end_time > 0 AND end_time <= ?", userId, selectedSubscriptionIDs, "active", now).
+					Order("end_time asc, id asc").Find(&due).Error; err != nil {
+					return err
+				}
+				for _, sub := range due {
+					snapshot, exists := candidateByID[sub.Id]
+					if !exists || sub.UpgradeGroup != snapshot.UpgradeGroup || sub.DowngradeGroup != snapshot.DowngradeGroup || sub.PrevUserGroup != snapshot.PrevUserGroup {
+						retryGroupSnapshot = true
+						return nil
+					}
+				}
+				userExpiredCount = 0
+				for i := range due {
+					sub := &due[i]
+					sub.Status = "expired"
+					sub.UpdatedAt = common.GetTimestamp()
+					if err := tx.Save(sub).Error; err != nil {
+						return err
+					}
+					userExpiredCount++
+					target, changed, err := reconcileSubscriptionGroupMembershipTx(tx, sub, now)
+					if err != nil {
+						return err
+					}
+					policyChanged = policyChanged || changed
+					if target != "" {
+						cacheGroup = target
+					}
+				}
+				return nil
+			})
+			if retryGroupSnapshot && attempt < 2 {
+				continue
 			}
-			return nil
-		})
+			if retryGroupSnapshot && err == nil {
+				err = ErrGroupNotFound
+			}
+			if err != nil || !retryGroupSnapshot || attempt == 2 {
+				break
+			}
+		}
 		if err != nil {
 			return expiredCount, err
 		}
+		expiredCount += userExpiredCount
 		if cacheGroup != "" || policyChanged {
 			refreshSubscriptionUserGroupCache(userId, "subscription expiration")
 		}

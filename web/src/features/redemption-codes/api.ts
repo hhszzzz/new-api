@@ -118,7 +118,7 @@ export async function exportRedemptionBatch(id: number) {
   document.body.append(link)
   link.click()
   link.remove()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
 export async function disableUnusedRedemptionBatch(

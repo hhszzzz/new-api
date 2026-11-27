@@ -230,6 +230,22 @@ func TestGetTokenAutoGroupsReturnsAllAuthorizedCandidates(t *testing.T) {
 	assert.Equal(t, []string{"default", "vip"}, data.Groups)
 }
 
+func TestMaskedTokenResponseDistinguishesInheritedAndExplicitlyEmptyAutoGroups(t *testing.T) {
+	legacy := buildMaskedTokenResponse(&model.Token{Id: 1, Group: "auto"})
+	require.NotNil(t, legacy)
+	assert.Nil(t, legacy.AutoGroups, "an empty stored field is the legacy inherited configuration")
+
+	explicitlyEmpty := buildMaskedTokenResponse(&model.Token{Id: 2, Group: "auto", AutoGroups: `[]`})
+	require.NotNil(t, explicitlyEmpty)
+	require.NotNil(t, explicitlyEmpty.AutoGroups)
+	assert.Empty(t, explicitlyEmpty.AutoGroups)
+
+	malformed := buildMaskedTokenResponse(&model.Token{Id: 3, Group: "auto", AutoGroups: `not-json`})
+	require.NotNil(t, malformed)
+	require.NotNil(t, malformed.AutoGroups)
+	assert.Empty(t, malformed.AutoGroups, "malformed snapshots must not be shown as inherited")
+}
+
 func TestAddTokenAllowsMoreThanFormerAutoGroupLimit(t *testing.T) {
 	configureTokenAutoGroupsTest(t, "1", `[]`)
 	groups := []string{"default", "vip", "svip", "team", "staff", "partner"}

@@ -330,6 +330,27 @@ func TestPolicyEditCannotDropSubscriptionGrantedGroup(t *testing.T) {
 	assert.Contains(t, groups, "premium")
 }
 
+func TestSubscriptionGrantRejectsAGroupRemovedFromTheRegistry(t *testing.T) {
+	db := setupGroupRegistryTestDB(t)
+	seedGroupRegistryTestGroups(t)
+	user := User{
+		Username: "removed-subscription-group-user", Password: "unused-password-hash",
+		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default",
+	}
+	require.NoError(t, db.Create(&user).Error)
+	plan := &SubscriptionPlan{Id: 99001, Title: "Stale plan", UpgradeGroup: "removed-group"}
+	require.NoError(t, db.Create(plan).Error)
+
+	_, err := CreateUserSubscriptionFromPlanTx(db, user.Id, plan, "admin")
+	require.ErrorIs(t, err, ErrGroupNotFound)
+	var subscriptions int64
+	require.NoError(t, db.Model(&UserSubscription{}).Where("user_id = ?", user.Id).Count(&subscriptions).Error)
+	assert.Zero(t, subscriptions)
+	var memberships int64
+	require.NoError(t, db.Model(&UserGroupMembership{}).Where("user_id = ?", user.Id).Count(&memberships).Error)
+	assert.Zero(t, memberships)
+}
+
 func TestPrimaryGroupIsExplicitAndKeepsLegacyColumnInSync(t *testing.T) {
 	setupUserPolicySubscriptionTestDB(t)
 	user := createPolicySubscriptionTestUser(t, "legacy")

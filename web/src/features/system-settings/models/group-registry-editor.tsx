@@ -52,6 +52,8 @@ type GroupDraft = {
 
 type GroupRegistryEditorProps = {
   onChanged?: () => void
+  disabled: boolean
+  hasUnsavedChanges: boolean
 }
 
 const emptyDraft: GroupDraft = {
@@ -72,7 +74,11 @@ async function fetchGroupRegistry() {
   return requireServerSuccess(response.data).data
 }
 
-export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
+export function GroupRegistryEditor({
+  onChanged,
+  disabled,
+  hasUnsavedChanges,
+}: GroupRegistryEditorProps) {
   const { t, i18n } = useTranslation()
   const queryClient = useQueryClient()
   const [sheetOpen, setSheetOpen] = useState(false)
@@ -88,6 +94,9 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
 
   const saveMutation = useMutation({
     mutationFn: async () => {
+      if (!draft.ratio.trim()) {
+        throw new Error(t('Enter a group name and a non-negative ratio.'))
+      }
       const ratio = Number(draft.ratio)
       const sortOrder = Number(draft.sort_order)
       if (!draft.name.trim() || !Number.isFinite(ratio) || ratio < 0) {
@@ -145,7 +154,12 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
 
   const startCreate = () => {
     setEditingName(null)
-    setDraft({ ...emptyDraft, sort_order: String(groups.length) })
+    const nextSortOrder =
+      groups.reduce(
+        (highest, group) => Math.max(highest, group.sort_order),
+        -1
+      ) + 1
+    setDraft({ ...emptyDraft, sort_order: String(nextSortOrder) })
     setSheetOpen(true)
   }
 
@@ -168,8 +182,13 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
           <p className='text-muted-foreground mt-1 text-sm'>
             {t('Manage group names, descriptions, and billing ratios.')}
           </p>
+          {hasUnsavedChanges && (
+            <p className='text-muted-foreground mt-1 text-sm'>
+              {t('Save group settings before changing the group registry.')}
+            </p>
+          )}
         </div>
-        <Button size='sm' onClick={startCreate}>
+        <Button size='sm' onClick={startCreate} disabled={disabled}>
           <Plus aria-hidden='true' />
           {t('Add group')}
         </Button>
@@ -240,6 +259,7 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
                     variant='ghost'
                     size='icon'
                     aria-label={t('Edit {{group}}', { group: group.name })}
+                    disabled={disabled}
                     onClick={() => startEdit(group)}
                   >
                     <Pencil aria-hidden='true' />
@@ -248,12 +268,7 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
                     variant='ghost'
                     size='icon'
                     aria-label={t('Delete {{group}}', { group: group.name })}
-                    disabled={group.name === 'default'}
-                    title={
-                      group.name === 'default'
-                        ? t('default group cannot be removed or renamed')
-                        : undefined
-                    }
+                    disabled={disabled}
                     onClick={() => setDeleteTarget(group)}
                   >
                     <Trash2 aria-hidden='true' />
@@ -288,12 +303,7 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
                 id='group-name'
                 value={draft.name}
                 maxLength={64}
-                disabled={editingName === 'default'}
-                title={
-                  editingName === 'default'
-                    ? t('default group cannot be removed or renamed')
-                    : undefined
-                }
+                disabled={disabled}
                 onChange={(event) =>
                   setDraft((current) => ({
                     ...current,
@@ -308,6 +318,7 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
                 id='group-description'
                 value={draft.description}
                 maxLength={255}
+                disabled={disabled}
                 onChange={(event) =>
                   setDraft((current) => ({
                     ...current,
@@ -324,6 +335,7 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
                 min={0}
                 step='any'
                 value={draft.ratio}
+                disabled={disabled}
                 onChange={(event) =>
                   setDraft((current) => ({
                     ...current,
@@ -339,6 +351,7 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
                 type='number'
                 step={1}
                 value={draft.sort_order}
+                disabled={disabled}
                 onChange={(event) =>
                   setDraft((current) => ({
                     ...current,
@@ -357,13 +370,13 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
             <Button
               variant='outline'
               onClick={() => setSheetOpen(false)}
-              disabled={saveMutation.isPending}
+              disabled={saveMutation.isPending || disabled}
             >
               {t('Cancel')}
             </Button>
             <Button
               onClick={() => saveMutation.mutate()}
-              disabled={saveMutation.isPending}
+              disabled={saveMutation.isPending || disabled}
             >
               {t(saveMutation.isPending ? 'Saving...' : 'Save')}
             </Button>
@@ -375,10 +388,28 @@ export function GroupRegistryEditor({ onChanged }: GroupRegistryEditorProps) {
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
         title={t('Delete group')}
-        desc={t(
-          'Delete {{group}} and remove it from active assignments? Plans and active subscriptions must be reassigned first.',
-          { group: deleteTarget?.name ?? '' }
-        )}
+        desc={
+          <div className='space-y-2'>
+            <p>
+              {t(
+                'Delete {{group}} from active assignments? Users without another group and tokens pinned to this group will lose access. Auto tokens with no remaining groups will fail. Registration codes assigned to this group will lose that assignment and use the first remaining group when one exists. Plans and active or paused subscriptions must be reassigned or ended first. Unused subscription redemption codes that reference this group, including disabled or expired codes, must be removed first.',
+                { group: deleteTarget?.name ?? '' }
+              )}
+            </p>
+            <p>
+              {t(
+                'Chat presets restricted only to this group will also be removed.'
+              )}
+            </p>
+            {groups.length === 1 && (
+              <p>
+                {t(
+                  'Deleting the last group blocks new user creation and registration until a new group is added.'
+                )}
+              </p>
+            )}
+          </div>
+        }
         confirmText={t('Delete')}
         destructive
         isLoading={deleteMutation.isPending}

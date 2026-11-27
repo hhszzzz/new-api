@@ -38,7 +38,13 @@ func TestRedemptionCodeMigrationKeepsLegacyCodesUsableAndIsIdempotent(t *testing
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	DB = db
-	t.Cleanup(func() { DB = previousDB })
+	t.Cleanup(func() {
+		DB = previousDB
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			assert.NoError(t, sqlDB.Close())
+		}
+	})
 	require.NoError(t, db.AutoMigrate(&legacyRedemptionSchema{}))
 	legacy := legacyRedemptionSchema{
 		UserId: 1, Key: "00000000000000000000000000000031",
@@ -240,12 +246,19 @@ func TestRedemptionBatchCreatesAtomicCodesAndTracksStatus(t *testing.T) {
 			}
 		}
 	}))
+	callbackRegistered := true
+	t.Cleanup(func() {
+		if callbackRegistered {
+			_ = DB.Callback().Create().Remove("redemption_batch_atomic_failure")
+		}
+	})
 	_, _, err := CreateRedemptionBatch(RedemptionBatchCreate{
 		Name: "atomic-failure", Type: RedemptionTypeBalance, CreatedBy: 1,
 		CreatedAt: common.GetTimestamp(), Count: 3, Quota: 500,
 	})
 	require.Error(t, err)
 	require.NoError(t, DB.Callback().Create().Remove("redemption_batch_atomic_failure"))
+	callbackRegistered = false
 	var count int64
 	require.NoError(t, DB.Model(&Redemption{}).Count(&count).Error)
 	assert.Zero(t, count)
@@ -441,10 +454,13 @@ func TestRegistrationCodeConsumptionAndAccountPolicyAreAtomic(t *testing.T) {
 		TargetGroup: "registration-group", InitialRPMLimit: &rpmLimit,
 		ExpiredTime: common.GetTimestamp() + 3600,
 	}
-	require.NoError(t, DB.Create(&Group{
+	require.NoError(t, DB.Create(&[]Group{{
+		Name: "default", Description: "Default group",
+		Ratio: 1, CreatedAt: common.GetTimestamp(), UpdatedAt: common.GetTimestamp(),
+	}, {
 		Name: "registration-group", Description: "Registration group",
 		Ratio: 1, CreatedAt: common.GetTimestamp(), UpdatedAt: common.GetTimestamp(),
-	}).Error)
+	}}).Error)
 	require.NoError(t, DB.Create(&code).Error)
 	usable, err := IsRegistrationCodeUsable(RedemptionCodeDigest(code.Key))
 	require.NoError(t, err)

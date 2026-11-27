@@ -150,7 +150,10 @@ export function transformApiKeyToFormDefaults(
 ): ApiKeyFormValues {
   const availableSet = new Set(availableAutoGroups)
   const storedAutoGroups = apiKey.auto_groups ?? []
-  const autoGroups = storedAutoGroups.filter((group) => availableSet.has(group))
+  const autoGroups =
+    apiKey.group === 'auto' && apiKey.auto_groups == null
+      ? [...availableAutoGroups]
+      : storedAutoGroups.filter((group) => availableSet.has(group))
 
   return {
     name: apiKey.name,

@@ -1,16 +1,22 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/account_pool_setting"
 	"github.com/QuantumNous/new-api/setting/group_rate_limit_setting"
+	"github.com/QuantumNous/new-api/setting/model_lab_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -74,20 +80,20 @@ func renameGroupReferencesWithTx(tx *gorm.DB, oldName, newName string, affectedU
 	if err := tx.Model(&Task{}).Where(commonGroupCol+" = ?", oldName).Update("group", newName).Error; err != nil {
 		return err
 	}
+	const batchSize = 250
 	var tasks []Task
-	if err := tx.Find(&tasks).Error; err != nil {
-		return err
-	}
-	for i := range tasks {
-		if tasks[i].PrivateData.RouteExecutionGroup != oldName {
-			continue
+	return tx.Model(&Task{}).Select("id", "private_data").FindInBatches(&tasks, batchSize, func(tx *gorm.DB, _ int) error {
+		for i := range tasks {
+			if tasks[i].PrivateData.RouteExecutionGroup != oldName {
+				continue
+			}
+			tasks[i].PrivateData.RouteExecutionGroup = newName
+			if err := tx.Model(&Task{}).Where("id = ?", tasks[i].ID).Update("private_data", tasks[i].PrivateData).Error; err != nil {
+				return err
+			}
 		}
-		tasks[i].PrivateData.RouteExecutionGroup = newName
-		if err := tx.Model(&Task{}).Where("id = ?", tasks[i].ID).Update("private_data", tasks[i].PrivateData).Error; err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	}).Error
 }
 
 func deleteUserGroupMembershipsWithTx(tx *gorm.DB, name string, affectedUsers []int) error {
@@ -117,20 +123,8 @@ func deleteUserGroupMembershipsWithTx(tx *gorm.DB, name string, affectedUsers []
 		if err := tx.Select("id, "+commonGroupCol+", topup_group").Where("id = ?", userId).First(&user).Error; err != nil {
 			return err
 		}
-		if primary == "" && user.Group != name {
+		if primary == "" && user.Group != name && ratio_setting.ContainsGroupRatio(strings.TrimSpace(user.Group)) {
 			primary = strings.TrimSpace(user.Group)
-		}
-		if primary == "" && ratio_setting.ContainsGroupRatio("default") {
-			primary = "default"
-			manual := true
-			if err := tx.Create(&UserGroupMembership{
-				UserId:    userId,
-				GroupName: primary,
-				SortOrder: 0,
-				Manual:    &manual,
-			}).Error; err != nil {
-				return err
-			}
 		}
 		topup := strings.TrimSpace(user.TopupGroup)
 		if topup == name || !groupListContains(groupNamesFromMemberships(memberships), topup) {
@@ -199,6 +193,16 @@ func deleteGroupReferencesWithTx(tx *gorm.DB, name string, affectedUsers *[]int)
 	if err := rewriteGroupOptionsWithTx(tx, name, "", true); err != nil {
 		return err
 	}
+	if err := tx.Model(&Redemption{}).
+		Where("type = ? AND target_group = ? AND status IN ?", RedemptionTypeRegistration, name, []int{common.RedemptionCodeStatusEnabled, common.RedemptionCodeStatusDisabled}).
+		Update("target_group", "").Error; err != nil {
+		return err
+	}
+	if err := tx.Model(&RedemptionBatch{}).
+		Where("type = ? AND target_group = ?", RedemptionTypeRegistration, name).
+		Update("target_group", "").Error; err != nil {
+		return err
+	}
 	var tokenUsers []int
 	if err := tx.Model(&Token{}).Where(commonGroupCol+" = ?", name).Distinct("user_id").Pluck("user_id", &tokenUsers).Error; err != nil {
 		return err
@@ -206,19 +210,6 @@ func deleteGroupReferencesWithTx(tx *gorm.DB, name string, affectedUsers *[]int)
 	*affectedUsers = append(*affectedUsers, tokenUsers...)
 	if err := deleteUserGroupMembershipsWithTx(tx, name, tokenUsers); err != nil {
 		return err
-	}
-	var tokens []Token
-	if err := tx.Where(commonGroupCol+" = ?", name).Find(&tokens).Error; err != nil {
-		return err
-	}
-	for _, token := range tokens {
-		var user User
-		if err := tx.Select("id", commonGroupCol).Where("id = ?", token.UserId).First(&user).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&Token{}).Where("id = ?", token.Id).Update("group", user.Group).Error; err != nil {
-			return err
-		}
 	}
 	if err := deleteChannelGroupsWithTx(tx, name); err != nil {
 		return err
@@ -253,7 +244,20 @@ func uniqueInts(values []int) []int {
 		seen[value] = struct{}{}
 		unique = append(unique, value)
 	}
+	slices.Sort(unique)
 	return unique
+}
+
+func lockGroupPolicyUsersWithTx(tx *gorm.DB, userIDs []int) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
+	var users []User
+	return lockForUpdate(tx).
+		Select("id").
+		Where("id IN ?", userIDs).
+		Order("id asc").
+		Find(&users).Error
 }
 
 func mergeUserGroupMembershipsWithTx(tx *gorm.DB, oldName, newName string) error {
@@ -289,7 +293,7 @@ func mergeUserGroupMembershipsWithTx(tx *gorm.DB, oldName, newName string) error
 
 func renameChannelGroupsWithTx(tx *gorm.DB, oldName, newName string, deleting bool) error {
 	var channels []Channel
-	if err := tx.Find(&channels).Error; err != nil {
+	if err := tx.Select("id, " + commonGroupCol + ", status").Find(&channels).Error; err != nil {
 		return err
 	}
 	for i := range channels {
@@ -352,7 +356,7 @@ func renameAbilityGroupsWithTx(tx *gorm.DB, oldName, newName string) error {
 
 func renameTokenAutoGroupsWithTx(tx *gorm.DB, oldName, newName string, deleting bool, affectedUsers *[]int) error {
 	var tokens []Token
-	if err := tx.Where("auto_groups <> ''").Find(&tokens).Error; err != nil {
+	if err := tx.Select("id, user_id, auto_groups").Where("auto_groups <> ''").Find(&tokens).Error; err != nil {
 		return err
 	}
 	for i := range tokens {
@@ -376,17 +380,6 @@ func renameTokenAutoGroupsWithTx(tx *gorm.DB, oldName, newName string, deleting 
 			continue
 		}
 		*affectedUsers = append(*affectedUsers, tokens[i].UserId)
-		if deleting && tokens[i].Group == "auto" && len(next) == 0 {
-			var user User
-			if err := tx.Select("id", commonGroupCol).Where("id = ?", tokens[i].UserId).First(&user).Error; err != nil {
-				return err
-			}
-			if user.Group != "" && user.Group != "auto" && ratio_setting.ContainsGroupRatio(user.Group) {
-				next = append(next, user.Group)
-			} else if ratio_setting.ContainsGroupRatio("default") {
-				next = append(next, "default")
-			}
-		}
 		data, err := common.Marshal(next)
 		if err != nil {
 			return err
@@ -467,13 +460,16 @@ func deleteRouteGroupsWithTx(tx *gorm.DB, name string) error {
 
 func rewriteGroupOptionsWithTx(tx *gorm.DB, oldName, newName string, deleting bool) error {
 	for _, key := range []string{
-		"GroupRatio",
-		"UserUsableGroups",
 		"TopupGroupRatio",
 		"GroupGroupRatio",
 		"AutoGroups",
 		"ModelRequestRateLimitGroup",
 		"prompt_audit.groups",
+		model_lab_setting.BoardAllowedGroupsOptionKey,
+		model_lab_setting.SelfTestAllowedGroupsOptionKey,
+		model_lab_setting.InspectionTargetsOptionKey,
+		model_lab_setting.JudgeGroupOptionKey,
+		request_plugin_setting.InstancesOption,
 		"Chats",
 		"group_ratio_setting.group_special_usable_group",
 		group_rate_limit_setting.PoliciesOptionKey,
@@ -493,6 +489,22 @@ func rewriteGroupOptionsWithTx(tx *gorm.DB, oldName, newName string, deleting bo
 			return fmt.Errorf("rewrite %s for group %s: %w", key, oldName, err)
 		}
 		if changed {
+			if deleting && key == "prompt_audit.groups" && value == "[]" {
+				var allGroups Option
+				err := tx.Where(commonKeyCol+" = ?", "prompt_audit.all_groups").First(&allGroups).Error
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+				// An absent option uses the all-groups default. A policy limited
+				// to deleted groups has no remaining input or output targets.
+				if all, err := strconv.ParseBool(allGroups.Value); err == nil && !all {
+					for _, mode := range []string{"prompt_audit.mode", "prompt_audit.output_mode"} {
+						if err := saveGroupOptionWithTx(tx, mode, prompt_audit_setting.ModeOff); err != nil {
+							return err
+						}
+					}
+				}
+			}
 			if err := tx.Model(&Option{}).Where(commonKeyCol+" = ?", key).Update("value", value).Error; err != nil {
 				return err
 			}
@@ -573,16 +585,139 @@ func rewriteGroupOption(key, value, oldName, newName string, deleting bool) (str
 			return "", false, err
 		}
 		return rewriteGroupSlice(value, values, oldName, newName, deleting)
-	case "Chats":
-		var values any
+	case model_lab_setting.BoardAllowedGroupsOptionKey, model_lab_setting.SelfTestAllowedGroupsOptionKey:
+		var values []string
 		if err := common.UnmarshalJsonStr(value, &values); err != nil {
 			return "", false, err
 		}
-		rewritten, changed, err := rewriteNestedGroupArrays(values, oldName, newName, deleting)
-		if err != nil || !changed {
-			return value, changed, err
+		return rewriteGroupSlice(value, values, oldName, newName, deleting)
+	case model_lab_setting.JudgeGroupOptionKey:
+		if strings.TrimSpace(value) != oldName {
+			return value, false, nil
 		}
-		encoded, err := common.Marshal(rewritten)
+		if deleting {
+			return "", true, nil
+		}
+		return newName, true, nil
+	case model_lab_setting.InspectionTargetsOptionKey:
+		var targets []model_lab_setting.InspectionTarget
+		if err := common.UnmarshalJsonStr(value, &targets); err != nil {
+			return "", false, err
+		}
+		changed := false
+		for i := range targets {
+			target := &targets[i]
+			if target.Mode == model_lab_setting.TargetModeGroup && target.Group == oldName {
+				changed = true
+				if deleting {
+					// Keep the deleted group as an explicit repair hint and prevent
+					// scheduled inspections from silently switching routing.
+					target.Enabled = false
+				} else {
+					target.Group = newName
+				}
+			}
+			if deleting && slices.Contains(target.VisibleGroups, oldName) {
+				// An empty visibility list means public. Preserve a stale group
+				// marker so deleting the last visible group cannot expose history.
+				changed = true
+				continue
+			}
+			visibleGroups, groupChanged, err := rewriteGroupSlice("", target.VisibleGroups, oldName, newName, deleting)
+			if err != nil {
+				return "", false, err
+			}
+			if !groupChanged {
+				continue
+			}
+			if err := common.UnmarshalJsonStr(visibleGroups, &target.VisibleGroups); err != nil {
+				return "", false, err
+			}
+			changed = true
+		}
+		if !changed {
+			return value, false, nil
+		}
+		encoded, err := common.Marshal(targets)
+		return string(encoded), true, err
+	case request_plugin_setting.InstancesOption:
+		var instances request_plugin_setting.Instances
+		if err := common.UnmarshalJsonStr(value, &instances); err != nil {
+			return "", false, err
+		}
+		changed := false
+		for index := range instances {
+			groups, groupChanged, err := rewriteGroupSlice("", instances[index].Groups, oldName, newName, deleting)
+			if err != nil {
+				return "", false, err
+			}
+			if !groupChanged {
+				continue
+			}
+			if err := common.UnmarshalJsonStr(groups, &instances[index].Groups); err != nil {
+				return "", false, err
+			}
+			changed = true
+		}
+		if !changed {
+			return value, false, nil
+		}
+		encoded, err := common.Marshal(instances)
+		return string(encoded), true, err
+	case "Chats":
+		var values []map[string]json.RawMessage
+		if err := common.UnmarshalJsonStr(value, &values); err != nil {
+			return "", false, err
+		}
+		changed := false
+		kept := make([]map[string]json.RawMessage, 0, len(values))
+		for _, preset := range values {
+			for name, raw := range preset {
+				if common.GetJsonType(raw) != "object" {
+					continue
+				}
+				var fields map[string]json.RawMessage
+				if err := common.Unmarshal(raw, &fields); err != nil {
+					return "", false, err
+				}
+				var groups []string
+				if rawGroups, exists := fields["groups"]; exists {
+					if err := common.Unmarshal(rawGroups, &groups); err != nil {
+						return "", false, err
+					}
+				}
+				for index := range groups {
+					groups[index] = strings.TrimSpace(groups[index])
+				}
+				encoded, groupChanged, err := rewriteGroupSlice("", groups, oldName, newName, deleting)
+				if err != nil {
+					return "", false, err
+				}
+				if !groupChanged {
+					continue
+				}
+				changed = true
+				// Empty groups mean public for a chat preset. Remove the entry
+				// when it loses its last allowed group.
+				if encoded == "[]" {
+					delete(preset, name)
+					continue
+				}
+				fields["groups"] = json.RawMessage(encoded)
+				updated, err := common.Marshal(fields)
+				if err != nil {
+					return "", false, err
+				}
+				preset[name] = updated
+			}
+			if len(preset) > 0 {
+				kept = append(kept, preset)
+			}
+		}
+		if !changed {
+			return value, false, nil
+		}
+		encoded, err := common.Marshal(kept)
 		return string(encoded), true, err
 	case "group_ratio_setting.group_special_usable_group":
 		var values map[string]map[string]string
@@ -667,57 +802,6 @@ func rewriteGroupOption(key, value, oldName, newName string, deleting bool) (str
 	}
 }
 
-func rewriteNestedGroupArrays(value any, oldName, newName string, deleting bool) (any, bool, error) {
-	changed := false
-	switch current := value.(type) {
-	case []any:
-		for i := range current {
-			next, itemChanged, err := rewriteNestedGroupArrays(current[i], oldName, newName, deleting)
-			if err != nil {
-				return nil, false, err
-			}
-			current[i] = next
-			changed = changed || itemChanged
-		}
-		return current, changed, nil
-	case map[string]any:
-		for key, item := range current {
-			if key == "groups" {
-				groups, ok := item.([]any)
-				if !ok {
-					return nil, false, fmt.Errorf("groups field must be an array")
-				}
-				next := make([]any, 0, len(groups))
-				for _, rawGroup := range groups {
-					group, ok := rawGroup.(string)
-					if !ok {
-						return nil, false, fmt.Errorf("groups array contains a non-string value")
-					}
-					if group != oldName {
-						next = append(next, rawGroup)
-						continue
-					}
-					changed = true
-					if !deleting {
-						next = append(next, newName)
-					}
-				}
-				current[key] = next
-				continue
-			}
-			next, itemChanged, err := rewriteNestedGroupArrays(item, oldName, newName, deleting)
-			if err != nil {
-				return nil, false, err
-			}
-			current[key] = next
-			changed = changed || itemChanged
-		}
-		return current, changed, nil
-	default:
-		return value, false, nil
-	}
-}
-
 func rewriteGroupSlice(original string, values []string, oldName, newName string, deleting bool) (string, bool, error) {
 	changed := false
 	groups := make([]string, 0, len(values))
@@ -770,8 +854,14 @@ func saveGroupOptionWithTx(tx *gorm.DB, key, value string) error {
 }
 
 func persistGroupSettingsWithTx(tx *gorm.DB, oldName, newName string, deleting bool, updated *Group) error {
-	ratios := ratio_setting.GetGroupRatioCopy()
-	descriptions := setting.GetUserUsableGroupsCopy()
+	ratios, err := readGroupOptionWithTx(tx, "GroupRatio", ratio_setting.GetGroupRatioCopy())
+	if err != nil {
+		return err
+	}
+	descriptions, err := readGroupOptionWithTx(tx, "UserUsableGroups", setting.GetUserUsableGroupsCopy())
+	if err != nil {
+		return err
+	}
 	if oldName != "" {
 		ratio, exists := ratios[oldName]
 		delete(ratios, oldName)

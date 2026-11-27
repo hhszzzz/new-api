@@ -942,16 +942,30 @@ func userPolicyFromMutation(user model.User, raw map[string]json.RawMessage, fal
 	if !hasGroups {
 		switch {
 		case hasLegacyGroup:
-			update.Groups = []string{user.Group}
+			var group string
+			if err := common.Unmarshal(raw["group"], &group); err != nil {
+				return nil, err
+			}
+			update.Groups = []string{group}
 		case fallback != nil:
 			update.Groups = append([]string(nil), fallback.Groups...)
 		default:
 			group := strings.TrimSpace(user.Group)
 			if group == "" || group == "auto" {
-				group = "default"
+				registeredGroups, err := model.GetGroupNames()
+				if err != nil {
+					return nil, err
+				}
+				if len(registeredGroups) == 0 {
+					return nil, common.NewMessage("No user groups are configured for new accounts")
+				}
+				group = registeredGroups[0]
 			}
 			update.Groups = []string{group}
 		}
+	}
+	for index := range update.Groups {
+		update.Groups[index] = strings.TrimSpace(update.Groups[index])
 	}
 	if hasPrimaryGroup {
 		if err := common.Unmarshal(raw["primary_group"], &update.PrimaryGroup); err != nil {
@@ -965,11 +979,23 @@ func userPolicyFromMutation(user model.User, raw map[string]json.RawMessage, fal
 		if err := common.Unmarshal(raw["group"], &update.PrimaryGroup); err != nil {
 			return nil, err
 		}
+	} else if hasLegacyGroup {
+		// A legacy single-group update replaces both the primary membership and
+		// its implicit top-up group when the former choices are no longer valid.
+		if err := common.Unmarshal(raw["group"], &update.PrimaryGroup); err != nil {
+			return nil, err
+		}
 	} else if !hasPrimaryGroup && fallback != nil {
 		update.PrimaryGroup = fallback.PrimaryGroup
+		if !service.UserHasGroup(update.Groups, update.PrimaryGroup) {
+			update.PrimaryGroup = ""
+		}
 	}
 	if !hasTopupGroup && fallback != nil {
 		update.TopupGroup = fallback.TopupGroup
+		if !service.UserHasGroup(update.Groups, update.TopupGroup) {
+			update.TopupGroup = ""
+		}
 	}
 	if !hasModelLimitsEnabled && fallback != nil {
 		update.ModelLimitsEnabled = fallback.ModelLimitsEnabled
@@ -1008,20 +1034,21 @@ func userPolicyFromMutation(user model.User, raw map[string]json.RawMessage, fal
 		update.FirstTokenDelayMs = fallback.FirstTokenDelayMs
 	}
 
-	normalized, err := normalizeUserPolicyUpdate(update)
+	allowUnassigned := fallback != nil && len(fallback.Groups) == 0 && strings.TrimSpace(user.Group) == ""
+	normalized, err := normalizeUserPolicyUpdate(update, allowUnassigned)
 	if err != nil {
 		return nil, err
 	}
 	return &normalized, nil
 }
 
-func normalizeUserPolicyUpdate(update model.UserPolicyUpdate) (model.UserPolicyUpdate, error) {
+func normalizeUserPolicyUpdate(update model.UserPolicyUpdate, allowUnassigned bool) (model.UserPolicyUpdate, error) {
 	seenGroups := make(map[string]struct{}, len(update.Groups))
 	groups := make([]string, 0, len(update.Groups))
 	for _, group := range update.Groups {
 		group = strings.TrimSpace(group)
 		if group == "" || group == "auto" || !ratio_setting.ContainsGroupRatio(group) {
-			return model.UserPolicyUpdate{}, i18n.NewError(i18n.MsgUserPolicyGroupInvalid, map[string]any{"Group": group})
+			return model.UserPolicyUpdate{}, common.NewMessage("Invalid user group: {{group}}", map[string]any{"group": group})
 		}
 		if _, exists := seenGroups[group]; exists {
 			continue
@@ -1030,31 +1057,40 @@ func normalizeUserPolicyUpdate(update model.UserPolicyUpdate) (model.UserPolicyU
 		groups = append(groups, group)
 	}
 	if len(groups) == 0 {
-		return model.UserPolicyUpdate{}, i18n.NewError(i18n.MsgUserPolicyGroupRequired, nil)
-	}
-	update.PrimaryGroup = strings.TrimSpace(update.PrimaryGroup)
-	if update.PrimaryGroup == "" {
-		update.PrimaryGroup = groups[0]
-	}
-	if !service.UserHasGroup(groups, update.PrimaryGroup) {
-		return model.UserPolicyUpdate{}, i18n.NewError(i18n.MsgUserPolicyPrimaryGroupInvalid, nil)
-	}
-	// Keep the primary membership first so legacy reads of users.group and
-	// older token fallback behavior remain deterministic.
-	orderedGroups := make([]string, 0, len(groups))
-	orderedGroups = append(orderedGroups, update.PrimaryGroup)
-	for _, group := range groups {
-		if group != update.PrimaryGroup {
-			orderedGroups = append(orderedGroups, group)
+		if !allowUnassigned {
+			return model.UserPolicyUpdate{}, common.NewMessage("Select at least one user group")
 		}
-	}
-	update.Groups = orderedGroups
-	update.TopupGroup = strings.TrimSpace(update.TopupGroup)
-	if update.TopupGroup == "" {
-		update.TopupGroup = groups[0]
-	}
-	if !ratio_setting.ContainsGroupRatio(update.TopupGroup) || !service.UserHasGroup(groups, update.TopupGroup) {
-		return model.UserPolicyUpdate{}, i18n.NewError(i18n.MsgUserPolicyTopupGroupInvalid, nil)
+		update.Groups = []string{}
+		update.PrimaryGroup = ""
+		update.TopupGroup = ""
+	} else {
+		update.PrimaryGroup = strings.TrimSpace(update.PrimaryGroup)
+		if update.PrimaryGroup == "" {
+			update.PrimaryGroup = groups[0]
+		}
+		if !service.UserHasGroup(groups, update.PrimaryGroup) {
+			return model.UserPolicyUpdate{}, common.NewMessage("The default group must be one of the selected groups")
+		}
+		// Keep the primary membership first so legacy reads of users.group and
+		// older token fallback behavior remain deterministic.
+		orderedGroups := make([]string, 0, len(groups))
+		orderedGroups = append(orderedGroups, update.PrimaryGroup)
+		for _, group := range groups {
+			if group != update.PrimaryGroup {
+				orderedGroups = append(orderedGroups, group)
+			}
+		}
+		update.Groups = orderedGroups
+		update.TopupGroup = strings.TrimSpace(update.TopupGroup)
+		if update.TopupGroup == "" {
+			update.TopupGroup = update.PrimaryGroup
+		}
+		if !ratio_setting.ContainsGroupRatio(update.TopupGroup) || !service.UserHasGroup(groups, update.TopupGroup) {
+			// Older clients still send a stored top-up group even though the
+			// current editor derives it from the primary group. If the user
+			// removes that old membership, fall back to the valid primary group.
+			update.TopupGroup = update.PrimaryGroup
+		}
 	}
 
 	publicModels := make(map[string]struct{})
@@ -1246,7 +1282,7 @@ func UpdateUserPolicy(c *gin.Context) {
 	if _, exists := raw["first_token_delay_ms"]; !exists {
 		update.FirstTokenDelayMs = user.FirstTokenDelayMs
 	}
-	update, err = normalizeUserPolicyUpdate(update)
+	update, err = normalizeUserPolicyUpdate(update, len(user.Groups) == 0 && strings.TrimSpace(user.Group) == "")
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1344,6 +1380,13 @@ func UpdateUser(c *gin.Context) {
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
+		if policyUpdate != nil {
+			// Match the group -> user -> membership lock order used by group
+			// rename/delete before EditWithTx acquires the user row for writing.
+			if err := model.LockRegisteredGroupsWithTx(tx, policyUpdate.Groups...); err != nil {
+				return err
+			}
+		}
 		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
 			return err
 		}
@@ -1705,6 +1748,9 @@ func CreateUser(c *gin.Context) {
 		DisplayName: user.DisplayName,
 		Role:        user.Role, // 保持管理员设置的角色
 		Group:       user.Group,
+	}
+	if policyUpdate != nil {
+		cleanUser.Group = policyUpdate.PrimaryGroup
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {

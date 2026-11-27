@@ -49,7 +49,10 @@ const originalGet = apiClient.get
 const originalPost = apiClient.post
 let renderedDrawer: RenderedDrawer | null = null
 
-function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
+function installApiFixtures(
+  createdPayloads: Array<Record<string, unknown>>,
+  options: { autoGroups?: string[]; detail?: ApiKey } = {}
+) {
   apiClient.get = async (url) => {
     switch (url) {
       case '/api/status':
@@ -71,10 +74,13 @@ function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
         return {
           data: {
             success: true,
-            data: { groups: ['vip', 'default'], max_count: 3 },
+            data: { groups: options.autoGroups ?? ['vip', 'default'] },
           },
         }
       default:
+        if (options.detail && url === `/api/token/${options.detail.id}`) {
+          return { data: { success: true, data: options.detail } }
+        }
         throw new Error(`Unexpected GET ${url}`)
     }
   }
@@ -259,6 +265,65 @@ describe('API keys mutate drawer Auto group integration', () => {
     fireEvent.click(findButton('Save changes', true))
     await waitFor(() => expect(createdPayloads).toHaveLength(1))
     expect(createdPayloads[0]?.auto_groups).toEqual(['default', 'vip'])
+  })
+
+  test('drops saved Auto groups that are no longer authorized before editing', async () => {
+    const key: ApiKey = {
+      id: 81,
+      name: 'restricted Auto key',
+      key: '',
+      status: 1,
+      remain_quota: 0,
+      used_quota: 0,
+      unlimited_quota: true,
+      expired_time: -1,
+      created_time: 1,
+      accessed_time: 0,
+      group: 'auto',
+      auto_groups: ['default', 'vip'],
+      cross_group_retry: true,
+      model_limits_enabled: false,
+      model_limits: '',
+      allow_ips: '',
+      allow_user_quota_query: true,
+    }
+    installApiFixtures([], { autoGroups: ['vip'], detail: key })
+    const put = vi.spyOn(api, 'put').mockResolvedValue({
+      data: { success: true, data: {} },
+    })
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const freshAt = Date.now() + 60_000
+    queryClient.setQueryData(
+      ['status'],
+      { default_use_auto_group: true },
+      { updatedAt: freshAt }
+    )
+    renderedDrawer = { queryClient }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <I18nextProvider i18n={i18n}>
+          <ApiKeysProvider>
+            <ApiKeysMutateDrawer
+              open
+              currentRow={key}
+              onOpenChange={() => undefined}
+            />
+          </ApiKeysProvider>
+        </I18nextProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(findButton('Save changes', false)).toBeEnabled())
+
+    expect(screen.getByRole('button', { name: 'Remove vip' })).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Remove default' })
+    ).not.toBeInTheDocument()
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(put).toHaveBeenCalledOnce())
+    expect(put.mock.calls[0]?.[1]).toMatchObject({ auto_groups: ['vip'] })
   })
 })
 
