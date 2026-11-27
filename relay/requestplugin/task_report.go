@@ -23,9 +23,10 @@ const (
 	// maxTaskRequestBytes is the largest request a task keeps for its report.
 	maxTaskRequestBytes = 64 << 10
 	// maxTaskDataBytes is the largest task result the report reads.
-	maxTaskDataBytes = 8 << 20
-	maxTaskURLs      = 32
-	maxTaskTexts     = 256
+	maxTaskDataBytes   = 8 << 20
+	maxTaskURLs        = 32
+	maxTaskTexts       = 256
+	maxTaskResultDepth = 128
 	// maxTaskTextBytes bounds the result texts, as the response capture is
 	// bounded.
 	maxTaskTextBytes = maxReportResponseBytes
@@ -63,9 +64,17 @@ func TaskReport(c *gin.Context, info *relaycommon.RelayInfo) *model.TaskRequestP
 	}
 	call := attemptCall(c, info)
 	var ids []string
+	var targets []model.TaskRequestPluginTarget
 	for _, instance := range plan.scope(jsplugin.ReportHook, call.Group, call.Model, call.Bound) {
-		if plan.plugins[instance.Plugin] != nil {
+		if plugin := plan.plugins[instance.Plugin]; plugin != nil {
 			ids = append(ids, instance.ID)
+			targets = append(targets, model.TaskRequestPluginTarget{
+				ID:                instance.ID,
+				Name:              instance.Name,
+				Plugin:            instance.Plugin,
+				Version:           plugin.Meta.Version,
+				ConfigFingerprint: taskReportConfigFingerprint(instance.Config),
+			})
 		}
 	}
 	if len(ids) == 0 {
@@ -77,6 +86,7 @@ func TaskReport(c *gin.Context, info *relaycommon.RelayInfo) *model.TaskRequestP
 	}
 	stored := &model.TaskRequestPlugins{
 		Instances: ids,
+		Targets:   targets,
 		Format:    call.Format,
 		Attempt:   call.Attempt,
 		Username:  call.User.Username,
@@ -125,28 +135,35 @@ func TaskCreated(c *gin.Context) {
 // call it once per task, after settlement and refund.
 func ReportTask(task *model.Task) {
 	stored := task.PrivateData.RequestPlugins
-	if stored == nil {
+	if stored == nil || len(stored.Targets) == 0 {
 		return
 	}
 	var targets []reportTarget
 	instances := request_plugin_setting.GetInstances()
-	for _, id := range stored.Instances {
-		index := slices.IndexFunc(instances, func(instance request_plugin_setting.Instance) bool { return instance.ID == id })
-		if index < 0 || !instances[index].Enabled {
+	instancesByID := make(map[string]*request_plugin_setting.Instance, len(instances))
+	for index := range instances {
+		instancesByID[instances[index].ID] = &instances[index]
+	}
+	for _, snapshot := range stored.Targets {
+		instance := instancesByID[snapshot.ID]
+		if instance == nil || !instance.Enabled || instance.Plugin != snapshot.Plugin || instance.Name != snapshot.Name ||
+			taskReportConfigFingerprint(instance.Config) != snapshot.ConfigFingerprint {
 			continue
 		}
-		plugin, _ := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(instances[index].Plugin)
-		if plugin == nil || !plugin.Meta.HasTransformPart() || !slices.Contains(plugin.TransformHooks(), jsplugin.ReportHook) {
+		plugin, _ := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(instance.Plugin)
+		if plugin == nil || plugin.Meta.Version != snapshot.Version || !plugin.Meta.HasTransformPart() || !slices.Contains(plugin.TransformHooks(), jsplugin.ReportHook) {
 			continue
 		}
-		targets = append(targets, reportTarget{plugin: plugin, instance: &instances[index]})
+		targets = append(targets, reportTarget{plugin: plugin, instance: instance})
 	}
 	if len(targets) == 0 {
 		return
 	}
 	data := task.Data
+	dataTruncated := false
 	if len(data) > maxTaskDataBytes {
 		data = nil
+		dataTruncated = true
 	}
 	size := int64(len(stored.Request) + len(data))
 	if !reports.admit(size) {
@@ -172,10 +189,11 @@ func ReportTask(task *model.Task) {
 		call.Token = &jsplugin.TransformToken{ID: token.ID, Name: token.Name}
 	}
 	job := &reportJob{
-		targets:  targets,
-		tctx:     call,
-		size:     size,
-		taskData: data,
+		targets:           targets,
+		tctx:              call,
+		size:              size,
+		taskData:          data,
+		taskDataTruncated: dataTruncated,
 		record: reportRecord{
 			RequestID:      requestID,
 			User:           reportUser{ID: task.UserId, Username: stored.Username},
@@ -197,6 +215,11 @@ func ReportTask(task *model.Task) {
 	reports.push(job)
 }
 
+func taskReportConfigFingerprint(config []byte) string {
+	key := []byte("request-plugin-task-report-v1:" + common.SessionSecret)
+	return common.GenerateHMACWithKey(key, string(config))
+}
+
 // taskResult reads the result of a task for its report: the http and https
 // URLs, then the other strings as texts with their dotted paths. Data URLs
 // and base64 data are left out. Past a bound the rest is left out and
@@ -210,8 +233,12 @@ func taskResult(data []byte, resultURL string) reportTaskResult {
 		return result
 	}
 	textBytes := 0
-	var walk func(value gjson.Result, path string) bool
-	walk = func(value gjson.Result, path string) bool {
+	var walk func(value gjson.Result, path string, depth int) bool
+	walk = func(value gjson.Result, path string, depth int) bool {
+		if depth > maxTaskResultDepth {
+			result.Truncated = true
+			return false
+		}
 		switch {
 		case value.IsObject() || value.IsArray():
 			index := 0
@@ -224,10 +251,10 @@ func taskResult(data []byte, resultURL string) reportTaskResult {
 				if path != "" {
 					name = path + "." + name
 				}
-				return walk(member, name)
+				return walk(member, name, depth+1)
 			})
 			return !result.Truncated
-		case value.Type != gjson.String || value.Str == "" || strings.HasPrefix(value.Str, "data:") || base64Data(value.Str):
+		case value.Type != gjson.String || value.Str == "" || isDataURL(value.Str) || base64Data(value.Str):
 			return true
 		case isHTTPURL(value.Str):
 			if slices.Contains(result.URLs, value.Str) {
@@ -255,12 +282,16 @@ func taskResult(data []byte, resultURL string) reportTaskResult {
 		}
 		return true
 	}
-	walk(gjson.ParseBytes(data), "")
+	walk(gjson.ParseBytes(data), "", 0)
 	return result
 }
 
 func isHTTPURL(text string) bool {
-	return strings.HasPrefix(text, "https://") || strings.HasPrefix(text, "http://")
+	return len(text) >= len("https://") && (strings.EqualFold(text[:len("https://")], "https://") || strings.EqualFold(text[:len("http://")], "http://"))
+}
+
+func isDataURL(text string) bool {
+	return len(text) >= len("data:") && strings.EqualFold(text[:len("data:")], "data:")
 }
 
 // base64Data reports a long string of base64 characters only: encoded

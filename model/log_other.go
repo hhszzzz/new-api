@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 )
@@ -242,7 +243,7 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 		return "{}"
 	}
 
-	changed := false
+	changed := redactRequestPluginStringValues(values)
 	if visibility == logOtherVisibilityUser {
 		for _, key := range []string{logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey} {
 			if _, exists := values[key]; exists {
@@ -257,7 +258,7 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 			}
 		}
 	} else {
-		changed = normalizeLegacyRejectReason(values)
+		changed = normalizeLegacyRejectReason(values) || changed
 		if visibility == logOtherVisibilityAdmin {
 			if _, exists := values[logOtherRootInfoKey]; exists {
 				delete(values, logOtherRootInfoKey)
@@ -277,4 +278,76 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 		return "{}"
 	}
 	return string(formatted)
+}
+
+// redactRequestPluginStringValues also sanitizes request plugin records that
+// were written before string values stopped being included in logs.
+func redactRequestPluginStringValues(values map[string]json.RawMessage) bool {
+	raw, exists := values["request_plugins"]
+	if !exists {
+		return false
+	}
+	var records []map[string]json.RawMessage
+	if err := common.Unmarshal(raw, &records); err != nil {
+		delete(values, "request_plugins")
+		return true
+	}
+	changed := false
+	for _, record := range records {
+		if record == nil {
+			continue
+		}
+		rawChanges, hasChanges := record["changes"]
+		if !hasChanges {
+			continue
+		}
+		var changes []map[string]json.RawMessage
+		if err := common.Unmarshal(rawChanges, &changes); err != nil {
+			delete(record, "changes")
+			changed = true
+			continue
+		}
+		changesChanged := false
+		for _, change := range changes {
+			if change == nil {
+				continue
+			}
+			value, exists := change["value"]
+			if !exists || len(value) == 0 || value[0] != '"' {
+				continue
+			}
+			var text string
+			if err := common.Unmarshal(value, &text); err != nil {
+				continue
+			}
+			length, err := common.Marshal(utf8.RuneCountInString(text))
+			if err != nil {
+				continue
+			}
+			stringType, err := common.Marshal("string")
+			if err != nil {
+				continue
+			}
+			delete(change, "value")
+			change["type"], change["length"] = stringType, length
+			changesChanged, changed = true, true
+		}
+		if changesChanged {
+			encoded, err := common.Marshal(changes)
+			if err != nil {
+				continue
+			}
+			record["changes"] = encoded
+		}
+	}
+	if !changed {
+		return false
+	}
+	encoded, err := common.Marshal(records)
+	if err != nil {
+		delete(values, "request_plugins")
+		return true
+	}
+	values["request_plugins"] = encoded
+	return true
 }

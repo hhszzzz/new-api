@@ -32,9 +32,15 @@ import type {
 } from '../types'
 import { pluginProtocolClaimsSchema } from './plugin-meta-preview'
 import { fetchFromPluginSite } from './plugin-site'
+import {
+  pluginDownloadSignal,
+  PluginSourceFetchError,
+  readPluginResponseBytes,
+} from './plugin-url'
 import { getPluginWebsite } from './plugin-website'
 
 export const SUPPORTED_INDEX_VERSION = 1
+export const MAX_MARKETPLACE_INDEX_BYTES = 8 * 1024 * 1024
 
 /** The gateway only runs task plugins today; other kinds are filtered out. */
 export const SUPPORTED_PLUGIN_KIND = 'task'
@@ -477,21 +483,55 @@ export function marketplaceSourceKind(indexUrl: string): MarketplaceSourceKind {
   return 'third_party'
 }
 
-/** Fetches a marketplace index from the browser. */
-export async function fetchMarketplaceIndex(
-  indexUrl: string
-): Promise<MarketplaceIndex> {
+async function fetchMarketplaceJson(
+  url: string,
+  signal?: AbortSignal,
+  allowNotFound = false
+): Promise<unknown | null> {
   // Revalidate so the hashes checked at install time are the host's current
   // ones rather than a copy cached before a republish.
-  const response = await fetchFromPluginSite(indexUrl, { cache: 'no-cache' })
+  const response = await fetchFromPluginSite(url, {
+    cache: 'no-cache',
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+    signal: pluginDownloadSignal(signal),
+  })
+  if (allowNotFound && response.status === 404) {
+    await response.body?.cancel().catch(() => undefined)
+    return null
+  }
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined)
     throw new Error(
       i18next.t('The source returned HTTP {{status}}', {
         status: response.status,
       })
     )
   }
-  return parseMarketplaceIndex(await response.json())
+
+  let bytes: Uint8Array
+  try {
+    bytes = await readPluginResponseBytes(response, MAX_MARKETPLACE_INDEX_BYTES)
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (
+      error instanceof PluginSourceFetchError &&
+      error.reason === 'too_large'
+    ) {
+      throw new Error(i18next.t('Marketplace index exceeds the 8 MiB limit.'))
+    }
+    throw error
+  }
+  return JSON.parse(new TextDecoder().decode(bytes)) as unknown
+}
+
+/** Fetches a marketplace index from the browser. */
+export async function fetchMarketplaceIndex(
+  indexUrl: string,
+  signal?: AbortSignal
+): Promise<MarketplaceIndex> {
+  const payload = await fetchMarketplaceJson(indexUrl, signal)
+  return parseMarketplaceIndex(payload)
 }
 
 /**
@@ -504,16 +544,9 @@ export async function resolveCommunityPlugin(
 ): Promise<MarketplacePlugin | null> {
   const url = new URL('resolve', COMMUNITY_MARKETPLACE_INDEX_URL)
   url.searchParams.set('code', code.trim())
-  const response = await fetchFromPluginSite(url, { cache: 'no-cache' })
-  if (response.status === 404) return null
-  if (!response.ok) {
-    throw new Error(
-      i18next.t('The source returned HTTP {{status}}', {
-        status: response.status,
-      })
-    )
-  }
-  return parseMarketplaceIndex(await response.json()).plugins[0] ?? null
+  const payload = await fetchMarketplaceJson(url.href, undefined, true)
+  if (payload === null) return null
+  return parseMarketplaceIndex(payload).plugins[0] ?? null
 }
 
 /**

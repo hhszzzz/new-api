@@ -40,6 +40,44 @@ func TestAccessTokenRoundTripAndPurposeIsolation(t *testing.T) {
 	assert.ErrorIs(t, err, ErrAuthTokenInvalid)
 }
 
+func TestChannelPluginLoginVerificationBinding(t *testing.T) {
+	operation := VerificationOperation{
+		Scope:   VerificationScopeChannelPluginLogin,
+		Context: []byte(`{"channel_id":7,"key_index":null,"add":false}`),
+	}
+	binding, err := BindVerificationOperation(operation)
+	require.NoError(t, err)
+	assert.Equal(t, VerificationScopeChannelPluginLogin, binding.Scope)
+
+	for _, context := range []string{
+		`{"channel_id":7,"key_index":0,"add":false}`,
+		`{"channel_id":7,"key_index":null,"add":true}`,
+		`{"channel_id":8,"key_index":null,"add":false}`,
+	} {
+		other, err := BindVerificationOperation(VerificationOperation{
+			Scope: VerificationScopeChannelPluginLogin, Context: []byte(context),
+		})
+		require.NoError(t, err, context)
+		assert.NotEqual(t, binding.ContextHash, other.ContextHash, context)
+	}
+
+	for _, context := range []string{
+		`{"channel_id":7,"add":false}`,
+		`{"channel_id":7,"key_index":-1,"add":false}`,
+		`{"channel_id":7,"key_index":null,"add":"false"}`,
+		`{"channel_id":7,"key_index":null,"add":false,"other":true}`,
+	} {
+		_, err := BindVerificationOperation(VerificationOperation{
+			Scope: VerificationScopeChannelPluginLogin, Context: []byte(context),
+		})
+		assert.ErrorIs(t, err, ErrVerificationContextInvalid, context)
+	}
+
+	scope, listed := AccessTokenVerificationScope(VerificationScopeChannelPluginLogin)
+	assert.True(t, listed)
+	assert.Equal(t, "channel:sensitive_write", scope)
+}
+
 func TestAccessTokenRejectsTampering(t *testing.T) {
 	useTestSessionSecret(t)
 	identity := AuthIdentity{UserID: 42, SessionID: "session-1", UserAuthVersion: 1, SessionVersion: 1}

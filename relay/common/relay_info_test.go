@@ -20,6 +20,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSameBillingFieldsDoesNotAllowRequestPluginsToRaiseOutputTokenCaps(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		before  string
+		after   string
+		wantErr bool
+	}{
+		{name: "OpenAI chat cap raised", before: `{"max_tokens":128}`, after: `{"max_tokens":256}`, wantErr: true},
+		{name: "Responses cap raised from absent", before: `{"model":"m"}`, after: `{"model":"m","max_output_tokens":256}`, wantErr: true},
+		{name: "Gemini cap raised", before: `{"generationConfig":{"maxOutputTokens":128}}`, after: `{"generationConfig":{"maxOutputTokens":256}}`, wantErr: true},
+		{name: "audio generation cap raised", before: `{"max_new_tokens":128}`, after: `{"max_new_tokens":256}`, wantErr: true},
+		{name: "unrelated larger cap does not hide a raise", before: `{"max_tokens":128,"options":{"num_predict":2048}}`, after: `{"max_tokens":256,"options":{"num_predict":2048}}`, wantErr: true},
+		{name: "unrelated larger cap does not hide a removal", before: `{"max_tokens":128,"options":{"num_predict":2048}}`, after: `{"options":{"num_predict":2048}}`, wantErr: true},
+		{name: "cap can be lowered beside a larger unrelated cap", before: `{"max_tokens":128,"options":{"num_predict":2048}}`, after: `{"max_tokens":64,"options":{"num_predict":2048}}`},
+		{name: "lowering cap is safe", before: `{"max_completion_tokens":256}`, after: `{"max_completion_tokens":128}`},
+		{name: "unchanged cap is safe", before: `{"max_tokens_to_sample":128}`, after: `{"max_tokens_to_sample":128}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := SameBillingFields([]byte(test.before), []byte(test.after))
+			if test.wantErr {
+				require.ErrorContains(t, err, "maximum output-token limit")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestRelayInfoGetFinalRequestRelayFormatPrefersExplicitFinal(t *testing.T) {
 	info := &RelayInfo{
 		RelayFormat:             types.RelayFormatOpenAI,

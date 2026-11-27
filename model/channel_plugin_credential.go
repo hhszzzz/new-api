@@ -5,7 +5,6 @@ import (
 	"errors"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
@@ -44,10 +43,11 @@ func sqliteChannelKeyLock(channelID int) *sync.Mutex {
 // or goroutine can: MySQL and PostgreSQL hold the channel row lock across
 // update, and SQLite holds a process lock. update must not wait on the
 // network, because every request of a multi-key channel waits on this lock.
-// Every write of a channel's key goes through here or through
-// UpdateTaskPluginChannelLocked, which takes the same locks; Channel.Update
-// never writes it. So the key update reads is the stored one, never a copy a
-// refresh has replaced since.
+// Credential refreshes go through this helper, task plugin credential changes
+// go through UpdateTaskPluginChannelLocked, and full channel edits with a key
+// mutation take the same row/process lock in Channel.update. Generic
+// Channel.Update never writes the key, so a refresh cannot be overwritten by
+// an edit that read an older channel copy.
 // update receives the stored channel and may change its Key, Status,
 // OtherInfo and ChannelInfo; the changed ones are written together. The
 // stored channel afterwards is returned, a new key is published to this
@@ -68,6 +68,7 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 		channel.Keys = nil
 		updates := map[string]any{}
 		if channel.Key != key {
+			channel.clearPluginKeyBalanceDetails()
 			updates["key"], keyChanged = channel.Key, true
 		}
 		if channel.Status != status {
@@ -141,6 +142,13 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 // write. update may change Key, Status, OtherInfo and ChannelInfo and must not
 // wait on the network. The caller reloads the channel cache.
 func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, others []*Channel) error) error {
+	return UpdateTaskPluginChannelLockedWithTx(channelID, nil, update)
+}
+
+// UpdateTaskPluginChannelLockedWithTx runs beforeUpdate and update in the
+// channel's serialized write transaction. beforeUpdate may validate and
+// consume an authorization flow that must commit with the channel change.
+func UpdateTaskPluginChannelLockedWithTx(channelID int, beforeUpdate func(tx *gorm.DB) error, update func(channel *Channel, others []*Channel) error) error {
 	// Key status and the polling cursor share channel_info; see UpdateChannelStatus.
 	pollingLock := GetChannelPollingLock(channelID)
 	pollingLock.Lock()
@@ -155,6 +163,11 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 	var statusChanged bool
 	var enabled bool
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if beforeUpdate != nil {
+			if err := beforeUpdate(tx); err != nil {
+				return err
+			}
+		}
 		var channels []*Channel
 		if err := lockForUpdate(tx).Where("type = ?", constant.ChannelTypeTaskPlugin).Order("id").Find(&channels).Error; err != nil {
 			return err
@@ -171,9 +184,12 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 		if target == nil {
 			return gorm.ErrRecordNotFound
 		}
-		status := target.Status
+		status, key := target.Status, target.Key
 		if err := update(target, others); err != nil {
 			return err
+		}
+		if target.Key != key {
+			target.clearPluginKeyBalanceDetails()
 		}
 		statusChanged, enabled = target.Status != status, target.Status == common.ChannelStatusEnabled
 		target.Keys = nil
@@ -263,6 +279,9 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 		if err := update(&channel); err != nil {
 			return err
 		}
+		if channel.Key != key {
+			channel.clearPluginKeyBalanceDetails()
+		}
 		channel.Keys = nil
 		updates := map[string]any{}
 		if channel.Key != key {
@@ -316,7 +335,7 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 				if group2model2channels == nil {
 					group2model2channels = make(map[string]map[string][]int)
 				}
-				for group := range strings.SplitSeq(cached.Group, ",") {
+				for _, group := range cached.GetGroups() {
 					if group2model2channels[group] == nil {
 						group2model2channels[group] = make(map[string][]int)
 					}

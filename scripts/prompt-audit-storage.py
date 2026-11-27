@@ -31,6 +31,9 @@ NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}$")
 LIMIT = 2 << 30
 VOLUME_BYTES = 512 << 20
 MAINTENANCE_FREE_BYTES = 768 << 20
+DIAGNOSTIC_BYTES = 2048
+SPACE_CHECK_BYTES = 64 << 20
+PROXY_ENVIRONMENT = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 
 def configuration():
@@ -63,11 +66,44 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+def diagnostic_text(output):
+    if not output:
+        return ""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    output = re.sub(r"(?i)(://[^:/@\s]+:)[^@\s]+@", r"\1[redacted]@", output)
+    output = re.sub(
+        r"(?im)\b(authorization|proxy-authorization|cookie|set-cookie)(\s*[=:]\s*)[^\r\n]*",
+        r"\1\2[redacted]",
+        output,
+    )
+    output = re.sub(
+        r"(?i)\b(password|token|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)(\s*[=:]\s*)(?:(?:bearer|basic)\s+)?[^\s,;]+",
+        r"\1\2[redacted]",
+        output,
+    )
+    lines = [" ".join(line.split()) for line in output.splitlines() if line.strip()]
+    return " | ".join(lines[-8:])[-DIAGNOSTIC_BYTES:]
+
+
 def run(arguments, **kwargs):
-    kwargs.setdefault("env", dict(os.environ, GOMAXPROCS="1", GOMEMLIMIT="256MiB"))
-    result = subprocess.run(arguments, capture_output=True, **kwargs)
+    env = kwargs.setdefault("env", dict(os.environ, GOMAXPROCS="1", GOMEMLIMIT="256MiB"))
+    program = Path(arguments[0]).name
+    if program in ("BaiduPCS-Go", "ccs-prompt-audit-baidu"):
+        for name in PROXY_ENVIRONMENT:
+            env.pop(name, None)
+    try:
+        result = subprocess.run(arguments, capture_output=True, **kwargs)
+    except subprocess.TimeoutExpired as error:
+        timeout = kwargs.get("timeout")
+        duration = f" after {timeout}s" if timeout else ""
+        detail = diagnostic_text(error.stderr)
+        suffix = ": "+detail if detail else ""
+        raise RuntimeError(f"{program} timed out{duration}{suffix}") from error
     if result.returncode:
-        raise RuntimeError("maintenance command failed: "+Path(arguments[0]).name)
+        detail = diagnostic_text(result.stderr)
+        suffix = ": "+detail if detail else " (no stderr)"
+        raise RuntimeError(f"{program} exited {result.returncode}{suffix}")
     return result.stdout
 
 
@@ -222,6 +258,7 @@ def remote_download(config, remote, directory, name, size, checksum):
         raise RuntimeError("invalid archive remote path")
     # The client can return success when metadata lookup queued no downloads.
     # Each retry gets a fresh directory so an incomplete file cannot be skipped.
+    last_error = None
     for attempt in range(3):
         with tempfile.TemporaryDirectory(prefix="download-", dir=directory) as work:
             try:
@@ -231,30 +268,43 @@ def remote_download(config, remote, directory, name, size, checksum):
                     destination = Path(directory)/name
                     matches[0].replace(destination)
                     return destination
-            except (RuntimeError, subprocess.SubprocessError):
-                pass
+                last_error = RuntimeError("downloaded remote volume size or checksum did not match")
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                last_error = error
         if attempt < 2:
             time.sleep(2*(attempt+1))
-    raise RuntimeError("remote volume verification failed after three attempts")
+    detail = ": "+str(last_error) if last_error else ""
+    raise RuntimeError("remote volume verification failed after three attempts"+detail)
 
 
-def upload_verified(config, path, remote):
+def upload_verified(config, path, remote, remote_first=False):
     size, checksum = path.stat().st_size, file_digest(path)
+    last_error = None
     for attempt in range(3):
+        if remote_first:
+            try:
+                with tempfile.TemporaryDirectory(prefix="verify-", dir=path.parent) as directory:
+                    remote_download(config, remote, directory, path.name, size, checksum)
+                return {"name": path.name, "bytes": size, "sha256": checksum, "remote_path": remote}
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                last_error = error
+
         try:
             run([config["BAIDU_CLI"], "upload", "-p", "1", "-l", "1", "--norapid", "--policy", "overwrite", str(path), remote.rsplit("/", 1)[0]+"/"], timeout=max(900, size//(2 << 20)+900))
-        except (RuntimeError, subprocess.SubprocessError):
+        except (RuntimeError, subprocess.SubprocessError) as error:
             # A timed-out final response can follow a committed remote upload.
             # Only downloading the expected bytes can prove it completed.
-            pass
+            last_error = error
         try:
             with tempfile.TemporaryDirectory(prefix="verify-", dir=path.parent) as directory:
                 remote_download(config, remote, directory, path.name, size, checksum)
             return {"name": path.name, "bytes": size, "sha256": checksum, "remote_path": remote}
-        except (RuntimeError, subprocess.SubprocessError):
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            last_error = error
             if attempt < 2:
                 time.sleep(5*(attempt+1))
-    raise RuntimeError("remote volume verification failed after three upload attempts")
+    detail = ": "+str(last_error) if last_error else ""
+    raise RuntimeError("remote volume verification failed after three upload attempts"+detail)
 
 
 def decrypt_process(config, paths):
@@ -298,9 +348,97 @@ def replenish_previous_packages(config, work):
             import_encrypted(config, paths, item["archive"]["digest"])
 
 
+def resume_archive(config, work, resume, stage=None, remote_first=False):
+    archive = resume.get("archive") or {}
+    archive_id, digest = archive.get("id", ""), archive.get("digest", "")
+    manifest_name = resume.get("manifest_name", "")
+    volumes = resume.get("volumes") or []
+    if not re.fullmatch(r"[a-f0-9]{32}", archive_id) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise RuntimeError("resume state has an invalid archive identity")
+    if not NAME.fullmatch(manifest_name) or not manifest_name.endswith(".volumes.json") or not volumes:
+        raise RuntimeError("resume state has an invalid volume manifest")
+
+    proofs = []
+    for entry in volumes:
+        name, size, checksum = entry.get("name", ""), entry.get("bytes", 0), entry.get("sha256", "")
+        if not NAME.fullmatch(name) or not re.fullmatch(r"[a-f0-9]{64}", checksum) or not isinstance(size, int) or size <= 0:
+            raise RuntimeError("resume state has an invalid encrypted volume")
+        remote = config["REMOTE_ROOT"].rstrip("/")+"/"+name
+        path = Path(work)/name
+        if path.is_file() and not path.is_symlink():
+            if path.stat().st_size != size or file_digest(path) != checksum:
+                raise RuntimeError("saved encrypted volume failed its local checksum")
+            proof = upload_verified(config, path, remote, remote_first=remote_first)
+        else:
+            with tempfile.TemporaryDirectory(prefix="resume-", dir=work) as directory:
+                remote_download(config, remote, directory, name, size, checksum)
+            proof = {"name": name, "bytes": size, "sha256": checksum, "remote_path": remote}
+        proofs.append(proof)
+
+    descriptor = {"format": 1, "archive": archive, "volumes": proofs}
+    manifest = Path(work)/manifest_name
+    write_json(manifest, descriptor)
+    manifest_remote = config["REMOTE_ROOT"].rstrip("/")+"/"+manifest_name
+    manifest_proof = upload_verified(config, manifest, manifest_remote, remote_first=remote_first)
+    verified_volumes = Path(work)/"verified-volumes.json"
+    write_json(verified_volumes, proofs)
+    if resume.get("acknowledge", True):
+        cli(config, "verify", "--id", archive_id, "--digest", digest,
+            "--volumes", container_path(config, verified_volumes))
+    if stage:
+        shutil.copy2(manifest, Path(stage)/"prompt-audit-day.json")
+    shutil.rmtree(work)
+    return {"archive": archive_id, "volumes": len(proofs), "recovery_complete": True,
+            "acknowledged": bool(resume.get("acknowledge", True)), "manifest": manifest_proof}
+
+
+def resume_pending_archives(config):
+    root = Path(config["HOST_ROOT"])
+    pending = [path for path in sorted(root.glob("export-*"))
+               if path.is_dir() and not path.is_symlink()
+               and re.fullmatch(r"export-[a-f0-9]{32}", path.name)
+               and (path/"resume.json").is_file() and not (path/"resume.json").is_symlink()]
+    if not pending:
+        return
+    catalog = cli(config, "archives")
+    known = {item["archive"]["id"]: item["archive"] for item in catalog
+             if isinstance(item, dict) and isinstance(item.get("archive"), dict) and item["archive"].get("id")}
+    for work in pending:
+        resume_path = work/"resume.json"
+        resume = json.loads(resume_path.read_text())
+        archive_id = (resume.get("archive") or {}).get("id", "")
+        archived = known.get(archive_id)
+        if not archived:
+            raise RuntimeError(f"resumable archive {archive_id or work.name} is missing from the catalog; encrypted files retained")
+        if archived.get("digest") != (resume.get("archive") or {}).get("digest"):
+            raise RuntimeError(f"resumable archive {archive_id} no longer matches the catalog; encrypted files retained")
+        if archived.get("status") == "verified":
+            shutil.rmtree(work)
+            continue
+        try:
+            print(f"resuming verified upload for prompt audit archive {archive_id}", flush=True)
+            resume_archive(config, work, resume, remote_first=True)
+        except Exception as error:
+            resume["updated_at"] = int(time.time())
+            resume["last_error"] = diagnostic_text(str(error))
+            write_json(resume_path, resume)
+            raise
+
+
+def export_log_tail(path):
+    try:
+        with Path(path).open("rb") as file:
+            file.seek(0, os.SEEK_END)
+            file.seek(max(0, file.tell()-DIAGNOSTIC_BYTES))
+            return diagnostic_text(file.read())
+    except OSError:
+        return ""
+
+
 def backup(config, stage, defer_cleanup=False):
     root = Path(config["HOST_ROOT"])
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    resume_pending_archives(config)
     work = root/("export-"+uuid.uuid4().hex)
     work.mkdir(mode=0o700)
     release, state, fifo = work/"release", work/"snapshot.json", work/"archive.pipe"
@@ -326,9 +464,11 @@ def backup(config, stage, defer_cleanup=False):
             with os.fdopen(pipe_fd, "rb") as source:
                 encrypt = subprocess.Popen(["age", "-r", recipient], stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 volumes = []
+                total_bytes = 0
                 for number in range(1, 10001):
                     path = work/(prefix+f".tar.zst.age.part-{number:06d}")
                     count = 0
+                    last_space_check = 0
                     with path.open("wb") as file:
                         os.chmod(path, 0o600)
                         while count < VOLUME_BYTES:
@@ -336,10 +476,18 @@ def backup(config, stage, defer_cleanup=False):
                             if not data:
                                 break
                             file.write(data); count += len(data)
+                            if count-last_space_check >= SPACE_CHECK_BYTES:
+                                if shutil.disk_usage(root).free < (1536 << 20):
+                                    raise RuntimeError("insufficient disk headroom to stage encrypted archive parts; original bodies retained")
+                                last_space_check = count
                     if not count:
                         path.unlink(); break
-                    volumes.append(upload_verified(config, path, config["REMOTE_ROOT"].rstrip("/")+"/"+path.name))
-                    path.unlink()
+                    total_bytes += count
+                    if total_bytes > LIMIT:
+                        raise RuntimeError("encrypted audit archive exceeds the 2 GiB resumable limit")
+                    if shutil.disk_usage(root).free < (1536 << 20):
+                        raise RuntimeError("insufficient disk headroom to stage encrypted archive parts; original bodies retained")
+                    volumes.append({"name": path.name, "bytes": count, "sha256": file_digest(path)})
                     if count < VOLUME_BYTES:
                         break
                 encrypt.stdout.close()
@@ -362,18 +510,23 @@ def backup(config, stage, defer_cleanup=False):
             release.touch(mode=0o600)
             if exporter.wait(timeout=60):
                 raise RuntimeError("archive catalog could not be recorded")
-        descriptor = {"format": 1, "archive": snapshot["archive"], "volumes": volumes}
-        manifest = work/(prefix+".volumes.json")
-        write_json(manifest, descriptor)
-        upload_verified(config, manifest, config["REMOTE_ROOT"].rstrip("/")+"/"+manifest.name)
-        proof = work/"verified-volumes.json"
-        write_json(proof, volumes)
-        shutil.copy2(manifest, Path(stage)/"prompt-audit-day.json")
-        if not defer_cleanup:
-            cli(config, "verify", "--id", descriptor["archive"]["id"], "--digest", descriptor["archive"]["digest"], "--volumes", container_path(config, proof))
-        print(json.dumps({"archive": descriptor["archive"]["id"], "volumes": len(volumes), "recovery_complete": True, "acknowledged": not defer_cleanup}))
+        for name in ("snapshot.json", "release", "export.log", "archive.pipe"):
+            (work/name).unlink(missing_ok=True)
+        resume = {"format": 1, "archive": snapshot["archive"], "manifest_name": prefix+".volumes.json",
+                  "volumes": volumes, "acknowledge": not defer_cleanup,
+                  "created_at": int(time.time()), "updated_at": int(time.time())}
+        write_json(work/"resume.json", resume)
+        result = resume_archive(config, work, resume, stage)
+        result.pop("manifest", None)
+        print(json.dumps(result))
+    except Exception as error:
+        detail = export_log_tail(work/"export.log")
+        if detail:
+            raise RuntimeError(f"{error}; exporter: {detail}") from error
+        raise
     finally:
-        release.touch(mode=0o600)
+        if work.exists() and exporter is not None and exporter.poll() is None:
+            release.touch(mode=0o600)
         if encrypt and encrypt.poll() is None:
             encrypt.kill(); encrypt.wait()
         if exporter and exporter.poll() is None:
@@ -386,7 +539,9 @@ def backup(config, stage, defer_cleanup=False):
                 except subprocess.TimeoutExpired:
                     exporter.kill(); exporter.wait()
         cleanup_workers(config)
-        shutil.rmtree(work)
+        resume_path = work/"resume.json"
+        if work.exists() and (not resume_path.is_file() or resume_path.is_symlink()):
+            shutil.rmtree(work)
 
 
 def import_jobs(config):
@@ -587,7 +742,8 @@ def main():
             if args.command != "disk-check":
                 now = time.time()
                 for previous in root.glob("export-*"):
-                    if re.fullmatch(r"export-[a-f0-9]{32}", previous.name) and previous.is_dir() and not previous.is_symlink() and now-previous.stat().st_mtime > 86400:
+                    resumable = (previous/"resume.json").is_file() and not (previous/"resume.json").is_symlink()
+                    if re.fullmatch(r"export-[a-f0-9]{32}", previous.name) and previous.is_dir() and not previous.is_symlink() and not resumable and now-previous.stat().st_mtime > 86400:
                         shutil.rmtree(previous)
             if args.command in ("backup", "import-jobs", "stats", "cleanup") and not maintenance_resources_available():
                 if args.command == "backup":
@@ -599,6 +755,7 @@ def main():
                 backup(config, args.stage, args.defer_cleanup)
             elif args.command == "import-jobs":
                 import_jobs(config)
+                resume_pending_archives(config)
             elif args.command == "stats":
                 cli(config, "stats")
             elif args.command == "cleanup":
@@ -606,7 +763,7 @@ def main():
             else:
                 disk_check(config)
         except Exception as error:
-            if args.command in ("backup", "stats", "cleanup"):
+            if args.command in ("backup", "import-jobs", "stats", "cleanup"):
                 notify(config, "fail", "提示词存储维护失败："+str(error))
             raise
 

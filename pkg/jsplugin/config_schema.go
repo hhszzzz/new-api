@@ -119,6 +119,20 @@ func (p *LoadedPlugin) ConfigURLHosts(config json.RawMessage) []string {
 	return p.Meta.ConfigSchema.root.urlHosts(value, nil)
 }
 
+// ChannelConfigURLHosts returns the hosts, with their ports, of the channel's
+// non-empty channelConfig url values. Channel relay routes may name these
+// administrator-configured origins with {config.<name>}.
+func (p *LoadedPlugin) ChannelConfigURLHosts(config json.RawMessage) []string {
+	if p.Meta.ChannelConfig == nil || len(config) == 0 {
+		return nil
+	}
+	var value any
+	if err := common.Unmarshal(config, &value); err != nil {
+		return nil
+	}
+	return p.Meta.ChannelConfig.root.urlHosts(value, nil)
+}
+
 func (f *configField) urlHosts(value any, hosts []string) []string {
 	switch f.Type {
 	case "string":

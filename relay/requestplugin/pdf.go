@@ -189,6 +189,7 @@ func (e *pdfExtractor) readStream(stream pdf.Value, limit int) (data []byte, ok 
 	defer func() {
 		if recover() != nil {
 			data, ok = nil, false
+			e.failed = true
 		}
 	}()
 	filter, parameters := stream.Key("Filter"), stream.Key("DecodeParms")
@@ -210,6 +211,13 @@ func (e *pdfExtractor) readStream(stream pdf.Value, limit int) (data []byte, ok 
 	reader := stream.Reader()
 	defer reader.Close()
 	data, err := io.ReadAll(io.LimitReader(reader, int64(limit)))
+	if err != nil {
+		if len(data) > 0 {
+			e.cut = true
+		} else {
+			e.failed = true
+		}
+	}
 	return data, err == nil || len(data) > 0
 }
 
@@ -299,7 +307,11 @@ func (e *pdfExtractor) interpret(data []byte, resources pdf.Value, depth int) {
 }
 
 func (e *pdfExtractor) readForm(resources pdf.Value, name string, depth int) {
-	defer func() { _ = recover() }()
+	defer func() {
+		if recover() != nil {
+			e.failed = true
+		}
+	}()
 	form := resources.Key("XObject").Key(name)
 	if form.Kind() != pdf.Stream || form.Key("Subtype").Name() != "Form" {
 		return
@@ -467,9 +479,12 @@ func (m *toUnicodeMap) addRange(low, high, target pdfToken) {
 		switch {
 		case target.kind == 's' && len(target.text) >= 2:
 			units := bytes.Clone(target.text)
-			value := uint16(units[len(units)-2])<<8 | uint16(units[len(units)-1])
-			value += uint16(offset)
-			units[len(units)-2], units[len(units)-1] = byte(value>>8), byte(value)
+			carry := offset
+			for index := len(units) - 1; index >= 0 && carry > 0; index-- {
+				value := uint32(units[index]) + carry
+				units[index] = byte(value)
+				carry = value >> 8
+			}
 			m.codes[code] = utf16Text(units)
 		case target.kind == 'a' && int(offset) < len(target.items) && target.items[offset].kind == 's':
 			m.codes[code] = utf16Text(target.items[offset].text)
@@ -1338,11 +1353,12 @@ func (c *pdfCheck) decode(header map[string]any, data []byte, limit int, resolve
 	if err != nil {
 		return nil, errPDFSyntax
 	}
+	defer reader.Close()
 	decoded, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
 	if len(decoded) > limit {
 		return nil, errPDFLimit
 	}
-	if err != nil && len(decoded) == 0 {
+	if err != nil {
 		return nil, errPDFSyntax
 	}
 	if columns > 0 {
@@ -1357,11 +1373,18 @@ func unpredict(data []byte, columns int) ([]byte, error) {
 	if columns <= 0 || columns > maxPDFColumns {
 		return nil, errPDFLimit
 	}
+	rowSize := columns + 1
+	if len(data)%rowSize != 0 {
+		return nil, errPDFSyntax
+	}
 	previous := make([]byte, columns)
 	var out []byte
 	for len(data) >= columns+1 {
 		filter, row := data[0], bytes.Clone(data[1:columns+1])
 		data = data[columns+1:]
+		if filter > 4 {
+			return nil, errPDFSyntax
+		}
 		for index := range row {
 			left, up, upLeft := byte(0), previous[index], byte(0)
 			if index > 0 {

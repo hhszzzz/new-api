@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
 
-import { describe, test } from 'vitest'
+import { describe, test, vi } from 'vitest'
 
 import {
   COMMUNITY_MARKETPLACE_INDEX_URL,
@@ -28,8 +28,10 @@ import {
   GITHUB_MARKETPLACE_INDEX_URL,
   indexHasIntegrityHashes,
   isStaleFactoryOverride,
+  fetchMarketplaceIndex,
   marketplaceBuiltInVersion,
   marketplaceSourceKind,
+  MAX_MARKETPLACE_INDEX_BYTES,
   parseMarketplaceIndex,
   resolvePluginSourceUrl,
 } from '../lib/marketplace'
@@ -461,6 +463,37 @@ describe('marketplace index parsing', () => {
     })
     assert.equal(index.plugins[0].versions[0].baseUrl, 'http://127.0.0.1:8000')
     assert.equal(index.plugins[0].versions[1].baseUrl, undefined)
+  })
+})
+
+describe('marketplace index download', () => {
+  test('cancels an oversized streamed index before buffering the full response', async () => {
+    let canceled = false
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(new Uint8Array(MAX_MARKETPLACE_INDEX_BYTES + 1))
+        },
+        cancel() {
+          canceled = true
+        },
+      },
+      { highWaterMark: 0 }
+    )
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(body))
+
+    try {
+      await assert.rejects(
+        fetchMarketplaceIndex('https://example.com/index.json'),
+        /Marketplace index exceeds the 8 MiB limit\./
+      )
+    } finally {
+      fetchMock.mockRestore()
+    }
+
+    assert.equal(canceled, true)
   })
 })
 

@@ -207,6 +207,7 @@ export function RequestPluginConfigField(props: RequestPluginConfigFieldProps) {
     }
   }
   const slider = requestPluginFieldUsesSlider(field)
+  const integer = field.type === 'integer' || kind === 'bytes'
   let rangeText = ''
   if ((kind === 'number' || kind === 'bytes') && !slider) {
     if (field.minimum !== undefined && field.maximum !== undefined) {
@@ -224,9 +225,10 @@ export function RequestPluginConfigField(props: RequestPluginConfigFieldProps) {
     <Input
       id={props.id}
       type='number'
-      inputMode='decimal'
+      inputMode={integer ? 'numeric' : 'decimal'}
       min={field.minimum}
       max={field.maximum}
+      step={integer ? 1 : 'any'}
       value={text}
       disabled={props.disabled}
       placeholder={exampleText}
@@ -327,7 +329,8 @@ export function RequestPluginConfigField(props: RequestPluginConfigFieldProps) {
         <Input
           id={props.id}
           type='number'
-          inputMode='decimal'
+          inputMode='numeric'
+          step={1}
           min={0}
           value={bytes.amount}
           disabled={props.disabled}
@@ -392,9 +395,10 @@ export function RequestPluginConfigField(props: RequestPluginConfigFieldProps) {
         <InputGroupInput
           id={props.id}
           type='number'
-          inputMode='decimal'
+          inputMode={integer ? 'numeric' : 'decimal'}
           min={field.minimum}
           max={field.maximum}
+          step={integer ? 1 : 'any'}
           value={text}
           disabled={props.disabled}
           placeholder={exampleText}

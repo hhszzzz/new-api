@@ -3,8 +3,8 @@ export const meta = {
   key: "request-filter",
   name: { en: "Request filter", zh: "请求过滤" },
   description: {
-    en: "Rejects requests whose text matches a keyword or regular expression",
-    zh: "拒绝文本命中关键词或正则表达式的请求",
+    en: "Rejects requests whose text matches a keyword or regular expression, and requests with documents it cannot inspect completely",
+    zh: "拒绝文本命中关键词或正则表达式的请求；无法完整检查文档时也会拒绝",
   },
   version: "1.0.0",
   author: { name: "QuantumNous" },
@@ -372,11 +372,15 @@ function firstMatch(config, rules, texts) {
 function attachmentTexts() {
   const texts = [];
   for (const attachment of utils.attachments()) {
-    if (!attachment.ref || attachment.kind !== "document") continue;
+    if (attachment.kind !== "document") continue;
+    if (!attachment.ref) return { texts: texts, incomplete: true };
     const read = utils.mediaText(attachment.ref);
-    if (read && typeof read.text === "string") pushText(texts, read.text);
+    if (!read || read.unchecked || read.truncated || typeof read.text !== "string") {
+      return { texts: texts, incomplete: true };
+    }
+    pushText(texts, read.text);
   }
-  return texts;
+  return { texts: texts, incomplete: false };
 }
 
 // check reads the attachments only when the text passed, and only when
@@ -386,7 +390,18 @@ function check(ctx, req, attachments) {
   const rules = compileRules(config);
   if (rules.length === 0 && !hasKeywords(config)) return { action: "continue" };
   let ruleId = firstMatch(config, rules, collectTexts(req.body, ctx.format));
-  if (ruleId === "" && attachments) ruleId = firstMatch(config, rules, attachmentTexts());
+  if (ruleId === "" && attachments) {
+    const documents = attachmentTexts();
+    ruleId = firstMatch(config, rules, documents.texts);
+    if (ruleId === "" && documents.incomplete) {
+      return {
+        action: "reject",
+        code: "request_filter_unchecked",
+        ruleId: "attachment_unchecked",
+        message: "A request attachment could not be fully checked by the request filter",
+      };
+    }
+  }
   if (ruleId === "") return { action: "continue" };
   const result = { action: "reject", code: "request_filtered", ruleId: ruleId };
   if (config.message) result.message = config.message;

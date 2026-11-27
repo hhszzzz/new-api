@@ -65,8 +65,17 @@ func useProviderPluginDatabase(t *testing.T) *gorm.DB {
 		sqlDB.SetMaxOpenConns(1)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	tables := []any{&model.Channel{}, &model.Ability{}, &model.AuthFlow{}, &model.User{}}
+	tables := []any{&model.Channel{}, &model.Ability{}, &model.AuthFlow{}, &model.User{}, &model.UserSession{}}
 	require.NoError(t, database.AutoMigrate(tables...))
+	require.NoError(t, database.Create(&model.User{
+		Id: 7, Username: "plugin-login-admin", Password: "test-password",
+		Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AuthVersion: 1,
+	}).Error)
+	require.NoError(t, database.Create(&model.UserSession{
+		SID: "session-a", UserID: 7, Version: 1, UserAuthVersion: 1,
+		Status: model.UserSessionStatusActive, RefreshHash: strings.Repeat("a", 64),
+		LoginMethod: "test", LastActiveAt: time.Now().Unix(), ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}).Error)
 	t.Cleanup(func() { require.NoError(t, database.Migrator().DropTable(tables...)) })
 	var version string
 	if dialect == common.DatabaseTypeSQLite {
@@ -95,21 +104,23 @@ func useProviderPluginDatabase(t *testing.T) *gorm.DB {
 // once, as with rotation, so reuses counts every token sent twice.
 type fakeAuthServer struct {
 	*httptest.Server
-	mu           sync.Mutex
-	challenges   map[string]string
-	refreshToken map[string]bool
-	devicePolls  atomic.Int32
-	devicePend   atomic.Int32
-	tokenCalls   atomic.Int32
-	refreshCalls atomic.Int32
-	reuses       atomic.Int32
-	revoked      atomic.Int32
-	revokedToken atomic.Value
-	failNext     atomic.Bool
-	generation   atomic.Int32
-	account      atomic.Value
-	refreshFail  atomic.Value
-	refreshDelay atomic.Int64
+	mu                sync.Mutex
+	challenges        map[string]string
+	refreshToken      map[string]bool
+	devicePolls       atomic.Int32
+	devicePend        atomic.Int32
+	tokenCalls        atomic.Int32
+	refreshCalls      atomic.Int32
+	reuses            atomic.Int32
+	revoked           atomic.Int32
+	revokedToken      atomic.Value
+	failNext          atomic.Bool
+	generation        atomic.Int32
+	account           atomic.Value
+	refreshFail       atomic.Value
+	refreshDelay      atomic.Int64
+	loginTokenStarted chan struct{}
+	loginTokenRelease chan struct{}
 }
 
 func newFakeAuthServer(t *testing.T) *fakeAuthServer {
@@ -171,6 +182,10 @@ func (s *fakeAuthServer) handle(w http.ResponseWriter, r *http.Request) {
 
 func (s *fakeAuthServer) tokenEndpoint(w http.ResponseWriter, r *http.Request) {
 	s.tokenCalls.Add(1)
+	if s.loginTokenStarted != nil {
+		close(s.loginTokenStarted)
+		<-s.loginTokenRelease
+	}
 	if s.failNext.CompareAndSwap(true, false) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "temporarily_unavailable"})
 		return
@@ -510,6 +525,22 @@ func TestRefreshFailuresKeepTheCredential(t *testing.T) {
 	assert.Equal(t, line, storedChannel(t, channel.Id).Key)
 }
 
+func TestExpiredCredentialIsNotUsedAfterSlowFailedRefresh(t *testing.T) {
+	useProviderPluginDatabase(t)
+	server := newFakeAuthServer(t)
+	server.refreshFail.Store("temporarily_unavailable")
+	server.refreshDelay.Store(int64(2200 * time.Millisecond))
+	plugin := registerProviderPlugin(t, "refresh-expiry-boundary", "redirect")
+	line := expiringLine(t, plugin.Meta.Key, "refresh-0", "acct-1", time.Now().Add(2*time.Second).Unix())
+	channel := createProviderChannel(t, plugin.Meta.Key, server.URL, line, false)
+
+	_, err := FreshPluginCredentialLine(context.Background(), plugin, channel.Id, 0, line)
+
+	require.ErrorIs(t, err, ErrPluginCredentialRefreshFailed)
+	assert.EqualValues(t, 1, server.refreshCalls.Load())
+	assert.Equal(t, line, storedChannel(t, channel.Id).Key, "a failed refresh must not replace the stored credential")
+}
+
 func TestRefreshRemovedCredential(t *testing.T) {
 	useProviderPluginDatabase(t)
 	server := newFakeAuthServer(t)
@@ -546,7 +577,7 @@ func relaxNoticeDelivery(t *testing.T, onNotice func(title string)) {
 	constant.NotifyLimitCount = 100
 	httpClient, system_setting.WorkerUrl = receiver.Client(), ""
 	fetch.EnableSSRFProtection = false
-	admin := &model.User{Username: "root", Password: "password", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Email: "root@example.com"}
+	admin := &model.User{Username: "root", Password: "password", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Email: "root@example.com", AffCode: "plugin-notice-test"}
 	admin.SetSetting(hostdto.UserSetting{NotifyType: hostdto.NotifyTypeWebhook, WebhookUrl: receiver.URL})
 	require.NoError(t, model.DB.Create(admin).Error)
 }
@@ -680,6 +711,13 @@ export function revoke() { throw new Error("vendor said no"); }`, jsplugin.Optio
 // endpoint can be stolen, whatever the channel's API traffic accepts.
 func TestCredentialHooksVerifyTLSEvenWhenTheChannelSkipsIt(t *testing.T) {
 	useProviderPluginDatabase(t)
+	previousInsecureTLS := common.TLSInsecureSkipVerify
+	common.TLSInsecureSkipVerify = true
+	InitHttpClient()
+	t.Cleanup(func() {
+		common.TLSInsecureSkipVerify = previousInsecureTLS
+		InitHttpClient()
+	})
 	var calls atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -1143,6 +1181,13 @@ func TestScheduledReplacementKeysGetAnInitialRun(t *testing.T) {
 	channel.Key = expiringLine(t, plugin.Meta.Key, "refreshed", "account", 0)
 	s.scan([]*model.Channel{channel}, now)
 	assert.Equal(t, now.Add(24*time.Hour), s.entries[key].next, "a refresh preserves the account's schedule")
+
+	channel.Key = expiringLine(t, plugin.Meta.Key, "anonymous-before", "", 0)
+	s.scan([]*model.Channel{channel}, now)
+	s.entries[key].next = now.Add(24 * time.Hour)
+	channel.Key = expiringLine(t, plugin.Meta.Key, "anonymous-after", "", 0)
+	s.scan([]*model.Channel{channel}, now)
+	assert.True(t, s.entries[key].next.Before(now.Add(10*time.Minute)), "a replacement without an account ID gets an initial run")
 }
 
 func TestScheduledScanRunsOnlyOnMaster(t *testing.T) {

@@ -560,6 +560,7 @@ export function RequestPluginTryPanel(props: RequestPluginTryPanelProps) {
     body: unknown
     reply?: string
     instance: string
+    input: string
   }>()
   const image = useMemo(() => drawSampleImage(), [])
   const checksReplies = Boolean(props.plugin.transform_hooks?.includes('reply'))
@@ -615,7 +616,26 @@ export function RequestPluginTryPanel(props: RequestPluginTryPanelProps) {
     meta: { errorToast: false },
   })
   const instanceKey = props.instance ? JSON.stringify(props.instance) : ''
-  const stale = Boolean(mutation.data && run && run.instance !== instanceKey)
+  const inputKey =
+    mode === 'sample'
+      ? JSON.stringify([
+          'sample',
+          props.plugin.key,
+          i18n.language,
+          sample.format,
+          chosen,
+        ])
+      : JSON.stringify([
+          'paste',
+          format,
+          pasted,
+          checksReplies && pastedReply.trim() ? pastedReply : undefined,
+        ])
+  const stale = Boolean(
+    mutation.data &&
+    run &&
+    (run.instance !== instanceKey || run.input !== inputKey)
+  )
 
   const chooseSample = (index: number) => {
     setSampleIndex(index)
@@ -650,7 +670,7 @@ export function RequestPluginTryPanel(props: RequestPluginTryPanelProps) {
         : (REQUEST_PLUGIN_DRY_RUN_FORMATS.find(
             (item) => item.value === runFormat
           )?.model ?? SAMPLE_FORMAT.model)
-    setRun({ body, reply, instance: instanceKey })
+    setRun({ body, reply, instance: instanceKey, input: inputKey })
     mutation.mutate({
       format: runFormat,
       path: requestPluginDryRunPath(runFormat, model),
@@ -704,7 +724,7 @@ export function RequestPluginTryPanel(props: RequestPluginTryPanelProps) {
             value={format}
             items={REQUEST_PLUGIN_DRY_RUN_FORMATS.map((item) => ({
               value: item.value,
-              label: item.label,
+              label: t(item.label),
             }))}
             onValueChange={(value) => value && setFormat(value)}
           >
@@ -717,7 +737,7 @@ export function RequestPluginTryPanel(props: RequestPluginTryPanelProps) {
             <SelectContent>
               {REQUEST_PLUGIN_DRY_RUN_FORMATS.map((item) => (
                 <SelectItem key={item.value} value={item.value}>
-                  {item.label}
+                  {t(item.label)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -821,7 +841,7 @@ export function RequestPluginTryPanel(props: RequestPluginTryPanelProps) {
             aria-hidden='true'
             className='bg-warning size-1.5 rounded-full'
           />
-          {t('The settings changed since this run.')}
+          {t('The request or settings changed since this run.')}
         </p>
       )}
       {mutation.data && run && (

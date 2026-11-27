@@ -272,10 +272,11 @@ func readDocument(ctx context.Context, item mediaItem, format string, maxChars i
 // reads and the multipart files of a form body, and what the call did with
 // them, for its record entry.
 type callMedia struct {
-	request *requestMedia
-	view    []byte
-	media   []inlineMedia
-	form    *formBody
+	request  *requestMedia
+	view     []byte
+	media    []inlineMedia
+	form     *formBody
+	fileRefs []string
 	// files are the contents of the form's files, read on first use.
 	files    [][]byte
 	filesErr error
@@ -288,21 +289,81 @@ type callMedia struct {
 }
 
 func newCallMedia(request *requestMedia, view []byte, media []inlineMedia, form *formBody) *callMedia {
-	return &callMedia{request: request, view: view, media: media, form: form}
+	call := &callMedia{request: request, view: view, media: media, form: form}
+	if form != nil && len(form.files) > 0 {
+		for index := range form.files {
+			mediaIndex := len(media) + index
+			ref := mediaRef(mediaIndex)
+			if hasJSONStringLiteral(view, ref) {
+				for {
+					token := strings.ReplaceAll(common.GetUUID(), "-", "")
+					ref = fmt.Sprintf("[media:%d:%s]", mediaIndex, token)
+					if !hasJSONStringLiteral(view, ref) {
+						break
+					}
+				}
+				if call.fileRefs == nil {
+					call.fileRefs = make([]string, len(form.files))
+					for fileIndex := range form.files {
+						call.fileRefs[fileIndex] = mediaRef(len(media) + fileIndex)
+					}
+				}
+				call.fileRefs[index] = ref
+			}
+		}
+	}
+	return call
+}
+
+// Form views are encoded by readForm, which leaves '[' and ':' unescaped.
+func hasJSONStringLiteral(view []byte, value string) bool {
+	return bytes.Contains(view, []byte(`"`+value+`"`))
 }
 
 func mediaRef(index int) string {
 	return "[media:" + strconv.Itoa(index) + "]"
 }
 
-// parseMediaRef returns N of "[media:N]".
+// parseMediaRef returns N of a media ref. Collision-safe refs carry an opaque
+// lowercase hexadecimal suffix: "[media:N:token]".
 func parseMediaRef(ref string) (int, bool) {
 	digits, found := strings.CutPrefix(ref, "[media:")
-	if digits, found = strings.CutSuffix(digits, "]"); !found || digits == "" || len(digits) > 6 {
+	if !found {
 		return 0, false
 	}
-	index, err := strconv.Atoi(digits)
-	return index, err == nil && index >= 0 && strconv.Itoa(index) == digits
+	if digits, found = strings.CutSuffix(digits, "]"); !found || digits == "" {
+		return 0, false
+	}
+	indexText, token, hasToken := strings.Cut(digits, ":")
+	if len(indexText) == 0 || len(indexText) > 6 || hasToken && (len(token) != 32 || strings.Trim(token, "0123456789abcdef") != "") {
+		return 0, false
+	}
+	index, err := strconv.Atoi(indexText)
+	if err != nil || index < 0 || strconv.Itoa(index) != indexText {
+		return 0, false
+	}
+	return index, true
+}
+
+func (m *callMedia) ref(index int) (string, bool) {
+	if index < 0 {
+		return "", false
+	}
+	if index < len(m.media) {
+		return m.media[index].ref, true
+	}
+	index -= len(m.media)
+	if m.form == nil || index >= len(m.form.files) {
+		return "", false
+	}
+	return m.fileRef(index), true
+}
+
+func (m *callMedia) fileRef(index int) string {
+	if index < len(m.fileRefs) {
+		return m.fileRefs[index]
+	}
+	return mediaRef(len(m.media) + index)
 }
 
 func (m *callMedia) readFiles() {
@@ -329,10 +390,13 @@ func (m *callMedia) item(ref string) (mediaItem, bool) {
 	}
 	if index < len(m.media) {
 		item := &m.media[index]
+		if item.ref != ref {
+			return mediaItem{}, false
+		}
 		return mediaItem{mime: item.mime, filename: item.filename, inline: item}, true
 	}
 	index -= len(m.media)
-	if m.form == nil || index >= len(m.form.files) {
+	if m.form == nil || index >= len(m.form.files) || m.fileRef(index) != ref {
 		return mediaItem{}, false
 	}
 	if m.readFiles(); m.files == nil {
@@ -387,8 +451,9 @@ func (m *callMedia) Attachments() []jsplugin.Attachment {
 	}
 	if m.form != nil {
 		for index, file := range m.form.files {
-			if item, ok := m.item(mediaRef(len(m.media) + index)); ok {
-				m.attachments = append(m.attachments, jsplugin.Attachment{Ref: mediaRef(len(m.media) + index), Kind: mediaKind(item.mime, item.filename),
+			ref := m.fileRef(index)
+			if item, ok := m.item(ref); ok {
+				m.attachments = append(m.attachments, jsplugin.Attachment{Ref: ref, Kind: mediaKind(item.mime, item.filename),
 					Mime: item.mime, Size: item.size(), Filename: file.filename, Path: file.name})
 			}
 		}
@@ -452,7 +517,7 @@ func (m *callMedia) walkAttachments(value gjson.Result, pointer, key, parentType
 			return true
 		})
 	case value.Type == gjson.String:
-		if index, ok := parseMediaRef(value.Str); ok && index < len(m.media) {
+		if index, ok := parseMediaRef(value.Str); ok && index < len(m.media) && m.media[index].ref == value.Str {
 			item := m.media[index]
 			m.attachments = append(m.attachments, jsplugin.Attachment{Ref: value.Str, Kind: mediaKind(item.mime, item.filename), Mime: item.mime,
 				Size: item.size(), Filename: item.filename, Path: pointer, Rewritable: rewritable(item)})

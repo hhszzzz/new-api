@@ -253,7 +253,7 @@ export function PromptWordlists() {
   ]
   return (
     <SectionPageLayout>
-      <SectionPageLayout.Title>{t('Prompt audit')}</SectionPageLayout.Title>
+      <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         <Button onClick={() => setImportOpen(true)}>
           {t('Import wordlist')}

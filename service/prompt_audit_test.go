@@ -22,8 +22,10 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -648,6 +650,231 @@ func TestPromptAuditDeferredStorageWaitsForAdmission(t *testing.T) {
 	DeferPromptAuditStored(c, request)
 	CommitPromptAuditStored(c)
 	assert.EqualValues(t, 1, countAudits())
+}
+
+func TestPromptAuditDeferredStorageKeepsTheProcessedPrompt(t *testing.T) {
+	withPromptWordlistTestDB(t)
+	configured := prompt_audit_setting.GetSetting()
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.RecordAll = true
+	configured.ProbeBlockEnabled = false
+	configured.PublishConfig()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	request := PromptAuditRequest{
+		Snapshot: dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
+			Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "before processing",
+		}}},
+		Protocol: "openai", Model: "guarded-model", Stage: "pre_distribution",
+	}
+	_, apiErr := InspectPrompt(c, request)
+	require.Nil(t, apiErr)
+	DeferPromptAuditStored(c, request)
+	request.Snapshot.Segments[0].Text = "after processing"
+	request.Stage = "request_processing"
+	ReplaceDeferredPromptAuditStored(c, request)
+	CommitPromptAuditStored(c)
+
+	var audit model.PromptAudit
+	require.NoError(t, model.DB.Order("id desc").First(&audit).Error)
+	assert.Contains(t, string(audit.FullPrompt), "after processing")
+	assert.NotContains(t, string(audit.FullPrompt), "before processing")
+	assert.Equal(t, "request_processing", audit.Stage)
+}
+
+func TestPromptAuditSnapshotChangedDetectsProcessedPromptChanges(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	original := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
+		Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "original",
+	}}}
+	setPromptAuditSnapshotBaseline(c, original)
+	assert.False(t, PromptAuditSnapshotChanged(c, original))
+	processed := original
+	processed.Segments = append([]dto.PromptAuditSegment(nil), original.Segments...)
+	processed.Segments[0].Text = "processed"
+	assert.True(t, PromptAuditSnapshotChanged(c, processed))
+}
+
+func TestPromptAuditSnapshotFromBodyUsesTheBodyProtocol(t *testing.T) {
+	for _, test := range []struct {
+		name, format, path, body string
+		want                     []string
+	}{
+		{name: "chat", format: "openai", path: "/v1/chat/completions", body: `{"messages":[{"role":"user","content":"chat prompt"}]}`, want: []string{"chat prompt"}},
+		{name: "responses", format: "openai_responses", path: "/v1/responses", body: `{"input":"responses prompt"}`, want: []string{"responses prompt"}},
+		{name: "claude", format: "claude", path: "/v1/messages", body: `{"messages":[{"role":"user","content":"claude prompt"}]}`, want: []string{"claude prompt"}},
+		{name: "compatible image", format: "openai_image", path: "/v1/images/edits", body: `{"prompt":"image edit","input":"other field"}`, want: []string{"image edit"}},
+		{name: "Imagen", format: "openai_image", path: "/v1/images/generations", body: `{"instances":[{"prompt":"first image"},{"prompt":"second image"}]}`, want: []string{"first image", "second image"}},
+		{name: "Replicate", format: "openai_image", path: "/v1/images/generations", body: `{"input":{"prompt":"rewritten image","image_prompt":"https://example.com/image.png"}}`, want: []string{"rewritten image"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot, err := PromptAuditSnapshotFromBody(relaytypes.RelayFormat(test.format), test.path, []byte(test.body))
+			require.NoError(t, err)
+			segments := snapshot.OrderedSegments()
+			require.Len(t, segments, len(test.want))
+			for i, text := range test.want {
+				assert.Equal(t, text, segments[i].Text)
+			}
+		})
+	}
+}
+
+func TestPromptAuditSnapshotFromBodyRejectsUnknownPromptShape(t *testing.T) {
+	_, err := PromptAuditSnapshotFromBody(relaytypes.RelayFormatOpenAI, "/v1/chat/completions", []byte(`{"vendor_prompt":"blocked-marker"}`))
+	require.Error(t, err)
+
+	snapshot, err := PromptAuditSnapshotFromBody(relaytypes.RelayFormatOpenAI, "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":""}]}`))
+	require.NoError(t, err, "an explicitly present but empty known prompt remains a valid inspected shape")
+	assert.Empty(t, snapshot.OrderedSegments())
+}
+
+func TestPromptAuditReinspectionBlocksChangedRequestPluginPrompt(t *testing.T) {
+	withPromptWordlistTestDB(t)
+	require.NoError(t, i18n.Init())
+	setting.SensitiveWordsFromString("blocked-marker")
+	configured := prompt_audit_setting.GetSetting()
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.ProbeBlockEnabled = false
+	configured.RecordAll = false
+	configured.ScopePolicies = map[dto.PromptAuditScope]prompt_audit_setting.ScopePolicy{
+		dto.PromptScopeUser: {LibraryIDs: []string{prompt_audit_setting.ManualWordlistID}},
+	}
+	configured.PublishConfig()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set("role", common.RoleCommonUser)
+	original := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
+		Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "safe input",
+	}}}
+	result, apiErr := InspectPrompt(c, PromptAuditRequest{Snapshot: original, Protocol: "openai", Model: "guarded-model", Stage: "pre_distribution"})
+	require.Nil(t, apiErr)
+	assert.False(t, result.Blocked)
+	common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+	processed := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
+		Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "blocked-marker",
+	}}}
+	apiErr = ReinspectPromptAfterRequestProcessing(c, PromptAuditRequest{Snapshot: processed, Protocol: "openai", Model: "guarded-model"})
+	require.NotNil(t, apiErr)
+	assert.Equal(t, hosttypes.ErrorCodeSensitiveWordsDetected, apiErr.GetErrorCode())
+	results := promptAuditResultsFromContext(c)
+	require.Len(t, results, 2)
+	assert.True(t, results[1].Blocked)
+	var audit model.PromptAudit
+	require.NoError(t, model.DB.Where("stage = ?", "request_processing").First(&audit).Error)
+	assert.Contains(t, string(audit.FullPrompt), "blocked-marker")
+}
+
+func TestReinspectOutboundTaskPromptFailsClosedWhenEnforcedBodyCannotBeParsed(t *testing.T) {
+	withPromptWordlistTestDB(t)
+	require.NoError(t, i18n.Init())
+	configured := prompt_audit_setting.GetSetting()
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.ProbeBlockEnabled = false
+	configured.RecordAll = false
+	configured.PublishConfig()
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"prompt":"safe"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+	assert.True(t, PromptAuditEnforcesInput(c))
+
+	apiErr := ReinspectOutboundTaskPrompt(c, "task", "video-model", strings.NewReader("not-json"))
+	require.NotNil(t, apiErr)
+	assert.Equal(t, hosttypes.ErrorCodePromptAuditUnavailable, apiErr.GetErrorCode())
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+}
+
+func TestReinspectOutboundTaskPromptUpdatesAnEmptyPrompt(t *testing.T) {
+	withPromptWordlistTestDB(t)
+	require.NoError(t, i18n.Init())
+	configured := prompt_audit_setting.GetSetting()
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.ProbeBlockEnabled = false
+	configured.RecordAll = false
+	configured.PublishConfig()
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"prompt":"safe"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	original := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{Scope: dto.PromptScopeTask, Role: "user", User: true, Text: "safe"}}}
+	_, apiErr := InspectPrompt(c, PromptAuditRequest{Snapshot: original, Protocol: "task", Model: "video-model"})
+	require.Nil(t, apiErr)
+	common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+
+	apiErr = ReinspectOutboundTaskPrompt(c, "task", "video-model", strings.NewReader(`{"prompt":""}`))
+	require.Nil(t, apiErr)
+	assert.False(t, PromptAuditSnapshotChanged(c, dto.PromptAuditSnapshot{}), "the empty provider prompt must become the output-audit context")
+}
+
+func TestReinspectOutboundTaskPromptFailsClosedWhenPromptMovesToUnknownField(t *testing.T) {
+	withPromptWordlistTestDB(t)
+	require.NoError(t, i18n.Init())
+	configured := prompt_audit_setting.GetSetting()
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.ProbeBlockEnabled = false
+	configured.RecordAll = false
+	configured.PublishConfig()
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"prompt":"safe"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	original := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{Scope: dto.PromptScopeTask, Role: "user", User: true, Text: "safe"}}}
+	_, apiErr := InspectPrompt(c, PromptAuditRequest{Snapshot: original, Protocol: "task", Model: "video-model"})
+	require.Nil(t, apiErr)
+	common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+	assert.True(t, PromptAuditEnforcesInput(c))
+
+	apiErr = ReinspectOutboundTaskPrompt(c, "task", "video-model", strings.NewReader(`{"vendor_prompt":"blocked-marker"}`))
+	require.NotNil(t, apiErr)
+	assert.Equal(t, hosttypes.ErrorCodePromptAuditUnavailable, apiErr.GetErrorCode())
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+}
+
+func TestReinspectOutboundTaskPromptSupportsUrlEncodedBodies(t *testing.T) {
+	withPromptWordlistTestDB(t)
+	require.NoError(t, i18n.Init())
+	configured := prompt_audit_setting.GetSetting()
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.ProbeBlockEnabled = false
+	configured.RecordAll = false
+	configured.PublishConfig()
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader("prompt=safe"))
+	c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	original := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{Scope: dto.PromptScopeTask, Role: "user", User: true, Text: "safe"}}}
+	_, apiErr := InspectPrompt(c, PromptAuditRequest{Snapshot: original, Protocol: "task", Model: "video-model"})
+	require.Nil(t, apiErr)
+	common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+
+	apiErr = ReinspectOutboundTaskPrompt(c, "task", "video-model", strings.NewReader("prompt=after%20processing"))
+	require.Nil(t, apiErr)
+	processed := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{Scope: dto.PromptScopeTask, Role: "user", User: true, Text: "after processing"}}}
+	assert.False(t, PromptAuditSnapshotChanged(c, processed))
+}
+
+func TestReinspectOutboundTaskPromptUsesTheBuiltBodyShape(t *testing.T) {
+	withPromptWordlistTestDB(t)
+	require.NoError(t, i18n.Init())
+	configured := prompt_audit_setting.GetSetting()
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.ProbeBlockEnabled = false
+	configured.RecordAll = false
+	configured.PublishConfig()
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`prompt=safe`))
+	c.Request.Header.Set("Content-Type", "multipart/form-data; boundary=client-boundary")
+	original := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{Scope: dto.PromptScopeTask, Role: "user", User: true, Text: "safe"}}}
+	_, apiErr := InspectPrompt(c, PromptAuditRequest{Snapshot: original, Protocol: "task", Model: "video-model"})
+	require.Nil(t, apiErr)
+	common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+
+	apiErr = ReinspectOutboundTaskPrompt(c, "task", "video-model", strings.NewReader(`{"prompt":"processed JSON prompt"}`))
+	require.Nil(t, apiErr)
+	processed := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{Scope: dto.PromptScopeTask, Role: "user", User: true, Text: "processed JSON prompt"}}}
+	assert.False(t, PromptAuditSnapshotChanged(c, processed))
 }
 
 func TestPromptAuditPreviewFallsBackToTheLatestUserBlock(t *testing.T) {

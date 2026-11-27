@@ -114,6 +114,11 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
     meta: { errorToast: false },
   })
   const result = mutation.data
+  const resetResult = () => {
+    mutation.reset()
+    setInputError('')
+    setSentBody('')
+  }
 
   const run = () => {
     let parsed: unknown
@@ -161,15 +166,17 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
           </FieldLabel>
           <Select
             value={format}
+            disabled={mutation.isPending}
             items={REQUEST_PLUGIN_DRY_RUN_FORMATS.map((item) => ({
               value: item.value,
-              label: item.label,
+              label: t(item.label),
             }))}
             onValueChange={(value) => {
               const next = REQUEST_PLUGIN_DRY_RUN_FORMATS.find(
                 (item) => item.value === value
               )
               if (!next) return
+              resetResult()
               setFormat(next.value)
               setModel(next.model)
               setBody(
@@ -190,7 +197,7 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
             <SelectContent>
               {REQUEST_PLUGIN_DRY_RUN_FORMATS.map((item) => (
                 <SelectItem key={item.value} value={item.value}>
-                  {item.label}
+                  {t(item.label)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -204,7 +211,11 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
             id='request-plugin-dry-run-model'
             value={model}
             placeholder={DEFAULT_FORMAT.model}
-            onChange={(event) => setModel(event.target.value)}
+            disabled={mutation.isPending}
+            onChange={(event) => {
+              resetResult()
+              setModel(event.target.value)
+            }}
           />
         </Field>
         <Field>
@@ -216,7 +227,11 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
             aria-label={t('Group')}
             options={props.groups.map((item) => ({ value: item, label: item }))}
             value={group}
-            onValueChange={(value) => setGroup(value ?? '')}
+            disabled={mutation.isPending}
+            onValueChange={(value) => {
+              resetResult()
+              setGroup(value ?? '')
+            }}
             placeholder={t('Optional, for example: default')}
             allowCustomValue
           />
@@ -230,7 +245,11 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
             inputMode='numeric'
             value={channelId}
             placeholder={t('Optional, for example: 12')}
-            onChange={(event) => setChannelId(event.target.value)}
+            disabled={mutation.isPending}
+            onChange={(event) => {
+              resetResult()
+              setChannelId(event.target.value)
+            }}
           />
           <FieldDescription>
             {t('Also runs the instances this channel adds.')}
@@ -245,7 +264,11 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
           id='request-plugin-dry-run-body'
           ariaLabel={t('Request body')}
           value={body}
-          onChange={setBody}
+          disabled={mutation.isPending}
+          onChange={(value) => {
+            resetResult()
+            setBody(value)
+          }}
           heightClassName='h-56 min-h-56 max-h-56'
         />
         {inputError && <FieldError>{t(inputError)}</FieldError>}

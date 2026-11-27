@@ -23,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
@@ -245,8 +246,9 @@ func (r *replyCheck) add(output *replyOutput, text string) {
 // markUnchecked records every instance as unable to read the answer.
 func (r *replyCheck) markUnchecked() {
 	for _, target := range r.targets {
+		target.unchecked = true
 		if target.action == "" {
-			target.action, target.unchecked = "unchecked", true
+			target.action = "unchecked"
 		}
 	}
 }
@@ -413,7 +415,7 @@ func (r *replyCheck) callTarget(target *replyTarget, outputs []jsplugin.ReplyOut
 	}
 	if result.Action == "stop" {
 		target.action, target.rejected = "stop", result.Code
-	} else if target.action == "" {
+	} else if target.action == "" || target.action == "unchecked" {
 		target.action = "continue"
 	}
 	return result, nil
@@ -675,6 +677,10 @@ func geminiFields(r *replyCheck, candidate gjson.Result, position int) []replyFi
 // answer the host cannot read is returned as it is and recorded as
 // unchecked.
 func (r *replyCheck) whole(format relaytypes.RelayFormat, body []byte) []byte {
+	if !gjson.ValidBytes(body) {
+		r.markUnchecked()
+		return body
+	}
 	fields, readable := r.answerFields(format, body)
 	if !readable {
 		r.markUnchecked()
@@ -779,6 +785,12 @@ type replyWriter struct {
 	buffer  []byte
 	queue   []*replyEvent
 	stopped bool
+	// responsesSequence is the last sequence number written to a Responses
+	// stream. Reply checks can synthesize delta events when a full-text event
+	// is the first text for an output, so sequence numbers are assigned when
+	// events leave the queue rather than when the handler writes them.
+	responsesSequence     int
+	responsesSequenceSeen bool
 	// socket is set on a WebSocket, where each event is one message: it
 	// sends one to the client. info is then nil when the session keeps the
 	// steps and the record itself.
@@ -1044,6 +1056,8 @@ func (w *replyWriter) event(block []byte) {
 		}
 		event.data = []byte(payload)
 		event.fields, event.full, ends, endAll = w.eventFields(parsed)
+	} else if payload != "" && !endAll {
+		w.check.markUnchecked()
 	}
 	w.take(event, ends, endAll)
 }
@@ -1394,6 +1408,9 @@ func (w *replyWriter) emit(event *replyEvent) {
 			}
 		}
 	}
+	if w.format == relaytypes.RelayFormatOpenAIResponses && gjson.ValidBytes(data) {
+		data = w.sequenceResponsesEvent(data)
+	}
 	if bytes.Equal(data, event.data) {
 		w.out(event.raw)
 		return
@@ -1454,6 +1471,9 @@ func (w *replyWriter) deltaEvent(output *replyOutput, text string) []byte {
 		data = gin.H{"candidates": []gin.H{{"index": output.index, "content": gin.H{"role": "model", "parts": []gin.H{{"text": text}}}}}}
 	}
 	encoded, _ := common.Marshal(data)
+	if w.format == relaytypes.RelayFormatOpenAIResponses && gjson.ValidBytes(encoded) {
+		encoded = w.sequenceResponsesEvent(encoded)
+	}
 	if w.socket != nil {
 		return encoded
 	}
@@ -1461,6 +1481,26 @@ func (w *replyWriter) deltaEvent(output *replyOutput, text string) []byte {
 		return []byte("event: " + name + "\ndata: " + string(encoded) + "\n\n")
 	}
 	return []byte("data: " + string(encoded) + "\n\n")
+}
+
+func (w *replyWriter) sequenceResponsesEvent(data []byte) []byte {
+	sequence := gjson.GetBytes(data, "sequence_number")
+	if sequence.Type == gjson.Number {
+		value := int(sequence.Int())
+		if !w.responsesSequenceSeen || value > w.responsesSequence {
+			w.responsesSequence, w.responsesSequenceSeen = value, true
+			return data
+		}
+	}
+	if w.responsesSequenceSeen {
+		w.responsesSequence++
+	} else {
+		w.responsesSequence, w.responsesSequenceSeen = 0, true
+	}
+	if next, err := sjson.SetBytes(data, "sequence_number", w.responsesSequence); err == nil {
+		return next
+	}
+	return data
 }
 
 // stopStream ends a stopped stream with an error event in the client's format
@@ -1491,10 +1531,26 @@ func (w *replyWriter) stopStream() {
 		return
 	}
 	apiErr := w.stopError()
-	encoded, _ := common.Marshal(replyErrorBody(w.c, w.format, apiErr))
-	if w.format == relaytypes.RelayFormatClaude {
+	if w.format == relaytypes.RelayFormatOpenAIResponses {
+		openAIErr := apiErr.ToOpenAIError(common.UpstreamAddresses(w.c)...)
+		sequenceNumber := w.nextResponsesSequenceNumber()
+		code := openAIErr.Code
+		if code == nil {
+			code = "server_error"
+		}
+		param := openAIErr.Param
+		if value, ok := param.(string); ok && value == "" {
+			param = nil
+		}
+		payload, _ := common.Marshal(relaydto.ResponsesErrorEvent{
+			Type: "error", Code: code, Message: openAIErr.Message, Param: param, SequenceNumber: sequenceNumber,
+		})
+		_, _ = w.ResponseWriter.Write([]byte("event: error\ndata: " + string(payload) + "\n\n"))
+	} else if w.format == relaytypes.RelayFormatClaude {
+		encoded, _ := common.Marshal(replyErrorBody(w.c, w.format, apiErr))
 		_, _ = w.ResponseWriter.Write([]byte("event: error\ndata: " + string(encoded) + "\n\n"))
 	} else {
+		encoded, _ := common.Marshal(replyErrorBody(w.c, w.format, apiErr))
 		_, _ = w.ResponseWriter.Write([]byte("data: " + string(encoded) + "\n\ndata: [DONE]\n\n"))
 	}
 	w.ResponseWriter.Flush()
@@ -1517,6 +1573,15 @@ func (w *replyWriter) sync() {
 
 // endStream ends the outputs of a stream: the instances read the rest of the
 // text, and every event waiting goes out.
+func (w *replyWriter) nextResponsesSequenceNumber() int {
+	if w.responsesSequenceSeen {
+		w.responsesSequence++
+	} else {
+		w.responsesSequence, w.responsesSequenceSeen = 0, true
+	}
+	return w.responsesSequence
+}
+
 func (w *replyWriter) endStream() {
 	var batch []*replyOutput
 	for _, index := range w.check.order {
@@ -1532,6 +1597,7 @@ func (w *replyWriter) endStream() {
 	}
 	w.drain(true)
 	if len(w.buffer) > 0 {
+		w.check.markUnchecked()
 		w.out(w.buffer)
 		w.buffer = nil
 	}

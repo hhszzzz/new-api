@@ -45,6 +45,10 @@ export function revoke(ctx) {
 }
 `
 
+const providerPluginTestPassword = "provider-plugin-test-password"
+
+var providerPluginTestIdentity service.AuthIdentity
+
 // revokeServer records the tokens the plugin revokes.
 type revokeServer struct {
 	*httptest.Server
@@ -74,9 +78,32 @@ func (s *revokeServer) tokens() []string {
 func setupProviderPluginControllerTest(t *testing.T, pluginKey string) {
 	t.Helper()
 	setupTaskPluginBindChannelTest(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.AuthFlow{}))
+	previousIdentity := providerPluginTestIdentity
+	previousSecret := common.SessionSecret
+	previousPasswordLoginEnabled := common.PasswordLoginEnabled
+	common.SessionSecret = "provider-plugin-controller-test-secret"
+	common.PasswordLoginEnabled = true
+	t.Cleanup(func() {
+		providerPluginTestIdentity = previousIdentity
+		common.SessionSecret = previousSecret
+		common.PasswordLoginEnabled = previousPasswordLoginEnabled
+	})
+	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.AuthFlow{}))
+	password, err := common.Password2Hash(providerPluginTestPassword)
+	require.NoError(t, err)
+	user := &model.User{
+		Username: "provider-plugin-admin", Password: password,
+		Role: common.RoleRootUser, Status: common.UserStatusEnabled,
+		Group: "default", AuthVersion: 1,
+	}
+	require.NoError(t, model.DB.Create(user).Error)
+	require.NoError(t, model.PublishUserAuthCache(user.Id))
+	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "provider-plugin-test")
+	require.NoError(t, err)
+	providerPluginTestIdentity, err = service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
 	service.InitHttpClient()
-	_, err := jsplugin.DefaultRegistry.Register(strings.ReplaceAll(loginPluginSource, "%KEY%", pluginKey), jsplugin.Options{})
+	_, err = jsplugin.DefaultRegistry.Register(strings.ReplaceAll(loginPluginSource, "%KEY%", pluginKey), jsplugin.Options{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(pluginKey) })
 }
@@ -90,22 +117,52 @@ type channelAPIResponse struct {
 // callChannelAPI runs a channel handler as the root user signed in with a
 // browser session.
 func callChannelAPI(t *testing.T, handler gin.HandlerFunc, method, target, body string, params ...gin.Param) (channelAPIResponse, string) {
+	return callChannelAPIWithHeaders(t, handler, method, target, body, nil, params...)
+}
+
+func callChannelAPIWithHeaders(t *testing.T, handler gin.HandlerFunc, method, target, body string, headers map[string]string, params ...gin.Param) (channelAPIResponse, string) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Set("id", 1)
 	c.Set("role", common.RoleRootUser)
-	c.Set("session_id", "browser-session")
-	c.Set("auth_version", int64(1))
-	c.Set("session_version", int64(1))
+	if providerPluginTestIdentity.UserID > 0 {
+		c.Set("id", providerPluginTestIdentity.UserID)
+		c.Set("session_id", providerPluginTestIdentity.SessionID)
+		c.Set("auth_version", providerPluginTestIdentity.UserAuthVersion)
+		c.Set("session_version", providerPluginTestIdentity.SessionVersion)
+	} else {
+		c.Set("session_id", "browser-session")
+		c.Set("auth_version", int64(1))
+		c.Set("session_version", int64(1))
+	}
 	c.Request = httptest.NewRequest(method, target, strings.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
+	for key, value := range headers {
+		c.Request.Header.Set(key, value)
+	}
 	c.Params = params
 	handler(c)
 	var response channelAPIResponse
-	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response), recorder.Body.String())
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response), recorder.Body.String())
 	return response, recorder.Body.String()
+}
+
+func pluginLoginProof(t *testing.T, channelID int, keyIndex *int, add bool) string {
+	t.Helper()
+	context, err := common.Marshal(service.ChannelPluginLoginContext{
+		ChannelID: channelID, KeyIndex: keyIndex, Add: add,
+	})
+	require.NoError(t, err)
+	proof, err := service.VerifySecurityInput(providerPluginTestIdentity, service.VerificationInput{
+		Method:   service.VerificationMethodPassword,
+		Scope:    service.VerificationScopeChannelPluginLogin,
+		Context:  context,
+		Password: providerPluginTestPassword,
+	})
+	require.NoError(t, err)
+	return proof.ProofToken
 }
 
 func idParam(id int) gin.Param { return gin.Param{Key: "id", Value: fmt.Sprint(id)} }
@@ -144,7 +201,7 @@ func TestAddChannelWithoutKeyForALoginPlugin(t *testing.T) {
 			var data struct {
 				IDs []int `json:"ids"`
 			}
-			require.NoError(t, json.Unmarshal(response.Data, &data))
+			require.NoError(t, common.Unmarshal(response.Data, &data))
 			require.Len(t, data.IDs, 1)
 			stored, err := model.GetChannelById(data.IDs[0], true)
 			require.NoError(t, err)
@@ -172,7 +229,7 @@ func TestAddChannelWithoutKeyForALoginPlugin(t *testing.T) {
 		var data struct {
 			IDs []int `json:"ids"`
 		}
-		require.NoError(t, json.Unmarshal(response.Data, &data))
+		require.NoError(t, common.Unmarshal(response.Data, &data))
 		assert.Len(t, data.IDs, 2)
 		for _, id := range data.IDs {
 			stored, err := model.GetChannelById(id, true)
@@ -233,12 +290,12 @@ func TestChannelKeyShowsCredentialSummaries(t *testing.T) {
 	var data struct {
 		Key string `json:"key"`
 	}
-	require.NoError(t, json.Unmarshal(response.Data, &data))
+	require.NoError(t, common.Unmarshal(response.Data, &data))
 	lines := strings.Split(data.Key, "\n")
 	require.Len(t, lines, 2)
 	assert.Equal(t, "sk-static", lines[0])
 	var summary map[string]any
-	require.NoError(t, json.Unmarshal([]byte(lines[1]), &summary))
+	require.NoError(t, common.Unmarshal([]byte(lines[1]), &summary))
 	assert.Equal(t, map[string]any{"type": "plugin_credential", "plugin": "ctl-reveal", "account_id": "acct-secret-token", "label": "secret-token@example.com", "expires_at": float64(0), "needs_login": false}, summary)
 
 	response, raw = callChannelAPI(t, ManageMultiKeys, http.MethodPost, "/api/channel/multi_key/manage", fmt.Sprintf(`{"channel_id":%d,"action":"get_key_status"}`, channel.Id))
@@ -259,7 +316,7 @@ func TestCopyChannelDropsCredentials(t *testing.T) {
 		var data struct {
 			ID int `json:"id"`
 		}
-		require.NoError(t, json.Unmarshal(response.Data, &data))
+		require.NoError(t, common.Unmarshal(response.Data, &data))
 		copied, err := model.GetChannelById(data.ID, true)
 		require.NoError(t, err)
 		return copied
@@ -327,13 +384,14 @@ func TestPluginLoginAPI(t *testing.T) {
 	setupProviderPluginControllerTest(t, "ctl-api")
 	channel := insertPluginChannel(t, "ctl-api", "https://vendor.example", "", false)
 
-	response, raw := callChannelAPI(t, StartPluginLogin, http.MethodPost, "/api/channel/plugin_login", `{"key_index":null}`, idParam(channel.Id))
+	response, raw := callChannelAPIWithHeaders(t, StartPluginLogin, http.MethodPost, "/api/channel/plugin_login", `{"key_index":null}`,
+		map[string]string{"X-Security-Proof": pluginLoginProof(t, channel.Id, nil, false)}, idParam(channel.Id))
 	require.True(t, response.Success, raw)
 	var started struct {
 		Flow string         `json:"flow"`
 		Step map[string]any `json:"step"`
 	}
-	require.NoError(t, json.Unmarshal(response.Data, &started))
+	require.NoError(t, common.Unmarshal(response.Data, &started))
 	require.NotEmpty(t, started.Flow)
 	assert.Equal(t, "fields", started.Step["type"])
 	assert.NotContains(t, raw, "session-secret")
@@ -354,11 +412,11 @@ func TestPluginLoginAPI(t *testing.T) {
 	require.NoError(t, model.DB.Find(&audits).Error)
 	require.Len(t, audits, 1)
 	assert.Equal(t, "channel.update", audits[0].Other.Op.Action)
-	params, err := json.Marshal(audits[0].Other.Op.Params)
+	params, err := common.Marshal(audits[0].Other.Op.Params)
 	require.NoError(t, err)
 	assert.Contains(t, string(params), `"label":"user@example.com"`)
 	assert.Contains(t, string(params), `"account_id":"acct-7"`)
-	encoded, err := json.Marshal(audits[0])
+	encoded, err := common.Marshal(audits[0])
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "tok-123")
 
@@ -388,18 +446,21 @@ func TestPluginLoginAPI(t *testing.T) {
 	})
 
 	t.Run("an added account cannot target a credential", func(t *testing.T) {
-		response, raw := callChannelAPI(t, StartPluginLogin, http.MethodPost, "/api/channel/plugin_login", `{"add":true,"key_index":0}`, idParam(channel.Id))
+		keyIndex := 0
+		response, raw := callChannelAPIWithHeaders(t, StartPluginLogin, http.MethodPost, "/api/channel/plugin_login", `{"add":true,"key_index":0}`,
+			map[string]string{"X-Security-Proof": pluginLoginProof(t, channel.Id, &keyIndex, true)}, idParam(channel.Id))
 		assert.False(t, response.Success, raw)
 		assert.Equal(t, "Adding an account cannot target an existing credential", response.Message)
 	})
 
 	t.Run("an added account turns the channel multi-key", func(t *testing.T) {
-		response, raw := callChannelAPI(t, StartPluginLogin, http.MethodPost, "/api/channel/plugin_login", `{"add":true}`, idParam(channel.Id))
+		response, raw := callChannelAPIWithHeaders(t, StartPluginLogin, http.MethodPost, "/api/channel/plugin_login", `{"add":true}`,
+			map[string]string{"X-Security-Proof": pluginLoginProof(t, channel.Id, nil, true)}, idParam(channel.Id))
 		require.True(t, response.Success, raw)
 		var added struct {
 			Flow string `json:"flow"`
 		}
-		require.NoError(t, json.Unmarshal(response.Data, &added))
+		require.NoError(t, common.Unmarshal(response.Data, &added))
 		response, raw = callChannelAPI(t, ContinuePluginLogin, http.MethodPost, "/api/channel/plugin_login/continue",
 			fmt.Sprintf(`{"flow":%q,"input":{"fields":{"api_token":"tok-1234"}}}`, added.Flow), idParam(channel.Id))
 		require.True(t, response.Success, raw)
@@ -413,6 +474,42 @@ func TestPluginLoginAPI(t *testing.T) {
 		assert.True(t, stored.ChannelInfo.IsMultiKey)
 		assert.Equal(t, 2, stored.ChannelInfo.MultiKeySize)
 	})
+}
+
+func TestPluginLoginRequiresSingleUseContextBoundProof(t *testing.T) {
+	setupProviderPluginControllerTest(t, "ctl-proof")
+	line := pluginCredentialLine(t, "ctl-proof", "existing")
+	channel := insertPluginChannel(t, "ctl-proof", "https://vendor.example", line, false)
+	before := func() int64 {
+		t.Helper()
+		var count int64
+		require.NoError(t, model.DB.Model(&model.AuthFlow{}).Where("purpose = ?", model.AuthFlowPurposePluginLogin).Count(&count).Error)
+		return count
+	}
+
+	response, raw := callChannelAPI(t, StartPluginLogin, http.MethodPost, "/api/channel/plugin_login", `{"key_index":0}`, idParam(channel.Id))
+	assert.False(t, response.Success, raw)
+	assert.Contains(t, raw, "SECURITY_PROOF_REQUIRED")
+	assert.Zero(t, before())
+
+	keyIndex := 0
+	proof := pluginLoginProof(t, channel.Id, &keyIndex, false)
+	response, raw = callChannelAPIWithHeaders(t, StartPluginLogin, http.MethodPost, "/api/channel/plugin_login", `{"key_index":null}`,
+		map[string]string{"X-Security-Proof": proof}, idParam(channel.Id))
+	assert.False(t, response.Success, raw)
+	assert.Contains(t, raw, "SECURITY_PROOF_CONTEXT_MISMATCH")
+	assert.Zero(t, before(), "a proof for a different credential must not create a flow")
+
+	response, raw = callChannelAPIWithHeaders(t, StartPluginLogin, http.MethodPost, "/api/channel/plugin_login", `{"key_index":0}`,
+		map[string]string{"X-Security-Proof": proof}, idParam(channel.Id))
+	require.True(t, response.Success, raw)
+	assert.EqualValues(t, 1, before())
+
+	response, raw = callChannelAPIWithHeaders(t, StartPluginLogin, http.MethodPost, "/api/channel/plugin_login", `{"key_index":0}`,
+		map[string]string{"X-Security-Proof": proof}, idParam(channel.Id))
+	assert.False(t, response.Success, raw)
+	assert.Contains(t, raw, "SECURITY_PROOF_CONSUMED")
+	assert.EqualValues(t, 1, before())
 }
 
 func TestFetchModelsOfAProviderChannel(t *testing.T) {
@@ -573,6 +670,31 @@ func TestFetchModelsOfAProviderChannel(t *testing.T) {
 	}
 }
 
+func TestSendChannelRequestReturnsRedirectWithoutForwardingPluginCredentials(t *testing.T) {
+	service.InitHttpClient()
+	var attackerRequests atomic.Int32
+	attacker := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		attackerRequests.Add(1)
+	}))
+	t.Cleanup(attacker.Close)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "secret-vendor-key", r.Header.Get("X-Vendor-Key"))
+		w.Header().Set("Location", attacker.URL+"/collect")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(upstream.Close)
+	request, err := http.NewRequest(http.MethodGet, upstream.URL+"/models", nil)
+	require.NoError(t, err)
+	request.Header.Set("X-Vendor-Key", "secret-vendor-key")
+
+	response, err := sendChannelRequest(&model.Channel{}, request)
+
+	require.NoError(t, err)
+	defer response.Body.Close()
+	assert.Equal(t, http.StatusFound, response.StatusCode, "the plugin can inspect and handle the redirect")
+	assert.EqualValues(t, 0, attackerRequests.Load(), "a redirect cannot forward arbitrary credential headers")
+}
+
 // TestProviderChannelManagementDatabaseMatrix runs the channel writes and
 // queries the provider part adds on every configured database: set
 // TEST_MYSQL_DSN or TEST_POSTGRES_DSN (URL form) to include them.
@@ -595,7 +717,7 @@ func TestProviderChannelManagementDatabaseMatrix(t *testing.T) {
 				var data struct {
 					IDs []int `json:"ids"`
 				}
-				require.NoError(t, json.Unmarshal(response.Data, &data))
+				require.NoError(t, common.Unmarshal(response.Data, &data))
 				return data.IDs
 			}
 			addBody := func(mode, key string) string {

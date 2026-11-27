@@ -117,22 +117,44 @@ func TestHeaderPatchRejectsInjection(t *testing.T) {
 	require.ErrorContains(t, err, "is invalid")
 }
 
+func TestHeaderPatchRejectsCaseDuplicateNames(t *testing.T) {
+	_, _, err := Apply(nil, http.Header{}, []Effect{{Type: EffectHeaderPatch, Set: map[string]string{"X-Mode": "first", "x-mode": "second"}}}, nil)
+	require.ErrorContains(t, err, "refer to the same name")
+}
+
 func TestDecodeEffectsRejectsMalformedEffects(t *testing.T) {
 	for name, text := range map[string]string{
-		"not an array":    `{}`,
-		"unknown type":    `[{"type":"body.replace"}]`,
-		"unknown member":  `[{"type":"json.patch","ops":[],"extra":1}]`,
-		"missing ops":     `[{"type":"json.patch"}]`,
-		"unknown op":      `[{"type":"json.patch","ops":[{"op":"merge","path":"/a"}]}]`,
-		"op extra member": `[{"type":"json.patch","ops":[{"op":"remove","path":"/a","value":1}]}]`,
-		"missing value":   `[{"type":"json.patch","ops":[{"op":"add","path":"/a"}]}]`,
-		"missing from":    `[{"type":"json.patch","ops":[{"op":"move","path":"/a"}]}]`,
-		"set not strings": `[{"type":"header.patch","set":{"X":1}}]`,
-		"remove a string": `[{"type":"header.patch","remove":"X"}]`,
+		"not an array":      `{}`,
+		"null effects":      `null`,
+		"null item":         `[null]`,
+		"unknown type":      `[{"type":"body.replace"}]`,
+		"unknown member":    `[{"type":"json.patch","ops":[],"extra":1}]`,
+		"duplicate type":    `[{"type":"json.patch","type":"header.patch","ops":[]}]`,
+		"missing ops":       `[{"type":"json.patch"}]`,
+		"null ops":          `[{"type":"json.patch","ops":null}]`,
+		"object ops":        `[{"type":"json.patch","ops":{}}]`,
+		"unknown op":        `[{"type":"json.patch","ops":[{"op":"merge","path":"/a"}]}]`,
+		"op extra member":   `[{"type":"json.patch","ops":[{"op":"remove","path":"/a","value":1}]}]`,
+		"missing value":     `[{"type":"json.patch","ops":[{"op":"add","path":"/a"}]}]`,
+		"missing from":      `[{"type":"json.patch","ops":[{"op":"move","path":"/a"}]}]`,
+		"set not strings":   `[{"type":"header.patch","set":{"X":1}}]`,
+		"set null":          `[{"type":"header.patch","set":null}]`,
+		"duplicate set key": `[{"type":"header.patch","set":{"X":"1","X":"2"}}]`,
+		"remove a string":   `[{"type":"header.patch","remove":"X"}]`,
+		"remove null":       `[{"type":"header.patch","remove":null}]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := DecodeEffects([]byte(text))
 			require.Error(t, err)
+		})
+	}
+}
+
+func TestJSONPatchRejectsAmbiguousDuplicateObjectMembers(t *testing.T) {
+	for _, body := range []string{`{"a":1,"a":2}`, `{"":1,"":2}`, `{"nested":{"value":1,"value":2}}`} {
+		t.Run(body, func(t *testing.T) {
+			_, _, err := Apply([]byte(body), nil, decode(t, `[{"type":"json.patch","ops":[{"op":"add","path":"/new","value":true}]}]`), nil)
+			require.ErrorContains(t, err, "duplicate member")
 		})
 	}
 }
@@ -234,4 +256,22 @@ func TestCopyStopsAtTheBodyLimit(t *testing.T) {
 	patched, _, err := Apply(body, nil, decode(t, `[{"type":"json.patch","ops":[`+strings.Join(ops[:9], ",")+`]}]`), nil)
 	require.NoError(t, err)
 	assert.Greater(t, len(patched), 500_000)
+}
+
+func TestAddAndReplaceStopAtTheBodyLimit(t *testing.T) {
+	limit := constant.MaxRequestBodyMB
+	constant.MaxRequestBodyMB = 1
+	t.Cleanup(func() { constant.MaxRequestBodyMB = limit })
+	padding := strings.Repeat("x", 1<<20)
+
+	for name, operation := range map[string]string{
+		"add":     `{"op":"add","path":"/padding","value":"` + padding + `"}`,
+		"replace": `{"op":"replace","path":"/padding","value":"` + padding + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"padding":"short"}`)
+			_, _, err := Apply(body, nil, decode(t, `[{"type":"json.patch","ops":[`+operation+`]}]`), nil)
+			require.ErrorIs(t, err, common.ErrRequestBodyTooLarge)
+		})
+	}
 }

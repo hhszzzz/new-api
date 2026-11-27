@@ -90,7 +90,7 @@ function PromptAuditStatsBar(props: {
     return (
       <div className='flex flex-wrap items-center gap-2'>
         <span role='status' className='text-destructive text-xs'>
-          {t('Failed to load prompt audit statistics')}
+          {t('Failed to load prompt log statistics')}
         </span>
         <Button
           variant='ghost'

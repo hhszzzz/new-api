@@ -77,11 +77,11 @@ func TestChannelConfigSchemaRules(t *testing.T) {
 	assert.ErrorContains(t, compile(`keyHint: {en: "`+strings.Repeat("k", 257)+`"}`), "keyHint")
 
 	// A request processing plugin's configSchema has no per-model values, and
-	// only a channel plugin declares channel fields.
+	// only a task or provider plugin declares channel fields.
 	_, err := CompilePlugin(`export const meta = {`+providerMeta+`, configSchema: {type: "object", properties: {regions: {type: "object", title: {en: "R"}, additionalProperties: {type: "string", title: {en: "R"}}}}}}; export function ingress() {}`, Options{})
 	assert.ErrorContains(t, err, "additionalProperties")
 	_, err = CompilePlugin(`export const meta = {`+providerMeta+`, `+channelConfigMeta+`}; export function ingress() {}`, Options{})
-	assert.ErrorContains(t, err, "belongs to a channel")
+	assert.ErrorContains(t, err, "belongs to a task or provider part")
 }
 
 func TestConfigAddressRoutes(t *testing.T) {

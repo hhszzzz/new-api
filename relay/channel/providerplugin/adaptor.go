@@ -89,7 +89,27 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	requestURL, err := a.Adaptor.GetRequestURL(info)
-	if err != nil || a.credential == nil || len(a.credential.Query) == 0 {
+	if err != nil {
+		return "", err
+	}
+	if a.plugin != nil {
+		validationURL := requestURL
+		if parsed, parseErr := url.Parse(requestURL); parseErr == nil {
+			switch strings.ToLower(parsed.Scheme) {
+			case "ws":
+				parsed.Scheme = "http"
+				validationURL = parsed.String()
+			case "wss":
+				parsed.Scheme = "https"
+				validationURL = parsed.String()
+			}
+		}
+		allowedHosts := append(slices.Clone(a.plugin.Meta.AllowedHosts), a.plugin.ChannelConfigURLHosts(a.config)...)
+		if err := jsplugin.ValidateRequestURL(validationURL, info.ChannelBaseUrl, allowedHosts); err != nil {
+			return "", err
+		}
+	}
+	if a.credential == nil || len(a.credential.Query) == 0 {
 		return requestURL, err
 	}
 	parsed, err := url.Parse(requestURL)
@@ -248,6 +268,10 @@ func (a *Adaptor) doRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		if first.WebSocket != nil {
+			if service.PromptAuditEnforcesInput(c) {
+				return nil, service.PromptAuditUnavailableError(c)
+			}
+			service.MarkDeferredPromptAuditCoverageIncomplete(c)
 			return a.openWebSocket(c, info, first)
 		}
 		if first.HasBody() {
@@ -272,6 +296,24 @@ func (a *Adaptor) doRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	if pluginRoute && !formOrFile && body != nil {
 		if body, err = replaceFileMarkers(body, files); err != nil {
 			return nil, types.NewError(fmt.Errorf("plugin %s convertRequest result: %w", a.plugin.Meta.Key, err), types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+	}
+	if common.GetContextKeyBool(c, constant.ContextKeyPromptAuditChecked) && (formOrFile || !bytes.Equal(input.Body, body)) {
+		// Most prepareRequest hooks keep the gateway protocol. A converter may
+		// instead produce a vendor-specific schema; keep that coverage explicit.
+		format := info.GetFinalRequestRelayFormat()
+		snapshot, auditErr := service.PromptAuditSnapshotFromBody(format, c.Request.URL.Path, body)
+		if formOrFile || auditErr != nil {
+			if service.PromptAuditEnforcesInput(c) {
+				return nil, service.PromptAuditUnavailableError(c)
+			}
+			service.MarkDeferredPromptAuditCoverageIncomplete(c)
+		} else if apiErr := service.ReinspectPromptAfterRequestProcessing(c, service.PromptAuditRequest{
+			Snapshot: snapshot, Protocol: string(format), Model: info.OriginModelName, Stream: info.IsStream,
+			WordlistOnly:       info.IsMessagesCountTokensRequest(),
+			CoverageIncomplete: gjson.GetBytes(body, "previous_response_id").Str != "",
+		}); apiErr != nil {
+			return nil, apiErr
 		}
 	}
 	if pluginRoute {

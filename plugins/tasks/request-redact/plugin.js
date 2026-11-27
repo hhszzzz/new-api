@@ -412,10 +412,13 @@ function redactAttachments(rules, finalCheck, effects) {
   for (const attachment of utils.attachments()) {
     if (!attachment.ref || attachment.kind !== "document") continue;
     const read = utils.mediaText(attachment.ref);
-    if (!read || typeof read.text !== "string") continue;
+    if (!read) continue;
+    if (finalCheck !== "off" && (read.unchecked || typeof read.text !== "string")) return "attachment_unchecked";
+    if (finalCheck !== "off" && read.truncated) return "attachment_truncated";
+    if (typeof read.text !== "string") continue;
     const redacted = redact(rules, read.text);
     if (redacted.ruleId === "") continue;
-    if (finalCheck !== "off" && (attachment.rewritable !== true || read.truncated)) return redacted.ruleId;
+    if (finalCheck !== "off" && attachment.rewritable !== true) return redacted.ruleId;
     effects.push({ type: "media.text", media: Number(attachment.ref.slice(7, -1)), text: redacted.text });
   }
   return "";

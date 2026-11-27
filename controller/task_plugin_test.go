@@ -80,6 +80,22 @@ func cleanupTaskPluginControllerRuntime(t *testing.T, key string) {
 	})
 }
 
+func TestCommunityInstallReportDoesNotFollowRedirects(t *testing.T) {
+	redirectedRequest := make(chan struct{}, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		redirectedRequest <- struct{}{}
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", target.URL)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+
+	require.False(t, postCommunityPluginInstall(redirect.URL, []byte(`{"gateway":"private-id"}`)))
+	assert.Empty(t, redirectedRequest, "a redirect must not forward the gateway identifier")
+}
+
 func TestDeleteThirdPartyPluginReportsAssociatedChannelsAndInFlightTasks(t *testing.T) {
 	setupTaskPluginControllerTest(t)
 	loaded, err := jsplugin.DefaultRegistry.Register(lifecyclePluginSource, jsplugin.Options{})
@@ -2071,7 +2087,7 @@ export function parseTaskResult() { return {}; }`,
 	// An older console still sends required; the plugin decides failures now.
 	code, body := call(UpdateRequestPluginInstances, http.MethodPut, `{"instances":[
 		{"name":" First ","plugin":"rp-api","enabled":true,"required":true,"global":true},
-		{"id":"rp_keepme1","name":"Second","plugin":"rp-api","groups":["vip"],"models":[" gpt-4o ","gpt-4o","claude"],"config":{"limit":5}},
+		{"id":"rp_keepme1","name":"Second","plugin":"rp-api","groups":[" vip ","vip"],"models":[" gpt-4o ","gpt-4o","claude"],"config":{"limit":5}},
 		{"name":"Gone","plugin":"missing"}]}`)
 	require.Equal(t, http.StatusOK, code, body)
 	assert.NotContains(t, body, `"required"`)
@@ -2087,6 +2103,7 @@ export function parseTaskResult() { return {}; }`,
 	assert.Equal(t, "First", instances[0].Name)
 	assert.JSONEq(t, `{"limit":3}`, string(instances[0].Config))
 	assert.Equal(t, []string{}, instances[0].Groups)
+	assert.Equal(t, []string{"vip"}, instances[1].Groups)
 	// Models are trimmed and listed once; none means every model.
 	assert.Equal(t, []string{}, instances[0].Models)
 	assert.Contains(t, body, `"models":[]`)

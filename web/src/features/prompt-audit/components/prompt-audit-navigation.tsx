@@ -52,7 +52,7 @@ export function PromptAuditNavigation() {
   }
 
   return (
-    <nav aria-label={t('Prompt audit')}>
+    <nav aria-label={t('Prompt logs')}>
       <Tabs
         value={active}
         onValueChange={(value) => {

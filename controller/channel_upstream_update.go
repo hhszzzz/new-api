@@ -372,7 +372,12 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 	if err != nil {
 		return nil, err
 	}
-	return client.Do(request)
+	// Model-list and balance hooks can attach arbitrary vendor credential
+	// headers. Return redirects to the plugin so net/http cannot forward those
+	// headers to a different host.
+	noRedirects := *client
+	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return noRedirects.Do(request)
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
@@ -578,7 +583,12 @@ func sendChannelRequest(channel *model.Channel, request *http.Request) (*http.Re
 	if err != nil {
 		return nil, err
 	}
-	return client.Do(request)
+	// Provider plugins can attach arbitrary vendor credential headers. Return
+	// redirects to the plugin so net/http cannot forward those headers to a
+	// different host.
+	noRedirects := *client
+	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return noRedirects.Do(request)
 }
 
 func updateChannelUpstreamModelSettings(channel *model.Channel, settings hostdto.ChannelOtherSettings, updateModels bool) error {

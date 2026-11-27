@@ -13,6 +13,8 @@ import (
 
 func TestBatchUpdateChannelsUpdatesFieldsAndRebuildsAbilities(t *testing.T) {
 	resetPricingEndpointTestTables(t)
+	require.NoError(t, DB.AutoMigrate(&SystemTask{}))
+	require.NoError(t, DB.FirstOrCreate(&Group{}, Group{Name: "premium", Description: "Premium", Ratio: 1, SortOrder: 10}).Error)
 	priority := int64(1)
 	weight := uint(1)
 	channels := []Channel{
@@ -27,6 +29,7 @@ func TestBatchUpdateChannelsUpdatesFieldsAndRebuildsAbilities(t *testing.T) {
 	assert.Empty(t, GetModelSupportEndpointTypes("model-b"))
 
 	startsAt := time.Now().Add(time.Hour).Unix()
+	beforeRevision := channelsRevision(t)
 	updated, err := BatchUpdateChannels([]int{8102, 8101, 8101}, ChannelBatchUpdate{
 		Group:        &ChannelBatchListUpdate{Mode: ChannelBatchListAdd, Values: []string{"premium", "default"}},
 		Models:       &ChannelBatchListUpdate{Mode: ChannelBatchListAdd, Values: []string{"model-b"}},
@@ -39,6 +42,7 @@ func TestBatchUpdateChannelsUpdatesFieldsAndRebuildsAbilities(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 2, updated)
+	assert.Greater(t, channelsRevision(t), beforeRevision, "other nodes receive the channel batch update")
 
 	var stored []Channel
 	require.NoError(t, DB.Where("id IN ?", []int{8101, 8102}).Order("id ASC").Find(&stored).Error)
@@ -357,4 +361,62 @@ func TestChannelUpdatePreservesOmittedAndClearsExplicitNullableRateLimits(t *tes
 	require.NotNil(t, stored.RpmLimit)
 	assert.Equal(t, 90, *stored.RpmLimit)
 	assert.Nil(t, stored.ConcurrencyLimit)
+}
+
+func TestChannelKeyMutationRollsBackWithFailedFullEdit(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	channel := Channel{
+		Id:     8154,
+		Name:   "atomic-key-update",
+		Key:    "old-key",
+		Type:   1,
+		Status: common.ChannelStatusEnabled,
+		Models: "model-a",
+		Group:  "default",
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+	require.NoError(t, DB.Exec(`
+		CREATE TRIGGER reject_channel_model_update
+		BEFORE UPDATE OF models ON channels
+		BEGIN
+			SELECT RAISE(ABORT, 'channel edit rejected');
+		END
+	`).Error)
+	t.Cleanup(func() { _ = DB.Exec("DROP TRIGGER IF EXISTS reject_channel_model_update").Error })
+
+	channel.Key = "new-key"
+	channel.Models = "model-b"
+	err := channel.UpdateWithAggregateLinkAndNullableLimitsAndKeyMutation(false, false, func(stored *Channel) error {
+		stored.Key = "new-key"
+		return nil
+	})
+	require.Error(t, err)
+
+	var stored Channel
+	require.NoError(t, DB.First(&stored, "id = ?", channel.Id).Error)
+	assert.Equal(t, "old-key", stored.Key)
+	assert.Equal(t, "model-a", stored.Models)
+}
+
+func TestSQLiteChannelKeyMutationSharesRefreshLock(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		t.Skip("SQLite uses a process lock to serialize channel key writes")
+	}
+	channel := Channel{Id: 8155, Name: "serialized-key-update", Key: "old-key", Type: 1,
+		Status: common.ChannelStatusEnabled, Models: "model-a", Group: "default"}
+	require.NoError(t, DB.Create(&channel).Error)
+
+	lockHeld := false
+	err := channel.UpdateWithAggregateLinkAndNullableLimitsAndKeyMutation(false, false, func(stored *Channel) error {
+		lock := sqliteChannelKeyLock(channel.Id)
+		lockHeld = !lock.TryLock()
+		if !lockHeld {
+			lock.Unlock()
+		}
+		stored.Key = "new-key"
+		return nil
+	})
+	require.NoError(t, err)
+	assert.True(t, lockHeld, "an edit key mutation shares the lock used by refresh and key operations")
 }

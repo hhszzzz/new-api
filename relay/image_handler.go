@@ -26,6 +26,15 @@ type outboundImageCounter interface {
 	OutboundImageCount(body []byte) (*uint, error)
 }
 
+// imageCountForOutboundRequest uses the count the provider receives, or its
+// one-image default when that request has no count field.
+func imageCountForOutboundRequest(n *uint) (int, error) {
+	if n == nil {
+		n = common.GetPointer(uint(1))
+	}
+	return (&dto.ImageRequest{N: n}).ImageCount(false)
+}
+
 func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *hosttypes.NewAPIError) {
 	info.InitChannelMeta(c)
 	info.BillingImageCount = nil
@@ -167,11 +176,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *host
 	}
 	if validateQuantity {
 		// Validate the count in the body sent upstream, including channel overrides.
-		quantityRequest := dto.ImageRequest{N: outbound.N}
-		if quantityRequest.N == nil {
-			quantityRequest.N = common.GetPointer(uint(imageCount))
-		}
-		imageCount, err = quantityRequest.ImageCount(false)
+		imageCount, err = imageCountForOutboundRequest(outbound.N)
 		if err != nil {
 			return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeInvalidRequest, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
 		}

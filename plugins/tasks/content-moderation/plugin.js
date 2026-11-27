@@ -236,9 +236,17 @@ function blockingCategories(results, listed) {
   const counts = new Map();
   const add = (name) => counts.set(name, (counts.get(name) || 0) + 1);
   for (const result of results) {
-    if (!result || typeof result !== "object") throw new Error("moderation API returned an invalid result");
+    if (!result || typeof result !== "object" || Array.isArray(result) || typeof result.flagged !== "boolean") {
+      throw new Error("moderation API returned an invalid result");
+    }
+    const categories = result.categories;
+    if (!categories || typeof categories !== "object" || Array.isArray(categories)) {
+      throw new Error("moderation API returned an invalid result");
+    }
+    for (const value of Object.values(categories)) {
+      if (typeof value !== "boolean") throw new Error("moderation API returned an invalid result");
+    }
     if (listed.length === 0 && result.flagged !== true) continue;
-    const categories = result.categories && typeof result.categories === "object" ? result.categories : {};
     const names = Object.keys(categories).filter((name) => categories[name] === true && (listed.length === 0 || listed.includes(name)));
     names.forEach(add);
     if (listed.length === 0 && names.length === 0) add("flagged");
@@ -257,7 +265,9 @@ function moderate(config, input) {
     throw new Error("moderation API returned HTTP " + response.status);
   }
   const results = response.body && typeof response.body === "object" ? response.body.results : undefined;
-  if (!Array.isArray(results)) throw new Error("moderation API returned no results");
+  if (!Array.isArray(results) || results.length === 0) throw new Error("moderation API returned no results");
+  const expectedResults = Array.isArray(input) && (input.length === 0 || typeof input[0] === "string") ? input.length : 1;
+  if (results.length !== expectedResults) throw new Error("moderation API returned an incomplete result");
 
   return blockingCategories(results, config.categories || []).slice(0, 64);
 }
@@ -315,15 +325,44 @@ function findingsOf(blocking) {
   return blocking.map((item) => ({ rule: item.name.slice(0, 256), category: item.name.slice(0, 256), count: item.count }));
 }
 
-// Images go one per moderation request, at most MAX_IMAGES per request and
-// each at most MAX_IMAGE_BYTES; an image in the request goes as data, one
-// the request names by URL as that URL. A document goes as text, at most
-// MAX_DOCUMENTS per request and DOCUMENT_CHARS characters each: moderation
-// models read short texts best. Others are left alone.
-const MAX_IMAGES = 3;
+// Images go in multimodal batches bounded by the host's fetch media limits;
+// an image in the request goes as data, one the request names by URL as that
+// URL. A document goes as text, at most MAX_DOCUMENTS and DOCUMENT_CHARS
+// characters each. The request is rejected if these caps leave content
+// unchecked.
+const MAX_IMAGES = 32;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_DOCUMENTS = 4;
 const DOCUMENT_CHARS = 10000;
+const MAX_IMAGES_PER_REQUEST = 8;
+const MAX_IMAGE_DATA_BYTES_PER_REQUEST = 32 * 1024 * 1024;
+
+function imageBatches(images) {
+  const batches = [];
+  let batch = [];
+  let refCount = 0;
+  let refBytes = 0;
+  for (const image of images) {
+    const imageRefCount = image.ref ? 1 : 0;
+    const imageRefBytes = image.ref ? image.size : 0;
+    if (
+      batch.length > 0 &&
+      (batch.length >= MAX_IMAGES_PER_REQUEST ||
+        refCount + imageRefCount > MAX_IMAGES_PER_REQUEST ||
+        refBytes + imageRefBytes > MAX_IMAGE_DATA_BYTES_PER_REQUEST)
+    ) {
+      batches.push(batch.map((item) => ({ type: "image_url", image_url: { url: item.url } })));
+      batch = [];
+      refCount = 0;
+      refBytes = 0;
+    }
+    batch.push(image);
+    refCount += imageRefCount;
+    refBytes += imageRefBytes;
+  }
+  if (batch.length > 0) batches.push(batch.map((item) => ({ type: "image_url", image_url: { url: item.url } })));
+  return batches;
+}
 
 function belongsTo(message, attachment) {
   return message.path === "" || attachment.path === message.path || attachment.path.startsWith(message.path + "/");
@@ -355,12 +394,31 @@ export function ingress(ctx, req) {
   for (const attachment of attachments) {
     if (!selected.some((message) => belongsTo(message, attachment))) continue;
     if (attachment.kind === "image") {
-      if (images.length < MAX_IMAGES) images.push(attachment.ref !== undefined ? attachment.ref : attachment.url);
+      images.push({
+        url: attachment.ref !== undefined ? attachment.ref : attachment.url,
+        ref: attachment.ref !== undefined,
+        size: attachment.size || 0,
+      });
     } else if (documents < MAX_DOCUMENTS) {
       documents++;
       const read = utils.mediaText(attachment.ref, { maxChars: DOCUMENT_CHARS });
-      if (read && typeof read.text === "string" && read.text.trim() !== "") texts.push(read.text);
+      if (!read || typeof read.text !== "string" || read.unchecked) {
+        return { action: "reject", code: "moderation.attachment_unchecked", message: "An attachment could not be checked by content moderation" };
+      }
+      if (read.truncated) {
+        return { action: "reject", code: "moderation.too_long", message: "The request is too long for content moderation" };
+      }
+      if (read.text.trim() !== "") texts.push(read.text);
+    } else {
+      return { action: "reject", code: "moderation.too_long", message: "The request is too long for content moderation" };
     }
+  }
+  if (images.length > MAX_IMAGES) {
+    return { action: "reject", code: "moderation.too_long", message: "The request is too long for content moderation" };
+  }
+  const batches = imageBatches(images);
+  if (batches.length > MAX_FETCHES) {
+    return { action: "reject", code: "moderation.too_long", message: "The request is too long for content moderation" };
   }
   let blocking = [];
   let requests = 0;
@@ -369,11 +427,13 @@ export function ingress(ctx, req) {
     if (inputs === null) {
       return { action: "reject", code: "moderation.too_long", message: "The request is too long for content moderation" };
     }
+    if (inputs.length + batches.length > MAX_FETCHES) {
+      return { action: "reject", code: "moderation.too_long", message: "The request is too long for content moderation" };
+    }
     for (; blocking.length === 0 && requests < inputs.length; requests++) blocking = moderate(config, inputs[requests]);
   }
-  // Images take the requests the text left.
-  for (let i = 0; blocking.length === 0 && i < images.length && requests < MAX_FETCHES; i++, requests++) {
-    blocking = moderate(config, [{ type: "image_url", image_url: { url: images[i] } }]);
+  for (let i = 0; blocking.length === 0 && i < batches.length && requests < MAX_FETCHES; i++, requests++) {
+    blocking = moderate(config, batches[i]);
   }
   if (blocking.length === 0) return { action: "continue" };
   return {

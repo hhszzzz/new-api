@@ -350,8 +350,8 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 		if err := allowMembers(object, "", "action", "effects", "findings", "notice"); err != nil {
 			return TransformResult{}, err.Error()
 		}
-		if object["effects"] != nil {
-			if _, isArray := object["effects"].([]any); !isArray {
+		if effectsValue, present := object["effects"]; present {
+			if _, isArray := effectsValue.([]any); !isArray {
 				return TransformResult{}, "effects must be an array"
 			}
 			decoded.Effects = effects
@@ -360,7 +360,7 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 		if err := allowMembers(object, "", "action", "code", "message", "ruleId", "findings", "notice"); err != nil {
 			return TransformResult{}, err.Error()
 		}
-		code, err := optionalString(object, "code", "")
+		code, err := optionalTransformString(object, "code")
 		if err != nil || !transformCodePattern.MatchString(code) {
 			return TransformResult{}, "code must match " + transformCodePattern.String()
 		}
@@ -369,7 +369,7 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 			name   string
 			target *string
 		}{{"message", &decoded.Message}, {"ruleId", &decoded.RuleID}} {
-			text, err := optionalString(object, member.name, "")
+			text, err := optionalTransformString(object, member.name)
 			if err != nil || utf8.RuneCountInString(text) > maxTransformTextRunes {
 				return TransformResult{}, fmt.Sprintf("%s must be a string of at most %d characters", member.name, maxTransformTextRunes)
 			}
@@ -386,17 +386,18 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 func decodeNoticeAndFindings(object map[string]any) (LocalizedText, []TransformFinding, string) {
 	var notice LocalizedText
 	var findings []TransformFinding
-	if object["notice"] != nil {
+	if noticeValue, present := object["notice"]; present {
 		var err error
-		notice, err = decodeLocalizedText(object["notice"], "notice", maxTransformNoticeRunes)
+		notice, err = decodeLocalizedText(noticeValue, "notice", maxTransformNoticeRunes)
 		if err != nil || len(notice) > maxTransformNoticeLocales {
 			return nil, nil, fmt.Sprintf(`notice must be a string or a locale object with "en", at most %d locales of at most %d characters`, maxTransformNoticeLocales, maxTransformNoticeRunes)
 		}
 	}
-	if object["findings"] == nil {
+	findingsValue, present := object["findings"]
+	if !present {
 		return notice, nil, ""
 	}
-	items, isArray := object["findings"].([]any)
+	items, isArray := findingsValue.([]any)
 	if !isArray {
 		return nil, nil, "findings must be an array"
 	}
@@ -418,7 +419,7 @@ func decodeNoticeAndFindings(object map[string]any) (LocalizedText, []TransformF
 			target   *string
 			required bool
 		}{{"rule", &entry.Rule, true}, {"category", &entry.Category, false}, {"path", &entry.Path, false}} {
-			text, err := optionalString(finding, member.name, subject)
+			text, err := optionalTransformString(finding, member.name)
 			if err != nil || (member.required && text == "") || utf8.RuneCountInString(text) > maxTransformTextRunes {
 				return nil, nil, fmt.Sprintf("%s.%s must be a string of at most %d characters", subject, member.name, maxTransformTextRunes)
 			}
@@ -515,17 +516,18 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 		if err := allowMembers(object, "", "action", "mask", "hold", "findings", "notice"); err != nil {
 			return ReplyResult{}, err.Error()
 		}
-		if object["hold"] != nil {
-			hold, isInteger := integerValue(object["hold"])
+		if holdValue, present := object["hold"]; present {
+			hold, isInteger := integerValue(holdValue)
 			if !isInteger || hold < 0 || hold > maxReplyHold {
 				return ReplyResult{}, fmt.Sprintf("hold must be an integer from 0 to %d", maxReplyHold)
 			}
 			decoded.Hold = int(hold)
 		}
-		if object["mask"] == nil {
+		maskValue, present := object["mask"]
+		if !present {
 			return decoded, ""
 		}
-		items, isArray := object["mask"].([]any)
+		items, isArray := maskValue.([]any)
 		if !isArray || len(items) > maxReplyMasks {
 			return ReplyResult{}, fmt.Sprintf("mask must be an array of at most %d entries", maxReplyMasks)
 		}
@@ -548,7 +550,7 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 			if !startInteger || !endInteger || start < 0 || start >= end || end > int64(length) {
 				return ReplyResult{}, subject + " must satisfy 0 <= start < end <= text.length"
 			}
-			category, err := optionalString(mask, "category", subject)
+			category, err := optionalTransformString(mask, "category")
 			if err != nil || utf8.RuneCountInString(category) > maxTransformTextRunes {
 				return ReplyResult{}, fmt.Sprintf("%s.category must be a string of at most %d characters", subject, maxTransformTextRunes)
 			}
@@ -562,12 +564,12 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 		if err := allowMembers(object, "", "action", "code", "message", "findings", "notice"); err != nil {
 			return ReplyResult{}, err.Error()
 		}
-		code, err := optionalString(object, "code", "")
+		code, err := optionalTransformString(object, "code")
 		if err != nil || !transformCodePattern.MatchString(code) {
 			return ReplyResult{}, "code must match " + transformCodePattern.String()
 		}
 		decoded.Code = code
-		message, err := optionalString(object, "message", "")
+		message, err := optionalTransformString(object, "message")
 		if err != nil || utf8.RuneCountInString(message) > maxTransformTextRunes {
 			return ReplyResult{}, fmt.Sprintf("message must be a string of at most %d characters", maxTransformTextRunes)
 		}
@@ -576,6 +578,20 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 		return ReplyResult{}, `action must be "continue", "pass" or "stop"`
 	}
 	return decoded, ""
+}
+
+// optionalTransformString accepts an omitted optional string and rejects
+// null, which the request-plugin result contract does not treat as omission.
+func optionalTransformString(object map[string]any, name string) (string, error) {
+	value, present := object[name]
+	if !present {
+		return "", nil
+	}
+	text, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("%s must be a string", name)
+	}
+	return text, nil
 }
 
 // UTF16Len is the length of text in UTF-16 code units, as JavaScript counts

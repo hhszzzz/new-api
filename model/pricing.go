@@ -119,6 +119,16 @@ func clonePricingList(pricing []Pricing) []Pricing {
 		copy(cloned[i].EnableGroup, pricing[i].EnableGroup)
 		cloned[i].SupportedEndpointTypes = make([]constant.EndpointType, len(pricing[i].SupportedEndpointTypes))
 		copy(cloned[i].SupportedEndpointTypes, pricing[i].SupportedEndpointTypes)
+		cloned[i].BillingUsageSchema = jsplugin.CloneUsageSchema(pricing[i].BillingUsageSchema)
+		cloned[i].BillingUsageExamples = jsplugin.CloneUsageExamples(pricing[i].BillingUsageExamples)
+		if pricing[i].BillingPluginVariants != nil {
+			cloned[i].BillingPluginVariants = make([]PricingPluginVariant, len(pricing[i].BillingPluginVariants))
+			for variantIndex, variant := range pricing[i].BillingPluginVariants {
+				cloned[i].BillingPluginVariants[variantIndex] = variant
+				cloned[i].BillingPluginVariants[variantIndex].BillingUsageSchema = jsplugin.CloneUsageSchema(variant.BillingUsageSchema)
+				cloned[i].BillingPluginVariants[variantIndex].BillingUsageExamples = jsplugin.CloneUsageExamples(variant.BillingUsageExamples)
+			}
+		}
 		if pricing[i].CacheRatio != nil {
 			cloned[i].CacheRatio = common.GetPointer(*pricing[i].CacheRatio)
 		}

@@ -114,7 +114,8 @@ export function PluginsTable(props: PluginsTableProps) {
   )
   const communityQuery = useQuery({
     queryKey: ['task-plugin-marketplace', COMMUNITY_MARKETPLACE_INDEX_URL],
-    queryFn: () => fetchMarketplaceIndex(COMMUNITY_MARKETPLACE_INDEX_URL),
+    queryFn: ({ signal }) =>
+      fetchMarketplaceIndex(COMMUNITY_MARKETPLACE_INDEX_URL, signal),
     enabled: hasUploaded && communityConfigured,
     retry: false,
     meta: { errorToast: false },

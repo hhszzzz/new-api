@@ -308,6 +308,17 @@ afterEach(async () => {
 })
 
 describe('prompt audit records', () => {
+  test('uses the prompt logs label for the record workspace', async () => {
+    renderRecords()
+
+    expect(
+      await screen.findByRole('heading', { name: 'Prompt logs' })
+    ).toBeVisible()
+    expect(
+      screen.getByRole('navigation', { name: 'Prompt logs' })
+    ).toBeVisible()
+  })
+
   test('opens group metadata for a merged row and single-event details for its children', async () => {
     const user = userEvent.setup()
     renderRecords()
@@ -337,7 +348,7 @@ describe('prompt audit records', () => {
       within(child).getByRole('button', { name: 'View details' })
     )
     expect(
-      await screen.findByRole('heading', { name: 'Prompt audit details' })
+      await screen.findByRole('heading', { name: 'Prompt log details' })
     ).toBeVisible()
     expect(
       apiMock.get.mock.calls.some(
@@ -368,7 +379,7 @@ describe('prompt audit records', () => {
       await screen.findByRole('button', { name: 'View details' })
     )
     expect(
-      await screen.findByRole('heading', { name: 'Prompt audit details' })
+      await screen.findByRole('heading', { name: 'Prompt log details' })
     ).toBeVisible()
     expect(
       apiMock.get.mock.calls.some(([url]) =>
@@ -386,9 +397,7 @@ describe('prompt audit records', () => {
       await within(table).findByRole('button', { name: 'Expand' })
     )
     await waitFor(() => expect(groupRequests(17)).toHaveLength(1))
-    expect(
-      await screen.findByText('Failed to load prompt audits')
-    ).toBeVisible()
+    expect(await screen.findByText('Failed to load prompt logs')).toBeVisible()
 
     server.failGroups = false
     await user.click(screen.getByRole('button', { name: 'Retry' }))
@@ -494,9 +503,7 @@ describe('prompt audit records', () => {
     await waitFor(() => expect(confirm).toBeEnabled())
     await user.click(confirm)
 
-    expect(
-      await screen.findByText('No prompt audit records found')
-    ).toBeVisible()
+    expect(await screen.findByText('No prompt log records found')).toBeVisible()
     expect(groupRequests(17)).toHaveLength(1)
     expect(toast.error).not.toHaveBeenCalled()
   })
@@ -650,7 +657,7 @@ describe('prompt audit records', () => {
     server.decisions = { block: 23 }
     renderRecords()
     expect(
-      await screen.findByText('Failed to load prompt audit statistics')
+      await screen.findByText('Failed to load prompt log statistics')
     ).toBeVisible()
 
     server.failStats = false

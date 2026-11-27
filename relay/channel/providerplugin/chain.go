@@ -15,13 +15,16 @@ import (
 	"time"
 
 	common2 "github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/tidwall/gjson"
 )
 
 // MaxFollowUps is how many requests a plugin may chain after the first one
@@ -51,6 +54,32 @@ func (a *Adaptor) runChain(c *gin.Context, info *relaycommon.RelayInfo, first js
 	step, state := first, first.State
 	renewed := false
 	for followUps := 0; ; {
+		needsPromptAudit := followUps > 0 &&
+			common2.GetContextKeyBool(c, constant.ContextKeyPromptAuditChecked) &&
+			(len(body) > 0 || step.Form != nil || step.File != "")
+		if needsPromptAudit {
+			if step.Form != nil || step.File != "" {
+				if service.PromptAuditEnforcesInput(c) {
+					return nil, service.PromptAuditUnavailableError(c)
+				}
+				service.MarkDeferredPromptAuditCoverageIncomplete(c)
+			} else {
+				format := info.GetFinalRequestRelayFormat()
+				snapshot, auditErr := service.PromptAuditSnapshotFromBody(format, c.Request.URL.Path, body)
+				if auditErr != nil {
+					if service.PromptAuditEnforcesInput(c) {
+						return nil, service.PromptAuditUnavailableError(c)
+					}
+					service.MarkDeferredPromptAuditCoverageIncomplete(c)
+				} else if apiErr := service.ReinspectPromptAfterRequestProcessing(c, service.PromptAuditRequest{
+					Snapshot: snapshot, Protocol: string(format), Model: info.OriginModelName, Stream: info.IsStream,
+					WordlistOnly:       info.IsMessagesCountTokensRequest(),
+					CoverageIncomplete: gjson.GetBytes(body, "previous_response_id").Str != "",
+				}); apiErr != nil {
+					return nil, apiErr
+				}
+			}
+		}
 		resp, err := a.sendStep(c, info, step, body, contentType, followUps == 0)
 		if err != nil {
 			return nil, err
@@ -290,6 +319,9 @@ func (a *Adaptor) openWebSocket(c *gin.Context, info *relaycommon.RelayInfo, con
 	// timeout passes or the conversion ends.
 	converter := a.newStreamConverter(c, info, converted.State, session, session)
 	converter.source = &webSocketSource{session: session, touch: converter.touch, limit: streamLineLimit()}
+	if len(request.Messages) > 0 {
+		service.CommitPromptAuditStored(c)
+	}
 	for _, message := range request.Messages {
 		if err = writeWebSocketMessage(session, message); err != nil {
 			_ = session.Close()
@@ -369,5 +401,6 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 		}
 		return nil, types.NewErrorWithStatusCode(fmt.Errorf("plugin %s upstream WebSocket dial to %s failed: %w", a.plugin.Meta.Key, target.Host, err), types.ErrorCodeDoRequestFailed, statusCode)
 	}
+	session.SetReadLimit(int64(streamLineLimit()))
 	return session, nil
 }

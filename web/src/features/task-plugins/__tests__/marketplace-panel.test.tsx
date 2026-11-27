@@ -462,6 +462,15 @@ describe('MarketplacePanel community plugins', () => {
     expect(
       await screen.findByText('Result for plugin code 40817265')
     ).toBeVisible()
+    await user.clear(input)
+    expect(
+      screen.queryByText('Result for plugin code 40817265')
+    ).not.toBeInTheDocument()
+    await user.type(input, '40817265')
+    await user.click(screen.getByRole('button', { name: 'Find' }))
+    expect(
+      await screen.findByText('Result for plugin code 40817265')
+    ).toBeVisible()
     expect(screen.queryByText(/^Installing/)).toBeNull()
     const result = screen
       .getByText('Result for plugin code 40817265')

@@ -34,8 +34,20 @@ import { DataTableRowActions } from '../data-table-row-actions'
 
 const originalAuth = useAuthStore.getState().auth
 const pluginOptions: TaskPluginOption[] = [
-  { key: 'with-balance', name: 'With balance', models: [], balance: true },
-  { key: 'no-balance', name: 'No balance', models: [], balance: false },
+  {
+    key: 'with-balance',
+    name: 'With balance',
+    models: [],
+    balance: true,
+    provider: true,
+  },
+  {
+    key: 'no-balance',
+    name: 'No balance',
+    models: [],
+    balance: false,
+    provider: false,
+  },
 ]
 
 beforeEach(() => {
@@ -60,18 +72,26 @@ afterEach(() => {
 })
 
 test.each([
-  { name: 'a built-in channel', type: 1, plugin: '', shown: true },
+  {
+    name: 'a built-in channel',
+    type: 1,
+    plugin: '',
+    shown: true,
+    modelsShown: true,
+  },
   {
     name: 'a plugin that reports one',
     type: 61,
     plugin: 'with-balance',
     shown: true,
+    modelsShown: true,
   },
   {
     name: 'a plugin that does not',
     type: 61,
     plugin: 'no-balance',
     shown: false,
+    modelsShown: false,
   },
   {
     // Without the bind permission the plugin is unknown; the server answers.
@@ -80,6 +100,7 @@ test.each([
     plugin: 'no-balance',
     admin: true,
     shown: true,
+    modelsShown: true,
   },
 ])(
   '"Query Balance" follows whether $name can report a balance',
@@ -87,6 +108,7 @@ test.each([
     type: number
     plugin: string
     shown: boolean
+    modelsShown: boolean
     admin?: boolean
   }) => {
     if (item.admin) {
@@ -131,6 +153,15 @@ test.each([
     expect(
       await screen.findByRole('menuitem', { name: 'Test Connection' })
     ).toBeVisible()
+    if (item.modelsShown) {
+      expect(
+        await screen.findByRole('menuitem', { name: 'Fetch Models' })
+      ).toBeVisible()
+    } else {
+      expect(
+        screen.queryByRole('menuitem', { name: 'Fetch Models' })
+      ).not.toBeInTheDocument()
+    }
     if (item.shown) {
       expect(
         await screen.findByRole('menuitem', { name: 'Query Balance' })

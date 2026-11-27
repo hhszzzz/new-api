@@ -99,6 +99,9 @@ func FetchModelList(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *re
 		if err != nil {
 			return nil, err
 		}
+		if err = jsplugin.ValidateRequestURL(requestURL, info.ChannelBaseUrl, plugin.Meta.AllowedHosts); err != nil {
+			return nil, err
+		}
 		resp, err := a.sendManagement(ctx, info, requestURL, header, step, client)
 		if err != nil {
 			return nil, err

@@ -21,9 +21,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
-var loginAdmin = PluginLoginIdentity{UserID: 7, SessionID: "session-a"}
+var loginAdmin = PluginLoginIdentity{
+	UserID: 7, SessionID: "session-a", UserAuthVersion: 1, SessionVersion: 1,
+}
 
 // visitAuthorize follows the step's URL like the browser does and returns the
 // query the vendor redirects back with.
@@ -107,6 +110,32 @@ func TestPluginLoginRedirect(t *testing.T) {
 	assert.Equal(t, "Bearer access-1", stored.Headers["Authorization"])
 	assert.JSONEq(t, `{"access":"access-1","refresh":"refresh-1"}`, string(stored.Data))
 	assert.Equal(t, common.ChannelStatusEnabled, storedChannel(t, f.channel.Id).Status)
+}
+
+func TestPluginLoginRejectsAChannelKeyChangedDuringFlow(t *testing.T) {
+	f := newLoginFixture(t, "login-key-changed", "redirect")
+	started := f.start(t)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", f.channel.Id).Update("key", "operator-updated-key").Error)
+
+	_, err := CompletePluginLoginCallback(context.Background(), loginAdmin, "login-key-changed", callbackParams(visitAuthorize(t, started.Step.URL)))
+
+	require.ErrorContains(t, err, "Login flow is invalid or has expired")
+	assert.Equal(t, "operator-updated-key", storedChannel(t, f.channel.Id).Key)
+	assert.Zero(t, f.server.tokenCalls.Load(), "a stale flow must not exchange its authorization code")
+}
+
+func TestPluginLoginRechecksChannelBindingWhenStoring(t *testing.T) {
+	f := newLoginFixture(t, "login-key-binding", "redirect")
+	binding, err := pluginLoginChannelBinding(f.channel, f.plugin)
+	require.NoError(t, err)
+	result := jsplugin.CredentialResult{Credential: json.RawMessage(`{"access":"new"}`), AccountID: "acct-new"}
+
+	_, err = storePluginLoginCredential(f.channel.Id, "login-key-binding", nil, false, result, binding, func(tx *gorm.DB) error {
+		return tx.Model(&model.Channel{}).Where("id = ?", f.channel.Id).Update("key", "operator-updated-key").Error
+	})
+
+	require.ErrorContains(t, err, "Login flow is invalid or has expired")
+	assert.Empty(t, storedChannel(t, f.channel.Id).Key, "the transaction rolls back the simulated concurrent write")
 }
 
 func TestPluginLoginPaste(t *testing.T) {
@@ -330,6 +359,43 @@ func TestPluginLoginCallbackRejections(t *testing.T) {
 	}
 }
 
+func TestPluginLoginDoesNotStoreCredentialAfterSessionRevocation(t *testing.T) {
+	f := newLoginFixture(t, "login-session-revoked", "redirect")
+	started := f.start(t)
+	params := callbackParams(visitAuthorize(t, started.Step.URL))
+	f.server.loginTokenStarted = make(chan struct{})
+	f.server.loginTokenRelease = make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-f.server.loginTokenRelease:
+		default:
+			close(f.server.loginTokenRelease)
+		}
+	})
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := CompletePluginLoginCallback(context.Background(), loginAdmin, "login-session-revoked", params)
+		result <- err
+	}()
+	select {
+	case <-f.server.loginTokenStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("plugin login did not reach the token endpoint")
+	}
+
+	update := model.DB.Model(&model.UserSession{}).Where("sid = ?", loginAdmin.SessionID).
+		Updates(map[string]any{"status": model.UserSessionStatusRevoked, "revoked_at": time.Now().Unix()})
+	require.NoError(t, update.Error)
+	require.EqualValues(t, 1, update.RowsAffected)
+	close(f.server.loginTokenRelease)
+
+	err := <-result
+	require.ErrorContains(t, err, "Login flow is invalid or has expired")
+	assert.Empty(t, storedChannel(t, f.channel.Id).Key)
+	require.Eventually(t, func() bool { return f.server.revoked.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+}
+
 func TestPluginLoginVendorErrorCodeIsSanitized(t *testing.T) {
 	f := newLoginFixture(t, "login-vendor-error", "paste")
 	started := f.start(t)
@@ -370,6 +436,9 @@ func TestPluginLoginDoneConsumesTheFlow(t *testing.T) {
 	params := callbackParams(visitAuthorize(t, started.Step.URL))
 	_, err := CompletePluginLoginCallback(context.Background(), loginAdmin, "login-replay", params)
 	require.NoError(t, err)
+	var consumed model.AuthFlow
+	require.NoError(t, model.DB.Where("purpose = ? AND provider = ?", model.AuthFlowPurposePluginLogin, "login-replay").First(&consumed).Error)
+	assert.Empty(t, consumed.Payload, "the consumed flow must discard its PKCE verifier and plugin session")
 
 	_, err = CompletePluginLoginCallback(context.Background(), loginAdmin, "login-replay", params)
 
@@ -436,6 +505,10 @@ export function login() { return {type: "redirect", url: "javascript:alert(1)"};
 	_, err = StartPluginLogin(context.Background(), loginAdmin, channel.Id, nil, false)
 
 	require.ErrorContains(t, err, "Plugin login failed")
+	var flow model.AuthFlow
+	require.NoError(t, model.DB.Where("purpose = ? AND provider = ?", model.AuthFlowPurposePluginLogin, "login-bad-step").First(&flow).Error)
+	assert.NotNil(t, flow.ConsumedAt)
+	assert.Empty(t, flow.Payload, "a failed first step must discard the verifier and plugin session")
 }
 
 // Nothing the plugin holds for the flow reaches the browser or the log.
@@ -470,7 +543,7 @@ func TestPluginLoginKeepsSecretsOutOfViewsAndLogs(t *testing.T) {
 	done, err := CompletePluginLoginCallback(context.Background(), loginAdmin, "login-secret", callbackParams(values))
 	require.NoError(t, err)
 
-	views, err := json.Marshal([]any{started.Step, done.Step, PluginCredentialViews(storedChannel(t, f.channel.Id))})
+	views, err := common.Marshal([]any{started.Step, done.Step, PluginCredentialViews(storedChannel(t, f.channel.Id))})
 	require.NoError(t, err)
 	for _, secret := range []string{payload.CodeVerifier, "session-secret", "access-1", "refresh-1"} {
 		assert.NotContains(t, string(views), secret)

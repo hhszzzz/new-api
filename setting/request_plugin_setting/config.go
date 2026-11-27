@@ -2,7 +2,8 @@ package request_plugin_setting
 
 import (
 	"encoding/json"
-	"sync"
+	"slices"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -28,11 +29,11 @@ type Instance struct {
 	Config  json.RawMessage `json:"config"`
 }
 
-// Instances is the stored instance list. Every load replaces the whole list
-// under instancesMu, so a request keeps a consistent list it read once.
+// Instances is the stored instance list. Runtime readers use an immutable
+// snapshot published after the config manager commits a complete update.
 type Instances []Instance
 
-var instancesMu sync.RWMutex
+var instancesSnapshot atomic.Pointer[Instances]
 
 func (list *Instances) UnmarshalJSON(data []byte) error {
 	var decoded []Instance
@@ -45,9 +46,7 @@ func (list *Instances) UnmarshalJSON(data []byte) error {
 			decoded[index].Models = []string{}
 		}
 	}
-	instancesMu.Lock()
 	*list = decoded
-	instancesMu.Unlock()
 	return nil
 }
 
@@ -59,12 +58,30 @@ var requestPluginSetting = RequestPluginSetting{Instances: Instances{}}
 
 func init() {
 	config.GlobalConfig.Register("request_plugin_setting", &requestPluginSetting)
+	requestPluginSetting.PublishConfig()
 }
 
-// GetInstances returns the instance list in option order. The list is shared
-// and must not be changed.
+// PublishConfig publishes a detached instance list after the config manager
+// has validated and applied it. Readers never race with its reflective update.
+func (s *RequestPluginSetting) PublishConfig() {
+	instances := slices.Clone(s.Instances)
+	for index := range instances {
+		instances[index].Groups = slices.Clone(instances[index].Groups)
+		instances[index].Models = slices.Clone(instances[index].Models)
+		instances[index].Config = slices.Clone(instances[index].Config)
+	}
+	if instances == nil {
+		instances = Instances{}
+	}
+	instancesSnapshot.Store(&instances)
+}
+
+// GetInstances returns the immutable instance list in option order. Callers
+// must not modify it.
 func GetInstances() []Instance {
-	instancesMu.RLock()
-	defer instancesMu.RUnlock()
-	return requestPluginSetting.Instances
+	instances := instancesSnapshot.Load()
+	if instances == nil {
+		return []Instance{}
+	}
+	return *instances
 }

@@ -341,7 +341,9 @@ func newTransportFactory(proxyURL *url.URL, tlsConfig *tls.Config) (func() *http
 }
 
 func newHTTPClientFromPolicy(policy HTTPTransportPolicy, proxyURL *url.URL, tlsConfig *tls.Config) (*http.Client, error) {
-	if policy.TLSInsecureSkipVerify {
+	if policy.ForceTLSVerification {
+		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else if policy.TLSInsecureSkipVerify {
 		tlsConfig = common.InsecureTLSConfig
 	}
 	factory, err := newTransportFactory(proxyURL, tlsConfig)
@@ -398,7 +400,16 @@ func GetHttpClientWithProxy(rawProxyURL string) (*http.Client, error) {
 // channel transport settings. Default auto + 1 shard shares the same client pool as
 // GetHttpClientWithProxy / GetHttpClient for the empty-proxy case.
 func GetHttpClientWithProxySettings(rawProxyURL string, settings hostdto.ChannelSettings) (*http.Client, error) {
+	return getHttpClientWithTransportPolicy(rawProxyURL, NormalizeHTTPTransportPolicy(settings))
+}
+
+func getVerifiedPluginHTTPClient(rawProxyURL string, settings hostdto.ChannelSettings) (*http.Client, error) {
 	policy := NormalizeHTTPTransportPolicy(settings)
+	policy.ForceTLSVerification = !policy.TLSInsecureSkipVerify
+	return getHttpClientWithTransportPolicy(rawProxyURL, policy)
+}
+
+func getHttpClientWithTransportPolicy(rawProxyURL string, policy HTTPTransportPolicy) (*http.Client, error) {
 	trimmedProxyURL := strings.TrimSpace(rawProxyURL)
 
 	if trimmedProxyURL == "" {

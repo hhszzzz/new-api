@@ -738,6 +738,8 @@ func decodeConvertedRequest(object map[string]any, text json.RawMessage, subject
 	switch {
 	case bodyless && shapes > 0 && object["websocket"] == nil:
 		return ConvertedRequest{}, fmt.Errorf("%s with method %s has no body, form or file", subject, converted.Method)
+	case shapes == 0 && !bodyless && converted.Method != "" && converted.Method != "DELETE":
+		return ConvertedRequest{}, fmt.Errorf("%s with method %s needs a body, form or file", subject, converted.Method)
 	case kind == requestFirst && shapes == 0 && !bodyless && converted.Method != "DELETE":
 		return ConvertedRequest{}, fmt.Errorf("%s must have exactly one of body, form and file", subject)
 	}
@@ -772,7 +774,7 @@ func decodeConvertedRequest(object map[string]any, text json.RawMessage, subject
 	}
 	if value, exists := object["delayMs"]; exists && value != nil {
 		milliseconds, isInteger := integerValue(value)
-		if !isInteger || milliseconds < 0 || time.Duration(milliseconds)*time.Millisecond > maxNextDelay {
+		if !isInteger || milliseconds < 0 || milliseconds > maxNextDelay.Milliseconds() {
 			return ConvertedRequest{}, fmt.Errorf("%s delayMs must be an integer from 0 to %d", subject, maxNextDelay.Milliseconds())
 		}
 		converted.Delay = time.Duration(milliseconds) * time.Millisecond
@@ -1797,6 +1799,17 @@ func requestHeadersMember(object map[string]any, name, subject string) (map[stri
 	headers, err := stringMapMember(object, name, subject)
 	if err != nil || headers == nil {
 		return headers, err
+	}
+	seen := make(map[string]struct{}, len(headers))
+	for header := range headers {
+		if header != strings.TrimSpace(header) {
+			return nil, fmt.Errorf("%s %s header name %q is invalid", strings.TrimSpace(subject), name, header)
+		}
+		folded := strings.ToLower(header)
+		if _, duplicate := seen[folded]; duplicate {
+			return nil, fmt.Errorf("%s %s has header names that duplicate case-insensitively", strings.TrimSpace(subject), name)
+		}
+		seen[folded] = struct{}{}
 	}
 	if err = ValidateRequestHeaders(headers); err != nil {
 		return nil, fmt.Errorf("%s %s: %v", strings.TrimSpace(subject), name, err)

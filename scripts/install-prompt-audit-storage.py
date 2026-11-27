@@ -45,6 +45,26 @@ def patch_backup(text):
 if [ -f /etc/ccs-prompt-audit-storage.enabled ] && [ -x /usr/local/bin/ccs-prompt-audit-baidu ]; then
   BPC="/usr/local/bin/ccs-prompt-audit-baidu"
 fi''')
+    if "# prompt-audit no-proxy transfers" not in text:
+        adapter = '  BPC="/usr/local/bin/ccs-prompt-audit-baidu"\nfi'
+        if text.count(adapter) != 1:
+            raise RuntimeError("the CCS direct-transfer adapter could not be identified")
+        text = text.replace(adapter, adapter+'''
+# Baidu PCS connects directly; the host proxy tunnel is unreliable.
+# prompt-audit no-proxy transfers
+BPC_DIRECT=(env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy)''')
+    transfers = (
+        ('UP_OUT=$(timeout "$tmo" "$BPC" upload', 'UP_OUT=$(timeout "$tmo" "${BPC_DIRECT[@]}" "$BPC" upload'),
+        ('mapfile -t OLD < <("$BPC" ls', 'mapfile -t OLD < <("${BPC_DIRECT[@]}" "$BPC" ls'),
+        ('&& "$BPC" rm "$REMOTE_DIR/$f"', '&& "${BPC_DIRECT[@]}" "$BPC" rm "$REMOTE_DIR/$f"'),
+    )
+    for original, direct in transfers:
+        if original in text:
+            if text.count(original) != 1:
+                raise RuntimeError("the CCS backup transfer command is ambiguous")
+            text = text.replace(original, direct)
+        elif direct not in text:
+            raise RuntimeError("a Baidu PCS transfer command could not be identified")
     if "# prompt-audit recovery configuration" not in text:
         database = 'if docker ps --format \'{{.Names}}\' | grep -qx "newapi-postgres"; then'
         if text.count(database) != 1:
@@ -130,6 +150,17 @@ WantedBy=timers.target
 '''
 
 
+def activate_systemd_timers():
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    legacy = subprocess.run(["systemctl", "show", "--property=FragmentPath", "--value",
+                            "ccs-prompt-audit-retention.timer"], check=True, capture_output=True, text=True)
+    if legacy.stdout.strip():
+        subprocess.run(["systemctl", "disable", "--now", "ccs-prompt-audit-retention.timer"], check=True)
+    subprocess.run(["systemctl", "enable", "--now", "ccs-prompt-audit-import-jobs.timer",
+                    "ccs-prompt-audit-stats.timer", "ccs-prompt-audit-disk-check.timer",
+                    "ccs-prompt-audit-cleanup.timer"], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default="/", help="alternate root for a review fixture")
@@ -184,8 +215,7 @@ def main():
         os.chmod(temporary, 0o700 if relative.startswith("usr/local/bin/") else 0o600 if relative.startswith("etc/ccs-") else 0o644)
         temporary.replace(path)
     if root == Path("/"):
-        subprocess.run(["systemctl", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "enable", "--now", "ccs-prompt-audit-import-jobs.timer", "ccs-prompt-audit-stats.timer", "ccs-prompt-audit-disk-check.timer", "ccs-prompt-audit-cleanup.timer"], check=True)
+        activate_systemd_timers()
     print(json.dumps({"configuration_backup": str(backup), "application_recreate_required": True}))
 
 

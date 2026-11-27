@@ -152,7 +152,7 @@ func disableMultiKeyChannelIfUnavailable(channel *model.Channel) bool {
 // balance query, is kept.
 func saveManagedKeyStatus(channelID int, change func(stored *model.Channel) error) error {
 	statusChanged, enabled := false, false
-	written, err := model.UpdateChannelOtherInfo(channelID, func(stored *model.Channel) (map[string]any, error) {
+	written, err := model.UpdateChannelOtherInfo(channelID, func(_ *gorm.DB, stored *model.Channel) (map[string]any, error) {
 		status := stored.Status
 		if err := change(stored); err != nil {
 			return nil, err
@@ -1122,25 +1122,19 @@ func DeleteChannel(c *gin.Context) {
 	id, _ := strconv.Atoi(c.Param("id"))
 	channelName := ""
 	channelProxy := ""
-	channelLookupFailed := false
-	existing, err := model.GetChannelById(id, true)
-	if err == nil && existing != nil {
-		channelName = existing.Name
-		channelProxy = existing.GetSetting().Proxy
-	} else {
-		channelLookupFailed = true
-	}
-	channel := model.Channel{Id: id}
-	err = channel.Delete()
+	deletedChannels, _, err := model.BatchDeleteChannelsWithSnapshots([]int{id})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if !channelLookupFailed {
-		service.RevokeDeletedChannelCredentials([]*model.Channel{existing})
+	if len(deletedChannels) > 0 {
+		existing := deletedChannels[0]
+		channelName = existing.Name
+		channelProxy = existing.GetSetting().Proxy
 	}
+	service.RevokeDeletedChannelCredentials(deletedChannels)
 	model.InitChannelCache()
-	if channelLookupFailed {
+	if len(deletedChannels) == 0 {
 		service.ResetProxyClientCache()
 	} else {
 		service.InvalidateProxyClient(channelProxy)
@@ -1158,25 +1152,12 @@ func DeleteChannel(c *gin.Context) {
 }
 
 func DeleteDisabledChannel(c *gin.Context) {
-	var ids []int
-	if err := model.DB.Model(&model.Channel{}).
-		Where("status IN ?", []int{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled}).
-		Pluck("id", &ids).Error; err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	var revoked []*model.Channel
-	if err := model.DB.Where("(status = ? or status = ?) AND type = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled, constant.ChannelTypeTaskPlugin).
-		Find(&revoked).Error; err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	rows, err := model.DeleteDisabledChannel()
+	deletedChannels, rows, err := model.DeleteDisabledChannelsWithSnapshots()
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	service.RevokeDeletedChannelCredentials(revoked)
+	service.RevokeDeletedChannelCredentials(deletedChannels)
 	model.InitChannelCache()
 	if rows > 0 {
 		service.ResetProxyClientCache()
@@ -1184,7 +1165,11 @@ func DeleteDisabledChannel(c *gin.Context) {
 	recordManageAudit(c, "channel.delete_disabled", map[string]any{
 		"count": rows,
 	})
-	closeActiveChannelWebSockets(ids)
+	deletedIDs := make([]int, len(deletedChannels))
+	for index, channel := range deletedChannels {
+		deletedIDs[index] = channel.Id
+	}
+	closeActiveChannelWebSockets(deletedIDs)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1318,17 +1303,12 @@ func DeleteChannelBatch(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	var revoked []*model.Channel
-	if err := model.DB.Where("id in (?) AND type = ?", channelBatch.Ids, constant.ChannelTypeTaskPlugin).Find(&revoked).Error; err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	deletedCount, err := model.BatchDeleteChannels(channelBatch.Ids)
+	deletedChannels, deletedCount, err := model.BatchDeleteChannelsWithSnapshots(channelBatch.Ids)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	service.RevokeDeletedChannelCredentials(revoked)
+	service.RevokeDeletedChannelCredentials(deletedChannels)
 	model.InitChannelCache()
 	if deletedCount > 0 {
 		service.ResetProxyClientCache()
@@ -1336,7 +1316,11 @@ func DeleteChannelBatch(c *gin.Context) {
 	recordManageAudit(c, "channel.delete_batch", map[string]any{
 		"count": deletedCount,
 	})
-	closeActiveChannelWebSockets(channelBatch.Ids)
+	deletedIDs := make([]int, len(deletedChannels))
+	for index, channel := range deletedChannels {
+		deletedIDs[index] = channel.Id
+	}
+	closeActiveChannelWebSockets(deletedIDs)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1554,10 +1538,11 @@ func UpdateChannel(c *gin.Context) {
 	}
 	// An edit that leaves the key as it read it writes no key, so it cannot put
 	// back a credential a refresh replaced meanwhile.
-	keyChanged := requestedKey != "" && requestedKey != originChannel.Key
+	keyRequested := requestedKey != "" && requestedKey != originChannel.Key
+	keyChanged := false
 	// A type or setting left out keeps the stored one.
 	keptKey, keptType, keptPluginKey := originChannel.Key, channel.Type, channel.GetSetting().TaskPluginKey
-	if keyChanged {
+	if keyRequested {
 		keptKey = requestedKey
 	}
 	if keptType == 0 {
@@ -1580,7 +1565,7 @@ func UpdateChannel(c *gin.Context) {
 			}
 		}
 	}
-	if keyChanged && keptType == constant.ChannelTypeTaskPlugin {
+	if keyRequested && keptType == constant.ChannelTypeTaskPlugin {
 		checked := channel.Channel
 		checked.Type = keptType
 		checked.SetSetting(hostdto.ChannelSettings{TaskPluginKey: keptPluginKey})
@@ -1595,11 +1580,10 @@ func UpdateChannel(c *gin.Context) {
 			return
 		}
 	}
-	// A new key is made from the key stored when the channel's key lock is
-	// held, the lock a credential refresh also takes to write its result.
 	var keyBefore, keyAfter string
-	if keyChanged {
-		stored, err := model.UpdateChannelLocked(channel.Id, func(stored *model.Channel) error {
+	var keyMutation func(stored *model.Channel) error
+	if keyRequested {
+		keyMutation = func(stored *model.Channel) error {
 			next, err := nextKey(stored.Key)
 			if err != nil {
 				return err
@@ -1609,17 +1593,16 @@ func UpdateChannel(c *gin.Context) {
 			}
 			keyBefore, stored.Key = stored.Key, next
 			return nil
-		})
-		if err != nil {
-			common.ApiError(c, err)
-			return
 		}
-		keyAfter = stored.Key
 	}
-	err = channel.UpdateWithAggregateLinkAndNullableLimits(rpmLimitProvided, concurrencyLimitProvided)
+	err = channel.UpdateWithAggregateLinkAndNullableLimitsAndKeyMutation(rpmLimitProvided, concurrencyLimitProvided, keyMutation)
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if keyRequested {
+		keyAfter = channel.Key
+		keyChanged = keyBefore != keyAfter
 	}
 	if err := model.HydrateChannelAggregateSnapshots([]*model.Channel{&channel.Channel}); err != nil {
 		common.ApiError(c, err)
@@ -2367,6 +2350,9 @@ func ManageMultiKeys(c *gin.Context) {
 
 		shouldCloseWebSocket := false
 		err = saveManagedKeyStatus(channel.Id, func(stored *model.Channel) error {
+			if keyIndex < 0 || keyIndex >= stored.ChannelInfo.MultiKeySize {
+				return i18n.NewError(i18n.MsgChannelKeyIndexOutOfRange, nil)
+			}
 			if stored.ChannelInfo.MultiKeyStatusList == nil {
 				stored.ChannelInfo.MultiKeyStatusList = make(map[int]int)
 			}
@@ -2409,6 +2395,9 @@ func ManageMultiKeys(c *gin.Context) {
 		}
 
 		err = saveManagedKeyStatus(channel.Id, func(stored *model.Channel) error {
+			if keyIndex < 0 || keyIndex >= stored.ChannelInfo.MultiKeySize {
+				return i18n.NewError(i18n.MsgChannelKeyIndexOutOfRange, nil)
+			}
 			// 从状态列表中删除该密钥的记录，使其回到默认启用状态
 			delete(stored.ChannelInfo.MultiKeyStatusList, keyIndex)
 			delete(stored.ChannelInfo.MultiKeyDisabledTime, keyIndex)
@@ -2631,6 +2620,9 @@ func ManageMultiKeys(c *gin.Context) {
 
 			if deletedCount == 0 {
 				return i18n.NewError(i18n.MsgChannelNoAutoDisabledKey, nil)
+			}
+			if len(remainingKeys) == 0 {
+				return i18n.NewError(i18n.MsgChannelCannotDeleteLastKey, nil)
 			}
 
 			// Update channel with remaining keys

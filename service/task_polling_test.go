@@ -1205,3 +1205,72 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 	sweepTimedOutTasks(context.Background())
 	assert.Equal(t, []string{"report_once:SUCCESS", "fails:FAILURE", "times_out:FAILURE"}, reported)
 }
+
+func TestFailTasksWithoutChannelUsesCASAndSettlesBeforeReporting(t *testing.T) {
+	truncate(t)
+	const userID, tokenID, reservedQuota = 521, 521, 1_000
+	seedUser(t, userID, 9_000)
+	seedToken(t, tokenID, userID, "sk-channel-missing-report", 6_000)
+	task := makeTask(userID, 0, reservedQuota, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "channel_missing"
+	task.PrivateData.RequestPlugins = &model.TaskRequestPlugins{Instances: []string{"report"}}
+	require.NoError(t, model.DB.Create(task).Error)
+	stale := new(model.Task)
+	require.NoError(t, model.DB.First(stale, task.ID).Error)
+
+	var reports int
+	reportedQuota := -1
+	previous := ReportTaskFunc
+	ReportTaskFunc = func(reported *model.Task) {
+		reports++
+		reportedQuota = reported.Quota
+		assert.Equal(t, string(model.TaskStatusFailure), string(reported.Status))
+		assert.NotZero(t, reported.FinishTime)
+	}
+	t.Cleanup(func() { ReportTaskFunc = previous })
+
+	const reason = "channel unavailable"
+	require.NoError(t, failTasksWithoutChannel(t.Context(), []*model.Task{task}, reason))
+	require.Equal(t, 1, reports)
+	assert.Zero(t, reportedQuota, "the report runs after a successful refund")
+	assert.Equal(t, 10_000, getUserQuota(t, userID))
+	assert.Equal(t, 7_000, getTokenRemainQuota(t, tokenID))
+
+	// A second poller holding the pre-failure row loses its status CAS and
+	// cannot refund or report the same task again.
+	require.NoError(t, failTasksWithoutChannel(t.Context(), []*model.Task{stale}, reason))
+	assert.Equal(t, 1, reports)
+	assert.Equal(t, int64(1), countLogs(t))
+	var persisted model.Task
+	require.NoError(t, model.DB.First(&persisted, task.ID).Error)
+	assert.EqualValues(t, model.TaskStatusFailure, persisted.Status)
+	assert.Equal(t, reason, persisted.FailReason)
+	assert.Zero(t, persisted.Quota)
+}
+
+func TestFailTasksWithoutChannelDoesNotRefundLegacyTask(t *testing.T) {
+	truncate(t)
+	const userID, initialQuota, taskQuota = 522, 9_000, 700
+	seedUser(t, userID, initialQuota)
+	task := makeTask(userID, 0, taskQuota, 0, BillingSourceWallet, 0)
+	task.TaskID = "legacy_channel_missing"
+	task.SubmitTime = model.TaskRefundLegacyCutoff - 1
+	require.NoError(t, model.DB.Create(task).Error)
+
+	previous := ReportTaskFunc
+	ReportTaskFunc = func(reported *model.Task) {
+		assert.Equal(t, model.TaskStatusFailure, reported.Status)
+		assert.Zero(t, reported.Quota, "clear the stored amount so a later retry cannot refund it")
+	}
+	t.Cleanup(func() { ReportTaskFunc = previous })
+
+	require.NoError(t, failTasksWithoutChannel(t.Context(), []*model.Task{task}, "channel unavailable"))
+
+	var persisted model.Task
+	require.NoError(t, model.DB.First(&persisted, task.ID).Error)
+	assert.EqualValues(t, model.TaskStatusFailure, persisted.Status)
+	assert.Zero(t, persisted.Quota)
+	assert.Contains(t, persisted.FailReason, "without an automatic refund")
+	assert.Equal(t, initialQuota, getUserQuota(t, userID))
+	assert.Zero(t, countLogs(t))
+}

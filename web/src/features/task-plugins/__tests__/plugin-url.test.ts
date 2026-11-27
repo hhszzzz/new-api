@@ -123,12 +123,10 @@ function stubResponse(options: {
   if (options.contentLength) {
     headers.set('content-length', options.contentLength)
   }
-  return {
-    ok: options.ok,
+  return new Response(options.body ?? '', {
     status: options.status ?? (options.ok ? 200 : 404),
     headers,
-    text: async () => options.body ?? '',
-  } as unknown as Response
+  })
 }
 
 describe('browser plugin source fetch', () => {
@@ -175,18 +173,21 @@ describe('browser plugin source fetch', () => {
     let bodyRead = false
     await assert.rejects(
       fetchPluginSourceText('https://example.com/huge.js', async () => {
-        const response = stubResponse({
-          ok: true,
-          contentLength: String(MAX_PLUGIN_SOURCE_BYTES + 1),
+        const headers = new Headers({
+          'content-length': String(MAX_PLUGIN_SOURCE_BYTES + 1),
         })
-        return {
-          ...response,
-          headers: response.headers,
-          text: async () => {
-            bodyRead = true
-            return ''
-          },
-        } as unknown as Response
+        return new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                bodyRead = true
+                controller.close()
+              },
+            },
+            { highWaterMark: 0 }
+          ),
+          { headers }
+        )
       }),
       (error: unknown) => {
         assert.ok(error instanceof PluginSourceFetchError)
@@ -211,6 +212,44 @@ describe('browser plugin source fetch', () => {
         return true
       }
     )
+  })
+
+  test('cancels a streamed response as soon as it exceeds the byte limit', async () => {
+    let chunksRead = 0
+    let canceled = false
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          chunksRead++
+          if (chunksRead === 1) {
+            controller.enqueue(new Uint8Array(MAX_PLUGIN_SOURCE_BYTES))
+          } else if (chunksRead === 2) {
+            controller.enqueue(new Uint8Array(1))
+          } else {
+            controller.enqueue(new Uint8Array(1))
+            controller.close()
+          }
+        },
+        cancel() {
+          canceled = true
+        },
+      },
+      { highWaterMark: 0 }
+    )
+
+    await assert.rejects(
+      fetchPluginSourceText(
+        'https://example.com/streaming-huge.js',
+        async () => new Response(body)
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof PluginSourceFetchError)
+        assert.equal(error.reason, 'too_large')
+        return true
+      }
+    )
+    assert.equal(chunksRead, 2)
+    assert.equal(canceled, true)
   })
 
   test('revalidates with the host instead of reusing a stale browser-cached copy', async () => {

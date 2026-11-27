@@ -32,9 +32,32 @@ type SourceDiffProps = {
 
 type DiffLine = { id: string; kind: 'same' | 'added' | 'removed'; text: string }
 
-function diffLines(before: string, after: string): DiffLine[] {
+const MAX_DIFF_SOURCE_CHARS = 512 * 1024
+const MAX_DIFF_LINES = 2_000
+const MAX_DIFF_CELLS = 1_000_000
+
+function exceedsLineLimit(text: string): boolean {
+  let lines = 1
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === '\n' && ++lines > MAX_DIFF_LINES) return true
+  }
+  return false
+}
+
+function diffLines(before: string, after: string): DiffLine[] | null {
+  // The LCS table uses O(before lines × after lines) memory. Bound the inputs
+  // before split() allocates per-line arrays from untrusted plugin source.
+  if (
+    before.length > MAX_DIFF_SOURCE_CHARS ||
+    after.length > MAX_DIFF_SOURCE_CHARS ||
+    exceedsLineLimit(before) ||
+    exceedsLineLimit(after)
+  ) {
+    return null
+  }
   const left = before.split('\n')
   const right = after.split('\n')
+  if (left.length * right.length > MAX_DIFF_CELLS) return null
   const lengths = Array.from({ length: left.length + 1 }, () =>
     Array<number>(right.length + 1).fill(0)
   )
@@ -81,6 +104,16 @@ export function SourceDiff(props: SourceDiffProps) {
     )
   }
   const lines = diffLines(props.before, props.after)
+  if (!lines) {
+    return (
+      <p
+        role='status'
+        className='text-muted-foreground rounded-md border px-3 py-6 text-center text-sm'
+      >
+        {t('Source is too large to compare.')}
+      </p>
+    )
+  }
   return (
     <div
       className={cn(

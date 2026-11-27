@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -63,11 +64,21 @@ func TestPricingCacheGettersReturnIndependentSnapshots(t *testing.T) {
 		ModelName:              "copy-model",
 		EnableGroup:            []string{"default", "vip"},
 		SupportedEndpointTypes: []constant.EndpointType{constant.EndpointTypeOpenAI, constant.EndpointTypeAnthropic},
-		CacheRatio:             &cacheRatio,
-		CreateCacheRatio:       &createCacheRatio,
-		ImageRatio:             &imageRatio,
-		AudioRatio:             &audioRatio,
-		AudioCompletionRatio:   &audioCompletionRatio,
+		BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{
+			"seconds": {Type: "number", Unit: "second", Description: map[string]string{"en": "Duration"}},
+		},
+		BillingUsageExamples: []jsplugin.UsageExample{{Label: "sample", Facts: map[string]any{"seconds": 3}}},
+		BillingPluginVariants: []PricingPluginVariant{{
+			PluginKey: "copy-plugin", BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{
+				"seconds": {Type: "number", Unit: "second", Description: map[string]string{"en": "Duration"}},
+			},
+			BillingUsageExamples: []jsplugin.UsageExample{{Label: "sample", Facts: map[string]any{"seconds": 3}}},
+		}},
+		CacheRatio:           &cacheRatio,
+		CreateCacheRatio:     &createCacheRatio,
+		ImageRatio:           &imageRatio,
+		AudioRatio:           &audioRatio,
+		AudioCompletionRatio: &audioCompletionRatio,
 	}}
 	vendorsList = []PricingVendor{{ID: 1, Name: "copy-vendor"}}
 	modelSupportEndpointTypes = map[string][]constant.EndpointType{
@@ -89,6 +100,11 @@ func TestPricingCacheGettersReturnIndependentSnapshots(t *testing.T) {
 	pricing[0].ModelName = "changed"
 	pricing[0].EnableGroup[0] = "changed"
 	pricing[0].SupportedEndpointTypes[0] = constant.EndpointTypeGemini
+	pricing[0].BillingUsageSchema["seconds"] = jsplugin.UsageFieldSchema{Unit: "minute"}
+	pricing[0].BillingUsageExamples[0].Facts["seconds"] = 99
+	pricing[0].BillingPluginVariants[0].PluginKey = "changed"
+	pricing[0].BillingPluginVariants[0].BillingUsageSchema["seconds"] = jsplugin.UsageFieldSchema{Unit: "minute"}
+	pricing[0].BillingPluginVariants[0].BillingUsageExamples[0].Facts["seconds"] = 99
 	*pricing[0].CacheRatio = 9
 	*pricing[0].CreateCacheRatio = 9
 	*pricing[0].ImageRatio = 9
@@ -116,6 +132,13 @@ func TestPricingCacheGettersReturnIndependentSnapshots(t *testing.T) {
 	assert.Equal(t, "copy-model", pricing[0].ModelName)
 	assert.Equal(t, []string{"default", "vip"}, pricing[0].EnableGroup)
 	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeOpenAI, constant.EndpointTypeAnthropic}, pricing[0].SupportedEndpointTypes)
+	assert.Equal(t, "second", pricing[0].BillingUsageSchema["seconds"].Unit)
+	assert.Equal(t, "Duration", pricing[0].BillingUsageSchema["seconds"].Description["en"])
+	assert.Equal(t, 3, pricing[0].BillingUsageExamples[0].Facts["seconds"])
+	assert.Equal(t, "copy-plugin", pricing[0].BillingPluginVariants[0].PluginKey)
+	assert.Equal(t, "second", pricing[0].BillingPluginVariants[0].BillingUsageSchema["seconds"].Unit)
+	assert.Equal(t, "Duration", pricing[0].BillingPluginVariants[0].BillingUsageSchema["seconds"].Description["en"])
+	assert.Equal(t, 3, pricing[0].BillingPluginVariants[0].BillingUsageExamples[0].Facts["seconds"])
 	assert.Equal(t, 0.1, *pricing[0].CacheRatio)
 	assert.Equal(t, 1.1, *pricing[0].CreateCacheRatio)
 	assert.Equal(t, 2.1, *pricing[0].ImageRatio)

@@ -122,9 +122,9 @@ export function MarketplacePanel(props: MarketplacePanelProps) {
     enabled: Boolean(selectedSource),
     retry: false,
     meta: { errorToast: false },
-    queryFn: (): Promise<MarketplaceIndex> => {
+    queryFn: ({ signal }): Promise<MarketplaceIndex> => {
       if (!selectedSource) throw new Error('marketplace source is not selected')
-      return fetchMarketplaceIndex(selectedSource.index_url)
+      return fetchMarketplaceIndex(selectedSource.index_url, signal)
     },
   })
   const indexPlugins = indexQuery.data?.plugins

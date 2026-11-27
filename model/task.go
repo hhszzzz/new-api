@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -160,12 +161,13 @@ type TaskPrivateData struct {
 // user, channel and token are on the task.
 type TaskRequestPlugins struct {
 	// Instances are the ids of the report instances that matched.
-	Instances   []string `json:"instances"`
-	Format      string   `json:"format"`
-	ChannelType int      `json:"channel_type,omitempty"`
-	Attempt     int      `json:"attempt,omitempty"`
-	Username    string   `json:"username,omitempty"`
-	TokenName   string   `json:"token_name,omitempty"`
+	Instances   []string                  `json:"instances"`
+	Targets     []TaskRequestPluginTarget `json:"targets,omitempty"`
+	Format      string                    `json:"format"`
+	ChannelType int                       `json:"channel_type,omitempty"`
+	Attempt     int                       `json:"attempt,omitempty"`
+	Username    string                    `json:"username,omitempty"`
+	TokenName   string                    `json:"token_name,omitempty"`
 	// StartedAt is when the submission started, in Unix milliseconds.
 	StartedAt int64 `json:"started_at"`
 	// Request is the client body as a report shows it, inline media
@@ -174,6 +176,17 @@ type TaskRequestPlugins struct {
 	Media   []jsplugin.TransformMedia `json:"media,omitempty"`
 	// Record is the submission's public record.
 	Record []commonRelay.RequestPluginRecord `json:"record,omitempty"`
+}
+
+// TaskRequestPluginTarget snapshots the non-secret identity needed to avoid
+// sending a pending task's request to a report instance whose plugin or
+// destination config changed after submission.
+type TaskRequestPluginTarget struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Plugin            string `json:"plugin"`
+	Version           string `json:"version"`
+	ConfigFingerprint string `json:"config_fingerprint"`
 }
 
 type TaskExecutionSnapshot struct {
@@ -255,7 +268,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		p.ModelRouteSnapshotVersion == 0 && p.UserModelRouteId == 0 &&
 		p.RouteTargetModelName == "" && p.RouteExecutionGroup == "" &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		!p.ResultDiscarded && p.RequestPlugins == nil {
+		!p.ResultDiscarded && p.CredentialAccount == "" && p.RequestPlugins == nil {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -664,13 +677,43 @@ func (t *Task) UpdateQuota() error {
 //
 // Uses Model().Select("*").Updates() instead of Save() because GORM's Save
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
-// zero rows, which silently bypasses the CAS guard.
+// zero rows, which silently bypasses the CAS guard. The locked read also keeps
+// a group-ratio snapshot written during an in-flight group change from being
+// overwritten by a poller holding a stale Task value.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
-	if result.Error != nil {
-		return false, result.Error
-	}
-	return result.RowsAffected > 0, nil
+	updated := false
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var current Task
+		if err := lockForUpdate(tx).
+			Select("id", "status", "private_data").
+			Where("id = ?", t.ID).
+			First(&current).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if current.Status != fromStatus {
+			return nil
+		}
+		if billing := current.PrivateData.BillingContext; billing != nil && billing.GroupRatioSnapshot {
+			if t.PrivateData.BillingContext == nil {
+				t.PrivateData.BillingContext = &TaskBillingContext{}
+			}
+			t.PrivateData.BillingContext.GroupRatio = billing.GroupRatio
+			t.PrivateData.BillingContext.GroupRatioSnapshot = true
+		}
+		result := tx.Model(t).
+			Where("id = ? AND status = ?", t.ID, fromStatus).
+			Select("*").
+			Updates(t)
+		if result.Error != nil {
+			return result.Error
+		}
+		updated = result.RowsAffected > 0
+		return nil
+	})
+	return updated, err
 }
 
 // TaskBulkUpdateByID performs an unconditional bulk UPDATE by primary key IDs.

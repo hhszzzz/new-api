@@ -50,7 +50,7 @@ func TestDriverContextCarriesTheChannelConfigAndOther(t *testing.T) {
 		t.Helper()
 		var body map[string]any
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			require.NoError(t, common.DecodeJson(r.Body, &body))
 			_, _ = w.Write([]byte(`{"id":"up-1"}`))
 		}))
 		t.Cleanup(upstream.Close)

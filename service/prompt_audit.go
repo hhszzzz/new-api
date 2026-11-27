@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -31,6 +32,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
@@ -345,6 +347,29 @@ func PromptAuditAppliesToRequest(c *gin.Context, setting prompt_audit_setting.Pr
 	return !PromptAuditAdminExempt(c, setting) && setting.AppliesToGroupForMode(effectivePromptAuditGroup(c), mode)
 }
 
+// PromptAuditEnforcesInput reports whether an input audit failure must stop
+// this request, including the independent probe gate.
+func PromptAuditEnforcesInput(c *gin.Context) bool {
+	configured := prompt_audit_setting.GetSetting()
+	if PromptAuditChannelExempt(c) {
+		return false
+	}
+	return (!PromptAuditAdminExempt(c, configured) &&
+		(setting.ShouldCheckPromptSensitive() || PromptAuditAppliesToRequest(c, configured, configured.Mode))) ||
+		(configured.ProbeBlockEnabled && (configured.ProbeIncludeAdmins || contextInt(c, "role") < common.RoleAdminUser))
+}
+
+// PromptAuditUnavailableError is the fail-closed response when an enforced
+// prompt cannot be inspected at the point it would reach an upstream.
+func PromptAuditUnavailableError(c *gin.Context) *hosttypes.NewAPIError {
+	return hosttypes.NewErrorWithStatusCode(
+		errors.New(i18n.T(c, i18n.MsgPromptAuditServiceUnavailable)),
+		hosttypes.ErrorCodePromptAuditUnavailable,
+		http.StatusServiceUnavailable,
+		hosttypes.ErrOptionWithSkipRetry(),
+	)
+}
+
 // PromptAuditAdminExempt reports whether the operator has taken administrators
 // out of the word-list and model audit. Probe detection is deliberately not part
 // of this: it refuses liveness traffic and keeps its own administrator switch.
@@ -362,6 +387,64 @@ func PromptAuditChannelExempt(c *gin.Context) bool {
 }
 
 const promptAuditPendingStoredKey = "prompt_audit_pending_stored"
+const promptAuditSnapshotBaselineKey = "prompt_audit_snapshot_baseline"
+
+func setPromptAuditSnapshotBaseline(c *gin.Context, snapshot dto.PromptAuditSnapshot) {
+	if c == nil {
+		return
+	}
+	snapshot.Segments = append([]dto.PromptAuditSegment(nil), snapshot.Segments...)
+	c.Set(promptAuditSnapshotBaselineKey, snapshot)
+}
+
+// PromptAuditSnapshotChanged reports whether a request-processing stage changed
+// the text the prompt auditor saw before the stage ran.
+func PromptAuditSnapshotChanged(c *gin.Context, snapshot dto.PromptAuditSnapshot) bool {
+	if c == nil {
+		return false
+	}
+	value, exists := c.Get(promptAuditSnapshotBaselineKey)
+	if !exists {
+		return true
+	}
+	baseline, ok := value.(dto.PromptAuditSnapshot)
+	return !ok || PromptAuditSnapshotsDiffer(baseline, snapshot)
+}
+
+// PromptAuditOutputContext uses the input seen after request processing as
+// context for the reply, including when a plugin redacted the original input.
+func PromptAuditOutputContext(c *gin.Context, request dto.Request) dto.PromptAuditSnapshot {
+	if value, exists := c.Get(promptAuditSnapshotBaselineKey); exists {
+		if snapshot, ok := value.(dto.PromptAuditSnapshot); ok {
+			return snapshot
+		}
+	}
+	return dto.PromptAuditSnapshotOf(request)
+}
+
+func PromptAuditSnapshotsDiffer(left, right dto.PromptAuditSnapshot) bool {
+	return !reflect.DeepEqual(left, right)
+}
+
+// ReinspectPromptAfterRequestProcessing checks a transformed prompt only when
+// its normalized snapshot differs from the one already inspected. The second
+// pass runs before the transformed body reaches a channel.
+func ReinspectPromptAfterRequestProcessing(c *gin.Context, request PromptAuditRequest) *hosttypes.NewAPIError {
+	if c == nil || !common.GetContextKeyBool(c, constant.ContextKeyPromptAuditChecked) ||
+		!PromptAuditSnapshotChanged(c, request.Snapshot) {
+		return nil
+	}
+	request.Stage = "request_processing"
+	result, apiErr := InspectPrompt(c, request)
+	if apiErr == nil {
+		if result.AuditID != 0 {
+			c.Set(promptAuditPendingStoredKey, nil)
+		} else if !request.WordlistOnly {
+			ReplaceDeferredPromptAuditStored(c, request)
+		}
+	}
+	return apiErr
+}
 
 // DeferPromptAuditStored freezes a store-only row at arrival without writing it.
 // The relay commits it once the request is handed to an upstream, so attempts
@@ -379,6 +462,40 @@ func DeferPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
 	c.Set(promptAuditPendingStoredKey, &request)
 }
 
+// ReplaceDeferredPromptAuditStored updates the store-only row with the prompt
+// that request-processing hooks leave for the provider. It keeps the arrival
+// grouping identity, while replacing the content and protocol metadata.
+func ReplaceDeferredPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
+	if c == nil || !prompt_audit_setting.GetSetting().RecordAll {
+		return
+	}
+	value, exists := c.Get(promptAuditPendingStoredKey)
+	previous, ok := value.(*PromptAuditRequest)
+	if !exists || !ok || previous == nil {
+		return
+	}
+	request = preparePromptAuditRequest(c, request)
+	request.GroupKey = previous.GroupKey
+	request.SessionKey = previous.SessionKey
+	request.RequestKind = previous.RequestKind
+	request.groupPrepared = previous.groupPrepared
+	c.Set("prompt_audit_group_key", request.GroupKey)
+	c.Set("prompt_audit_input_identity", PromptAuditRequest{
+		GroupKey: request.GroupKey, SessionKey: request.SessionKey,
+		RequestKind: request.RequestKind, HumanPrompt: request.HumanPrompt,
+	})
+	c.Set(promptAuditPendingStoredKey, &request)
+}
+
+// MarkDeferredPromptAuditCoverageIncomplete qualifies retained text when the
+// final provider body could not be inspected.
+func MarkDeferredPromptAuditCoverageIncomplete(c *gin.Context) {
+	value, _ := c.Get(promptAuditPendingStoredKey)
+	if request, ok := value.(*PromptAuditRequest); ok && request != nil {
+		request.CoverageIncomplete = true
+	}
+}
+
 // CommitPromptAuditStored writes the deferred store-only row and clears it. It
 // is idempotent: a second call, or a call with nothing pending, is a no-op, so
 // gateway retries that switch channels store the request only once.
@@ -390,7 +507,7 @@ func CommitPromptAuditStored(c *gin.Context) {
 	if !exists || value == nil {
 		return
 	}
-	delete(c.Keys, promptAuditPendingStoredKey)
+	c.Set(promptAuditPendingStoredKey, nil)
 	request, ok := value.(*PromptAuditRequest)
 	if !ok || request == nil {
 		return

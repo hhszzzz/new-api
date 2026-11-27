@@ -125,6 +125,24 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 	return cleanup, true
 }
 
+// ReinspectRelayPromptAfterRequestProcessing checks a relay body again only
+// when request-processing hooks changed its normalized prompt content.
+func ReinspectRelayPromptAfterRequestProcessing(c *gin.Context, format types.RelayFormat, modelName string, request relaydto.Request) *hosttypes.NewAPIError {
+	if c == nil || c.Request == nil || request == nil ||
+		!common.GetContextKeyBool(c, constant.ContextKeyPromptAuditChecked) {
+		return nil
+	}
+	auditRequest := service.PromptAuditRequest{
+		Snapshot: relaydto.PromptAuditSnapshotOf(request), Protocol: string(format), Model: modelName,
+		Stage: "request_processing", Stream: request.IsStream(c.Request),
+		WordlistOnly: strings.HasPrefix(c.Request.URL.Path, "/v1/messages/count_tokens"),
+	}
+	if responses, ok := request.(*relaydto.OpenAIResponsesRequest); ok {
+		auditRequest.CoverageIncomplete = strings.TrimSpace(responses.PreviousResponseID) != ""
+	}
+	return service.ReinspectPromptAfterRequestProcessing(c, auditRequest)
+}
+
 func beginPromptAuditUserRateLimit(c *gin.Context, format types.RelayFormat, taskRequest bool, modelName string, isStream bool) (func(), bool) {
 	if taskRequest || !promptAuditUsesUserRateLimit(c.Request.URL.Path, format) {
 		return nil, true

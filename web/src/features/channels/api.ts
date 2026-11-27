@@ -626,12 +626,13 @@ export async function resetCodexUsage(
 // ============================================================================
 
 /**
- * keyIndex null adds a credential; an index logs in again on that line. `add`
- * keeps the account of a single-key channel and adds the new one next to it.
+ * An index replaces that credential line. With `add`, a single-key channel
+ * keeps its existing key and stores the new account on a second line.
  */
 export async function startPluginLogin(
   channelId: number,
   keyIndex: number | null,
+  proofToken: string,
   add = false
 ): Promise<{ flow: string; step: PluginLoginStep }> {
   const res = await api.post<{
@@ -640,7 +641,9 @@ export async function startPluginLogin(
   }>(
     `/api/channel/${channelId}/plugin_login`,
     add ? { add: true } : { key_index: keyIndex },
-    channelActionConfig()
+    channelActionConfig({
+      headers: { 'X-Security-Proof': proofToken },
+    })
   )
   return requireServerSuccess(res.data).data
 }

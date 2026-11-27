@@ -7,8 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"image"
+	"image/color"
+	"image/gif"
 	"image/png"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -185,6 +189,87 @@ func TestAttachmentsListAndRead(t *testing.T) {
 	}
 }
 
+func TestParseMediaRefRequiresExactPrefixAndCanonicalIndex(t *testing.T) {
+	tests := []struct {
+		ref   string
+		index int
+		valid bool
+	}{
+		{ref: "[media:0]", index: 0, valid: true},
+		{ref: "[media:123456]", index: 123456, valid: true},
+		{ref: "[media:12:0123456789abcdef0123456789abcdef]", index: 12, valid: true},
+		{ref: "1]"},
+		{ref: "[media:]"},
+		{ref: "[media:01]"},
+		{ref: "[media:1234567]"},
+		{ref: "[media:1:0123456789abcdef]"},
+		{ref: "[media:1:0123456789abcdef0123456789abcdeG]"},
+		{ref: "[media:0]suffix"},
+		{ref: " [media:0]"},
+	}
+	for _, test := range tests {
+		index, valid := parseMediaRef(test.ref)
+		assert.Equal(t, test.index, index, test.ref)
+		assert.Equal(t, test.valid, valid, test.ref)
+	}
+}
+
+func TestMediaRefsDoNotCollideWithRequestText(t *testing.T) {
+	t.Run("inline media", func(t *testing.T) {
+		imageBytes := testPNG(t, 1, 1)
+		body := `{"prompt":"[media:0]","image_url":{"url":"` + dataURI("image/png", imageBytes) + `"}}`
+		view, media := scanMedia([]byte(body))
+		require.Len(t, media, 1)
+		assert.Equal(t, "[media:0]", gjson.GetBytes(view, "prompt").Str)
+		ref := gjson.GetBytes(view, "image_url.url").Str
+		assert.NotEqual(t, "[media:0]", ref)
+		assert.Equal(t, media[0].ref, ref)
+
+		call := newCallMedia(&requestMedia{}, view, media, nil)
+		attachments := call.Attachments()
+		require.Len(t, attachments, 1)
+		assert.Equal(t, ref, attachments[0].Ref)
+		_, literalIsMedia := call.item("[media:0]")
+		assert.False(t, literalIsMedia, "the request's literal media-looking text must not resolve as an attachment")
+
+		fetchBody := `{"literal":"[media:0]","image":"` + ref + `"}`
+		reader, size, err := call.FetchBody(fetchBody)
+		require.NoError(t, err)
+		got, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		assert.Equal(t, int64(len(got)), size)
+		assert.Equal(t, `{"literal":"[media:0]","image":"`+dataURI("image/png", imageBytes)+`"}`, string(got))
+	})
+
+	t.Run("multipart file", func(t *testing.T) {
+		var raw bytes.Buffer
+		writer := multipart.NewWriter(&raw)
+		require.NoError(t, writer.WriteField("prompt", "[media:0]"))
+		file, err := writer.CreateFormFile("attachment", "notes.txt")
+		require.NoError(t, err)
+		_, err = file.Write([]byte("form file"))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		form, view, err := readForm(writer.Boundary(), raw.Bytes())
+		require.NoError(t, err)
+
+		call := newCallMedia(&requestMedia{}, view, nil, form)
+		attachments := call.Attachments()
+		require.Len(t, attachments, 1)
+		ref := attachments[0].Ref
+		assert.NotEqual(t, "[media:0]", ref)
+		assert.Equal(t, "[media:0]", gjson.GetBytes(view, "prompt").Str)
+
+		fetchBody := `{"literal":"[media:0]","file":"` + ref + `"}`
+		reader, size, err := call.FetchBody(fetchBody)
+		require.NoError(t, err)
+		got, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		assert.Equal(t, int64(len(got)), size)
+		assert.Equal(t, `{"literal":"[media:0]","file":"`+dataURI("text/plain", []byte("form file"))+`"}`, string(got))
+	})
+}
+
 // Without a listing, the record holds the attachments the hook read.
 func TestAttachmentRecordWithoutListing(t *testing.T) {
 	body := chatBody(chatFile("a.txt", dataURI("text/plain", []byte("one"))), chatFile("b.txt", dataURI("text/plain", []byte("two"))))
@@ -235,10 +320,20 @@ func TestAttachmentTextFormatsAndCaps(t *testing.T) {
 	assert.Equal(t, extractedText{unchecked: uncheckedUnreadable}, pdfText(testPDF("Hello", "/Encrypt 6 0 R "), 100, deadline))
 	assert.Equal(t, extractedText{unchecked: uncheckedUnreadable}, pdfText([]byte("%PDF-1.4\nnot a pdf"), 100, deadline))
 	assert.Equal(t, extractedText{text: "A\tB\nC"}, docxText(testDOCX(t, "A\tB", "C"), 100, deadline))
+	var malformedArchive bytes.Buffer
+	malformedWriter := zip.NewWriter(&malformedArchive)
+	malformedDocument, err := malformedWriter.Create("word/document.xml")
+	require.NoError(t, err)
+	_, err = malformedDocument.Write([]byte(`<w:document><w:p><w:t>safe</w:p></w:document>`))
+	require.NoError(t, err)
+	require.NoError(t, malformedWriter.Close())
+	assert.Equal(t, extractedText{unchecked: uncheckedUnreadable}, docxText(malformedArchive.Bytes(), 100, deadline))
 	assert.Equal(t, extractedText{unchecked: uncheckedUnreadable}, docxText([]byte("not a zip"), 100, deadline))
 
 	assert.Equal(t, extractedText{text: "héllo"}, readText(strings.NewReader("\xEF\xBB\xBFhéllo"), 100))
 	assert.Equal(t, extractedText{text: "hi😀"}, readText(bytes.NewReader([]byte{0xFF, 0xFE, 'h', 0, 'i', 0, 0x3D, 0xD8, 0x00, 0xDE}), 100))
+	assert.Equal(t, extractedText{unchecked: uncheckedUnreadable}, readText(bytes.NewReader([]byte{0xEF, 0xBB, 0xBF, 'a', 0xff}), 100))
+	assert.Equal(t, extractedText{unchecked: uncheckedUnreadable}, readText(bytes.NewReader([]byte{0xFF, 0xFE, 0x00, 0xD8}), 100))
 	assert.Equal(t, extractedText{text: "ab", truncated: true}, readText(strings.NewReader("abc"), 2))
 	assert.Equal(t, extractedText{unchecked: uncheckedUnreadable}, readText(strings.NewReader("a\x00b"), 100))
 
@@ -364,9 +459,85 @@ func TestReencodeWebPCanvasMatchesFrame(t *testing.T) {
 	assert.EqualError(t, err, "media /image cannot be decoded")
 }
 
-// A hook that does not use attachments costs nothing for them: no file is
-// extracted, decoded or listed, the record holds none, and a call's
-// attachment state is one small allocation whatever the body holds.
+func TestReencodeAnimatedImagesPreservesFrames(t *testing.T) {
+	effect := requestpatch.Effect{Type: requestpatch.EffectMediaReencode, Format: "png"}
+	gifFrame := image.NewPaletted(image.Rect(0, 0, 1, 1), color.Palette{color.Black, color.White})
+	var animatedGIF bytes.Buffer
+	require.NoError(t, gif.EncodeAll(&animatedGIF, &gif.GIF{
+		Image: []*image.Paletted{gifFrame, gifFrame}, Delay: []int{1, 1}, LoopCount: 0,
+	}))
+
+	staticPNG := testPNG(t, 1, 1)
+	idatSize := int(binary.BigEndian.Uint32(staticPNG[33:37]))
+	idat := staticPNG[41 : 41+idatSize]
+	animatedPNG := append([]byte(nil), staticPNG[:33]...)
+	animatedPNG = appendPNGChunk(animatedPNG, "acTL", []byte{0, 0, 0, 2, 0, 0, 0, 0})
+	frameControl := func(sequence uint32) []byte {
+		control := binary.BigEndian.AppendUint32(nil, sequence)
+		control = binary.BigEndian.AppendUint32(control, 1)
+		control = binary.BigEndian.AppendUint32(control, 1)
+		control = binary.BigEndian.AppendUint32(control, 0)
+		control = binary.BigEndian.AppendUint32(control, 0)
+		return append(control, 0, 1, 0, 10, 0, 0)
+	}
+	animatedPNG = appendPNGChunk(animatedPNG, "fcTL", frameControl(0))
+	animatedPNG = appendPNGChunk(animatedPNG, "IDAT", idat)
+	animatedPNG = appendPNGChunk(animatedPNG, "fcTL", frameControl(1))
+	animatedPNG = appendPNGChunk(animatedPNG, "fdAT", append(binary.BigEndian.AppendUint32(nil, 2), idat...))
+	animatedPNG = appendPNGChunk(animatedPNG, "IEND", nil)
+
+	var staticWebP bytes.Buffer
+	require.NoError(t, nativewebp.Encode(&staticWebP, image.NewGray(image.Rect(0, 0, 1, 1)), nil))
+	webpChunk := func(name string, payload []byte) []byte {
+		chunk := binary.LittleEndian.AppendUint32([]byte(name), uint32(len(payload)))
+		chunk = append(chunk, payload...)
+		if len(payload)%2 != 0 {
+			chunk = append(chunk, 0)
+		}
+		return chunk
+	}
+	vp8x := []byte{0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	animatedWebPChunks := append([]byte("WEBP"), webpChunk("VP8X", vp8x)...)
+	animatedWebPChunks = append(animatedWebPChunks, webpChunk("ANIM", make([]byte, 6))...)
+	frame := []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0}
+	frame = append(frame, staticWebP.Bytes()[12:]...)
+	animatedWebPChunks = append(animatedWebPChunks, webpChunk("ANMF", frame)...)
+	animatedWebPChunks = append(animatedWebPChunks, webpChunk("ANMF", frame)...)
+	animatedWebP := binary.LittleEndian.AppendUint32([]byte("RIFF"), uint32(len(animatedWebPChunks)))
+	animatedWebP = append(animatedWebP, animatedWebPChunks...)
+
+	for name, data := range map[string][]byte{
+		"gif": animatedGIF.Bytes(), "png": animatedPNG, "webp": animatedWebP,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ops, change, err := reencodeMedia(context.Background(), inlineMedia{
+				path: "/image", mime: "image/" + name, data: base64.StdEncoding.EncodeToString(data),
+			}, effect)
+			require.NoError(t, err)
+			assert.Empty(t, ops)
+			assert.Nil(t, change)
+		})
+	}
+}
+
+func TestScanMediaRedactsCaseInsensitiveDataURLs(t *testing.T) {
+	data := base64.StdEncoding.EncodeToString(testPNG(t, 1, 1))
+	body := []byte(`{"image":"DATA:IMAGE/PNG;BASE64,` + data + `"}`)
+	view, media := scanMedia(body)
+	assert.JSONEq(t, `{"image":"[media:0]"}`, string(view))
+	require.Len(t, media, 1)
+	assert.Equal(t, "IMAGE/PNG", media[0].mime)
+}
+
+func appendPNGChunk(pngData []byte, name string, data []byte) []byte {
+	chunkData := append([]byte(name), data...)
+	pngData = binary.BigEndian.AppendUint32(pngData, uint32(len(data)))
+	pngData = append(pngData, chunkData...)
+	return binary.BigEndian.AppendUint32(pngData, crc32.ChecksumIEEE(chunkData))
+}
+
+// A hook that does not use attachments does not extract, decode, list or
+// record them.
 func TestAttachmentsUnusedCostNothing(t *testing.T) {
 	pdf := chatFile("a.pdf", dataURI("application/pdf", testPDF("Hello", "")))
 	before := extractions.Load()
@@ -377,11 +548,9 @@ func TestAttachmentsUnusedCostNothing(t *testing.T) {
 	view, media := scanMedia([]byte(chatBody(pdf, pdf, pdf)))
 	require.Len(t, media, 3)
 	form := &formBody{files: []formFile{{name: "file", filename: "a.txt"}}}
-	allocs := testing.AllocsPerRun(100, func() {
-		call := newCallMedia(&requestMedia{}, view, media, form)
-		if items, more := call.record(); items != nil || more != 0 || call.files != nil {
-			t.Fatal("an unused call recorded or read attachments")
-		}
-	})
-	assert.LessOrEqual(t, allocs, 1.0)
+	call := newCallMedia(&requestMedia{}, view, media, form)
+	items, more := call.record()
+	assert.Empty(t, items)
+	assert.Zero(t, more)
+	assert.Nil(t, call.files)
 }

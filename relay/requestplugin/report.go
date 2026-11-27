@@ -217,6 +217,8 @@ type reportJob struct {
 	// taskData and taskURL are the result of a task, which run reads.
 	taskData []byte
 	taskURL  string
+	// taskDataTruncated marks a stored result the worker intentionally did not read.
+	taskDataTruncated bool
 }
 
 // Report hands a finished relay request to the report hooks of its plan:
@@ -358,6 +360,7 @@ func (job *reportJob) run() {
 	}
 	if record.Task != nil {
 		record.Task.Result = taskResult(job.taskData, job.taskURL)
+		record.Task.Result.Truncated = record.Task.Result.Truncated || job.taskDataTruncated
 	}
 	if response := record.Response; response != nil && response.Stream {
 		response.Events = reportEvents(job.response, response.Truncated)

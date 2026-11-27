@@ -87,11 +87,11 @@ export function MultiKeyManageDialog({
   onOpenChange,
 }: MultiKeyManageDialogProps) {
   const { t, i18n } = useTranslation()
-  const { currentRow } = useChannels()
+  const { currentRow, sensitiveVisible } = useChannels()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // A plugin channel queries the balance of each key.
   const keyBalances =
-    currentRow?.type === CHANNEL_TYPE_TASK_PLUGIN
+    sensitiveVisible && currentRow?.type === CHANNEL_TYPE_TASK_PLUGIN
       ? currentRow.balance_detail?.keys
       : undefined
   const queryClient = useQueryClient()

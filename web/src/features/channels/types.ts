@@ -430,8 +430,6 @@ export interface ProtocolCapabilityModelOverride {
   model_pattern: string
   upstream_protocols?: UpstreamProtocol[]
   allow_conversion?: boolean
-  /** The values of the bound plugin's channel settings (type 61). */
-  plugin_config?: Record<string, unknown>
 }
 
 export interface AdvancedCustomConfig {

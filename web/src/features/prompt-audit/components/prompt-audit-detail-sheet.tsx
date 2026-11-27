@@ -281,7 +281,7 @@ export function PromptAuditDetailSheet({
           {/* The record id is not part of the title: it is an identifier the
               operator copies, so it lives with the other identifiers under the
               technical details instead of competing with the verdict. */}
-          <SheetTitle>{t('Prompt audit details')}</SheetTitle>
+          <SheetTitle>{t('Prompt log details')}</SheetTitle>
           <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1'>
             {event && (
               <>

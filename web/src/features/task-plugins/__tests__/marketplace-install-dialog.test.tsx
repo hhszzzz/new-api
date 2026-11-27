@@ -28,10 +28,12 @@ import userEvent from '@testing-library/user-event'
 import { Toaster, toast } from 'sonner'
 import { afterEach, expect, test, vi } from 'vitest'
 
+import { CommunityPluginReach } from '../components/community-plugin-reach'
 import {
   MarketplaceInstallDialog,
   type MarketplaceInstallTarget,
 } from '../components/marketplace-install-dialog'
+import type { MarketplacePlugin } from '../types'
 
 const api = vi.hoisted(() => ({
   getTaskPlugin: vi.fn(),
@@ -46,7 +48,9 @@ function renderDialog(
   upgrade = false,
   sha256?: string,
   multiple = false,
-  installedVersion = '1.0'
+  installedVersion = '1.0',
+  parts?: Pick<MarketplacePlugin, 'task' | 'provider' | 'transform'>,
+  iconFile?: MarketplacePlugin['iconFile']
 ) {
   const target: MarketplaceInstallTarget = {
     source: { name: 'Official', index_url: 'https://example.com/index.json' },
@@ -54,6 +58,8 @@ function renderDialog(
       key: 'demo',
       name: 'Demo',
       latest: '1.1',
+      ...parts,
+      iconFile,
       versions: [
         {
           version: '1.1',
@@ -120,7 +126,11 @@ test('loading keeps installation disabled and footer outside the bounded scroll 
     'fetch',
     vi.fn(() => new Promise(() => {}))
   )
-  renderDialog()
+  renderDialog(false, undefined, false, '1.0', {
+    task: false,
+    provider: false,
+    transform: true,
+  })
   const dialog = screen.getByRole('dialog')
   expect(dialog).toHaveClass(
     'sm:max-w-3xl',
@@ -138,6 +148,11 @@ test('loading keeps installation disabled and footer outside the bounded scroll 
     screen.getByRole('button', { name: 'Install and enable' })
   ).toBeDisabled()
   expect(screen.getByText('Fetching plugin source...')).toBeInTheDocument()
+  expect(
+    screen.getByText(
+      'Plugins can access channel credentials. Review the source and differences before installing.'
+    )
+  ).toBeVisible()
 })
 test('download failure shows the error and prevents installation', async () => {
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
@@ -148,6 +163,133 @@ test('download failure shows the error and prevents installation', async () => {
   expect(
     screen.getByRole('button', { name: 'Install and enable' })
   ).toBeDisabled()
+})
+
+test('a slow optional logo does not block a verified plugin install', async () => {
+  const user = userEvent.setup()
+  vi.stubGlobal('crypto', webcrypto)
+  let finishIcon!: (response: Response) => void
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((url: string) =>
+      url.endsWith('icon.svg')
+        ? new Promise<Response>((resolve) => {
+            finishIcon = resolve
+          })
+        : Promise.resolve(new Response(source))
+    )
+  )
+  api.installMarketplacePlugin.mockResolvedValue({
+    meta: { key: 'demo', name: 'Demo', version: '1.1' },
+    plugin: { active: true },
+  })
+  const { onOpenChange } = renderDialog(
+    false,
+    undefined,
+    false,
+    '1.0',
+    undefined,
+    { path: 'icon.svg' }
+  )
+
+  const install = screen.getByRole('button', { name: 'Install and enable' })
+  await waitFor(() => expect(install).toBeEnabled())
+  await user.click(install)
+  await waitFor(() =>
+    expect(api.installMarketplacePlugin).toHaveBeenCalledWith(
+      expect.objectContaining({ icon: undefined })
+    )
+  )
+  await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+
+  await act(async () => finishIcon(new Response('<svg/>')))
+})
+
+test('unreadable marketplace code shows the full possible access', () => {
+  render(
+    <CommunityPluginReach
+      plugin={{
+        key: 'demo',
+        name: 'Demo',
+        latest: '1.1',
+        versions: [],
+        task: false,
+        provider: false,
+        transform: true,
+      }}
+    />
+  )
+
+  expect(
+    screen.getByText('The keys and API addresses of the channels that use it')
+  ).toBeVisible()
+  expect(screen.getByText('The requests and replies it handles')).toBeVisible()
+})
+test('request-processing-only plugins show their access without channel credentials', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async () =>
+        new Response(
+          `export const meta = {key: 'demo'};\nexport function ingress() {}`
+        )
+    )
+  )
+  renderDialog(false, undefined, false, '1.0', {
+    task: false,
+    provider: false,
+    transform: true,
+  })
+
+  expect(
+    await screen.findByText('This plugin runs during request processing.')
+  ).toBeVisible()
+  expect(
+    await screen.findByText(
+      'Request processing plugins can read or modify request data. They do not receive channel credentials.'
+    )
+  ).toBeVisible()
+  await waitFor(() =>
+    expect(
+      screen.queryByText(
+        'The keys and API addresses of the channels that use it'
+      )
+    ).not.toBeInTheDocument()
+  )
+  expect(screen.getByText('The requests and replies it handles')).toBeVisible()
+  expect(
+    screen.queryByText('This plugin runs during request processing.')
+  ).toBeVisible()
+  expect(
+    screen.queryByRole('region', { name: 'Connection settings' })
+  ).not.toBeInTheDocument()
+})
+test('a readable request-processing export overrides marketplace part claims', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async () =>
+        new Response(
+          `export const meta = {key: 'demo', relay: [{incoming_path: '/v1/chat'}]};\nexport function request() {}`
+        )
+    )
+  )
+  renderDialog(false, undefined, false, '1.0', {
+    task: false,
+    provider: false,
+    transform: true,
+  })
+
+  expect(
+    await screen.findByText(
+      'Plugins can access channel credentials. Review the source and differences before installing.'
+    )
+  ).toBeVisible()
+  expect(
+    screen.queryByText(
+      'Request processing plugins can read or modify request data. They do not receive channel credentials.'
+    )
+  ).not.toBeInTheDocument()
 })
 test('hash mismatch blocks installation and the complete hash can be copied', async () => {
   const user = userEvent.setup()
@@ -255,7 +397,9 @@ test('shows all four Incho interfaces and explains absent authentication and ext
     vi.fn(async () => new Response(metaSource))
   )
   renderDialog()
-  const endpoints = screen.getByRole('region', { name: 'Supported interfaces' })
+  const endpoints = screen.getByRole('region', {
+    name: 'Supported interfaces',
+  })
   expect(
     await within(endpoints).findByText('/incho/submit/:action')
   ).toBeVisible()
@@ -304,7 +448,9 @@ test('lists each vendor path once with a /{key} form named by the source key and
     )
   )
   renderDialog()
-  const endpoints = screen.getByRole('region', { name: 'Supported interfaces' })
+  const endpoints = screen.getByRole('region', {
+    name: 'Supported interfaces',
+  })
   expect(
     await within(endpoints).findByText('/v1/music/generations')
   ).toBeVisible()
@@ -349,7 +495,9 @@ test('a plugin whose routes all sit under a prefix of its key lists them as decl
     )
   )
   renderDialog()
-  const endpoints = screen.getByRole('region', { name: 'Supported interfaces' })
+  const endpoints = screen.getByRole('region', {
+    name: 'Supported interfaces',
+  })
   expect(
     await within(endpoints).findByText('/suno/submit/:action')
   ).toBeVisible()
@@ -831,7 +979,9 @@ test('a factory plugin uses its built-in source as the diff baseline and install
 test('changelog is fetched only after opening its tab and a missing log does not block installation', async () => {
   const user = userEvent.setup()
   const fetchMock = vi.fn(async (url: string) => {
-    if (url.endsWith('CHANGELOG.md')) return new Response(null, { status: 404 })
+    if (url.endsWith('CHANGELOG.md')) {
+      return new Response(null, { status: 404 })
+    }
     return new Response(source)
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -1003,14 +1153,21 @@ test('a community plugin names its author and what it can reach, and says what i
     screen.getByText(/random ID of this gateway to newapi\.ai/)
   ).toBeVisible()
   expect(
-    screen.queryByText(/Plugins can access channel credentials/)
-  ).not.toBeInTheDocument()
+    screen.getByText(
+      'Plugins can access channel credentials. Review the source and differences before installing.'
+    )
+  ).toBeVisible()
 })
 
 test('a third-party source shows what the plugin can reach but reports no installs', async () => {
   renderSourceDialog('https://mirror.example/index.json', communityPluginSource)
   expect(
     await screen.findByText('Other addresses: api.foo.example, cdn.foo.example')
+  ).toBeVisible()
+  expect(
+    screen.getByText(
+      'Plugins can access channel credentials. Review the source and differences before installing.'
+    )
   ).toBeVisible()
   expect(screen.queryByText(/newapi\.ai/)).not.toBeInTheDocument()
 })

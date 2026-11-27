@@ -233,11 +233,14 @@ func fetchRequest(r *moejs.Realm, argument moejs.Value, allowPost bool) (request
 			}
 			request.Headers = make(map[string]string, len(headers))
 			for headerName, headerValue := range headers {
+				if headerName != strings.TrimSpace(headerName) {
+					return FetchRequest{}, "", false, r.TypeError("request header name %q is invalid", headerName)
+				}
 				text, isString := headerValue.(string)
 				if !isString {
 					return FetchRequest{}, "", false, r.TypeError("utils.fetch header %q must be a string", headerName)
 				}
-				request.Headers[strings.TrimSpace(headerName)] = text
+				request.Headers[headerName] = text
 			}
 		case "responseType":
 			if value == nil {

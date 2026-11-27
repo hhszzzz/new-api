@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Download } from 'lucide-react'
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -43,6 +43,7 @@ import {
 } from '../lib/marketplace'
 import { toastPluginChange } from '../lib/plugin-change-toast'
 import { fetchPluginIconDataUri } from '../lib/plugin-icon-file'
+import { readPluginSourceParts } from '../lib/plugin-meta-preview'
 import {
   computeSourceSha256,
   fetchPluginSourceText,
@@ -116,7 +117,7 @@ function MarketplaceInstallContent(
     enabled: Boolean(entry),
     retry: false,
     meta: { errorToast: false },
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!entry) throw new Error('missing marketplace entry')
       const url = resolvePluginSourceUrl(target.source.index_url, entry.path)
       if (!url) {
@@ -124,27 +125,55 @@ function MarketplaceInstallContent(
           t('The source gives an invalid address for this plugin.')
         )
       }
-      const text = await fetchPluginSourceText(url)
+      const text = await fetchPluginSourceText(url, undefined, signal)
       // Computed for display only. The upload request carries the index hash and
       // the server re-hashes what it received, so a tampered browser cannot pass
       // a mismatched source off as verified.
       const digest = await computeSourceSha256(text)
-      // The logo is cosmetic: a missing or malformed icon file must never block
-      // the install, so a failed fetch simply yields no icon.
-      const iconUrl = target.plugin.iconFile
-        ? resolvePluginSourceUrl(
-            target.source.index_url,
-            target.plugin.iconFile.path
-          )
-        : null
-      const icon = iconUrl
-        ? await fetchPluginIconDataUri(iconUrl, {
-            sha256: target.plugin.iconFile?.sha256,
-          })
-        : null
-      return { url, text, digest, icon }
+      return { url, text, digest }
     },
   })
+
+  // The logo is cosmetic and must not hold the verified plugin source or
+  // install action behind a slow third-party file host.
+  const iconQuery = useQuery({
+    queryKey: [
+      'task-plugin-marketplace-icon',
+      target.source.index_url,
+      pluginKey,
+      target.plugin.iconFile?.path,
+      target.plugin.iconFile?.sha256,
+    ],
+    enabled: Boolean(target.plugin.iconFile),
+    retry: false,
+    meta: { errorToast: false },
+    queryFn: async ({ signal }) => {
+      const iconFile = target.plugin.iconFile
+      if (!iconFile) return null
+      const url = resolvePluginSourceUrl(target.source.index_url, iconFile.path)
+      if (!url) return null
+      return fetchPluginIconDataUri(url, {
+        sha256: iconFile.sha256,
+        signal,
+      })
+    },
+  })
+
+  const sourceParts = useMemo(
+    () =>
+      sourceQuery.data
+        ? readPluginSourceParts(sourceQuery.data.text)
+        : undefined,
+    [sourceQuery.data]
+  )
+  // The marketplace index is untrusted metadata. Do not promise that a plugin
+  // lacks channel credentials until its downloaded source confirms its hooks.
+  const requestProcessingOnly = Boolean(
+    sourceQuery.data &&
+    sourceParts?.transform &&
+    !sourceParts.task &&
+    !sourceParts.provider
+  )
 
   // The installed source is the diff baseline for an upgrade.
   const installedQuery = useQuery({
@@ -168,7 +197,7 @@ function MarketplaceInstallContent(
         source: sourceQuery.data.text,
         sourceSha256: entry.sha256,
         remark: `${target.source.name} v${selectedVersion}`,
-        icon: sourceQuery.data.icon ?? undefined,
+        icon: iconQuery.data ?? undefined,
         marketplaceIndexUrl: target.source.index_url,
       })
       if (detail.plugin && !detail.plugin.active) {
@@ -259,7 +288,7 @@ function MarketplaceInstallContent(
           <PluginIcon
             plugin={{
               ...target.plugin,
-              iconSrc: sourceQuery.data?.icon ?? undefined,
+              iconSrc: iconQuery.data ?? undefined,
             }}
             size={36}
           />
@@ -438,26 +467,28 @@ function MarketplaceInstallContent(
         </TabsContent>
       </Tabs>
 
-      {sourceKind === 'official' && (
-        <Alert className='border-amber-500/20 bg-amber-500/5 py-2 [&>svg]:text-amber-600 dark:[&>svg]:text-amber-400'>
-          <AlertTriangle />
-          <AlertDescription className='text-foreground/80 text-xs leading-relaxed'>
-            {t(
-              'Plugins can access channel credentials. Review the source and differences before installing.'
-            )}
-          </AlertDescription>
-        </Alert>
-      )}
       <PluginIntegrityCheck
         compact
         expected={entry?.sha256}
         digest={sourceQuery.data?.digest}
         isLoading={sourceQuery.isFetching}
       />
+      <Alert className='border-amber-500/20 bg-amber-500/5 py-2 [&>svg]:text-amber-600 dark:[&>svg]:text-amber-400'>
+        <AlertTriangle />
+        <AlertDescription className='text-foreground/80 text-xs leading-relaxed'>
+          {requestProcessingOnly
+            ? t(
+                'Request processing plugins can read or modify request data. They do not receive channel credentials.'
+              )
+            : t(
+                'Plugins can access channel credentials. Review the source and differences before installing.'
+              )}
+        </AlertDescription>
+      </Alert>
       {sourceKind === 'community' && (
         <p className='text-muted-foreground text-xs'>
           {t(
-            'Installing sends the plugin name, its version and a random ID of this gateway to newapi.ai to count installs.'
+            'Installing sends the plugin key, its version and a random ID of this gateway to newapi.ai, or to newapi.pro if newapi.ai cannot be reached, to count installs.'
           )}
         </p>
       )}

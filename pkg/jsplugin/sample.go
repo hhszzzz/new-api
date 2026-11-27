@@ -36,7 +36,7 @@ var (
 	sampleLangPattern   = regexp.MustCompile(`^[a-z]{2,3}$`)
 	sampleURLPattern    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://\S*$`)
 	sampleBase64Pattern = regexp.MustCompile(`^[A-Za-z0-9+/=_-]+$`)
-	sampleMediaPattern  = regexp.MustCompile(`\[media:\d+\]`)
+	sampleMediaPattern  = regexp.MustCompile(`\[media:[0-9]{1,6}(:[0-9a-f]{32})?\]`)
 )
 
 // Sample is one entry of meta.samples: a request the request plugin editor
@@ -132,10 +132,11 @@ func checkSampleValue(value gjson.Result, path string, element bool) error {
 	case value.Type == gjson.String:
 		return checkSampleString(value.Str, path, element)
 	case value.IsArray():
+		allowImage := strings.HasSuffix(path, ".content") || strings.HasSuffix(path, ".parts")
 		index := 0
 		var err error
 		value.ForEach(func(_, item gjson.Result) bool {
-			err = checkSampleValue(item, path+"["+strconv.Itoa(index)+"]", true)
+			err = checkSampleValue(item, path+"["+strconv.Itoa(index)+"]", allowImage)
 			index++
 			return err == nil
 		})
@@ -171,7 +172,7 @@ func checkSampleValue(value gjson.Result, path string, element bool) error {
 }
 
 // checkSampleString refuses a string that is or looks like media or a link.
-func checkSampleString(text, path string, element bool) error {
+func checkSampleString(text, path string, imageElement bool) error {
 	trimmed := strings.TrimSpace(text)
 	switch {
 	case strings.HasPrefix(strings.ToLower(trimmed), "data:"):
@@ -182,7 +183,7 @@ func checkSampleString(text, path string, element bool) error {
 		return fmt.Errorf("%s: samples must not be links", path)
 	case sampleMediaPattern.MatchString(text):
 		return fmt.Errorf("%s: samples must not carry media placeholders", path)
-	case strings.Contains(text, sampleImage) && (!element || text != sampleImage):
+	case strings.Contains(text, sampleImage) && (!imageElement || text != sampleImage):
 		return fmt.Errorf("%s: %s must be a whole element of a content or parts array", path, sampleImage)
 	}
 	return nil

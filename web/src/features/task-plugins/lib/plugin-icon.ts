@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { LocalizedTextValue } from '@/lib/localized-text'
+
 export type PluginIconDescriptor =
   | { kind: 'lobe'; name: string }
   | { kind: 'image'; src: string }
@@ -36,6 +38,7 @@ export type PluginIconInput = {
   channelTypes?: number[] | null
   key: string
   name?: string
+  name_i18n?: LocalizedTextValue | null
   /** True when the gateway holds a sidecar logo for this plugin. */
   hasIcon?: boolean
   /** Direct image source, used by marketplace cards whose logo lives in the index repository. */

@@ -556,7 +556,7 @@ export function egress(ctx, req) {
 	require.NoError(t, database.Where("task_id = ?", "task_rp_redacted").First(&task).Error)
 	assert.JSONEq(t, `{"prompt":"mail [email] a cat"}`, string(task.Data))
 	consumeLog := lastLog(model.LogTypeConsume)
-	assert.JSONEq(t, `[{"plugin":"rp-task","name":{"en":"Task"},"stage":"ingress","changes":[{"op":"replace","path":"prompt","value":"mail [email] a cat"}]}]`, gjson.Get(consumeLog.Other, "request_plugins").Raw)
+	assert.JSONEq(t, `[{"plugin":"rp-task","name":{"en":"Task"},"stage":"ingress","changes":[{"op":"replace","path":"prompt","type":"string","length":18}]}]`, gjson.Get(consumeLog.Other, "request_plugins").Raw)
 	assert.Equal(t, "redact", gjson.Get(consumeLog.Other, "admin_info.request_plugins.0.instance").Str)
 	assert.NotContains(t, consumeLog.Other, "a@b.c")
 	charged := 1_000_000 - quota()

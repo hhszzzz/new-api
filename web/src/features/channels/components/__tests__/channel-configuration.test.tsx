@@ -56,6 +56,7 @@ import { ChannelMutateDrawer } from '../drawers/channel-mutate-drawer'
 const originalAuth = useAuthStore.getState().auth
 let client: QueryClient
 let editingChannel: Channel
+let registeredGroups: string[]
 let pluginOptions: TaskPluginOption[]
 let requestPluginInstances: RequestPluginInstance[]
 const plugins: TaskPluginOption[] = [
@@ -134,6 +135,7 @@ function ConfigurationHarness(props: {
 
 beforeEach(() => {
   pluginOptions = plugins
+  registeredGroups = ['default', 'premium']
   requestPluginInstances = []
   editingChannel = channelSchema.parse({
     id: 42,
@@ -158,7 +160,21 @@ beforeEach(() => {
       user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
     },
   })
-  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+  vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    if (url === '/api/verify/methods') {
+      const scope = (config?.params as { scope?: string } | undefined)?.scope
+      return {
+        data: {
+          success: true,
+          data: {
+            scope,
+            methods: [{ method: 'password', available: true }],
+            oauth_providers: [],
+            password_encryption_enabled: false,
+          },
+        },
+      }
+    }
     if (url === '/api/channel/42') {
       return { data: { success: true, data: editingChannel } }
     }
@@ -190,7 +206,7 @@ beforeEach(() => {
       }
     }
     if (url === '/api/group/') {
-      return { data: { success: true, data: ['default', 'premium'] } }
+      return { data: { success: true, data: registeredGroups } }
     }
     if (url === '/api/prefill_group') {
       return { data: { success: true, data: [] } }
@@ -1072,6 +1088,28 @@ test.each([
       }),
       expect.anything()
     )
+  )
+})
+
+test('new channels use the first registered group after default is removed', async () => {
+  registeredGroups = ['team', 'premium']
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+
+  await user.click(await screen.findByRole('option', { name: /Video A/ }))
+  fireEvent.change(screen.getByLabelText('API Key *'), {
+    target: { value: 'channel-key' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Create Channel' }))
+
+  await waitFor(() => expect(post).toHaveBeenCalledOnce())
+  expect(post.mock.calls[0]?.[1]).toEqual(
+    expect.objectContaining({
+      channel: expect.objectContaining({ group: 'team' }),
+    })
   )
 })
 
@@ -3238,9 +3276,40 @@ const redirectStart = {
   },
 }
 
+function verificationProofResponse(data: unknown) {
+  const request = data as { method?: string; scope?: string }
+  return {
+    data: {
+      success: true,
+      data: {
+        proof_token: 'provider-login-proof',
+        expires_at: Math.floor(Date.now() / 1000) + 300,
+        method: request.method ?? 'password',
+        scope: request.scope ?? 'channel.plugin_login',
+      },
+    },
+  }
+}
+
+async function verifyProviderLogin(user: ReturnType<typeof userEvent.setup>) {
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Verify before logging in to provider',
+  })
+  const password = within(dialog)
+    .getAllByLabelText('Password')
+    .find(
+      (element): element is HTMLInputElement =>
+        element instanceof HTMLInputElement
+    )
+  if (!password) throw new Error('Password input was not rendered')
+  await user.type(password, 'test-password')
+  await user.click(within(dialog).getByRole('button', { name: 'Verify' }))
+}
+
 test('a login plugin saves without a key, then logs in on the new channel', async () => {
   pluginOptions = [...plugins, loginPlugin]
-  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url, data) => {
+    if (url === '/api/verify') return verificationProofResponse(data)
     if (url === '/api/channel') {
       return { data: { success: true, message: '', data: { ids: [77] } } }
     }
@@ -3283,6 +3352,7 @@ test('a login plugin saves without a key, then logs in on the new channel', asyn
   await user.keyboard('{Escape}')
 
   await user.click(screen.getByRole('button', { name: 'Save and log in' }))
+  await verifyProviderLogin(user)
   const dialog = await screen.findByRole('dialog', {
     name: 'Log in to Account Plugin',
   })
@@ -3300,8 +3370,7 @@ test('a login plugin saves without a key, then logs in on the new channel', asyn
   expect(
     await within(dialog).findByRole('link', { name: 'Open sign-in page' })
   ).toBeVisible()
-  expect(post).toHaveBeenNthCalledWith(
-    2,
+  expect(post).toHaveBeenCalledWith(
     '/api/channel/77/plugin_login',
     { key_index: null },
     expect.anything()
@@ -3311,6 +3380,43 @@ test('a login plugin saves without a key, then logs in on the new channel', asyn
   ).not.toBeInTheDocument()
   await waitFor(() =>
     expect(dialog.contains(document.activeElement)).toBe(true)
+  )
+})
+
+test('saving a changed login-plugin binding starts login on the existing channel', async () => {
+  pluginOptions = [...plugins, loginPlugin]
+  const put = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true },
+  })
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url, data) => {
+    if (url === '/api/verify') return verificationProofResponse(data)
+    if (url === '/api/channel/42/plugin_login') return redirectStart
+    throw new Error(`Unexpected POST ${url}`)
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+
+  await user.click(
+    await screen.findByRole('button', { name: 'Change provider' })
+  )
+  await user.click(
+    screen.getByRole('option', { name: /^Account Plugin Plugin/ })
+  )
+  const saveAndLogin = screen.getByRole('button', { name: 'Save and log in' })
+  expect(saveAndLogin).toBeEnabled()
+  expect(post).not.toHaveBeenCalled()
+
+  await user.click(saveAndLogin)
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+  await verifyProviderLogin(user)
+
+  expect(
+    await screen.findByRole('dialog', { name: 'Log in to Account Plugin' })
+  ).toBeVisible()
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/42/plugin_login',
+    { key_index: null },
+    expect.anything()
   )
 })
 
@@ -3343,7 +3449,11 @@ test('editing a login plugin channel lists its credentials and logs in again on 
     }
     return originalGet?.(url, config)
   })
-  const post = vi.spyOn(api, 'post').mockResolvedValue(redirectStart)
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url, data) => {
+    if (url === '/api/verify') return verificationProofResponse(data)
+    if (url === '/api/channel/42/plugin_login') return redirectStart
+    throw new Error(`Unexpected POST ${url}`)
+  })
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
 
@@ -3354,6 +3464,7 @@ test('editing a login plugin channel lists its credentials and logs in again on 
   expect(screen.getByRole('button', { name: 'Switch account' })).toBeVisible()
 
   await user.click(screen.getByRole('button', { name: 'Log in again' }))
+  await verifyProviderLogin(user)
   expect(
     await screen.findByRole('dialog', {
       name: 'Log in again to Account Plugin',
@@ -3397,7 +3508,8 @@ test('adding an account to a single-key login channel shows it as a multi-key ch
   }
   let credentials = [firstAccount]
   servePluginCredentials(() => credentials)
-  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url, data) => {
+    if (url === '/api/verify') return verificationProofResponse(data)
     if (url !== '/api/channel/42/plugin_login') {
       throw new Error(`Unexpected POST ${url}`)
     }
@@ -3431,6 +3543,7 @@ test('adding an account to a single-key login channel shows it as a multi-key ch
   ).not.toBeInTheDocument()
 
   await user.click(screen.getByRole('button', { name: 'Add account' }))
+  await verifyProviderLogin(user)
   const dialog = await screen.findByRole('dialog', {
     name: 'Log in to Account Plugin',
   })
@@ -3485,7 +3598,11 @@ test.each([
     },
   }
   servePluginCredentials(() => row.items)
-  const post = vi.spyOn(api, 'post').mockResolvedValue(redirectStart)
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url, data) => {
+    if (url === '/api/verify') return verificationProofResponse(data)
+    if (url === '/api/channel/42/plugin_login') return redirectStart
+    throw new Error(`Unexpected POST ${url}`)
+  })
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
 
@@ -3498,6 +3615,7 @@ test.each([
     ).not.toBeInTheDocument()
   }
   await user.click(action)
+  await verifyProviderLogin(user)
   expect(
     await screen.findByRole('dialog', { name: 'Log in to Account Plugin' })
   ).toBeVisible()

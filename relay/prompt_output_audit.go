@@ -218,6 +218,10 @@ func (writer *promptAuditResponseWriter) WriteString(body string) (int, error) {
 	return writer.Write([]byte(body))
 }
 
+func (writer *promptAuditResponseWriter) SupportsSSECommentPing() bool {
+	return output.SupportsSSECommentPing(writer.ResponseWriter)
+}
+
 // WriteMessage keeps the typed-event path transparent when the wrapped writer
 // is a protocol sink (the Responses WebSocket bridge): without this method the
 // relay's sink assertions would fail and fall back to rendering, which such a

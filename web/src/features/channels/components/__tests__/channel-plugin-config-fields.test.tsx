@@ -89,7 +89,12 @@ function SavedConfigOutput() {
   const pluginConfig = useWatch({ control, name: 'plugin_config' })
   const pluginConfigDraft = useWatch({ control, name: 'plugin_config_draft' })
   const saved = pluginConfigDraft
-    ? fromRequestPluginConfigDraft(schema, pluginConfigDraft).config
+    ? fromRequestPluginConfigDraft(
+        schema,
+        pluginConfigDraft,
+        '',
+        pluginConfig ?? {}
+      ).config
     : pluginConfig
   return (
     <output data-testid='saved-config'>{JSON.stringify(saved ?? {})}</output>

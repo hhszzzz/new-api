@@ -23,6 +23,7 @@ import { ProviderBadge } from '@/components/provider-badge'
 import { StatusBadge } from '@/components/status-badge'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
+import { localizedPluginName } from '@/features/task-plugins/lib/plugin-name'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
 
@@ -61,11 +62,13 @@ export function ChannelTypeLogo(props: {
 }
 
 export function TaskPluginChannelBadge(props: { pluginKey?: string }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const plugin = useTaskPluginOption(props.pluginKey)
   // Plugins that serve relay routes are not only task plugins.
   const kind = plugin?.provider ? t('Plugin') : t('Task Plugin')
-  const label = plugin?.name || props.pluginKey || kind
+  const label = plugin
+    ? localizedPluginName(plugin, i18n.language)
+    : props.pluginKey || kind
   const iconInput =
     plugin ?? (props.pluginKey ? { key: props.pluginKey } : undefined)
 

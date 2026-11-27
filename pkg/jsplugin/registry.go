@@ -577,15 +577,18 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 		}
 		meta.noTaskPart = true
 	}
+	if _, declaresRelay := value.(map[string]any)["relay"]; declaresRelay && len(meta.Relay) == 0 && !meta.HasTaskPart() {
+		return nil, fmt.Errorf("plugin %s meta relay must contain at least one route when it declares a provider part", meta.Key)
+	}
 	if channelConfig != nil {
 		if meta.ChannelConfig, err = decodeChannelConfigSchema(channelConfig); err != nil {
 			return nil, err
 		}
 	}
-	if meta.noTaskPart && len(meta.Relay) == 0 {
+	if !meta.HasProviderPart() && !meta.HasTaskPart() {
 		for _, field := range []string{"channelConfig", "keyHint"} {
 			if _, present := value.(map[string]any)[field]; present {
-				return nil, fmt.Errorf("plugin %s meta %s belongs to a channel; export buildSubmitRequest or declare meta.relay, or remove it", meta.Key, field)
+				return nil, fmt.Errorf("plugin %s meta %s belongs to a task or provider part; declare buildSubmitRequest or meta.relay, or remove it", meta.Key, field)
 			}
 		}
 	}
@@ -1254,6 +1257,7 @@ func cloneMeta(meta Meta) Meta {
 	meta.Samples = slices.Clone(meta.Samples)
 	for index := range meta.Samples {
 		meta.Samples[index].Name = maps.Clone(meta.Samples[index].Name)
+		meta.Samples[index].Body = slices.Clone(meta.Samples[index].Body)
 	}
 	return meta
 }
@@ -1865,7 +1869,10 @@ func decodeRelayRoutes(value any) ([]hostdto.AdvancedCustomRoute, error) {
 			if !slices.Contains(relayRouteFields, field) {
 				return nil, fmt.Errorf("plugin meta relay[%d] has unknown field %q", index, field)
 			}
-			if field != "auth" || fieldValue == nil {
+			if fieldValue == nil {
+				return nil, fmt.Errorf("plugin meta relay[%d].%s must not be null", index, field)
+			}
+			if field != "auth" {
 				continue
 			}
 			auth, isObject := fieldValue.(map[string]any)

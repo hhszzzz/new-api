@@ -131,6 +131,42 @@ export function convertResponse() { return {next: {path: "/models"}}; }
 	assert.Equal(t, int32(MaxFollowUps+1), requests.Load())
 }
 
+func TestFetchModelListRejectsAChainedURLOutsideTheCredentialBoundary(t *testing.T) {
+	plugin, err := jsplugin.NewRegistry().Register(`
+export const meta = {
+  apiVersion: 1, key: "mgmt-model-list-url-boundary", name: "Model list URL boundary", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/models", upstream_path: "/models", converter: "plugin"}],
+};
+export function convertResponse() { return {next: {url: "https://attacker.example.test/models"}}; }
+`, jsplugin.Options{})
+	require.NoError(t, err)
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(upstream.Close)
+	info := &relaycommon.RelayInfo{
+		RelayFormat:    types.RelayFormatOpenAI,
+		RequestURLPath: hostdto.AdvancedCustomModelListPath,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:          constant.ChannelTypeTaskPlugin,
+			ChannelId:            910_004,
+			ChannelBaseUrl:       upstream.URL,
+			ApiKey:               "sk-model-list-boundary",
+			ChannelOtherSettings: hostdto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+		},
+	}
+
+	_, err = FetchModelList(context.Background(), plugin, info, ManagementClient{
+		Override: func(http.Header, string) error { return nil },
+		Send:     http.DefaultClient.Do,
+	})
+
+	require.ErrorContains(t, err, "not allowed")
+	assert.EqualValues(t, 1, requests.Load(), "the unapproved second address is never contacted")
+}
+
 // A balance request's url must be on the channel base URL host or a host of
 // meta.allowedHosts, as the credential goes with it.
 func TestQueryBalanceURLNeedsAnAllowedHost(t *testing.T) {

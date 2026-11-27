@@ -87,6 +87,9 @@ func DecodeTransformEffects(data []byte, allowed ...string) ([]Effect, error) {
 }
 
 func decodeEffects(data []byte, allowed ...string) ([]Effect, error) {
+	if first := bytes.TrimSpace(data); len(first) == 0 || first[0] != '[' {
+		return nil, fmt.Errorf("effects must be an array")
+	}
 	var items []json.RawMessage
 	if err := common.Unmarshal(data, &items); err != nil {
 		return nil, fmt.Errorf("effects must be an array")
@@ -125,12 +128,24 @@ func decodeEffects(data []byte, allowed ...string) ([]Effect, error) {
 			if err = onlyMembers(members, fmt.Sprintf("effects[%d]", index), "type", "set", "remove"); err != nil {
 				return nil, err
 			}
-			if raw, ok := members["set"]; ok && !isNull(raw) {
-				if err = common.Unmarshal(raw, &effect.Set); err != nil {
-					return nil, fmt.Errorf("effects[%d].set must map header names to strings", index)
+			if raw, ok := members["set"]; ok {
+				setMembers, decodeErr := objectMembers(raw, fmt.Sprintf("effects[%d].set", index))
+				if decodeErr != nil {
+					return nil, decodeErr
+				}
+				effect.Set = make(map[string]string, len(setMembers))
+				for name, value := range setMembers {
+					var text string
+					if err = decodeString(value, &text); err != nil {
+						return nil, fmt.Errorf("effects[%d].set must map header names to strings", index)
+					}
+					effect.Set[name] = text
 				}
 			}
-			if raw, ok := members["remove"]; ok && !isNull(raw) {
+			if raw, ok := members["remove"]; ok {
+				if first := bytes.TrimSpace(raw); len(first) == 0 || first[0] != '[' {
+					return nil, fmt.Errorf("effects[%d].remove must be an array of header names", index)
+				}
 				if err = common.Unmarshal(raw, &effect.Remove); err != nil {
 					return nil, fmt.Errorf("effects[%d].remove must be an array of header names", index)
 				}
@@ -199,6 +214,9 @@ func decodeEffects(data []byte, allowed ...string) ([]Effect, error) {
 }
 
 func decodeOperations(data json.RawMessage, effectIndex int) ([]Operation, error) {
+	if first := bytes.TrimSpace(data); len(first) == 0 || first[0] != '[' {
+		return nil, fmt.Errorf("effects[%d].ops must be an array", effectIndex)
+	}
 	var items []json.RawMessage
 	if err := common.Unmarshal(data, &items); err != nil || data == nil {
 		return nil, fmt.Errorf("effects[%d].ops must be an array", effectIndex)
@@ -244,9 +262,25 @@ func decodeOperations(data json.RawMessage, effectIndex int) ([]Operation, error
 }
 
 func objectMembers(data json.RawMessage, subject string) (map[string]json.RawMessage, error) {
-	var members map[string]json.RawMessage
-	if err := common.Unmarshal(data, &members); err != nil || members == nil {
+	value := gjson.ParseBytes(data)
+	if !value.IsObject() {
 		return nil, fmt.Errorf("%s must be an object", subject)
+	}
+	members := make(map[string]json.RawMessage)
+	var duplicate string
+	duplicateFound := false
+	value.ForEach(func(key, member gjson.Result) bool {
+		name := key.String()
+		if _, exists := members[name]; exists {
+			duplicate = name
+			duplicateFound = true
+			return false
+		}
+		members[name] = json.RawMessage(member.Raw)
+		return true
+	})
+	if duplicateFound {
+		return nil, fmt.Errorf("%s has duplicate member %q", subject, duplicate)
 	}
 	return members, nil
 }
@@ -268,14 +302,14 @@ func onlyMembers(members map[string]json.RawMessage, subject string, allowed ...
 }
 
 func decodeString(data json.RawMessage, target *string) error {
-	if data == nil {
+	if len(data) == 0 || gjson.ParseBytes(data).Type != gjson.String {
 		return fmt.Errorf("missing")
 	}
 	return common.Unmarshal(data, target)
 }
 
 func decodeInt(data json.RawMessage, target *int) error {
-	if data == nil {
+	if len(data) == 0 || gjson.ParseBytes(data).Type != gjson.Number {
 		return fmt.Errorf("missing")
 	}
 	return common.Unmarshal(data, target)
@@ -306,9 +340,8 @@ func Apply(body []byte, header http.Header, effects []Effect, protected func(nam
 		nextHeader = http.Header{}
 	}
 	var document *node
-	// size bounds the patched body from above: the body plus every value a
-	// copy added. The values of the other operations come with the effects
-	// themselves; a copy is the operation that can grow the body without them.
+	// size bounds the document while operations run. It is recalculated after
+	// each operation, while copy checks its expansion before cloning the value.
 	size := int64(len(body))
 	for index, effect := range effects {
 		switch effect.Type {
@@ -384,7 +417,20 @@ func applyHeaderPatch(header http.Header, effect Effect, protected func(name str
 		}
 		header.Del(strings.TrimSpace(name))
 	}
-	for name, value := range effect.Set {
+	names := make([]string, 0, len(effect.Set))
+	canonicalNames := make(map[string]string, len(effect.Set))
+	for name := range effect.Set {
+		trimmed := strings.TrimSpace(name)
+		canonical := http.CanonicalHeaderKey(trimmed)
+		if prior, exists := canonicalNames[canonical]; exists {
+			return fmt.Errorf("headers %q and %q refer to the same name", prior, name)
+		}
+		canonicalNames[canonical] = name
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		value := effect.Set[name]
 		if err := check(name); err != nil {
 			return err
 		}
@@ -427,13 +473,20 @@ func parseNode(value gjson.Result, depth int) (*node, error) {
 	switch {
 	case value.IsObject():
 		parsed := &node{kind: '{'}
+		seen := make(map[string]struct{})
 		var err error
 		value.ForEach(func(key, member gjson.Result) bool {
+			name := key.String()
+			if _, exists := seen[name]; exists {
+				err = fmt.Errorf("JSON object has duplicate member %q", name)
+				return false
+			}
+			seen[name] = struct{}{}
 			var child *node
 			if child, err = parseNode(member, depth+1); err != nil {
 				return false
 			}
-			parsed.keys = append(parsed.keys, key.String())
+			parsed.keys = append(parsed.keys, name)
 			parsed.rawKeys = append(parsed.rawKeys, key.Raw)
 			parsed.values = append(parsed.values, child)
 			return true
@@ -627,6 +680,11 @@ func applyOperations(document *node, operations []Operation, size *int64) (*node
 		root, err = applyOperation(root, operation, size)
 		if err != nil {
 			return nil, fmt.Errorf("ops[%d] %s %s: %w", index, operation.Op, operation.Path, err)
+		}
+		limit := MaxBodyBytes()
+		*size = root.encodedSize(limit)
+		if *size > limit {
+			return nil, fmt.Errorf("the patched body would exceed %d MB: %w", limit>>20, common.ErrRequestBodyTooLarge)
 		}
 	}
 	return root, nil

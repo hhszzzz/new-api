@@ -24,6 +24,12 @@ import { fetchFromPluginSite } from './plugin-site'
  * fails with a readable message instead of a server rejection.
  */
 export const MAX_PLUGIN_SOURCE_BYTES = 8 * 1024 * 1024
+const PLUGIN_DOWNLOAD_TIMEOUT_MS = 30_000
+
+export function pluginDownloadSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(PLUGIN_DOWNLOAD_TIMEOUT_MS)
+  return signal ? AbortSignal.any([signal, timeout]) : timeout
+}
 
 export function pluginSourceByteLength(source: string): number {
   return new TextEncoder().encode(source).length
@@ -89,6 +95,48 @@ export class PluginSourceFetchError extends Error {
   }
 }
 
+/** Reads only up to the shared byte limit before canceling an oversized body. */
+export async function readPluginResponseBytes(
+  response: Response,
+  maxBytes: number
+): Promise<Uint8Array> {
+  const declaredLength = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new PluginSourceFetchError('too_large')
+  }
+  const reader = response.body?.getReader()
+  if (!reader) return new Uint8Array()
+
+  const chunks: Uint8Array[] = []
+  let size = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new PluginSourceFetchError('too_large')
+      }
+      chunks.push(value)
+    }
+  } catch (error) {
+    if (error instanceof PluginSourceFetchError) throw error
+    throw new PluginSourceFetchError('unreachable')
+  } finally {
+    reader.releaseLock()
+  }
+
+  const bytes = new Uint8Array(size)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return bytes
+}
+
 /**
  * Fetches plugin source in the browser. Every marketplace and URL-import fetch
  * goes through here: the gateway never makes the outbound request, so there is
@@ -98,29 +146,37 @@ export class PluginSourceFetchError extends Error {
  */
 export async function fetchPluginSourceText(
   url: string,
-  fetchImpl: typeof fetch = fetchFromPluginSite
+  fetchImpl: typeof fetch = fetchFromPluginSite,
+  signal?: AbortSignal
 ): Promise<string> {
   let response: Response
   try {
-    response = await fetchImpl(url, { cache: 'no-cache' })
+    response = await fetchImpl(url, {
+      cache: 'no-cache',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      signal: pluginDownloadSignal(signal),
+    })
   } catch {
+    signal?.throwIfAborted()
     throw new PluginSourceFetchError('unreachable')
   }
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined)
     throw new PluginSourceFetchError('not_found', response.status)
   }
-  const declaredLength = Number(response.headers.get('content-length'))
-  if (
-    Number.isFinite(declaredLength) &&
-    declaredLength > MAX_PLUGIN_SOURCE_BYTES
-  ) {
-    throw new PluginSourceFetchError('too_large')
+  try {
+    const bytes = await readPluginResponseBytes(
+      response,
+      MAX_PLUGIN_SOURCE_BYTES
+    )
+    signal?.throwIfAborted()
+    return new TextDecoder().decode(bytes)
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (error instanceof PluginSourceFetchError) throw error
+    throw new PluginSourceFetchError('unreachable')
   }
-  const text = await response.text()
-  if (pluginSourceByteLength(text) > MAX_PLUGIN_SOURCE_BYTES) {
-    throw new PluginSourceFetchError('too_large')
-  }
-  return text
 }
 
 /**

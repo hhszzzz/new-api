@@ -124,7 +124,7 @@ func TestGapsChannelConfigAndKeyCheckOnSave(t *testing.T) {
 		var data struct {
 			IDs []int `json:"ids"`
 		}
-		require.NoError(t, json.Unmarshal(response.Data, &data))
+		require.NoError(t, common.Unmarshal(response.Data, &data))
 		require.Len(t, data.IDs, 1)
 		stored := storedGapsChannel(t, data.IDs[0]).GetOtherSettings().PluginConfig
 		assert.JSONEq(t, `{"region":"eu"}`, string(stored))
@@ -221,9 +221,12 @@ func TestGapsUpdateChannelBalanceOfAPluginChannel(t *testing.T) {
 			Balance       float64         `json:"balance"`
 			BalanceDetail json.RawMessage `json:"balance_detail"`
 		}
-		require.NoError(t, json.Unmarshal([]byte(raw), &response))
+		require.NoError(t, common.Unmarshal([]byte(raw), &response))
 		require.True(t, response.Success, raw)
-		assert.Equal(t, []string{"/balance/token", "/balance"}, paths)
+		mu.Lock()
+		gotPaths := append([]string(nil), paths...)
+		mu.Unlock()
+		assert.Equal(t, []string{"/balance/token", "/balance"}, gotPaths)
 		assert.InDelta(t, 1.0, response.Balance, 1e-9, "CNY converts at the exchange rate setting")
 		assert.JSONEq(t, `{"amount":7.3,"currency":"CNY","unlimited":false,"windows":[]}`, string(response.BalanceDetail))
 		stored := storedGapsChannel(t, channel.Id)
@@ -301,6 +304,86 @@ func TestGapsBalanceRunDisablesOnlyWhatIsUsedUp(t *testing.T) {
 		  "0":{"amount":5,"currency":"USD","unlimited":false,"windows":[]},
 		  "1":{"amount":0,"currency":"USD","unlimited":false,"windows":[]}}}`, string(detail))
 	})
+}
+
+func TestGapsDeleteDisabledMultiKeysKeepsTheLastKey(t *testing.T) {
+	setupChannelGapsTest(t)
+	registerChannelGapsPlugin(t, "gaps-delete-last-key", balancePluginSource)
+	channel := insertPluginChannel(t, "gaps-delete-last-key", "https://vendor.example", "sk-one\nsk-two", true)
+	stored := storedGapsChannel(t, channel.Id)
+	stored.ChannelInfo.MultiKeyStatusList = map[int]int{
+		0: common.ChannelStatusAutoDisabled,
+		1: common.ChannelStatusAutoDisabled,
+	}
+	encodedInfo, err := common.Marshal(stored.ChannelInfo)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("channel_info", string(encodedInfo)).Error)
+
+	response, raw := callChannelAPI(t, ManageMultiKeys, http.MethodPost, "/api/channel/multi_key/manage",
+		fmt.Sprintf(`{"channel_id":%d,"action":"delete_disabled_keys"}`, channel.Id))
+
+	assert.False(t, response.Success, raw)
+	stored = storedGapsChannel(t, channel.Id)
+	assert.Equal(t, "sk-one\nsk-two", stored.Key)
+	assert.Equal(t, 2, stored.ChannelInfo.MultiKeySize)
+}
+
+func TestGapsKeyChangesClearIndexBasedBalancesAndRejectStaleQueries(t *testing.T) {
+	setupChannelGapsTest(t)
+	registerChannelGapsPlugin(t, "gaps-balance-keys", balancePluginSource)
+	channel := insertPluginChannel(t, "gaps-balance-keys", "https://vendor.example", "sk-one\nsk-two", true)
+	_, err := model.UpdateChannelBalanceDetailForPluginChannel(channel, func(detail *model.ChannelBalanceDetail) (*model.ChannelBalanceDetail, *float64) {
+		if detail == nil {
+			detail = &model.ChannelBalanceDetail{}
+		}
+		amountOne, amountTwo := 1.0, 2.0
+		detail.Keys = map[string]model.ChannelBalanceDetail{
+			"0": {BalanceResult: jsplugin.BalanceResult{Amount: &amountOne, Currency: "USD"}},
+			"1": {BalanceResult: jsplugin.BalanceResult{Amount: &amountTwo, Currency: "USD"}},
+		}
+		return detail, nil
+	})
+	require.NoError(t, err)
+	staleSnapshot, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+
+	response, raw := callChannelAPI(t, ManageMultiKeys, http.MethodPost, "/api/channel/multi_key/manage",
+		fmt.Sprintf(`{"channel_id":%d,"action":"delete_key","key_index":0}`, channel.Id))
+	require.True(t, response.Success, raw)
+	stored := storedGapsChannel(t, channel.Id)
+	assert.Equal(t, "sk-two", stored.Key)
+	assert.Nil(t, stored.GetBalanceDetail().Keys, "the old key-indexed breakdown is not reassigned after deletion")
+
+	called := false
+	detail, err := model.UpdateChannelBalanceDetailForPluginChannel(staleSnapshot, func(detail *model.ChannelBalanceDetail) (*model.ChannelBalanceDetail, *float64) {
+		called = true
+		return &model.ChannelBalanceDetail{BalanceResult: jsplugin.BalanceResult{Currency: "USD"}}, nil
+	})
+	require.NoError(t, err)
+	assert.False(t, called, "an in-flight query for the deleted key set is discarded")
+	assert.Nil(t, detail)
+}
+
+func TestGapsAppendingAPluginKeyClearsOldIndexBalances(t *testing.T) {
+	setupChannelGapsTest(t)
+	registerChannelGapsPlugin(t, "gaps-balance-append", balancePluginSource)
+	channel := insertPluginChannel(t, "gaps-balance-append", "https://vendor.example", "sk-one\nsk-two", true)
+	_, err := model.UpdateChannelBalanceDetailForPluginChannel(channel, func(detail *model.ChannelBalanceDetail) (*model.ChannelBalanceDetail, *float64) {
+		if detail == nil {
+			detail = &model.ChannelBalanceDetail{}
+		}
+		amount := 1.0
+		detail.Keys = map[string]model.ChannelBalanceDetail{"0": {BalanceResult: jsplugin.BalanceResult{Amount: &amount, Currency: "USD"}}}
+		return detail, nil
+	})
+	require.NoError(t, err)
+
+	response, raw := callChannelAPI(t, UpdateChannel, http.MethodPut, "/api/channel",
+		fmt.Sprintf(`{"id":%d,"key":"sk-three","key_mode":"append"}`, channel.Id))
+	require.True(t, response.Success, raw)
+	stored := storedGapsChannel(t, channel.Id)
+	assert.Equal(t, "sk-one\nsk-two\nsk-three", stored.Key)
+	assert.Nil(t, stored.GetBalanceDetail().Keys)
 }
 
 func TestGapsUpdateAllBalancesRunsAsASystemTask(t *testing.T) {

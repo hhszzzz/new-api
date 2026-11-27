@@ -212,6 +212,10 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (result *TaskS
 		if taskErr := middleware.RefreshTaskPluginRequest(c); taskErr != nil {
 			return nil, taskErr
 		}
+		if auditErr := service.ReinspectTaskPromptAfterRequestProcessing(c, string(info.RelayFormat), info.OriginModelName); auditErr != nil {
+			service.RecordRelayErrorLog(c, info.ChannelId, auditErr, info)
+			return nil, requestplugin.TaskError(auditErr)
+		}
 	}
 
 	// 1. 确定 platform → 创建适配器 → 验证请求
@@ -377,7 +381,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (result *TaskS
 	// reservation of a stopped attempt is refunded.
 	requestBody, apiErr := requestplugin.TaskEgress(c, info, requestBody)
 	if apiErr != nil {
-		return nil, requestplugin.TaskError(apiErr)
+		taskErr := requestplugin.TaskError(apiErr)
+		if !requestplugin.Stopped(taskErr) {
+			service.RecordRelayErrorLog(c, info.ChannelId, apiErr, info)
+		}
+		return nil, taskErr
 	}
 
 	// 9. 发送请求

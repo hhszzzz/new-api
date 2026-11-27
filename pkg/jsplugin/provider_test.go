@@ -3,6 +3,7 @@ package jsplugin
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -74,6 +75,8 @@ export function ingress() { return {action: "continue"}; }`, Options{})
 	require.ErrorContains(t, err, "has no task part")
 	_, err = CompilePlugin(`export const meta = {`+providerMeta+`, relay: []};`, Options{})
 	require.ErrorContains(t, err, "has no task part")
+	_, err = CompilePlugin(`export const meta = {`+providerMeta+`, relay: []}; export function ingress() { return {action: "continue"}; }`, Options{})
+	require.ErrorContains(t, err, "relay must contain at least one route")
 	_, err = CompilePlugin(`export const meta = {`+providerMeta+`}; export const outbound = {};`, Options{})
 	require.ErrorContains(t, err, `export "outbound" is not a function`)
 }
@@ -93,6 +96,23 @@ func TestPluginWithoutTaskPartRejectsTaskFields(t *testing.T) {
 				require.ErrorContains(t, err, "belongs to the task part")
 			})
 		}
+	}
+}
+
+func TestChannelConfigAndKeyHintRequireTaskOrProviderPart(t *testing.T) {
+	for _, field := range []string{
+		`channelConfig: {type: "object", properties: {region: {type: "string", title: {en: "Region"}}}}`,
+		`keyHint: {en: "Access key"}`,
+	} {
+		t.Run(field, func(t *testing.T) {
+			taskSource := `export const meta = {` + providerMeta + `, models: ["m"], fetchMode: "per_task", ` + field + `};` + providerTask
+			_, err := CompilePlugin(taskSource, Options{})
+			require.NoError(t, err, "task plugins may declare settings for their type-61 channels")
+
+			requestSource := `export const meta = {` + providerMeta + `, ` + field + `}; export function ingress() {}`
+			_, err = CompilePlugin(requestSource, Options{})
+			require.ErrorContains(t, err, "belongs to a task or provider part")
+		})
 	}
 }
 
@@ -127,6 +147,10 @@ func TestRelayRouteValidation(t *testing.T) {
 		"not an object":        {`["/v1"]`, "must be an object"},
 		"unknown key":          {`[{incoming_path: "/v1/x", upstream_path: "/x", extra: 1}]`, `unknown field "extra"`},
 		"unknown auth key":     {`[{incoming_path: "/v1/x", upstream_path: "/x", auth: {type: "none", extra: 1}}]`, `unknown field "extra"`},
+		"null incoming path":   {`[{incoming_path: null, upstream_path: "/x"}]`, "must not be null"},
+		"null models":          {`[{incoming_path: "/v1/x", upstream_path: "/x", models: null}]`, "must not be null"},
+		"null auth":            {`[{incoming_path: "/v1/x", upstream_path: "/x", auth: null}]`, "must not be null"},
+		"null pass through":    {`[{incoming_path: "/v1/x", upstream_path: "/x", pass_through_body_enabled: null}]`, "must not be null"},
 		"wrong member type":    {`[{incoming_path: 1, upstream_path: "/x"}]`, "wrong type"},
 		"no incoming path":     {`[{upstream_path: "/x"}]`, "relay[0].incoming_path is required"},
 		"no upstream path":     {`[{incoming_path: "/v1/x"}]`, "relay[0].upstream_path is required"},
@@ -216,6 +240,30 @@ func TestRelayConfigAcceptsAdvancedCustomConverters(t *testing.T) {
 	assert.Equal(t, "/other", route.UpstreamPath)
 	_, ok = plugin.Meta.RelayRoute("/v1/embeddings", "a-1")
 	assert.False(t, ok)
+}
+
+func TestDecodeConvertedRequestBoundsDelayBeforeDurationConversion(t *testing.T) {
+	tooLarge := math.Nextafter(float64(math.MaxInt64), 0)
+	_, err := decodeConvertedRequest(
+		map[string]any{"delayMs": tooLarge},
+		nil,
+		"next request",
+		requestNext,
+	)
+	require.ErrorContains(t, err, "delayMs must be an integer from 0 to 10000")
+}
+
+func TestRequestsWithoutBodyAllowOnlyBodylessMethods(t *testing.T) {
+	for _, kind := range []int{requestFirst, requestNext, requestBalance} {
+		for _, method := range []string{"POST", "PUT", "PATCH", "OPTIONS"} {
+			_, err := decodeConvertedRequest(map[string]any{"method": method}, nil, "request", kind)
+			require.ErrorContains(t, err, "needs a body, form or file", "kind=%d method=%s", kind, method)
+		}
+		for _, method := range []string{"GET", "HEAD", "DELETE"} {
+			_, err := decodeConvertedRequest(map[string]any{"method": method}, nil, "request", kind)
+			require.NoError(t, err, "kind=%d method=%s", kind, method)
+		}
+	}
 }
 
 func TestCredentialLine(t *testing.T) {
@@ -323,30 +371,31 @@ func TestLoginStepsDecode(t *testing.T) {
 func TestLoginStepsRejected(t *testing.T) {
 	session := `"` + strings.Repeat("s", MaxLoginSessionBytes) + `"`
 	for name, tc := range map[string]struct{ step, message string }{
-		"not an object":        {`"redirect"`, "must be an object"},
-		"no type":              {`{}`, "type must be one of"},
-		"unknown type":         {`{type: "wait"}`, "is not a login step"},
-		"unknown member":       {`{type: "pending", extra: 1}`, `unknown member "extra"`},
-		"hint on redirect":     {`{type: "redirect", url: "https://a.example", hint: "x"}`, `unknown member "hint"`},
-		"session on done":      {`{type: "done", credential: {}, session: 1}`, `unknown member "session"`},
-		"no url":               {`{type: "redirect"}`, "url is required"},
-		"script url":           {`{type: "redirect", url: "javascript:alert(1)"}`, "absolute http(s) URL"},
-		"relative url":         {`{type: "paste", url: "/login"}`, "absolute http(s) URL"},
-		"url with credentials": {`{type: "redirect", url: "https://user:pass@a.example"}`, "absolute http(s) URL"},
-		"url with spaces":      {`{type: "redirect", url: "https://a.example/ x"}`, "absolute http(s) URL"},
-		"no user code":         {`{type: "device", verificationUri: "https://a.example"}`, "userCode"},
-		"fractional interval":  {`{type: "pending", interval: 1.5}`, "whole seconds"},
-		"long expiry":          {`{type: "device", userCode: "A", verificationUri: "https://a.example", expiresIn: 3601}`, "whole seconds"},
-		"no fields":            {`{type: "fields", fields: []}`, "array of 1 to"},
-		"repeated field":       {`{type: "fields", fields: [{name: "a", label: "A"}, {name: "a", label: "B"}]}`, "is repeated"},
-		"field without label":  {`{type: "fields", fields: [{name: "a"}]}`, "label"},
-		"unknown field type":   {`{type: "fields", fields: [{name: "a", label: "A", type: "file"}]}`, "must be text, password or textarea"},
-		"oversized session":    {`{type: "pending", session: ` + session + `}`, "session exceeds"},
-		"no credential":        {`{type: "done"}`, "credential is required"},
-		"bad expiry":           {`{type: "done", credential: {}, expiresAt: -1}`, "expiresAt"},
-		"multi-line label":     {`{type: "done", credential: {}, label: "a\nb"}`, "single-line"},
-		"protected header":     {`{type: "done", credential: {}, headers: {Host: "x"}}`, "is not allowed"},
-		"control in query":     {`{type: "done", credential: {}, query: {a: "b\nc"}}`, "is invalid"},
+		"not an object":          {`"redirect"`, "must be an object"},
+		"no type":                {`{}`, "type must be one of"},
+		"unknown type":           {`{type: "wait"}`, "is not a login step"},
+		"unknown member":         {`{type: "pending", extra: 1}`, `unknown member "extra"`},
+		"hint on redirect":       {`{type: "redirect", url: "https://a.example", hint: "x"}`, `unknown member "hint"`},
+		"session on done":        {`{type: "done", credential: {}, session: 1}`, `unknown member "session"`},
+		"no url":                 {`{type: "redirect"}`, "url is required"},
+		"script url":             {`{type: "redirect", url: "javascript:alert(1)"}`, "absolute http(s) URL"},
+		"relative url":           {`{type: "paste", url: "/login"}`, "absolute http(s) URL"},
+		"url with credentials":   {`{type: "redirect", url: "https://user:pass@a.example"}`, "absolute http(s) URL"},
+		"url with spaces":        {`{type: "redirect", url: "https://a.example/ x"}`, "absolute http(s) URL"},
+		"no user code":           {`{type: "device", verificationUri: "https://a.example"}`, "userCode"},
+		"fractional interval":    {`{type: "pending", interval: 1.5}`, "whole seconds"},
+		"long expiry":            {`{type: "device", userCode: "A", verificationUri: "https://a.example", expiresIn: 3601}`, "whole seconds"},
+		"no fields":              {`{type: "fields", fields: []}`, "array of 1 to"},
+		"repeated field":         {`{type: "fields", fields: [{name: "a", label: "A"}, {name: "a", label: "B"}]}`, "is repeated"},
+		"field without label":    {`{type: "fields", fields: [{name: "a"}]}`, "label"},
+		"unknown field type":     {`{type: "fields", fields: [{name: "a", label: "A", type: "file"}]}`, "must be text, password or textarea"},
+		"oversized session":      {`{type: "pending", session: ` + session + `}`, "session exceeds"},
+		"no credential":          {`{type: "done"}`, "credential is required"},
+		"bad expiry":             {`{type: "done", credential: {}, expiresAt: -1}`, "expiresAt"},
+		"multi-line label":       {`{type: "done", credential: {}, label: "a\nb"}`, "single-line"},
+		"protected header":       {`{type: "done", credential: {}, headers: {Host: "x"}}`, "is not allowed"},
+		"case-duplicate headers": {`{type: "done", credential: {}, headers: {"X-Token": "one", "x-token": "two"}}`, "duplicate case-insensitively"},
+		"control in query":       {`{type: "done", credential: {}, query: {a: "b\nc"}}`, "is invalid"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loginStep(t, tc.step)
@@ -506,6 +555,7 @@ func TestSignRequestResultRules(t *testing.T) {
 	require.ErrorContains(t, call(`{body: "x"}`), `unknown member "body"`)
 	require.ErrorContains(t, call(`{headers: {Host: "x"}}`), "is not allowed")
 	require.ErrorContains(t, call(`{headers: {"X-A": 1}}`), "must be a string")
+	require.ErrorContains(t, call(`{headers: {"X-Token": "one", "x-token": "two"}}`), "duplicate case-insensitively")
 }
 
 func TestPrepareRequestReturnsEffectsAsText(t *testing.T) {
@@ -953,20 +1003,24 @@ export function ingress(ctx, req) {
 		"notice too long":     {body: `{"result":{"action":"continue","notice":"` + strings.Repeat("a", 201) + `"}}`, reason: "notice must be a string or a locale object"},
 		"notice of 9 locales": {body: `{"result":{"action":"continue","notice":{"en":"a","de":"a","fr":"a","es":"a","it":"a","ja":"a","ko":"a","ru":"a","zh":"a"}}}`, reason: "notice must be a string or a locale object"},
 		"notice not text":     {body: `{"result":{"action":"continue","notice":1}}`, reason: "notice must be a string or a locale object"},
+		"notice null":         {body: `{"result":{"action":"continue","notice":null}}`, reason: "notice must be a string or a locale object"},
 		"reject with code":    {body: `{"result":{"action":"reject","code":"blocked.word-1","message":"Not allowed","ruleId":"r1"}}`, want: TransformResult{Action: "reject", Code: "blocked.word-1", Message: "Not allowed", RuleID: "r1"}},
 		"reject with findings": {
 			body: `{"result":{"action":"reject","code":"moderation.flagged","ruleId":"hate","findings":[{"rule":"hate","category":"hate","count":2}]}}`,
 			want: TransformResult{Action: "reject", Code: "moderation.flagged", RuleID: "hate", Findings: []TransformFinding{{Rule: "hate", Category: "hate", Count: 2}}},
 		},
-		"bad code":          {body: `{"result":{"action":"reject","code":"Blocked Word"}}`, reason: "code must match"},
-		"missing code":      {body: `{"result":{"action":"reject"}}`, reason: "code must match"},
-		"message too long":  {body: `{"result":{"action":"reject","code":"x","message":"` + strings.Repeat("a", 257) + `"}}`, reason: "message must be a string of at most 256 characters"},
-		"effects on reject": {body: `{"result":{"action":"reject","code":"x","effects":[]}}`, reason: `result has unknown member "effects"`},
-		"too many findings": {body: `{"result":{"action":"continue","findings":` + tooManyFindings + `}}`, reason: "findings must not exceed 64 entries"},
-		"finding count":     {body: `{"result":{"action":"continue","findings":[{"rule":"r","count":-1}]}}`, reason: "findings[0].count must be a non-negative integer"},
-		"non-array effects": {body: `{"result":{"action":"continue","effects":{}}}`, reason: "effects must be an array"},
-		"unknown action":    {body: `{"result":{"action":"allow"}}`, reason: `action must be "continue" or "reject"`},
-		"not an object":     {body: `{"result":"continue"}`, reason: "the result must be an object"},
+		"bad code":              {body: `{"result":{"action":"reject","code":"Blocked Word"}}`, reason: "code must match"},
+		"missing code":          {body: `{"result":{"action":"reject"}}`, reason: "code must match"},
+		"message too long":      {body: `{"result":{"action":"reject","code":"x","message":"` + strings.Repeat("a", 257) + `"}}`, reason: "message must be a string of at most 256 characters"},
+		"effects on reject":     {body: `{"result":{"action":"reject","code":"x","effects":[]}}`, reason: `result has unknown member "effects"`},
+		"too many findings":     {body: `{"result":{"action":"continue","findings":` + tooManyFindings + `}}`, reason: "findings must not exceed 64 entries"},
+		"finding count":         {body: `{"result":{"action":"continue","findings":[{"rule":"r","count":-1}]}}`, reason: "findings[0].count must be a non-negative integer"},
+		"findings null":         {body: `{"result":{"action":"continue","findings":null}}`, reason: "findings must be an array"},
+		"finding category null": {body: `{"result":{"action":"continue","findings":[{"rule":"r","category":null,"count":1}]}}`, reason: "findings[0].category must be a string of at most 256 characters"},
+		"non-array effects":     {body: `{"result":{"action":"continue","effects":{}}}`, reason: "effects must be an array"},
+		"effects null":          {body: `{"result":{"action":"continue","effects":null}}`, reason: "effects must be an array"},
+		"unknown action":        {body: `{"result":{"action":"allow"}}`, reason: `action must be "continue" or "reject"`},
+		"not an object":         {body: `{"result":"continue"}`, reason: "the result must be an object"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result, err := plugin.CallTransform(context.Background(), TransformContext{Stage: "ingress"}, TransformRequest{Body: json.RawMessage(tc.body)})
@@ -1123,6 +1177,8 @@ func TestCallReplyResults(t *testing.T) {
 		"pass with mask":    {result: `{"action":"pass","mask":[]}`, reason: `result has unknown member "mask"`},
 		"pass with notice":  {result: `{"action":"pass","notice":"x"}`, reason: `result has unknown member "notice"`},
 		"hold too long":     {result: `{"action":"continue","hold":8193}`, reason: "hold must be an integer from 0 to 8192"},
+		"hold null":         {result: `{"action":"continue","hold":null}`, reason: "hold must be an integer from 0 to 8192"},
+		"mask null":         {result: `{"action":"continue","mask":null}`, reason: "mask must be an array of at most 1024 entries"},
 		"negative hold":     {result: `{"action":"continue","hold":-1}`, reason: "hold must be an integer from 0 to 8192"},
 		"mask past text":    {result: `{"action":"continue","mask":[{"index":0,"start":0,"end":5}]}`, reason: "mask[0] must satisfy 0 <= start < end <= text.length"},
 		"empty mask":        {result: `{"action":"continue","mask":[{"index":0,"start":2,"end":2}]}`, reason: "mask[0] must satisfy 0 <= start < end <= text.length"},
@@ -1171,6 +1227,22 @@ func TestSamplesLoadAsWritten(t *testing.T) {
 	assert.True(t, strings.HasPrefix(string(plugin.Meta.Samples[0].Body), `{"model":"gpt","messages"`))
 }
 
+func TestRegistrySnapshotCopiesSampleBodies(t *testing.T) {
+	registry := NewRegistry()
+	_, err := registry.Register(samplePlugin(`[
+		{name: "Plain chat", format: "openai", body: {messages: [{role: "user", content: "hello"}]}}
+	]`), Options{})
+	require.NoError(t, err)
+	snapshot := registry.Snapshot()
+	require.Len(t, snapshot.Override, 1)
+	require.Len(t, snapshot.Override[0].Samples, 1)
+	snapshot.Override[0].Samples[0].Body[0] = '['
+
+	plugin, ok := registry.Get("vendor")
+	require.True(t, ok)
+	assert.True(t, strings.HasPrefix(string(plugin.Meta.Samples[0].Body), "{"))
+}
+
 func TestSamplesCarryTextOnly(t *testing.T) {
 	body := func(content string) string {
 		return `[{name: "S", format: "openai", body: {messages: [{role: "user", content: ` + content + `}]}}]`
@@ -1179,29 +1251,31 @@ func TestSamplesCarryTextOnly(t *testing.T) {
 	fourEnglish := strings.TrimSuffix(strings.Repeat(`{name: "S", lang: "en", format: "openai", body: {}},`, 4), ",")
 	fourAny := strings.TrimSuffix(strings.Repeat(`{name: "S", format: "openai", body: {}},`, 4), ",")
 	for name, tc := range map[string]struct{ samples, reason string }{
-		"data URL":           {body(`" DATA:image/png;base64,AAAA"`), "plugin meta samples[0].body.messages[0].content: samples must not carry data: URLs"},
-		"base64":             {body(`"` + strings.Repeat("QUJD", 25) + `"`), "plugin meta samples[0].body.messages[0].content: samples must not carry base64 data"},
-		"link":               {body(`[{type: "image_url", image_url: {url: " https://example.com/cat.png "}}]`), "plugin meta samples[0].body.messages[0].content[0].image_url.url: samples must not be links"},
-		"media placeholder":  {body(`"look at [media:0]"`), "plugin meta samples[0].body.messages[0].content: samples must not carry media placeholders"},
-		"inlineData":         {body(`[{inlineData: {mimeType: "image/png"}}]`), "plugin meta samples[0].body.messages[0].content[0].inlineData: samples must not carry media"},
-		"inline_data":        {body(`[{inline_data: {}}]`), "plugin meta samples[0].body.messages[0].content[0].inline_data: samples must not carry media"},
-		"fileData":           {body(`[{fileData: {}}]`), "plugin meta samples[0].body.messages[0].content[0].fileData: samples must not carry media"},
-		"file_data":          {body(`[{file_data: {}}]`), "plugin meta samples[0].body.messages[0].content[0].file_data: samples must not carry media"},
-		"data with type":     {body(`[{source: {data: "abc", media_type: "image/png"}}]`), "plugin meta samples[0].body.messages[0].content[0].source.data: samples must not carry media"},
-		"data with mimeType": {body(`[{data: "abc", mimeType: "image/png"}]`), "plugin meta samples[0].body.messages[0].content[0].data: samples must not carry media"},
-		"base64 type":        {body(`[{source: {type: "base64"}}]`), "plugin meta samples[0].body.messages[0].content[0].source.type: samples must not carry base64 media"},
-		"image not an item":  {body(`"[sample-image]"`), "plugin meta samples[0].body.messages[0].content: [sample-image] must be a whole element of a content or parts array"},
-		"image in a text":    {body(`["see [sample-image]"]`), "plugin meta samples[0].body.messages[0].content[0]: [sample-image] must be a whole element of a content or parts array"},
-		"reply link":         {`[{name: "S", format: "openai", body: {}, reply: "https://example.com"}]`, "plugin meta samples[0].reply: samples must not be links"},
-		"reply too long":     {`[{name: "S", format: "openai", body: {}, reply: "` + strings.Repeat("a", 4097) + `"}]`, "plugin meta samples[0].reply must be a non-empty string of at most 4096 bytes"},
-		"body too large":     {`[{name: "S", format: "openai", body: {text: "` + strings.Repeat("a b ", 4096) + `"}}]`, "plugin meta samples[0].body must not exceed 16384 bytes"},
-		"name too long":      {`[{name: "` + strings.Repeat("n", 65) + `", format: "openai", body: {}}]`, "plugin meta samples[0].name"},
-		"unknown format":     {`[{name: "S", format: "openai_image", body: {}}]`, "plugin meta samples[0].format must be one of openai, openai_responses, claude, gemini"},
-		"unknown member":     {`[{name: "S", format: "openai", body: {}, config: {}}]`, `plugin meta samples[0] has unknown member "config"`},
-		"bad lang":           {`[{name: "S", lang: "en-US", format: "openai", body: {}}]`, "plugin meta samples[0].lang must be a base language code"},
-		"too many":           {`[` + nine + `]`, "plugin meta samples must not exceed 8 entries"},
-		"too many per lang":  {`[` + fourEnglish + `]`, "plugin meta samples[3]: at most 3 samples may share a lang"},
-		"too many any lang":  {`[` + fourAny + `]`, "plugin meta samples[3]: at most 3 samples may share a lang"},
+		"data URL":                         {body(`" DATA:image/png;base64,AAAA"`), "plugin meta samples[0].body.messages[0].content: samples must not carry data: URLs"},
+		"base64":                           {body(`"` + strings.Repeat("QUJD", 25) + `"`), "plugin meta samples[0].body.messages[0].content: samples must not carry base64 data"},
+		"link":                             {body(`[{type: "image_url", image_url: {url: " https://example.com/cat.png "}}]`), "plugin meta samples[0].body.messages[0].content[0].image_url.url: samples must not be links"},
+		"media placeholder":                {body(`"look at [media:0]"`), "plugin meta samples[0].body.messages[0].content: samples must not carry media placeholders"},
+		"collision-safe media placeholder": {body(`"[media:0:0123456789abcdef0123456789abcdef]"`), "plugin meta samples[0].body.messages[0].content: samples must not carry media placeholders"},
+		"inlineData":                       {body(`[{inlineData: {mimeType: "image/png"}}]`), "plugin meta samples[0].body.messages[0].content[0].inlineData: samples must not carry media"},
+		"inline_data":                      {body(`[{inline_data: {}}]`), "plugin meta samples[0].body.messages[0].content[0].inline_data: samples must not carry media"},
+		"fileData":                         {body(`[{fileData: {}}]`), "plugin meta samples[0].body.messages[0].content[0].fileData: samples must not carry media"},
+		"file_data":                        {body(`[{file_data: {}}]`), "plugin meta samples[0].body.messages[0].content[0].file_data: samples must not carry media"},
+		"data with type":                   {body(`[{source: {data: "abc", media_type: "image/png"}}]`), "plugin meta samples[0].body.messages[0].content[0].source.data: samples must not carry media"},
+		"data with mimeType":               {body(`[{data: "abc", mimeType: "image/png"}]`), "plugin meta samples[0].body.messages[0].content[0].data: samples must not carry media"},
+		"base64 type":                      {body(`[{source: {type: "base64"}}]`), "plugin meta samples[0].body.messages[0].content[0].source.type: samples must not carry base64 media"},
+		"image not an item":                {body(`"[sample-image]"`), "plugin meta samples[0].body.messages[0].content: [sample-image] must be a whole element of a content or parts array"},
+		"image in a text":                  {body(`["see [sample-image]"]`), "plugin meta samples[0].body.messages[0].content[0]: [sample-image] must be a whole element of a content or parts array"},
+		"image in other array":             {`[{name: "S", format: "openai", body: {metadata: ["[sample-image]"]}}]`, "plugin meta samples[0].body.metadata[0]: [sample-image] must be a whole element of a content or parts array"},
+		"reply link":                       {`[{name: "S", format: "openai", body: {}, reply: "https://example.com"}]`, "plugin meta samples[0].reply: samples must not be links"},
+		"reply too long":                   {`[{name: "S", format: "openai", body: {}, reply: "` + strings.Repeat("a", 4097) + `"}]`, "plugin meta samples[0].reply must be a non-empty string of at most 4096 bytes"},
+		"body too large":                   {`[{name: "S", format: "openai", body: {text: "` + strings.Repeat("a b ", 4096) + `"}}]`, "plugin meta samples[0].body must not exceed 16384 bytes"},
+		"name too long":                    {`[{name: "` + strings.Repeat("n", 65) + `", format: "openai", body: {}}]`, "plugin meta samples[0].name"},
+		"unknown format":                   {`[{name: "S", format: "openai_image", body: {}}]`, "plugin meta samples[0].format must be one of openai, openai_responses, claude, gemini"},
+		"unknown member":                   {`[{name: "S", format: "openai", body: {}, config: {}}]`, `plugin meta samples[0] has unknown member "config"`},
+		"bad lang":                         {`[{name: "S", lang: "en-US", format: "openai", body: {}}]`, "plugin meta samples[0].lang must be a base language code"},
+		"too many":                         {`[` + nine + `]`, "plugin meta samples must not exceed 8 entries"},
+		"too many per lang":                {`[` + fourEnglish + `]`, "plugin meta samples[3]: at most 3 samples may share a lang"},
+		"too many any lang":                {`[` + fourAny + `]`, "plugin meta samples[3]: at most 3 samples may share a lang"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := CompilePlugin(samplePlugin(tc.samples), Options{})

@@ -251,7 +251,7 @@ export function RequestProcessing() {
                       <Button
                         variant='ghost'
                         size='icon-sm'
-                        disabled={busy}
+                        disabled={busy || !pluginsQuery.isSuccess}
                         aria-label={t('Edit {{name}}', { name: instance.name })}
                         onClick={() => openEditor(instance)}
                       >
@@ -289,14 +289,16 @@ export function RequestProcessing() {
           <NodeSyncIndicator topics={['options']} />
           <Button
             variant='outline'
-            disabled={!instancesQuery.isSuccess}
+            disabled={!instancesQuery.isSuccess || busy}
             onClick={() => setDryRunOpen(true)}
           >
             <Play aria-hidden='true' />
             {t('Dry run')}
           </Button>
           <Button
-            disabled={!instancesQuery.isSuccess || busy}
+            disabled={
+              !instancesQuery.isSuccess || !pluginsQuery.isSuccess || busy
+            }
             onClick={() => openEditor('new')}
           >
             <Plus aria-hidden='true' />
@@ -310,6 +312,26 @@ export function RequestProcessing() {
                 "Instances run from top to bottom. Those for all requests run first, then those for the request's group, then those a channel adds."
               )}
             </p>
+            {pluginsQuery.isError && (
+              <div
+                role='alert'
+                className='text-destructive flex items-center gap-2 text-sm'
+              >
+                <span>{getServerErrorMessage(pluginsQuery.error)}</span>
+                <Button
+                  variant='outline'
+                  size='sm'
+                  onClick={() => void pluginsQuery.refetch()}
+                >
+                  {t('Retry')}
+                </Button>
+              </div>
+            )}
+            {pluginsQuery.isPending && (
+              <p role='status' className='text-muted-foreground text-sm'>
+                {t('Loading plugins...')}
+              </p>
+            )}
             {content}
           </div>
         </SectionPageLayout.Content>

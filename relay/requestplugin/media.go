@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"image"
 	_ "image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"strings"
 
 	"github.com/HugoSmits86/nativewebp"
@@ -36,6 +38,8 @@ var reencodeSlots = make(chan struct{}, 4)
 // or the data of a Claude base64 source, a Gemini inline data part or a chat
 // input_audio part, whose mime type or audio format is a sibling member.
 type inlineMedia struct {
+	// ref is the opaque reference written into the hook's request view.
+	ref string
 	// path is the JSON Pointer of the media string.
 	path string
 	// mimePath is the JSON Pointer of the sibling mime type member; empty
@@ -69,22 +73,26 @@ func (m inlineMedia) dimensions() (int, int) {
 }
 
 // scanMedia finds the inline media of a JSON body and returns the body with
-// each media string replaced by "[media:N]", the view a stage hook reads.
+// each media string replaced by its ref, the view a stage hook reads.
 func scanMedia(body []byte) ([]byte, []inlineMedia) {
-	if !bytes.Contains(body, []byte("base64")) && !bytes.Contains(body, []byte("nlineData")) && !bytes.Contains(body, []byte("nline_data")) && !bytes.Contains(body, []byte("input_audio")) {
+	if !bytes.Contains(body, []byte("base64")) && !containsASCIIFold(body, "base64") && !bytes.Contains(body, []byte("nlineData")) && !bytes.Contains(body, []byte("nline_data")) && !bytes.Contains(body, []byte("input_audio")) {
 		return body, nil
+	}
+	var reservedRefs map[string]struct{}
+	if gjson.ValidBytes(body) {
+		reservedRefs = collectMediaRefStrings(gjson.ParseBytes(body), reservedRefs, 0)
 	}
 	var view bytes.Buffer
 	view.Grow(len(body))
 	var media []inlineMedia
-	walkMedia(gjson.ParseBytes(body), "", "", &view, &media)
+	walkMedia(gjson.ParseBytes(body), "", "", &view, &media, reservedRefs)
 	if len(media) == 0 {
 		return body, nil
 	}
 	return view.Bytes(), media
 }
 
-func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, media *[]inlineMedia) {
+func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, media *[]inlineMedia, reservedRefs map[string]struct{}) {
 	switch {
 	case value.IsObject():
 		mimeMember := ""
@@ -116,13 +124,13 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 				if mimeMember == "format" {
 					item.mimePath, item.mime, item.audio = "", "audio/"+strings.ToLower(item.mime), true
 				}
-				writePlaceholder(view, media, item)
+				writePlaceholder(view, media, item, reservedRefs)
 				return true
 			}
 			if name.String() == "filename" && member.Type == gjson.String {
 				filename = member.Str
 			}
-			walkMedia(member, memberPointer, name.String(), view, media)
+			walkMedia(member, memberPointer, name.String(), view, media, reservedRefs)
 			return true
 		})
 		view.WriteByte('}')
@@ -139,15 +147,15 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 			if index > 0 {
 				view.WriteByte(',')
 			}
-			walkMedia(item, fmt.Sprintf("%s/%d", pointer, index), "", view, media)
+			walkMedia(item, fmt.Sprintf("%s/%d", pointer, index), "", view, media, reservedRefs)
 			index++
 			return true
 		})
 		view.WriteByte(']')
 	case value.Type == gjson.String:
-		if header, data, found := strings.Cut(value.Str, ","); found && strings.HasPrefix(header, "data:") && strings.HasSuffix(header, ";base64") {
-			mime, _, _ := strings.Cut(strings.TrimPrefix(header, "data:"), ";")
-			writePlaceholder(view, media, inlineMedia{path: pointer, mime: mime, data: data})
+		if header, data, found := strings.Cut(value.Str, ","); found && len(header) >= 12 && strings.EqualFold(header[:5], "data:") && strings.EqualFold(header[len(header)-7:], ";base64") {
+			mime, _, _ := strings.Cut(header[5:], ";")
+			writePlaceholder(view, media, inlineMedia{path: pointer, mime: mime, data: data}, reservedRefs)
 			return
 		}
 		view.WriteString(value.Raw)
@@ -156,8 +164,60 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 	}
 }
 
-func writePlaceholder(view *bytes.Buffer, media *[]inlineMedia, item inlineMedia) {
-	fmt.Fprintf(view, `"[media:%d]"`, len(*media))
+func containsASCIIFold(value []byte, needle string) bool {
+	for start := 0; start+len(needle) <= len(value); start++ {
+		for index := range len(needle) {
+			current := value[start+index]
+			if current >= 'A' && current <= 'Z' {
+				current += 'a' - 'A'
+			}
+			if current != needle[index] {
+				break
+			}
+			if index == len(needle)-1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func collectMediaRefStrings(value gjson.Result, refs map[string]struct{}, minIndex int) map[string]struct{} {
+	switch {
+	case value.IsObject(), value.IsArray():
+		value.ForEach(func(_, member gjson.Result) bool {
+			refs = collectMediaRefStrings(member, refs, minIndex)
+			return true
+		})
+	case value.Type == gjson.String:
+		if index, ok := parseMediaRef(value.Str); ok && index >= minIndex {
+			if refs == nil {
+				refs = make(map[string]struct{})
+			}
+			refs[value.Str] = struct{}{}
+		}
+	}
+	return refs
+}
+
+func writePlaceholder(view *bytes.Buffer, media *[]inlineMedia, item inlineMedia, reservedRefs map[string]struct{}) {
+	index := len(*media)
+	item.ref = mediaRef(index)
+	if _, collision := reservedRefs[item.ref]; collision {
+		for {
+			token := strings.ReplaceAll(common.GetUUID(), "-", "")
+			item.ref = fmt.Sprintf("[media:%d:%s]", index, token)
+			if _, collision := reservedRefs[item.ref]; !collision {
+				break
+			}
+		}
+	}
+	if reservedRefs != nil {
+		reservedRefs[item.ref] = struct{}{}
+	}
+	view.WriteByte('"')
+	view.WriteString(item.ref)
+	view.WriteByte('"')
 	*media = append(*media, item)
 }
 
@@ -168,8 +228,8 @@ func escapePointer(token string) string {
 // reencodeMedia decodes an inline image and encodes it again as a
 // media.reencode effect asks. It returns the json.patch operations that
 // replace the media string and its mime type, and the change for the public
-// record; none when the new bytes are not smaller or the image is an
-// animated GIF or over the limits.
+// record; none when the new bytes are not smaller, the image is animated or
+// it is over the limits.
 func reencodeMedia(ctx context.Context, item inlineMedia, effect requestpatch.Effect) ([]requestpatch.Operation, *relaycommon.RequestPluginMediaChange, error) {
 	if item.size() > maxReencodeBytes {
 		return nil, nil, nil
@@ -185,11 +245,14 @@ func reencodeMedia(ctx context.Context, item inlineMedia, effect requestpatch.Ef
 	if err != nil {
 		return nil, nil, fmt.Errorf("media %s is not valid base64", item.path)
 	}
+	if animatedImage(raw) {
+		return nil, nil, nil
+	}
 	config, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
 		return nil, nil, fmt.Errorf("media %s is not a jpeg, png, gif or webp image", item.path)
 	}
-	if int64(config.Width)*int64(config.Height) > maxReencodePixels || format == "gif" && gifAnimated(raw) {
+	if int64(config.Width)*int64(config.Height) > maxReencodePixels {
 		return nil, nil, nil
 	}
 	// With a VP8X chunk the size read above is the canvas the chunk declares,
@@ -278,6 +341,63 @@ func reencodeMedia(ctx context.Context, item inlineMedia, effect requestpatch.Ef
 		To:       relaycommon.RequestPluginMediaForm{Mime: mime, Bytes: encoded.Len()},
 		Lossless: target != "jpeg",
 	}, nil
+}
+
+func animatedImage(data []byte) bool {
+	if len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a") {
+		return gifAnimated(data)
+	}
+	if len(data) >= 8 && bytes.Equal(data[:8], []byte("\x89PNG\r\n\x1a\n")) {
+		return pngAnimated(data)
+	}
+	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return webpAnimated(data)
+	}
+	return false
+}
+
+func pngAnimated(data []byte) bool {
+	for position := 8; position+12 <= len(data); {
+		remaining := len(data) - position
+		chunkSize := uint64(binary.BigEndian.Uint32(data[position : position+4]))
+		if chunkSize+12 > uint64(remaining) {
+			return false
+		}
+		chunkType := string(data[position+4 : position+8])
+		if chunkType == "acTL" {
+			return true
+		}
+		if chunkType == "IEND" {
+			return false
+		}
+		position += int(chunkSize) + 12
+	}
+	return false
+}
+
+func webpAnimated(data []byte) bool {
+	formType, chunks, err := riff.NewReader(bytes.NewReader(data))
+	if err != nil || formType != (riff.FourCC{'W', 'E', 'B', 'P'}) {
+		return false
+	}
+	for {
+		id, _, chunk, err := chunks.Next()
+		if err != nil {
+			return false
+		}
+		switch id {
+		case riff.FourCC{'V', 'P', '8', 'X'}:
+			var flags [1]byte
+			if _, err := io.ReadFull(chunk, flags[:]); err != nil {
+				return false
+			}
+			if flags[0]&0x02 != 0 {
+				return true
+			}
+		case riff.FourCC{'A', 'N', 'I', 'M'}, riff.FourCC{'A', 'N', 'M', 'F'}:
+			return true
+		}
+	}
 }
 
 // webpFrameSize reads the size of a WebP image's frame from the header of

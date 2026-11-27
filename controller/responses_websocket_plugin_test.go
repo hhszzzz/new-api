@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -159,7 +161,7 @@ func TestResponsesWebSocketRunsRequestPlugins(t *testing.T) {
 	var logs []model.Log
 	require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).Order("id").Find(&logs).Error)
 	for index, want := range []string{
-		`[{"plugin":"rp-ws","stage":"ingress","changes":[{"op":"replace","path":"input","value":"my [redacted] plan"}]},{"plugin":"rp-ws","stage":"reply","masked":1,"findings":[{"category":"word","count":1}]}]`,
+		`[{"plugin":"rp-ws","stage":"ingress","changes":[{"op":"replace","path":"input","type":"string","length":18}]},{"plugin":"rp-ws","stage":"reply","masked":1,"findings":[{"category":"word","count":1}]}]`,
 		`[{"plugin":"rp-ws","stage":"reply","rejected":{"code":"reply.blocked"}}]`,
 		``,
 	} {
@@ -175,6 +177,76 @@ func TestResponsesWebSocketRunsRequestPlugins(t *testing.T) {
 	require.Len(t, errorLogs, 1)
 	assert.Contains(t, errorLogs[0].Content, "Blocked")
 	assert.JSONEq(t, `[{"plugin":"rp-ws","stage":"ingress","rejected":{"code":"blocked.ws"}}]`, stripRecordNames(t, gjson.Get(errorLogs[0].Other, "request_plugins").Raw))
+}
+
+func TestResponsesWebSocketReplyStopSurvivesBlockingOutputAudit(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	plugin, err := jsplugin.DefaultRegistry.Register(`export const meta = {apiVersion: 1, key: "rp-ws-stop", name: "WS stop", version: "1.0.0", author: {name: "Test"}};
+export function reply(ctx, res) {
+  for (const output of res.outputs) if (output.text.includes("stopword")) return {action: "stop", code: "reply.blocked"};
+  return {action: "continue"};
+}`, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: `[{"id":"ws-stop","name":"WS stop","plugin":"rp-ws-stop","enabled":true,"global":true}]`}))
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
+	})
+
+	previousAudit := prompt_audit_setting.GetSetting()
+	t.Cleanup(func() { previousAudit.PublishConfig() })
+	guard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Safety: Safe\nCategories: None"}}]}`))
+	}))
+	t.Cleanup(guard.Close)
+	configured := previousAudit
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.OutputMode = prompt_audit_setting.ModeBlocking
+	configured.AllGroups = true
+	configured.OutputMaxBytes = 4096
+	configured.OutputMemoryBytes = 4096
+	configured.Endpoints = []prompt_audit_setting.Endpoint{{
+		ID: "responses-ws-output", Name: "Responses WS output", BaseURL: guard.URL, Model: "guard-test",
+		TimeoutMS: 1000, InputLimit: 4000, Concurrency: 1, Enabled: true,
+		Purpose: prompt_audit_setting.EndpointPurposeClassify, Directions: []string{"output"},
+	}}
+	require.NoError(t, configured.ValidateConfig())
+	configured.PublishConfig()
+
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(upstream *websocket.Conn, _ *http.Request) {
+		if _, _, err := upstream.ReadMessage(); err != nil {
+			return
+		}
+		for _, event := range []string{
+			`{"type":"response.created","response":{"id":"resp_stop","status":"in_progress"}}`,
+			`{"type":"response.output_text.delta","delta":"say stopword now"}`,
+		} {
+			if err := upstream.WriteMessage(websocket.TextMessage, []byte(event)); err != nil {
+				return
+			}
+		}
+		_, cancel, err := upstream.ReadMessage()
+		if err != nil || gjson.GetBytes(cancel, "type").Str != "response.cancel" {
+			return
+		}
+		_ = upstream.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_stop","status":"completed","output":[{"type":"message","id":"msg_stop","role":"assistant","content":[{"type":"output_text","text":"say stopword now"}]}],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}`))
+	})
+	require.NoError(t, model.DB.AutoMigrate(&model.PromptAudit{}))
+	t.Cleanup(func() {
+		require.NoError(t, model.DB.Where("user_id = ?", fixture.user.Id).Delete(&model.PromptAudit{}).Error)
+	})
+	defer fixture.closeAndWait(t)
+
+	client := fixture.client
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"please stop"}`)))
+	created := readResponsesWSTestEvent(t, client)
+	assert.Equal(t, "response.created", created["type"])
+	stopped := readResponsesWSTestEvent(t, client)
+	assert.Equal(t, "error", stopped["type"])
+	assert.Equal(t, float64(http.StatusBadRequest), stopped["status"])
+	assert.Equal(t, "resp_stop", stopped["response_id"])
+	assert.Equal(t, "response_rejected", stopped["error"].(map[string]any)["code"])
 }
 
 // stripRecordNames drops the display names, which come from the plugin meta.

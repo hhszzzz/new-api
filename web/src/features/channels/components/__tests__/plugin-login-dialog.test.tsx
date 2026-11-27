@@ -31,6 +31,17 @@ import { PluginLoginDialog } from '../dialogs/plugin-login-dialog'
 
 const START_URL = '/api/channel/7/plugin_login'
 const CONTINUE_URL = '/api/channel/7/plugin_login/continue'
+const requestVerification = vi.hoisted(() => vi.fn())
+vi.mock('@/features/auth/secure-verification', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('@/features/auth/secure-verification')
+  >()),
+  useSecureVerification: () => ({
+    requestVerification,
+    dialogProps: { state: { phase: 'idle' } },
+  }),
+}))
+
 const done: PluginLoginStep = {
   type: 'done',
   credential: {
@@ -61,9 +72,20 @@ function ok(data: unknown) {
 function renderDialog(props: {
   keyIndex?: number | null
   onDone?: () => void
+  cancelVerification?: boolean
 }) {
   const client = new QueryClient()
   const onOpenChange = vi.fn()
+  requestVerification.mockReset().mockResolvedValue(
+    props.cancelVerification
+      ? null
+      : {
+          proof_token: 'step-up-proof',
+          expires_at: 1_900_000_000,
+          method: 'password' as const,
+          scope: 'channel.plugin_login' as const,
+        }
+  )
   render(
     <QueryClientProvider client={client}>
       <PluginLoginDialog
@@ -76,10 +98,28 @@ function renderDialog(props: {
       />
     </QueryClientProvider>
   )
-  return { onOpenChange }
+  return { onOpenChange, requestVerification }
 }
 
 const flush = () => act(() => vi.advanceTimersByTimeAsync(0))
+
+test('canceling identity verification closes the login dialog without starting a flow', async () => {
+  const post = mockServer({})
+  const { onOpenChange } = renderDialog({ cancelVerification: true })
+
+  await act(async () => {
+    await Promise.resolve()
+  })
+
+  expect(requestVerification).toHaveBeenCalledWith(
+    expect.objectContaining({
+      scope: 'channel.plugin_login',
+      context: { channel_id: 7, key_index: null, add: false },
+    })
+  )
+  expect(post).not.toHaveBeenCalled()
+  expect(onOpenChange).toHaveBeenCalledWith(false)
+})
 
 test('the device step polls on the server interval and shows the account when done', async () => {
   vi.useFakeTimers()
@@ -127,7 +167,9 @@ test('the device step polls on the server interval and shows the account when do
   expect(post).toHaveBeenCalledWith(
     START_URL,
     { key_index: null },
-    expect.anything()
+    expect.objectContaining({
+      headers: { 'X-Security-Proof': 'step-up-proof' },
+    })
   )
 
   await act(() => vi.advanceTimersByTimeAsync(4_900))
@@ -291,7 +333,7 @@ test('the paste step shows where sign-in ends and an example address from redire
   ).toBeVisible()
 })
 
-test('the redirect step finishes when the callback tab reports this channel', async () => {
+test('the redirect step finishes only when the callback tab reports this flow', async () => {
   mockServer({
     [START_URL]: [
       ok({
@@ -310,9 +352,16 @@ test('the redirect step finishes when the callback tab reports this channel', as
 
   const sender = new BroadcastChannel(PLUGIN_LOGIN_BROADCAST_CHANNEL)
   try {
-    sender.postMessage({ channel_id: 8, step: done })
-    sender.postMessage({ channel_id: 7, step: done })
+    sender.postMessage({ channel_id: 7, state: 'other-flow', step: done })
+    // This second message proves the first was processed and ignored before
+    // the result for this flow is shown.
+    sender.postMessage({
+      channel_id: 7,
+      state: 'flow-1',
+      step: { ...done, credential: { index: 1, label: 'this@example.com' } },
+    })
     expect(await within(dialog).findByText('Logged in')).toBeVisible()
+    expect(within(dialog).getByText('this@example.com')).toBeVisible()
   } finally {
     sender.close()
   }

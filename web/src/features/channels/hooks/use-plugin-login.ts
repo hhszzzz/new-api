@@ -24,6 +24,12 @@ import {
   useRef,
   useState,
 } from 'react'
+import { useTranslation } from 'react-i18next'
+
+import type {
+  RequestVerificationOptions,
+  SecurityProof,
+} from '@/features/auth/secure-verification'
 
 import { continuePluginLogin, startPluginLogin } from '../api'
 import {
@@ -42,6 +48,13 @@ type UsePluginLoginOptions = {
   keyIndex: number | null
   add?: boolean
   onDone?: () => void
+  onCancel?: () => void
+  requestVerification: (
+    request: Extract<
+      RequestVerificationOptions,
+      { scope: 'channel.plugin_login' }
+    >
+  ) => Promise<SecurityProof | null>
 }
 
 /**
@@ -50,6 +63,7 @@ type UsePluginLoginOptions = {
  * interval.
  */
 export function usePluginLogin(options: UsePluginLoginOptions) {
+  const { t } = useTranslation()
   const [state, dispatch] = useReducer(
     pluginLoginReducer,
     INITIAL_PLUGIN_LOGIN_STATE
@@ -57,6 +71,8 @@ export function usePluginLogin(options: UsePluginLoginOptions) {
   const channelId = options.channelId
   const keyIndex = options.keyIndex
   const add = options.add ?? false
+  const requestVerification = options.requestVerification
+  const onCancel = options.onCancel
   const alive = useRef(true)
   const generation = useRef(0)
   const started = useRef(false)
@@ -76,7 +92,25 @@ export function usePluginLogin(options: UsePluginLoginOptions) {
       dispatch({ type: 'request', request })
       try {
         if (request.kind === 'start') {
-          const result = await startPluginLogin(channelId, keyIndex, add)
+          const proof = await requestVerification({
+            scope: 'channel.plugin_login',
+            context: { channel_id: channelId, key_index: keyIndex, add },
+            title: t('Verify before logging in to provider'),
+            description: t(
+              'Use an available security method to confirm your identity before adding or replacing this provider credential.'
+            ),
+          })
+          if (!proof) {
+            if (!stale()) onCancel?.()
+            return
+          }
+          if (stale()) return
+          const result = await startPluginLogin(
+            channelId,
+            keyIndex,
+            proof.proof_token,
+            add
+          )
           if (!stale()) {
             dispatch({ type: 'started', flow: result.flow, step: result.step })
           }
@@ -92,14 +126,21 @@ export function usePluginLogin(options: UsePluginLoginOptions) {
         if (!stale()) dispatch({ type: 'failed', error })
       }
     },
-    [channelId, keyIndex, add]
+    [channelId, keyIndex, add, requestVerification, onCancel, t]
   )
 
-  // Refs survive StrictMode's simulated remount, so one dialog opens one flow.
+  // Start after the first effect cleanup in StrictMode so it cannot cancel
+  // the verification belonging to the still-open dialog.
   useEffect(() => {
-    if (started.current) return
-    started.current = true
-    void send({ kind: 'start' }, null)
+    let canceled = false
+    queueMicrotask(() => {
+      if (canceled || started.current) return
+      started.current = true
+      void send({ kind: 'start' }, null)
+    })
+    return () => {
+      canceled = true
+    }
   }, [send])
 
   // The deadline follows the clock rather than counting ticks, because the
@@ -142,7 +183,7 @@ export function usePluginLogin(options: UsePluginLoginOptions) {
     const channel = new BroadcastChannel(PLUGIN_LOGIN_BROADCAST_CHANNEL)
     channel.addEventListener('message', (event: MessageEvent<unknown>) => {
       if (!alive.current) return
-      const next = readPluginLoginMessage(event.data, channelId)
+      const next = readPluginLoginMessage(event.data, channelId, flow)
       if (next) {
         dispatch({ type: 'received', step: next })
         return

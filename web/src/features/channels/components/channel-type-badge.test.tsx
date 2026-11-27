@@ -27,17 +27,20 @@ import { getTaskPluginOptions } from '../api'
 import { CHANNEL_TYPE_TASK_PLUGIN } from '../constants'
 import { ChannelTypeLogo, TaskPluginChannelBadge } from './channel-type-badge'
 
+const translation = vi.hoisted(() => ({ language: 'en' }))
+
 vi.mock('../api', () => ({ getTaskPluginOptions: vi.fn() }))
 vi.mock('@/lib/lobe-icon', () => ({
   getLobeIcon: (name: string) => <svg data-testid={name} />,
 }))
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string) => key, i18n: translation }),
 }))
 
 const originalAuth = useAuthStore.getState().auth
 let client: QueryClient
 beforeEach(() => {
+  translation.language = 'en'
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   useAuthStore.setState({
     auth: {
@@ -95,6 +98,21 @@ test.each([
     expect(screen.queryByText(row.other)).not.toBeInTheDocument()
   }
 )
+
+test('shows a plugin name in the interface language', async () => {
+  translation.language = 'zh'
+  vi.mocked(getTaskPluginOptions).mockResolvedValue([
+    {
+      key: 'localized',
+      name: 'Localized plugin',
+      name_i18n: { en: 'Localized plugin', zh: '本地化插件' },
+      models: [],
+    },
+  ])
+  render(<ChannelTypeHarness pluginKey='localized' />)
+
+  expect(await screen.findByText('本地化插件')).toBeInTheDocument()
+})
 
 test('keeps the binding key when the plugin is unavailable', async () => {
   vi.mocked(getTaskPluginOptions).mockResolvedValue([])

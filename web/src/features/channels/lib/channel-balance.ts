@@ -87,5 +87,6 @@ export function formatChannelBalanceSummary(
   if (result && percent !== null) {
     return i18next.t('{{percent}}% used', { percent })
   }
+  if (!Number.isFinite(usdBalance)) return '-'
   return formatCurrencyFromUSD(usdBalance, options)
 }

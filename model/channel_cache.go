@@ -21,6 +21,7 @@ var channelsIDM map[int]*Channel                     // all channels include dis
 // path-aware selection avoids re-parsing JSON per request. Refreshed on full sync.
 var channel2advancedCustomConfig map[int]*hostdto.AdvancedCustomConfig
 var channelSyncLock sync.RWMutex
+
 // channelCacheReloadLock runs one channel cache reload at a time, so a reload
 // that read the database earlier never publishes over a later one.
 var channelCacheReloadLock sync.Mutex

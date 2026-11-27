@@ -30,7 +30,12 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { TaskPluginOption } from '@/features/channels/api'
 
 import { RequestPluginInstanceEditor } from '../components/request-plugin-instance-editor'
-import type { RequestPluginInstance } from '../types'
+import {
+  fromRequestPluginConfigDraft,
+  toRequestPluginConfigDraft,
+  type RequestPluginConfigRow,
+} from '../lib/request-plugins'
+import type { RequestPluginConfigSchema, RequestPluginInstance } from '../types'
 
 vi.mock('@/lib/lobe-icon', () => ({ getLobeIcon: () => null }))
 
@@ -102,6 +107,11 @@ const filterPlugin: TaskPluginOption = {
         title: 'Keyword list',
         format: 'keywords',
         maxLength: 1048576,
+      },
+      enabledByDefault: {
+        type: 'boolean',
+        title: 'Enable by default',
+        default: true,
       },
       rules: {
         type: 'array',
@@ -198,6 +208,99 @@ async function chooseMode(
   await user.click(await screen.findByRole('option', { name: mode }))
 }
 
+test('an omitted boolean keeps its declared default when an instance is edited', async () => {
+  const onSave = vi.fn<(instance: RequestPluginInstance) => void>()
+  const existing: RequestPluginInstance = {
+    id: 'rp_existing1',
+    name: 'Existing filter',
+    plugin: 'request-filter',
+    enabled: true,
+    global: true,
+    groups: [],
+    models: [],
+    config: {},
+  }
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <RequestPluginInstanceEditor
+        open
+        instance={existing}
+        plugins={[filterPlugin]}
+        instanceCounts={{}}
+        groups={[]}
+        models={[]}
+        saving={false}
+        onOpenChange={() => {}}
+        onSave={onSave}
+      />
+    </QueryClientProvider>
+  )
+
+  const enabledByDefault = await screen.findByRole('switch', {
+    name: 'Enable by default',
+  })
+  expect(enabledByDefault).toBeChecked()
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+
+  expect(onSave.mock.calls[0][0].config.enabledByDefault).toBe(true)
+})
+
+test('reordering rows keeps the saved value of an invalid field hidden by another setting', () => {
+  const schema: RequestPluginConfigSchema = {
+    type: 'object',
+    properties: {
+      rules: {
+        type: 'array',
+        title: 'Rules',
+        items: {
+          type: 'object',
+          title: 'Rule',
+          properties: {
+            mode: {
+              type: 'string',
+              title: 'Mode',
+              enum: ['lossy', 'lossless'],
+            },
+            maximum: {
+              type: 'integer',
+              title: 'Maximum',
+              minimum: 1,
+              visibleWhen: { mode: ['lossy'] },
+            },
+          },
+        },
+      },
+    },
+  }
+  const saved = {
+    rules: [
+      { mode: 'lossy', maximum: 10 },
+      { mode: 'lossy', maximum: 20 },
+    ],
+  }
+  const draft = toRequestPluginConfigDraft(schema, saved)
+  const rows = draft.rules as RequestPluginConfigRow[]
+  const firstSavedRowNowSecond = {
+    ...rows[0],
+    values: { ...rows[0].values, mode: 'lossless', maximum: 'not a number' },
+  }
+  const reordered = [rows[1], firstSavedRowNowSecond]
+
+  const parsed = fromRequestPluginConfigDraft(
+    schema,
+    { rules: reordered },
+    '',
+    saved
+  )
+
+  expect(parsed.errors).toEqual({})
+  expect(parsed.config.rules).toEqual([
+    { mode: 'lossy', maximum: 20 },
+    { mode: 'lossless', maximum: 10 },
+  ])
+})
+
 test('a byte field shows its default in KB and saves bytes in the unit picked', async () => {
   const { user, dialog, onSave } = await openEditor('Image compress')
   const amount = within(dialog).getByRole('spinbutton', {
@@ -237,6 +340,23 @@ test('fields shown only for another mode stay hidden until that mode is chosen a
   expect(onSave.mock.calls[0][0].config).toMatchObject({
     mode: 'lossless',
     maxSide: 1024,
+  })
+})
+
+test('hiding an invalid field preserves its saved value instead of resetting it', async () => {
+  const { user, dialog, onSave } = await openEditor('Image compress')
+  await chooseMode(user, dialog, 'Lossy')
+  const maxSide = within(dialog).getByRole('spinbutton', {
+    name: 'Maximum side length',
+  })
+  fireEvent.change(maxSide, { target: { value: '8' } })
+  await chooseMode(user, dialog, 'Lossless')
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+  expect(onSave).toHaveBeenCalledOnce()
+  expect(onSave.mock.calls[0][0].config).toMatchObject({
+    mode: 'lossless',
+    maxSide: 2048,
   })
 })
 
@@ -323,7 +443,7 @@ test('deleting a rule row leaves it out of the saved rules', async () => {
   )
   await user.click(within(dialog).getByRole('button', { name: 'Save' }))
 
-  expect(onSave.mock.calls[0][0].config.rules).toEqual([])
+  expect(onSave.mock.calls[0][0].config).not.toHaveProperty('rules')
 })
 
 test('a required rule field left empty is marked on its row once a save is tried', async () => {

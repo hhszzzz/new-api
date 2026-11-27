@@ -209,13 +209,21 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
         requestPluginConfigDefaults(plugin?.configSchema)
     )
   )
+  const fallbackConfig =
+    props.instance?.config ?? requestPluginConfigDefaults(plugin?.configSchema)
   // Problems show as the admin edits; the rest show once a save is tried.
   const [showAllErrors, setShowAllErrors] = useState(false)
   // An instance whose plugin is gone keeps its saved settings untouched.
   const pluginMissing = Boolean(pluginKey) && !plugin
   const parsed = useMemo(
-    () => fromRequestPluginConfigDraft(plugin?.configSchema, draft),
-    [plugin?.configSchema, draft]
+    () =>
+      fromRequestPluginConfigDraft(
+        plugin?.configSchema,
+        draft,
+        '',
+        fallbackConfig
+      ),
+    [fallbackConfig, plugin?.configSchema, draft]
   )
   const pluginName = plugin
     ? localizedPluginName(plugin, i18n.language)

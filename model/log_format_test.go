@@ -39,6 +39,98 @@ func TestFormatUserLogsStripsQuotaSaturation(t *testing.T) {
 	require.Contains(t, parsed, "model_price")
 }
 
+func TestFormatLogOtherRedactsHistoricalRequestPluginStringsForEveryRole(t *testing.T) {
+	value := common.MapToJsonStr(map[string]any{
+		"request_plugins": []any{
+			map[string]any{
+				"plugin": "request-redact",
+				"changes": []any{
+					map[string]any{"op": "replace", "path": "messages[0].content", "value": "用户提示词"},
+					map[string]any{"op": "replace", "path": "temperature", "value": 0.5},
+					map[string]any{"op": "add", "path": "metadata.value", "value": nil},
+				},
+			},
+		},
+	})
+
+	for _, visibility := range []logOtherVisibility{
+		logOtherVisibilityUser,
+		logOtherVisibilityAdmin,
+		logOtherVisibilityRoot,
+	} {
+		t.Run(map[logOtherVisibility]string{
+			logOtherVisibilityUser:  "user",
+			logOtherVisibilityAdmin: "admin",
+			logOtherVisibilityRoot:  "root",
+		}[visibility], func(t *testing.T) {
+			formatted := formatLogOtherJSON(value, visibility)
+			var got struct {
+				RequestPlugins []struct {
+					Changes []struct {
+						Value  any    `json:"value"`
+						Type   string `json:"type"`
+						Length int    `json:"length"`
+					} `json:"changes"`
+				} `json:"request_plugins"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(formatted, &got))
+			require.Len(t, got.RequestPlugins, 1)
+			require.Len(t, got.RequestPlugins[0].Changes, 3)
+			stringChange := got.RequestPlugins[0].Changes[0]
+			require.Nil(t, stringChange.Value)
+			require.Equal(t, "string", stringChange.Type)
+			require.Equal(t, 5, stringChange.Length)
+			require.Equal(t, float64(0.5), got.RequestPlugins[0].Changes[1].Value)
+			require.Empty(t, got.RequestPlugins[0].Changes[2].Type)
+			require.Contains(t, formatted, `"value":null`)
+			require.NotContains(t, formatted, "用户提示词")
+		})
+	}
+}
+
+func TestFormatUserLogsRedactsHistoricalRequestPluginStringsForAdminSelf(t *testing.T) {
+	logs := []*Log{{Other: common.MapToJsonStr(map[string]any{
+		"request_plugins": []any{
+			map[string]any{
+				"plugin": "request-redact",
+				"changes": []any{
+					map[string]any{"op": "replace", "path": "messages[0].content", "value": "用户提示词"},
+				},
+			},
+		},
+		"admin_info": map[string]any{
+			"is_model_mapped":     true,
+			"upstream_model_name": "gpt-upstream",
+			"quota_saturation":    map[string]any{"kind": "overflow"},
+		},
+	})}}
+
+	formatUserLogs(logs, 0, true)
+
+	parsed, err := common.StrToMap(logs[0].Other)
+	require.NoError(t, err)
+	plugins, ok := parsed["request_plugins"].([]any)
+	require.True(t, ok)
+	require.Len(t, plugins, 1)
+	plugin, ok := plugins[0].(map[string]any)
+	require.True(t, ok)
+	changes, ok := plugin["changes"].([]any)
+	require.True(t, ok)
+	require.Len(t, changes, 1)
+	change, ok := changes[0].(map[string]any)
+	require.True(t, ok)
+	require.NotContains(t, change, "value")
+	require.Equal(t, "string", change["type"])
+	require.Equal(t, float64(5), change["length"])
+	require.NotContains(t, logs[0].Other, "用户提示词")
+
+	adminInfo, ok := parsed["admin_info"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, true, adminInfo["is_model_mapped"])
+	require.Equal(t, "gpt-upstream", adminInfo["upstream_model_name"])
+	require.NotContains(t, adminInfo, "quota_saturation")
+}
+
 func TestFormatUserLogsRestrictsModelRoutingByRole(t *testing.T) {
 	tests := []struct {
 		name                    string

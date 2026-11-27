@@ -17,6 +17,26 @@ type Message struct {
 
 type Sink interface{ WriteMessage(Message) error }
 
+// SupportsSSECommentPing checks whether a response-writer chain can accept raw
+// SSE comment heartbeats. Protocol sinks opt in only when their wrapper can
+// forward raw SSE bytes safely.
+func SupportsSSECommentPing(writer http.ResponseWriter) bool {
+	for writer != nil {
+		if _, ok := writer.(Sink); ok {
+			pinger, ok := writer.(interface{ SupportsSSECommentPing() bool })
+			if !ok || !pinger.SupportsSSECommentPing() {
+				return false
+			}
+		}
+		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return true
+		}
+		writer = unwrapper.Unwrap()
+	}
+	return true
+}
+
 type JSON struct{ Writer http.ResponseWriter }
 
 func (s JSON) WriteMessage(message Message) error {

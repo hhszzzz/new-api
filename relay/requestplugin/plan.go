@@ -15,6 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -64,7 +65,7 @@ func logUnavailable(instance *request_plugin_setting.Instance, loadErr string) {
 	common.SysError(common.LogText("request plugin instance %s (%s) is unavailable, its requests fail: plugin not loaded: %s", instance.ID, instance.Plugin, loadErr))
 }
 
-var mediaPlaceholder = regexp.MustCompile(`\[media:\d+\]`)
+var mediaPlaceholder = regexp.MustCompile(`\[media:[0-9]{1,6}(:[0-9a-f]{32})?\]`)
 
 // Plan is the execution plan of one request: the enabled instances in option
 // order and the plugins they named when the request started. Every stage and
@@ -241,8 +242,13 @@ type Call struct {
 	// Unpriced marks the late ingress of a task attempt: it runs on the
 	// client body before the attempt is priced, so billing fields may change.
 	Unpriced bool
-	Attempt  int
-	User     jsplugin.TransformUser
+	// BillingInputs are the request fields read by the frozen tiered billing
+	// expression. Outbound effects must preserve them just like built-in
+	// billing fields.
+	BillingInputs      billingexpr.RequestInputDependencies
+	BillingInputsError bool
+	Attempt            int
+	User               jsplugin.TransformUser
 	// Token is nil when the request has none.
 	Token *jsplugin.TransformToken
 	// Effort is the reasoning effort the client or an @ model modifier set,
@@ -505,8 +511,9 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 			// file, an image or a form file would have to be written anew. Text
 			// written from part of a file would drop the rest. Either way the
 			// file goes on as it is, and the record says so.
-			if effect.Media >= len(media) || !rewritable(media[effect.Media]) || attachments.readInPart(mediaRef(effect.Media)) {
-				attachments.markNotRewritable(mediaRef(effect.Media))
+			ref, _ := attachments.ref(effect.Media)
+			if effect.Media >= len(media) || !rewritable(media[effect.Media]) || attachments.readInPart(ref) {
+				attachments.markNotRewritable(ref)
 				refused = true
 				continue
 			}
@@ -561,7 +568,13 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		}
 	}
 	if call.Stage == StageOutbound || call.Late && !call.Unpriced {
-		if err = relaycommon.SameBillingFields(body, next.body); err != nil {
+		if call.BillingInputsError {
+			return change{}, errorGuard, errors.New("could not verify the request fields used by the billing expression")
+		}
+		if err = relaycommon.SameBillingFields(body, next.body, call.BillingInputs.ParamPaths...); err != nil {
+			return change{}, errorGuard, err
+		}
+		if err = relaycommon.SameBillingHeaders(next.headers, call.BillingInputs.HeaderNames); err != nil {
 			return change{}, errorGuard, err
 		}
 	}
@@ -569,7 +582,7 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	next.record.Headers = describeHeaders(next.headers)
 	if len(rewritten) > 0 {
 		for _, index := range rewritten {
-			attachments.markRewritten(mediaRef(index))
+			attachments.markRewritten(media[index].ref)
 		}
 		next.record.Attachments, next.record.MoreAttachments = attachments.record()
 	}

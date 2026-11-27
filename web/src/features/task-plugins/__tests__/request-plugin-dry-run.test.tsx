@@ -18,11 +18,13 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   within,
+  waitFor,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
@@ -147,6 +149,32 @@ test('a dry run sends the sample request and shows the refusal with each step', 
   expect(step).toHaveTextContent('3 ms')
 })
 
+test('a Gemini model with a slash stays within one dry-run path segment', async () => {
+  const { post, user } = renderDryRun({
+    rejected: null,
+    failed: null,
+    steps: [],
+    body: {},
+  })
+
+  await user.click(screen.getByRole('combobox', { name: 'Format' }))
+  await user.click(await screen.findByRole('option', { name: 'Gemini' }))
+  const model = screen.getByRole('textbox', { name: 'Model' })
+  await user.clear(model)
+  await user.type(model, 'models/alpha beta')
+  await user.click(screen.getByRole('button', { name: 'Run' }))
+
+  expect(post).toHaveBeenCalledWith(
+    '/api/request_plugin/dry_run',
+    expect.objectContaining({
+      format: 'gemini',
+      model: 'models/alpha beta',
+      path: '/v1beta/models/models%2Falpha%20beta:generateContent',
+    }),
+    expect.anything()
+  )
+})
+
 test('a passing dry run shows the body changes, header changes and reasoning effort', async () => {
   const { user } = renderDryRun({
     rejected: null,
@@ -173,6 +201,68 @@ test('a passing dry run shows the body changes, header changes and reasoning eff
   expect(screen.getByText('Reasoning effort: high')).toBeVisible()
 })
 
+test('clears a dry-run result when its request inputs change', async () => {
+  const { user } = renderDryRun({
+    rejected: null,
+    failed: null,
+    steps: [],
+    body: {},
+  })
+
+  await user.click(screen.getByRole('button', { name: 'Run' }))
+  expect(
+    await screen.findByText('The request passed every instance.')
+  ).toBeVisible()
+
+  await user.clear(screen.getByRole('textbox', { name: 'Model' }))
+  await user.type(screen.getByRole('textbox', { name: 'Model' }), 'gpt-5.4')
+
+  expect(
+    screen.queryByText('The request passed every instance.')
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('region', { name: 'Result' })
+  ).not.toBeInTheDocument()
+})
+
+test('locks the request inputs while a dry run is in flight', async () => {
+  const { post, user } = renderDryRun({
+    rejected: null,
+    failed: null,
+    steps: [],
+    body: {},
+  })
+  let resolveRequest: (() => void) | undefined
+  post.mockReturnValueOnce(
+    new Promise((resolve) => {
+      resolveRequest = () =>
+        resolve({
+          data: {
+            success: true,
+            data: { rejected: null, failed: null, steps: [], body: {} },
+          },
+        })
+    }) as never
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Run' }))
+
+  await waitFor(() => {
+    expect(screen.getByRole('textbox', { name: 'Model' })).toBeDisabled()
+    expect(screen.getByRole('combobox', { name: 'Group' })).toBeDisabled()
+    expect(screen.getByRole('textbox', { name: 'Channel ID' })).toBeDisabled()
+    expect(screen.getByRole('textbox', { name: 'Request body' })).toBeDisabled()
+  })
+
+  expect(resolveRequest).toBeDefined()
+  await act(async () => resolveRequest?.())
+
+  expect(
+    await screen.findByText('The request passed every instance.')
+  ).toBeVisible()
+  expect(screen.getByRole('textbox', { name: 'Model' })).toBeEnabled()
+})
+
 test('a dry run shows what users would see about the request in their logs', async () => {
   const { user } = renderDryRun({
     rejected: null,
@@ -192,7 +282,9 @@ test('a dry run shows what users would see about the request in their logs', asy
   await user.click(screen.getByRole('button', { name: 'Run' }))
 
   expect(
-    await screen.findByRole('heading', { name: 'What users see in their logs' })
+    await screen.findByRole('heading', {
+      name: 'What users see in their logs',
+    })
   ).toBeVisible()
   expect(screen.getByText('Request redaction')).toBeVisible()
   expect(screen.getByText('Email address × 1')).toBeVisible()

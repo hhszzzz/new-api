@@ -143,6 +143,64 @@ func TestUpdateChannelLocked(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestPluginBalanceSnapshotCheckDoesNotWriteMalformedSettings(t *testing.T) {
+	truncateTables(t)
+	setting, otherSettings := "{broken", "{also-broken"
+	channel := Channel{
+		Type:          constant.ChannelTypeTaskPlugin,
+		Name:          "malformed plugin settings",
+		Key:           "key",
+		Status:        common.ChannelStatusEnabled,
+		Setting:       &setting,
+		OtherSettings: otherSettings,
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+
+	called := false
+	detail, err := UpdateChannelBalanceDetailForPluginChannel(&channel, func(*ChannelBalanceDetail) (*ChannelBalanceDetail, *float64) {
+		called = true
+		return &ChannelBalanceDetail{}, nil
+	})
+	require.NoError(t, err)
+	assert.False(t, called, "a balance result for an unparseable plugin configuration is stale")
+	assert.Nil(t, detail)
+
+	var stored Channel
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, setting, *stored.Setting)
+	assert.Equal(t, otherSettings, stored.OtherSettings)
+	assert.Empty(t, stored.OtherInfo)
+}
+
+func TestPluginBalanceSnapshotAcceptsInheritedAggregateBaseURL(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&ChannelAggregate{}))
+	aggregate := ChannelAggregate{Name: "plugin-balance", BaseURL: "https://aggregate.example"}
+	require.NoError(t, DB.Create(&aggregate).Error)
+	setting := `{"task_plugin_key":"balance-plugin"}`
+	channel := Channel{
+		Type:                    constant.ChannelTypeTaskPlugin,
+		Name:                    "inherited plugin URL",
+		Key:                     "credential",
+		Status:                  common.ChannelStatusEnabled,
+		AggregateId:             &aggregate.Id,
+		InheritAggregateBaseURL: true,
+		Setting:                 &setting,
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+	require.NoError(t, HydrateChannelAggregateSnapshots([]*Channel{&channel}))
+	assert.Equal(t, "https://aggregate.example", channel.GetBaseURL())
+
+	amount := 4.5
+	detail, err := UpdateChannelBalanceDetailForPluginChannel(&channel, func(*ChannelBalanceDetail) (*ChannelBalanceDetail, *float64) {
+		return &ChannelBalanceDetail{BalanceResult: jsplugin.BalanceResult{Amount: &amount, Currency: "USD"}}, &amount
+	})
+	require.NoError(t, err)
+	require.NotNil(t, detail, "the balance query matches the channel's effective inherited URL")
+	require.NotNil(t, detail.Amount)
+	assert.Equal(t, amount, *detail.Amount)
+}
+
 func TestProviderChannelSelectionFollowsRelayRoutes(t *testing.T) {
 	truncateTables(t)
 	registerModelTestPlugin(t, dualPluginSource, "select-dual")
@@ -376,6 +434,26 @@ func TestScheduledChannelLockedStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScheduledChannelReenableNormalizesLegacyGroupWhitespace(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	autoBan := 1
+	channel := Channel{Type: constant.ChannelTypeTaskPlugin, Name: "legacy groups", Key: "key", Status: common.ChannelStatusAutoDisabled,
+		Models: "legacy-model", Group: "default, default ", AutoBan: &autoBan}
+	require.NoError(t, DB.Create(&channel).Error)
+	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "legacy-model", ChannelId: channel.Id, Enabled: true}).Error)
+	InitChannelCache()
+
+	_, err := UpdateScheduledChannelLocked(context.Background(), channel.Id, func(stored *Channel) error {
+		require.True(t, SetScheduledChannelKeyStatus(stored, 0, common.ChannelStatusEnabled, ""))
+		return nil
+	})
+	require.NoError(t, err)
+	selected, err := GetRandomSatisfiedChannel("default", "legacy-model", 0, "")
+	require.NoError(t, err)
+	require.NotNil(t, selected, "legacy whitespace in Group cannot put a reenabled channel under a different cache key")
+	assert.Equal(t, channel.Id, selected.Id)
 }
 
 func TestScheduledChannelLockedMultiKey(t *testing.T) {

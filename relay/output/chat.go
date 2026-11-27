@@ -35,6 +35,13 @@ func (w *ChatWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+// SupportsSSECommentPing reports whether the wrapped response path accepts raw
+// SSE comment heartbeats. Protocol sinks such as the Responses WebSocket bridge
+// consume typed messages instead of SSE bytes.
+func (w *ChatWriter) SupportsSSECommentPing() bool {
+	return SupportsSSECommentPing(w.ResponseWriter)
+}
+
 func (w *ChatWriter) WriteMessage(message Message) error {
 	data, err := w.format(message)
 	if err != nil {

@@ -63,7 +63,7 @@ func PluginFetcher(plugin *jsplugin.LoadedPlugin, baseURL, proxy string, setting
 		if err := jsplugin.ValidateRequestURL(request.URL, baseURL, plugin.Meta.AllowedHosts); err != nil {
 			return jsplugin.FetchResponse{}, err
 		}
-		client, err := GetHttpClientWithProxySettings(proxy, setting)
+		client, err := getVerifiedPluginHTTPClient(proxy, setting)
 		if err != nil {
 			return jsplugin.FetchResponse{}, err
 		}
@@ -82,7 +82,7 @@ func RequestPluginFetcher(plugin *jsplugin.LoadedPlugin, config json.RawMessage)
 		if err := jsplugin.ValidateServiceURL(request.URL, hosts); err != nil {
 			return jsplugin.FetchResponse{}, err
 		}
-		client, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{})
+		client, err := getVerifiedPluginHTTPClient("", dto.ChannelSettings{})
 		if err != nil {
 			return jsplugin.FetchResponse{}, err
 		}
@@ -388,8 +388,7 @@ func FreshPluginCredentialLine(ctx context.Context, plugin *jsplugin.LoadedPlugi
 	if credential.NeedsLogin {
 		return "", ErrPluginCredentialNeedsLogin
 	}
-	now := time.Now()
-	if !credential.ExpiresWithin(now, PluginCredentialRequestMargin) || !plugin.HasProviderHook("refresh") {
+	if !credential.ExpiresWithin(time.Now(), PluginCredentialRequestMargin) || !plugin.HasProviderHook("refresh") {
 		return line, nil
 	}
 	refreshed, err := RefreshPluginCredential(ctx, channelID, keyIndex, line)
@@ -397,7 +396,10 @@ func FreshPluginCredentialLine(ctx context.Context, plugin *jsplugin.LoadedPlugi
 		return refreshed, err
 	}
 	common.SysLog(common.LogText("plugin credential refresh failed: plugin=%s channel_id=%d key_index=%d category=%s", plugin.Meta.Key, channelID, keyIndex, pluginErrorCategory(err)))
-	if credential.ExpiresWithin(now, 0) {
+	// Refresh may run until its hook timeout; use the time it failed rather
+	// than the time the request started so a credential expiring mid-refresh
+	// is not sent upstream as if it were still valid.
+	if credential.ExpiresWithin(time.Now(), 0) {
 		return "", ErrPluginCredentialRefreshFailed
 	}
 	return line, nil

@@ -25,6 +25,7 @@ import { getChannelTypeLabel } from '@/features/channels/lib'
 
 import {
   parsePluginMetaPreview,
+  readPluginSourceParts,
   resolvePluginMetaPreview,
 } from '../lib/plugin-meta-preview'
 import type {
@@ -96,6 +97,18 @@ export function MarketplaceCapabilities(props: MarketplaceCapabilitiesProps) {
         : parsePluginMetaPreview(props.source),
     [props.source]
   )
+  const sourceParts = useMemo(
+    () =>
+      props.source === undefined
+        ? undefined
+        : readPluginSourceParts(props.source),
+    [props.source]
+  )
+  let requestProcessingOnly = false
+  if (sourceParts) {
+    requestProcessingOnly =
+      sourceParts.transform && !sourceParts.task && !sourceParts.provider
+  }
   const fields = resolvePluginMetaPreview(props.plugin, props.version, parsed)
   let channels = t('Information unavailable')
   if (fields.channelTypes.state === 'missing') channels = t('Task Plugin')
@@ -175,80 +188,94 @@ export function MarketplaceCapabilities(props: MarketplaceCapabilitiesProps) {
           className='min-h-0 border p-3'
         />
       )}
-      <section className='min-w-0 space-y-3' aria-label={t('Supported models')}>
-        <h3 className='text-sm font-medium'>{t('Supported models')}</h3>
-        <PreviewFact field={fields.models}>
-          {fields.models.state === 'value' && fields.models.value.length > 0 ? (
-            <PluginModelList models={fields.models.value} />
-          ) : (
-            <p className='text-muted-foreground text-xs'>
-              {fields.models.state === 'unknown'
-                ? t('Information unavailable')
-                : t('Not declared by this plugin')}
-            </p>
-          )}
-        </PreviewFact>
-      </section>
-      <section
-        className='min-w-0 rounded-lg border p-4'
-        aria-label={t('Supported interfaces')}
-      >
-        <PluginEndpoints
-          title={t('Supported interfaces')}
-          protocols={
-            fields.protocols.state === 'value'
-              ? fields.protocols.value
-              : undefined
-          }
-          routes={
-            fields.routes.state === 'value' ? fields.routes.value : undefined
-          }
-          pluginKey={
-            fields.key.state === 'value' ? fields.key.value : undefined
-          }
-          protocolsNote={
-            <EndpointPreviewNote
-              label={t('Standard protocol interfaces')}
-              field={fields.protocols}
-            />
-          }
-          routesNote={
-            <EndpointPreviewNote
-              label={t('Plugin-defined interfaces')}
-              field={fields.routes}
-            />
-          }
-        />
-      </section>
-      <section className='space-y-3' aria-label={t('Connection settings')}>
-        <h3 className='text-sm font-medium'>{t('Connection settings')}</h3>
-        <dl className='bg-muted/20 grid gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-2'>
-          {connections.map((connection, index) => (
-            <div
-              key={connection.title}
-              className={
-                index >= 2
-                  ? 'min-w-0 space-y-1.5 sm:col-span-2'
-                  : 'min-w-0 space-y-1.5'
-              }
-            >
-              <dt className='text-muted-foreground text-xs'>
-                {connection.title}
-              </dt>
-              <dd>
-                <PreviewFact field={connection.field}>
-                  <p className='text-xs leading-relaxed break-all'>
-                    {connection.value}
-                  </p>
-                </PreviewFact>
-                <p className='text-muted-foreground mt-1.5 text-xs leading-relaxed'>
-                  {connection.hint}
+      {requestProcessingOnly ? (
+        <p className='text-muted-foreground text-xs'>
+          {t('This plugin runs during request processing.')}
+        </p>
+      ) : (
+        <>
+          <section
+            className='min-w-0 space-y-3'
+            aria-label={t('Supported models')}
+          >
+            <h3 className='text-sm font-medium'>{t('Supported models')}</h3>
+            <PreviewFact field={fields.models}>
+              {fields.models.state === 'value' &&
+              fields.models.value.length > 0 ? (
+                <PluginModelList models={fields.models.value} />
+              ) : (
+                <p className='text-muted-foreground text-xs'>
+                  {fields.models.state === 'unknown'
+                    ? t('Information unavailable')
+                    : t('Not declared by this plugin')}
                 </p>
-              </dd>
-            </div>
-          ))}
-        </dl>
-      </section>
+              )}
+            </PreviewFact>
+          </section>
+          <section
+            className='min-w-0 rounded-lg border p-4'
+            aria-label={t('Supported interfaces')}
+          >
+            <PluginEndpoints
+              title={t('Supported interfaces')}
+              protocols={
+                fields.protocols.state === 'value'
+                  ? fields.protocols.value
+                  : undefined
+              }
+              routes={
+                fields.routes.state === 'value'
+                  ? fields.routes.value
+                  : undefined
+              }
+              pluginKey={
+                fields.key.state === 'value' ? fields.key.value : undefined
+              }
+              protocolsNote={
+                <EndpointPreviewNote
+                  label={t('Standard protocol interfaces')}
+                  field={fields.protocols}
+                />
+              }
+              routesNote={
+                <EndpointPreviewNote
+                  label={t('Plugin-defined interfaces')}
+                  field={fields.routes}
+                />
+              }
+            />
+          </section>
+          <section className='space-y-3' aria-label={t('Connection settings')}>
+            <h3 className='text-sm font-medium'>{t('Connection settings')}</h3>
+            <dl className='bg-muted/20 grid gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-2'>
+              {connections.map((connection, index) => (
+                <div
+                  key={connection.title}
+                  className={
+                    index >= 2
+                      ? 'min-w-0 space-y-1.5 sm:col-span-2'
+                      : 'min-w-0 space-y-1.5'
+                  }
+                >
+                  <dt className='text-muted-foreground text-xs'>
+                    {connection.title}
+                  </dt>
+                  <dd>
+                    <PreviewFact field={connection.field}>
+                      <p className='text-xs leading-relaxed break-all'>
+                        {connection.value}
+                      </p>
+                    </PreviewFact>
+                    <p className='text-muted-foreground mt-1.5 text-xs leading-relaxed'>
+                      {connection.hint}
+                    </p>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        </>
+      )}
     </div>
   )
 }

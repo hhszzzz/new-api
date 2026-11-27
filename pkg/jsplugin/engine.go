@@ -15,8 +15,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/MoeForge/moego/regexp"
 	"github.com/MoeForge/moejs"
+	"github.com/MoeForge/moejs/syntax"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
@@ -103,8 +103,6 @@ func newHookError(hook, rawMessage string, wrapped error) *HookError {
 	return &HookError{Hook: hook, Message: message, wrapped: wrapped}
 }
 
-var forbiddenSyntax = regexp.MustCompile(`(?m)(^|[^A-Za-z0-9_$])(async|await|import)([^A-Za-z0-9_$]|$)`)
-
 type Options struct {
 	Key         string
 	Version     string
@@ -159,13 +157,35 @@ type runtimeLogContext struct {
 // Compile performs upload-time syntax checks and compiles an ESM plugin once.
 // All engine-specific module and runtime handling is intentionally kept here.
 func Compile(source string, options Options) (*Engine, error) {
-	if match := forbiddenSyntax.FindString(sourceWithoutCommentsAndStrings(source)); match != "" {
-		return nil, fmt.Errorf("unsupported plugin syntax %q: plugins must be synchronous and cannot import modules", strings.TrimSpace(match))
+	name := options.Key + ".js"
+	parsed, err := syntax.ParseModule(name, source, syntax.Options{})
+	if err != nil {
+		return nil, fmt.Errorf("compile plugin: %w", err)
+	}
+	unsupported := ""
+	syntax.Inspect(parsed, func(node syntax.Node) bool {
+		switch typed := node.(type) {
+		case *syntax.Function:
+			if typed.IsAsync {
+				unsupported = "async"
+				return false
+			}
+		case *syntax.AwaitExpr:
+			unsupported = "await"
+			return false
+		case *syntax.ImportCall:
+			unsupported = "import"
+			return false
+		}
+		return true
+	})
+	if unsupported != "" {
+		return nil, fmt.Errorf("unsupported plugin syntax %q: plugins must be synchronous and cannot import modules", unsupported)
 	}
 
 	// The compiler never reads files, so a sourceMappingURL comment in
 	// untrusted source stays inert.
-	module, err := moejs.Compile(options.Key+".js", source)
+	module, err := moejs.Compile(name, source)
 	if err != nil {
 		return nil, fmt.Errorf("compile plugin: %w", err)
 	}
@@ -900,69 +920,4 @@ func (e *Engine) newRuntime(ctx context.Context) (*runtimeInstance, error) {
 		return nil, fmt.Errorf("evaluate plugin: %w", err)
 	}
 	return instance, nil
-}
-
-func sourceWithoutCommentsAndStrings(source string) string {
-	var output strings.Builder
-	output.Grow(len(source))
-	quote := byte(0)
-	escaped := false
-	lineComment := false
-	blockComment := false
-	for i := 0; i < len(source); i++ {
-		current := source[i]
-		next := byte(0)
-		if i+1 < len(source) {
-			next = source[i+1]
-		}
-		if lineComment {
-			if current == '\n' {
-				lineComment = false
-				output.WriteByte('\n')
-			} else {
-				output.WriteByte(' ')
-			}
-			continue
-		}
-		if blockComment {
-			if current == '*' && next == '/' {
-				blockComment = false
-				output.WriteString("  ")
-				i++
-			} else {
-				output.WriteByte(' ')
-			}
-			continue
-		}
-		if quote != 0 {
-			output.WriteByte(' ')
-			if escaped {
-				escaped = false
-			} else if current == '\\' {
-				escaped = true
-			} else if current == quote {
-				quote = 0
-			}
-			continue
-		}
-		if current == '/' && next == '/' {
-			lineComment = true
-			output.WriteString("  ")
-			i++
-			continue
-		}
-		if current == '/' && next == '*' {
-			blockComment = true
-			output.WriteString("  ")
-			i++
-			continue
-		}
-		if current == '\'' || current == '"' || current == '`' {
-			quote = current
-			output.WriteByte(' ')
-			continue
-		}
-		output.WriteByte(current)
-	}
-	return output.String()
 }

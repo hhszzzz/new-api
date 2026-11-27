@@ -130,7 +130,31 @@ describe('fetchPluginIconDataUri', () => {
     assert.equal(result, 'data:image/svg+xml;base64,PHN2Zy8+')
   })
 
+  test('cancels an oversized streamed logo before buffering the full file', async () => {
+    let canceled = false
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(new Uint8Array(MAX_PLUGIN_ICON_BYTES + 1))
+        },
+        cancel() {
+          canceled = true
+        },
+      },
+      { highWaterMark: 0 }
+    )
+
+    const result = await fetchPluginIconDataUri(
+      'https://raw.example/icon.svg',
+      { fetchImpl: async () => new Response(body) }
+    )
+
+    assert.equal(result, null)
+    assert.equal(canceled, true)
+  })
+
   test('returns null for a non-image path, a failed response, or a network error', async () => {
+    assert.equal(await fetchPluginIconDataUri('not a url'), null)
     assert.equal(
       await fetchPluginIconDataUri('https://raw.example/icon.js', {
         fetchImpl: async () => okResponse('x'),

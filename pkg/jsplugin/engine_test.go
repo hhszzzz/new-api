@@ -642,12 +642,13 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 func TestCompileRejectsAsynchronousAndImportedPlugins(t *testing.T) {
 	t.Parallel()
 	for name, source := range map[string]string{
-		"async":           `export async function run() {}`,
-		"static import":   `import value from "dependency"; export function run() { return value; }`,
-		"dynamic import":  `export function run() { return import("dependency"); }`,
-		"top-level await": `const value = await work(); export function run() { return value; }`,
-		"export from":     `export { value as run } from "dependency";`,
-		"export star":     `export * from "dependency"; export function run() {}`,
+		"async":                           `export async function run() {}`,
+		"async in template interpolation": "export function run() { return `${(async () => await Promise.resolve(\"ok\"))()}`; }",
+		"static import":                   `import value from "dependency"; export function run() { return value; }`,
+		"dynamic import":                  `export function run() { return import("dependency"); }`,
+		"top-level await":                 `const value = await work(); export function run() { return value; }`,
+		"export from":                     `export { value as run } from "dependency";`,
+		"export star":                     `export * from "dependency"; export function run() {}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Compile(source, Options{Key: "invalid"})
@@ -658,6 +659,8 @@ func TestCompileRejectsAsynchronousAndImportedPlugins(t *testing.T) {
 
 	_, err := Compile(`export function run() { return "import async await"; }`, Options{Key: "valid"})
 	require.NoError(t, err)
+	_, err = Compile(`const pattern = /await/; export function run() { return pattern.test("await"); }`, Options{Key: "regex-literal"})
+	require.NoError(t, err, "keywords in a regular-expression literal are not asynchronous syntax")
 
 	for name, body := range map[string]string{
 		"eval":                 `return eval("import('dependency')");`,
@@ -931,12 +934,14 @@ export function fetchFiveTimes() {
 
 	sent := len(requests)
 	for name, request := range map[string]map[string]any{
-		"unsupported member \"body\"":            {"url": "https://api.example/json", "body": "x"},
-		"only GET and HEAD":                      {"url": "https://api.example/json", "method": "POST"},
-		`responseType must be "json" or "bytes"`: {"url": "https://api.example/json", "responseType": "text"},
-		"request header \"Host\" is not":         {"url": "https://api.example/json?token=secret", "headers": map[string]any{"Host": "other.example"}},
-		"absolute http(s) URL":                   {"url": "/v1/files/retrieve"},
-		"exceeds 65536 bytes":                    {"url": "https://api.example/" + strings.Repeat("a", 64<<10)},
+		"unsupported member \"body\"":                 {"url": "https://api.example/json", "body": "x"},
+		"only GET and HEAD":                           {"url": "https://api.example/json", "method": "POST"},
+		`responseType must be "json" or "bytes"`:      {"url": "https://api.example/json", "responseType": "text"},
+		"request header \"Host\" is not":              {"url": "https://api.example/json?token=secret", "headers": map[string]any{"Host": "other.example"}},
+		"duplicated with different casing":            {"url": "https://api.example/json", "headers": map[string]any{"X-Token": "one", "x-token": "two"}},
+		"request header name \" X-Token\" is invalid": {"url": "https://api.example/json", "headers": map[string]any{" X-Token": "one"}},
+		"absolute http(s) URL":                        {"url": "/v1/files/retrieve"},
+		"exceeds 65536 bytes":                         {"url": "https://api.example/" + strings.Repeat("a", 64<<10)},
 	} {
 		_, err = engine.Call(ctx, "run", request)
 		require.Error(t, err, name)
@@ -1284,13 +1289,19 @@ func TestValidateRequestURL(t *testing.T) {
 		wantError    string
 	}{
 		{name: "same host", requestURL: "https://api.example.com/v1/task", baseURL: "https://api.example.com/v1"},
+		{name: "same host cannot downgrade TLS", requestURL: "http://api.example.com/v1/task", baseURL: "https://api.example.com/v1", wantError: "must not downgrade"},
+		{name: "same host cannot downgrade TLS on another port", requestURL: "http://api.example.com:80/v1/task", baseURL: "https://api.example.com:8443/v1", allowedHosts: []string{"api.example.com:80"}, wantError: "must not downgrade"},
+		{name: "same host cannot downgrade TLS with a trailing dot", requestURL: "http://api.example.com./v1/task", baseURL: "https://api.example.com/v1", wantError: "must not downgrade"},
+		{name: "same host may upgrade TLS", requestURL: "https://api.example.com/v1/task", baseURL: "http://api.example.com/v1"},
+		{name: "unsupported scheme", requestURL: "ftp://api.example.com/v1/task", baseURL: "https://api.example.com", wantError: "http(s)"},
 		{name: "default port", requestURL: "https://api.example.com:443/v1/task", baseURL: "https://api.example.com"},
 		{name: "approved host", requestURL: "https://upload.example.com/task", baseURL: "https://api.example.com", allowedHosts: []string{"upload.example.com"}},
 		{name: "approved host with port", requestURL: "http://192.168.1.10:8080/task", baseURL: "http://192.168.1.10:8000", allowedHosts: []string{"192.168.1.10:8080"}},
 		{name: "approved host with explicit default port", requestURL: "https://upload.example.com/task", baseURL: "https://api.example.com", allowedHosts: []string{"upload.example.com:443"}},
 		{name: "approved host port mismatch", requestURL: "http://192.168.1.10:9000/task", baseURL: "http://192.168.1.10:8000", allowedHosts: []string{"192.168.1.10:8080"}, wantError: "not allowed"},
 		{name: "subdomain is not implicit", requestURL: "https://evil.api.example.com/task", baseURL: "https://api.example.com", wantError: "not allowed"},
-		{name: "userinfo trick", requestURL: "https://api.example.com@evil.example/task", baseURL: "https://api.example.com", wantError: "not allowed"},
+		{name: "userinfo trick", requestURL: "https://api.example.com@evil.example/task", baseURL: "https://api.example.com", wantError: "without credentials"},
+		{name: "same host with URL credentials", requestURL: "https://user:password@api.example.com/task", baseURL: "https://api.example.com", wantError: "without credentials"},
 		{name: "relative URL", requestURL: "/v1/task", baseURL: "https://api.example.com", wantError: "absolute"},
 	}
 	for _, test := range tests {
@@ -1304,4 +1315,9 @@ func TestValidateRequestURL(t *testing.T) {
 			assert.True(t, strings.Contains(err.Error(), test.wantError), err.Error())
 		})
 	}
+}
+
+func TestValidateServiceURLRejectsURLCredentials(t *testing.T) {
+	err := ValidateServiceURL("https://user:password@api.example.com/hook", []string{"api.example.com"})
+	require.ErrorContains(t, err, "without credentials")
 }

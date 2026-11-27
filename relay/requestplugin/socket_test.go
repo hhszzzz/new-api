@@ -1,6 +1,7 @@
 package requestplugin
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -382,6 +383,8 @@ func TestTaskReport(t *testing.T) {
 	stored := TaskReport(c, info)
 	require.NotNil(t, stored)
 	assert.Equal(t, []string{"sink"}, stored.Instances)
+	require.Len(t, stored.Targets, 1)
+	assert.Equal(t, "rp-net", stored.Targets[0].Plugin)
 	assert.JSONEq(t, `{"model":"video","prompt":"a cat","image":"[media:0]","patched":true}`, string(stored.Request))
 	TaskCreated(c)
 	Report(c, relaytypes.RelayFormatTask, info, nil, nil)
@@ -418,9 +421,37 @@ func TestTaskReport(t *testing.T) {
 	assert.Equal(t, "patched", gjson.Get(got.Get("requestPlugins").Raw, "0.changes.0.path").Str)
 	assert.Empty(t, received, "no report at submit")
 
+	task.Data = bytes.Repeat([]byte("x"), maxTaskDataBytes+1)
+	ReportTask(task)
+	largeResult := gjson.Parse(receive(t, received).Body)
+	assert.True(t, largeResult.Get("record.task.result.truncated").Bool())
+
 	// A task no instance may report costs nothing.
 	task.PrivateData.RequestPlugins = nil
 	assert.Zero(t, testing.AllocsPerRun(100, func() { ReportTask(task) }))
+}
+
+func TestTaskReportSkipsAnInstanceReconfiguredAfterSubmission(t *testing.T) {
+	server, received := newService(t)
+	setupPlugins(t, `[]`)
+	registerNetPlugin(t)
+	setInstances(t, `[{"id":"sink","name":"Sink","plugin":"rp-net","enabled":true,"global":true,"config":{"url":"`+server.URL+`/report","target":"`+server.URL+`/ingress"}}]`)
+	c, _ := reportContext(t, `{"model":"video","prompt":"private submission"}`, time.Now())
+	_, steps, record, apiErr := SubmitIngress(c, relaytypes.RelayFormatTask, "video")
+	require.Nil(t, apiErr)
+	assert.Equal(t, "/ingress", receive(t, received).Path)
+	info := newInfo()
+	info.OriginModelName = "video"
+	info.SetRequestPluginIngress(steps, record)
+	stored := TaskReport(c, info)
+	require.NotNil(t, stored)
+
+	setInstances(t, `[{"id":"sink","name":"Sink","plugin":"rp-net","enabled":true,"global":true,"config":{"url":"`+server.URL+`/new-report","target":"`+server.URL+`/ingress"}}]`)
+	task := &model.Task{TaskID: "task_reconfigured", UserId: 5, Group: "default", Status: model.TaskStatusSuccess, FinishTime: time.Now().Unix()}
+	task.PrivateData.RequestPlugins = stored
+
+	ReportTask(task)
+	assert.Empty(t, received, "a pending task must not send its saved request to a changed report destination")
 }
 
 // A submission that failed before its task existed reports at once.
@@ -457,6 +488,18 @@ func TestTaskResultBounds(t *testing.T) {
 	assert.Len(t, result.URLs, maxTaskURLs)
 	assert.True(t, result.Truncated)
 	assert.Equal(t, reportTaskResult{URLs: []string{}, Texts: []reportTaskText{}}, taskResult(nil, ""))
+}
+
+func TestTaskResultOmitsDataURLsAndBoundsNesting(t *testing.T) {
+	result := taskResult([]byte(`{"image":"DATA:image/png;base64,AAAA","url":"HTTPS://cdn.example/image.png"}`), "")
+	assert.Equal(t, []string{"HTTPS://cdn.example/image.png"}, result.URLs)
+	assert.Empty(t, result.Texts)
+
+	const nestedLevels = maxTaskResultDepth + 2
+	deep := strings.Repeat("[", nestedLevels) + `"value"` + strings.Repeat("]", nestedLevels)
+	result = taskResult([]byte(deep), "")
+	assert.True(t, result.Truncated)
+	assert.Empty(t, result.Texts)
 }
 
 // A capped record keeps counting what a Realtime session already dropped.

@@ -96,12 +96,16 @@ func postCommunityPluginInstall(installsURL string, body []byte) bool {
 		return false
 	}
 	request.Header.Set("Content-Type", "application/json")
-	response, err := http.DefaultClient.Do(request)
+	client := *http.DefaultClient
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	response, err := client.Do(request)
 	if err != nil {
 		return false
 	}
 	_ = response.Body.Close()
-	return true
+	return response.StatusCode < http.StatusMultipleChoices || response.StatusCode >= 400
 }
 
 func UploadTaskPlugin(c *gin.Context) {
@@ -1150,6 +1154,9 @@ func SyncTaskPluginsOnceContext(ctx context.Context) error {
 	nodeErrors := map[string]string{}
 	for _, plugin := range databasePlugins {
 		message := pluginErrors[plugin.Key]
+		if detail, ok := strings.CutPrefix(message, "plugin "+plugin.Key+" rejected from routing generation: "); ok {
+			message = detail
+		}
 		loaded, _ := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(plugin.Key)
 		if loaded == nil {
 			unloaded[plugin.Key] = message

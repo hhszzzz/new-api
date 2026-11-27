@@ -20,6 +20,44 @@ installer = load_script("audit_installer", "install-prompt-audit-storage.py")
 
 
 class PromptAuditHostContracts(unittest.TestCase):
+    def test_command_failures_include_bounded_redacted_stderr(self):
+        failed = Mock(returncode=17, stderr=b"connection failed\npostgres://operator:db-secret@db/audit token=api-secret")
+        with patch.object(storage.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "docker exited 17") as raised:
+                storage.run(["/usr/bin/docker", "inspect", "newapi"])
+        message = str(raised.exception)
+        self.assertIn("connection failed", message)
+        self.assertIn("[redacted]", message)
+        self.assertNotIn("db-secret", message)
+        self.assertNotIn("api-secret", message)
+
+    def test_diagnostics_redact_authorization_schemes_and_cookie_headers(self):
+        message = storage.diagnostic_text(
+            "Authorization: Bearer oauth-secret\nCookie: session=session-secret\n"
+            "access_token=api-secret"
+        )
+        self.assertNotIn("oauth-secret", message)
+        self.assertNotIn("session-secret", message)
+        self.assertNotIn("api-secret", message)
+        self.assertEqual(message.count("[redacted]"), 3)
+
+    def test_command_timeouts_include_stderr_without_arguments(self):
+        timeout = storage.subprocess.TimeoutExpired(["/usr/bin/BaiduPCS-Go", "upload", "secret-path"], 15,
+                                                    stderr=b"network timeout token=api-secret")
+        with patch.object(storage.subprocess, "run", side_effect=timeout):
+            with self.assertRaisesRegex(RuntimeError, "BaiduPCS-Go timed out after 15s") as raised:
+                storage.run(["/usr/bin/BaiduPCS-Go", "upload", "secret-path"], timeout=15)
+        self.assertIn("network timeout", str(raised.exception))
+        self.assertNotIn("secret-path", str(raised.exception))
+        self.assertNotIn("api-secret", str(raised.exception))
+
+    def test_baidu_commands_drop_proxy_environment(self):
+        environment = {name: "http://unstable-tunnel" for name in storage.PROXY_ENVIRONMENT}
+        with patch.dict(os.environ, environment), patch.object(storage.subprocess, "run", return_value=Mock(returncode=0, stdout=b"", stderr=b"")) as command:
+            storage.run(["/usr/local/bin/BaiduPCS-Go", "ls"])
+        child_environment = command.call_args.kwargs["env"]
+        self.assertTrue(all(name not in child_environment for name in storage.PROXY_ENVIRONMENT))
+
     def test_cli_and_dump_workers_bound_resources_and_keep_credentials_private(self):
         app = {"Image": "sha256:app", "Config": {"Env": ["SQL_DSN=postgres://operator:fake-secret@database/audits?sslmode=require", "SESSION_SECRET=unused"]},
                "NetworkSettings": {"Networks": {"shared": {}}},
@@ -101,6 +139,9 @@ class PromptAuditHostContracts(unittest.TestCase):
             expired = Path(directory)/("export-"+"a"*32)
             expired.mkdir(); (expired/"day.age").write_bytes(b"staged encrypted volume")
             os.utime(expired, (1, 1))
+            resumable = Path(directory)/("export-"+"c"*32); resumable.mkdir()
+            storage.write_json(resumable/"resume.json", {"archive": {"id": "a"*32}})
+            os.utime(resumable, (1, 1))
             recent = Path(directory)/("export-"+"b"*32); recent.mkdir()
             unrelated = Path(directory)/"export-user-files"; unrelated.mkdir()
             os.utime(unrelated, (1, 1))
@@ -108,6 +149,7 @@ class PromptAuditHostContracts(unittest.TestCase):
                 storage.main()
             imported.assert_not_called()
             self.assertFalse(expired.exists())
+            self.assertTrue(resumable.exists())
             self.assertTrue(recent.exists())
             self.assertTrue(unrelated.exists())
             with patch.object(storage, "configuration", return_value=config), patch.object(storage, "maintenance_resources_available", return_value=False), patch.object(storage, "backup") as backup, patch.object(storage, "notify") as notify, patch("sys.argv", ["maintenance", "backup", "--stage", directory]):
@@ -139,6 +181,14 @@ class PromptAuditHostContracts(unittest.TestCase):
                 with patch.object(storage, "configuration", return_value=config), patch.object(storage, "disk_check") as checked, patch("sys.argv", ["maintenance", "disk-check"]):
                     storage.main()
                 checked.assert_called_once()
+            with patch.object(storage, "configuration", return_value=config), \
+                    patch.object(storage, "maintenance_resources_available", return_value=True), \
+                    patch.object(storage, "import_jobs") as imported, \
+                    patch.object(storage, "resume_pending_archives") as resumed, \
+                    patch("sys.argv", ["maintenance", "import-jobs"]):
+                storage.main()
+            imported.assert_called_once_with(config)
+            resumed.assert_called_once_with(config)
 
     def test_alert_threshold_daily_limit_and_recovery(self):
         state = {}
@@ -228,6 +278,78 @@ class PromptAuditHostContracts(unittest.TestCase):
                 self.assertEqual(proof["bytes"], file.stat().st_size)
                 self.assertTrue(file.exists())
 
+    def test_upload_verifies_existing_remote_copy_before_reuploading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/"day.age"
+            file.write_bytes(b"already committed encrypted archive")
+            config = dict(storage.DEFAULTS)
+            uploads = []
+
+            def transfer(arguments, **kwargs):
+                if arguments[1] == "upload":
+                    uploads.append(arguments)
+                else:
+                    destination = Path(arguments[arguments.index("--saveto")+1])
+                    (destination/file.name).write_bytes(file.read_bytes())
+                return b""
+
+            with patch.object(storage, "run", side_effect=transfer):
+                proof = storage.upload_verified(config, file, config["REMOTE_ROOT"]+"/"+file.name, remote_first=True)
+            self.assertEqual(uploads, [])
+            self.assertEqual(proof["sha256"], storage.file_digest(file))
+
+    def test_pending_archive_resume_keeps_encrypted_parts_until_verified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            work = Path(directory)/("export-"+"c"*32)
+            work.mkdir()
+            volume_name = "audit-2026-11-21-"+"d"*32+".tar.zst.age.part-000001"
+            payload = b"complete encrypted volume"
+            (work/volume_name).write_bytes(payload)
+            archive = {"id": "a"*32, "digest": "b"*64}
+            resume = {"format": 1, "archive": archive,
+                      "manifest_name": "audit-2026-11-21-"+"d"*32+".volumes.json",
+                      "volumes": [{"name": volume_name, "bytes": len(payload), "sha256": storage.file_digest(work/volume_name)}],
+                      "acknowledge": True}
+            storage.write_json(work/"resume.json", resume)
+            catalog = [{"archive": dict(archive, status="ready")}]
+            proof = dict(resume["volumes"][0], remote_path=config["REMOTE_ROOT"]+"/"+volume_name)
+            with patch.object(storage, "cli", side_effect=[catalog, None]) as command, \
+                    patch.object(storage, "upload_verified", return_value=proof) as upload:
+                storage.resume_pending_archives(config)
+            self.assertFalse(work.exists())
+            self.assertEqual(upload.call_count, 2)
+            self.assertEqual(command.call_args.args[1], "verify")
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            work = Path(directory)/("export-"+"c"*32)
+            work.mkdir()
+            volume_name = "audit-2026-11-21-"+"d"*32+".tar.zst.age.part-000001"
+            payload = b"complete encrypted volume"
+            (work/volume_name).write_bytes(payload)
+            archive = {"id": "a"*32, "digest": "b"*64}
+            resume = {"format": 1, "archive": archive,
+                      "manifest_name": "audit-2026-11-21-"+"d"*32+".volumes.json",
+                      "volumes": [{"name": volume_name, "bytes": len(payload), "sha256": storage.file_digest(work/volume_name)}]}
+            storage.write_json(work/"resume.json", resume)
+            with patch.object(storage, "cli", return_value=[{"archive": dict(archive, status="ready")}]), \
+                    patch.object(storage, "upload_verified", side_effect=RuntimeError("network unavailable")):
+                with self.assertRaisesRegex(RuntimeError, "network unavailable"):
+                    storage.resume_pending_archives(config)
+            self.assertTrue(work.exists())
+            self.assertEqual(json.loads((work/"resume.json").read_text())["last_error"], "network unavailable")
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            work = Path(directory)/("export-"+"c"*32)
+            work.mkdir()
+            storage.write_json(work/"resume.json", {"archive": {"id": "a"*32, "digest": "b"*64}})
+            with patch.object(storage, "cli", return_value=[{"archive": {"id": "a"*32, "digest": "c"*64, "status": "verified"}}]):
+                with self.assertRaisesRegex(RuntimeError, "no longer matches"):
+                    storage.resume_pending_archives(config)
+            self.assertTrue(work.exists(), "a digest mismatch must retain the local recovery state")
+
     def test_interrupted_import_resumes_and_extra_files_are_rejected_before_import(self):
         with tempfile.TemporaryDirectory() as directory:
             config = dict(storage.DEFAULTS, HOST_ROOT=directory)
@@ -267,6 +389,13 @@ if docker ps --format '{{.Names}}' | grep -qx "newapi-postgres"; then
   docker exec newapi-postgres pg_dump -U newapi -d newapi 2>/dev/null | gzip > "$STAGE/newapi-postgres.sql.gz"
 fi
 other service backup
+upload_to_baidu() {
+  UP_OUT=$(timeout "$tmo" "$BPC" upload "$archive" "$REMOTE_DIR/" 2>&1)
+}
+mapfile -t OLD < <("$BPC" ls "$REMOTE_DIR" 2>/dev/null | sort | head -1)
+for f in "${OLD[@]}"; do
+  [ -n "$f" ] && "$BPC" rm "$REMOTE_DIR/$f" >/dev/null 2>&1
+done
 if [ ! -s "$STAGE/newapi-postgres.sql.gz" ] || [ ! -d "$STAGE/etc/caddy" ]; then
 suffix
 '''
@@ -277,6 +406,10 @@ suffix
         self.assertIn("/etc/ccs-prompt-audit-baidu", patched)
         self.assertIn('cp -a --parents "$path" "$STAGE/prompt-audit-host/"', patched)
         self.assertIn('[ -f /etc/ccs-prompt-audit-storage.enabled ] && [ -x /usr/local/bin/ccs-prompt-audit-baidu ]', patched)
+        self.assertIn('BPC_DIRECT=(env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy)', patched)
+        self.assertIn('timeout "$tmo" "${BPC_DIRECT[@]}" "$BPC" upload', patched)
+        self.assertIn('mapfile -t OLD < <("${BPC_DIRECT[@]}" "$BPC" ls', patched)
+        self.assertIn('&& "${BPC_DIRECT[@]}" "$BPC" rm', patched)
         self.assertIn("exec 9>/opt/new-api/data/prompt-audit-maintenance/host-backup.lock", patched)
         self.assertIn("flock -n 9", patched)
         self.assertEqual(installer.patch_backup(patched), patched)
@@ -296,6 +429,24 @@ suffix
         self.assertIn("ExecStart=/usr/local/bin/ccs-prompt-audit-storage.py cleanup", service)
         self.assertIn("TimeoutStartSec=900", service)
         self.assertIn("OnUnitActiveSec=60min", timer)
+
+    def test_installer_disables_legacy_retention_before_enabling_current_timers(self):
+        replies = [Mock(returncode=0), Mock(returncode=0, stdout="/etc/systemd/system/ccs-prompt-audit-retention.timer\n"),
+                   Mock(returncode=0), Mock(returncode=0)]
+        with patch.object(installer.subprocess, "run", side_effect=replies) as command:
+            installer.activate_systemd_timers()
+        calls = [item.args[0] for item in command.call_args_list]
+        self.assertEqual(calls[0], ["systemctl", "daemon-reload"])
+        self.assertEqual(calls[2], ["systemctl", "disable", "--now", "ccs-prompt-audit-retention.timer"])
+        self.assertEqual(calls[3][0:2], ["systemctl", "enable"])
+
+    def test_installer_skips_missing_legacy_retention_unit(self):
+        replies = [Mock(returncode=0), Mock(returncode=0, stdout=""), Mock(returncode=0)]
+        with patch.object(installer.subprocess, "run", side_effect=replies) as command:
+            installer.activate_systemd_timers()
+        calls = [item.args[0] for item in command.call_args_list]
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(any("disable" in call for call in calls))
 
     def test_storage_jobs_have_hourly_timers_and_own_timeouts(self):
         commands = ("stats", "disk-check", "cleanup")

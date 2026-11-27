@@ -494,7 +494,7 @@ describe('wordlist management', () => {
     await user.click(save)
     await waitFor(() => expect(apiMock.put).toHaveBeenCalled())
     expect(
-      screen.queryByText('Prompt audit settings are unavailable')
+      screen.queryByText('Prompt log settings are unavailable')
     ).not.toBeInTheDocument()
     expect(
       await screen.findByRole('button', { name: 'Save settings' })

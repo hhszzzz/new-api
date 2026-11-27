@@ -31,6 +31,7 @@ export function describePluginDocumentProblem(
   const readme = error.file.startsWith('README')
   const reasons: Record<PluginDocumentProblemCode, string> = {
     encoding: t('The file is not UTF-8 text'),
+    integrity: t('The file does not match its declared SHA-256 digest'),
     front_matter: t('The metadata at the top of the file is invalid'),
     changelog_version: t('changelogVersion must be 1'),
     identity: readme

@@ -86,11 +86,14 @@ func readText(source io.Reader, maxChars int) extractedText {
 	for {
 		var char rune
 		if order == nil {
-			read, _, err := reader.ReadRune()
+			read, size, err := reader.ReadRune()
 			if errors.Is(err, io.EOF) {
 				break
 			}
 			if err != nil {
+				return extractedText{unchecked: uncheckedUnreadable}
+			}
+			if read == utf8.RuneError && size == 1 {
 				return extractedText{unchecked: uncheckedUnreadable}
 			}
 			char = read
@@ -102,10 +105,15 @@ func readText(source io.Reader, maxChars int) extractedText {
 			}
 			code := rune(unit[order[0]])<<8 | rune(unit[order[1]])
 			if pending >= 0 {
+				if pending < 0xD800 || pending > 0xDBFF || code < 0xDC00 || code > 0xDFFF {
+					return extractedText{unchecked: uncheckedUnreadable}
+				}
 				char, pending = utf16.DecodeRune(pending, code), -1
-			} else if utf16.IsSurrogate(code) {
+			} else if code >= 0xD800 && code <= 0xDBFF {
 				pending = code
 				continue
+			} else if code >= 0xDC00 && code <= 0xDFFF {
+				return extractedText{unchecked: uncheckedUnreadable}
 			} else {
 				char = code
 			}
@@ -116,6 +124,9 @@ func readText(source io.Reader, maxChars int) extractedText {
 		if !sink.writeRune(char) {
 			break
 		}
+	}
+	if pending >= 0 {
+		return extractedText{unchecked: uncheckedUnreadable}
 	}
 	return extractedText{text: sink.text.String(), truncated: sink.truncated}
 }
@@ -150,7 +161,7 @@ func docxText(data []byte, maxChars int, deadline time.Time) extractedText {
 		if tokens%1024 == 0 && time.Now().After(deadline) {
 			return extractedText{unchecked: uncheckedTooLarge}
 		}
-		token, err := decoder.RawToken()
+		token, err := decoder.Token()
 		if errors.Is(err, io.EOF) {
 			break
 		}

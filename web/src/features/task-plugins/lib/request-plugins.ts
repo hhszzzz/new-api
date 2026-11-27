@@ -185,6 +185,8 @@ export type RequestPluginBytesDraft = { amount: string; scale: number }
 export type RequestPluginConfigRow = {
   key: string
   values: RequestPluginConfigDraft
+  /** Index in the saved list, retained when the editor reorders existing rows. */
+  fallbackIndex?: number
 }
 
 let rowKeySeed = 0
@@ -224,7 +226,8 @@ export function toRequestPluginConfigDraft(
     const value = config[name]
     switch (requestPluginFieldKind(field)) {
       case 'boolean':
-        draft[name] = value === true
+        draft[name] =
+          value === undefined ? field.default === true : value === true
         break
       case 'enum':
         draft[name] = value
@@ -236,15 +239,18 @@ export function toRequestPluginConfigDraft(
         draft[name] = Array.isArray(value) ? value.join('\n') : ''
         break
       case 'rows':
-        draft[name] = (Array.isArray(value) ? value : []).map((item) =>
-          newRequestPluginConfigRow(
-            toRequestPluginConfigDraft(
-              field.items,
-              typeof item === 'object' && item !== null
-                ? (item as Record<string, unknown>)
-                : {}
-            )
-          )
+        draft[name] = (Array.isArray(value) ? value : []).map(
+          (item, index) => ({
+            ...newRequestPluginConfigRow(
+              toRequestPluginConfigDraft(
+                field.items,
+                typeof item === 'object' && item !== null
+                  ? (item as Record<string, unknown>)
+                  : {}
+              )
+            ),
+            fallbackIndex: index,
+          })
         )
         break
       case 'modelValues':
@@ -324,7 +330,8 @@ export type RequestPluginFieldError = {
 export function fromRequestPluginConfigDraft(
   schema: RequestPluginConfigShape | undefined,
   draft: RequestPluginConfigDraft,
-  prefix = ''
+  prefix = '',
+  fallbackConfig: Record<string, unknown> = {}
 ): {
   config: Record<string, unknown>
   errors: Record<string, RequestPluginFieldError>
@@ -338,9 +345,15 @@ export function fromRequestPluginConfigDraft(
     const fieldErrors: Record<string, RequestPluginFieldError> = {}
     const value = draft[name]
     const kind = requestPluginFieldKind(field)
+    const visible = requestPluginFieldVisible(field, properties, draft)
     let empty = false
-    if (kind === 'boolean' || kind === 'enumList') {
-      config[name] = value
+    if (kind === 'boolean') {
+      empty = value === undefined
+      if (!empty) config[name] = value
+    } else if (kind === 'enumList') {
+      const values = Array.isArray(value) ? value : []
+      empty = values.length === 0
+      if (!empty) config[name] = values
     } else if (kind === 'enum') {
       empty = value === undefined || value === ''
       if (!empty) config[name] = value
@@ -348,25 +361,49 @@ export function fromRequestPluginConfigDraft(
       const rows = Array.isArray(value)
         ? (value as RequestPluginConfigRow[])
         : []
-      config[name] = rows.map((row) => {
-        const parsed = fromRequestPluginConfigDraft(
-          field.items,
-          row.values,
-          `${path}.${row.key}.`
-        )
-        Object.assign(fieldErrors, parsed.errors)
-        return parsed.config
-      })
+      const fallbackRows = Array.isArray(fallbackConfig[name])
+        ? fallbackConfig[name]
+        : []
+      empty = rows.length === 0
+      if (rows.length > 0) {
+        config[name] = rows.map((row) => {
+          const parsed = fromRequestPluginConfigDraft(
+            field.items,
+            row.values,
+            `${path}.${row.key}.`,
+            typeof fallbackRows[row.fallbackIndex ?? -1] === 'object' &&
+              fallbackRows[row.fallbackIndex ?? -1] !== null
+              ? (fallbackRows[row.fallbackIndex ?? -1] as Record<
+                  string,
+                  unknown
+                >)
+              : {}
+          )
+          Object.assign(fieldErrors, parsed.errors)
+          return parsed.config
+        })
+      }
     } else if (kind === 'modelValues') {
       const rows = Array.isArray(value)
         ? (value as RequestPluginConfigRow[])
         : []
       const values: Record<string, unknown> = {}
+      const fallbackValues =
+        typeof fallbackConfig[name] === 'object' &&
+        fallbackConfig[name] !== null &&
+        !Array.isArray(fallbackConfig[name])
+          ? (fallbackConfig[name] as Record<string, unknown>)
+          : {}
       for (const row of rows) {
+        const inputModel = row.values.model
         const parsed = fromRequestPluginConfigDraft(
           requestPluginModelValueShape(field),
           row.values,
-          `${path}.${row.key}.`
+          `${path}.${row.key}.`,
+          typeof inputModel === 'string' &&
+            Object.hasOwn(fallbackValues, inputModel)
+            ? { model: inputModel, value: fallbackValues[inputModel] }
+            : {}
         )
         Object.assign(fieldErrors, parsed.errors)
         const model = parsed.config.model
@@ -381,12 +418,14 @@ export function fromRequestPluginConfigDraft(
         }
         values[model] = parsed.config.value
       }
+      empty = Object.keys(values).length === 0
       if (Object.keys(values).length) config[name] = values
     } else if (kind === 'lines') {
       const lines = (typeof value === 'string' ? value : '')
         .split('\n')
         .map((line) => line.trim())
         .filter(Boolean)
+      empty = lines.length === 0
       if (lines.length) config[name] = lines
     } else {
       let text = typeof value === 'string' ? value : ''
@@ -406,7 +445,14 @@ export function fromRequestPluginConfigDraft(
     if (empty && required.has(name)) {
       fieldErrors[path] = { message: 'This field is required' }
     }
-    if (requestPluginFieldVisible(field, properties, draft)) {
+    if (!visible && (empty || Object.keys(fieldErrors).length > 0)) {
+      if (Object.hasOwn(fallbackConfig, name)) {
+        config[name] = fallbackConfig[name]
+      } else {
+        delete config[name]
+      }
+    }
+    if (visible) {
       Object.assign(errors, fieldErrors)
     }
   }
@@ -515,7 +561,9 @@ export const REQUEST_PLUGIN_DRY_RUN_FORMATS = [
 export function requestPluginDryRunPath(format: string, model: string) {
   if (format === 'openai_responses') return '/v1/responses'
   if (format === 'claude') return '/v1/messages'
-  if (format === 'gemini') return `/v1beta/models/${model}:generateContent`
+  if (format === 'gemini') {
+    return `/v1beta/models/${encodeURIComponent(model)}:generateContent`
+  }
   return '/v1/chat/completions'
 }
 

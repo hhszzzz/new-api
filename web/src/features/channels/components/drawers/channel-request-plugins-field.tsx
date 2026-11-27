@@ -134,6 +134,7 @@ export function ChannelRequestPluginsField(
                 value={id}
                 index={index}
                 count={props.value.length}
+                disabled={props.disabled}
                 leading={instance ? pluginIcon(instance.plugin) : undefined}
                 onMove={move}
                 onRemove={(removed) =>

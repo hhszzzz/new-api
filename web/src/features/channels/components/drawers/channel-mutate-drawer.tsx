@@ -118,6 +118,7 @@ import {
 import { ProtocolPolicyEditor } from '@/features/protocols/protocol-policy-editor'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
+import { localizedPluginName } from '@/features/task-plugins/lib/plugin-name'
 import { fromRequestPluginConfigDraft } from '@/features/task-plugins/lib/request-plugins'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useHiddenClickUnlock } from '@/hooks/use-hidden-click-unlock'
@@ -217,6 +218,7 @@ import {
 } from '../../lib/channel-plugin-extensions'
 import { normalizeChannelSchedule } from '../../lib/channel-schedule'
 import { getChannelTypeConfig } from '../../lib/channel-type-config'
+import { parseChannelSettings } from '../../lib/channel-utils'
 import {
   collectInvalidStatusCodeEntries,
   collectNewDisallowedStatusCodeRedirects,
@@ -554,6 +556,7 @@ export function ChannelMutateDrawer({
     keyIndex: number | null
     add?: boolean
     plugin: PluginIconInput
+    placement: 'drawer' | 'waiting-for-drawer' | 'standalone'
   } | null>(null)
 
   const isEditing = Boolean(currentRow)
@@ -939,12 +942,20 @@ export function ChannelMutateDrawer({
         )
       : undefined
   const providerLabel =
-    boundTaskPlugin?.name ||
+    (boundTaskPlugin && localizedPluginName(boundTaskPlugin, i18n.language)) ||
     (currentType === CHANNEL_TYPE_TASK_PLUGIN && currentTaskPluginKey) ||
     t(currentTypeLabel)
   // Credentials of a plugin with its own login come from that login, so a
   // credential panel replaces the key input.
   const pluginLogin = boundTaskPlugin?.login === true
+  const currentPluginKey =
+    currentRow?.type === CHANNEL_TYPE_TASK_PLUGIN
+      ? parseChannelSettings(currentRow.setting)?.task_plugin_key
+      : undefined
+  const pluginLoginBindingChanged =
+    isEditing &&
+    (currentRow?.type !== CHANNEL_TYPE_TASK_PLUGIN ||
+      currentPluginKey !== currentTaskPluginKey)
   // Login acts on the saved channel, so a plugin picked in this edit waits
   // for the save.
   const loginChannelId =
@@ -1295,6 +1306,26 @@ export function ChannelMutateDrawer({
   }, [currentType, isEditing, form])
 
   useEffect(() => {
+    if (!open || isEditing || !groupsData?.data) return
+
+    const registeredGroups = groupsData.data
+    const currentGroups = form.getValues('group') ?? []
+    const validGroups = currentGroups.filter((group) =>
+      registeredGroups.includes(group)
+    )
+    let nextGroups = validGroups
+    if (registeredGroups.length === 0) {
+      nextGroups = []
+    } else if (nextGroups.length === 0) {
+      nextGroups = [registeredGroups[0]]
+    }
+
+    if (currentGroups.join('\0') !== nextGroups.join('\0')) {
+      form.setValue('group', nextGroups, { shouldDirty: false })
+    }
+  }, [form, groupsData?.data, isEditing, open])
+
+  useEffect(() => {
     if (!currentAggregate || !currentInheritAggregateBaseURL) return
     if (currentAggregate.base_url) {
       form.setValue('base_url', currentAggregate.base_url, {
@@ -1558,11 +1589,11 @@ export function ChannelMutateDrawer({
         .filter(supportsNewAPIUpstream)
         .map((plugin) => ({
           value: plugin.key,
-          label: plugin.name,
+          label: localizedPluginName(plugin, i18n.language),
           hint: plugin.key,
           icon: <PluginIcon plugin={plugin} size={16} />,
         })),
-    [taskPluginOptionsQuery.data]
+    [taskPluginOptionsQuery.data, i18n.language]
   )
 
   // Binding an upstream plugin publishes its models like the type-61 prefill;
@@ -1720,28 +1751,53 @@ export function ChannelMutateDrawer({
   )
 
   // Handle successful submission
-  const handleSuccess = useCallback(() => {
-    invalidateChannelSubmitTask()
-    queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-    queryClient.invalidateQueries({
-      queryKey: channelsQueryKeys.aggregates(),
-    })
-    if (channelId) {
+  const handleSuccess = useCallback(
+    (createdChannelId: number | undefined, data: ChannelFormValues) => {
+      if (data.type === CHANNEL_TYPE_TASK_PLUGIN) {
+        const plugin = taskPluginOptionsQuery.data?.find(
+          (item) => item.key === data.task_plugin_key
+        )
+        const loginChannelId =
+          createdChannelId ?? (isEditing ? channelId : undefined)
+        if (
+          loginChannelId &&
+          plugin?.login &&
+          (!isEditing || pluginLoginBindingChanged)
+        ) {
+          setLoginRequest({
+            channelId: loginChannelId,
+            keyIndex: null,
+            plugin,
+            placement: 'waiting-for-drawer',
+          })
+        }
+      }
+      invalidateChannelSubmitTask()
+      queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
       queryClient.invalidateQueries({
-        queryKey: channelsQueryKeys.detail(channelId),
+        queryKey: channelsQueryKeys.aggregates(),
       })
-    }
-    form.reset(CHANNEL_FORM_DEFAULT_VALUES)
-    onOpenChange(false)
-    setOpen(null)
-  }, [
-    channelId,
-    invalidateChannelSubmitTask,
-    onOpenChange,
-    queryClient,
-    form,
-    setOpen,
-  ])
+      if (channelId) {
+        queryClient.invalidateQueries({
+          queryKey: channelsQueryKeys.detail(channelId),
+        })
+      }
+      form.reset(CHANNEL_FORM_DEFAULT_VALUES)
+      onOpenChange(false)
+      setOpen(null)
+    },
+    [
+      channelId,
+      invalidateChannelSubmitTask,
+      onOpenChange,
+      queryClient,
+      form,
+      setOpen,
+      taskPluginOptionsQuery.data,
+      isEditing,
+      pluginLoginBindingChanged,
+    ]
+  )
 
   // Show missing models confirmation dialog
   const confirmMissingModelMappings = useCallback(
@@ -1893,7 +1949,9 @@ export function ChannelMutateDrawer({
       ) {
         const parsed = fromRequestPluginConfigDraft(
           pluginConfigSchema,
-          data.plugin_config_draft
+          data.plugin_config_draft,
+          '',
+          data.plugin_config ?? {}
         )
         if (Object.keys(parsed.errors).length > 0) {
           setConfigurationSection('connection')
@@ -1999,14 +2057,7 @@ export function ChannelMutateDrawer({
       if (loginPlugin) data.key = ''
 
       try {
-        const result = await channelMutation.mutateAsync({ data, isCurrent })
-        if (!isEditing && loginPlugin && result.channelId) {
-          setLoginRequest({
-            channelId: result.channelId,
-            keyIndex: null,
-            plugin: loginPlugin,
-          })
-        }
+        await channelMutation.mutateAsync({ data, isCurrent })
       } catch {
         // Current-session errors are reported by the guarded mutation callback.
       }
@@ -2081,6 +2132,9 @@ export function ChannelMutateDrawer({
         invalidateChannelSubmitTask()
         resetChannelMutation()
         cancelPendingChannelConfirmations()
+        setLoginRequest((current) =>
+          current?.placement === 'drawer' ? null : current
+        )
       }
       onOpenChange(v)
       if (!v) {
@@ -4808,6 +4862,7 @@ export function ChannelMutateDrawer({
                       keyIndex,
                       add,
                       plugin: boundTaskPlugin,
+                      placement: 'drawer',
                     })
                   }}
                 />
@@ -5158,7 +5213,9 @@ export function ChannelMutateDrawer({
   )
 
   let submitLabel = t('Create Channel')
-  if (isEditing) {
+  if (isEditing && pluginLogin && pluginLoginBindingChanged) {
+    submitLabel = t('Save and log in')
+  } else if (isEditing) {
     submitLabel = t('Update Channel')
   } else if (pluginLogin) {
     submitLabel = t('Save and log in')
@@ -5750,10 +5807,10 @@ export function ChannelMutateDrawer({
                 render={({ field }) => (
                   <FormItem className='flex items-center justify-between'>
                     <div className='space-y-0.5'>
-                      <FormLabel>{t('Skip prompt audit')}</FormLabel>
+                      <FormLabel>{t('Skip prompt inspection')}</FormLabel>
                       <FormDescription>
                         {t(
-                          'Requests served by this channel are not inspected by the prompt audit. They are still recorded as uninspected when recording is on.'
+                          'Requests from this channel skip prompt inspection. When prompt logging is enabled, they are still recorded as uninspected.'
                         )}
                       </FormDescription>
                     </div>
@@ -5935,9 +5992,49 @@ export function ChannelMutateDrawer({
     description = t('Choose a provider or plugin to configure your channel.')
   }
 
+  const loginDialog = loginRequest &&
+    loginRequest.placement !== 'waiting-for-drawer' && (
+      <PluginLoginDialog
+        open
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setLoginRequest(null)
+        }}
+        channelId={loginRequest.channelId}
+        keyIndex={loginRequest.keyIndex}
+        add={loginRequest.add}
+        plugin={loginRequest.plugin}
+        onDone={() => {
+          // A login can enable the channel, so the list refreshes too.
+          void queryClient.invalidateQueries({
+            queryKey: channelsQueryKeys.detail(loginRequest.channelId),
+          })
+          void queryClient.invalidateQueries({
+            queryKey: channelsQueryKeys.pluginCredentials(
+              loginRequest.channelId
+            ),
+          })
+          void queryClient.invalidateQueries({
+            queryKey: channelsQueryKeys.lists(),
+          })
+        }}
+      />
+    )
+
   return (
     <>
-      <Sheet open={open} onOpenChange={handleOpenChange}>
+      <Sheet
+        open={open}
+        onOpenChange={handleOpenChange}
+        onOpenChangeComplete={(nextOpen) => {
+          if (!nextOpen) {
+            setLoginRequest((current) =>
+              current?.placement === 'waiting-for-drawer'
+                ? { ...current, placement: 'standalone' }
+                : null
+            )
+          }
+        }}
+      >
         <SheetContent
           side={drawerSide}
           className={sideDrawerContentClassName('sm:max-w-7xl')}
@@ -6169,6 +6266,8 @@ export function ChannelMutateDrawer({
               </Button>
             )}
           </SheetFooter>
+          <SecureVerificationDialog {...verification.dialogProps} />
+          {loginRequest?.placement === 'drawer' && open && loginDialog}
           {redirectPanelActive && redirectPanelPlacement && (
             <ModelRedirectPanel
               defaultPosition={{
@@ -6258,8 +6357,6 @@ export function ChannelMutateDrawer({
         />
       )}
 
-      <SecureVerificationDialog {...verification.dialogProps} />
-
       {/* Disabled Models Dialog */}
       <ChannelDisabledModelsDialog
         open={disabledModelsDialogOpen}
@@ -6303,27 +6400,7 @@ export function ChannelMutateDrawer({
         handleConfirm={() => handlePassthroughWarningAction(true)}
       />
 
-      {loginRequest && (
-        <PluginLoginDialog
-          open
-          onOpenChange={(nextOpen) => {
-            if (!nextOpen) setLoginRequest(null)
-          }}
-          channelId={loginRequest.channelId}
-          keyIndex={loginRequest.keyIndex}
-          add={loginRequest.add}
-          plugin={loginRequest.plugin}
-          onDone={() => {
-            // A login can enable the channel, so the list refreshes too.
-            void queryClient.invalidateQueries({
-              queryKey: channelsQueryKeys.detail(loginRequest.channelId),
-            })
-            void queryClient.invalidateQueries({
-              queryKey: channelsQueryKeys.lists(),
-            })
-          }}
-        />
-      )}
+      {loginRequest?.placement === 'standalone' && loginDialog}
     </>
   )
 }

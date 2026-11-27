@@ -328,7 +328,23 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *hosttypes.NewAPIError
 }
 
 func (channel *Channel) SaveChannelInfo() error {
-	return DB.Model(channel).Update("channel_info", channel.ChannelInfo).Error
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		lock := sqliteChannelKeyLock(channel.Id)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var stored Channel
+		if err := lockForUpdate(tx).Select("id, channel_info").First(&stored, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		// A request only owns the polling cursor. Status updates and channel
+		// edits can change the other ChannelInfo fields after this request read
+		// its channel, so persist the cursor into the current row instead of
+		// writing the request's stale JSON snapshot over them.
+		stored.ChannelInfo.MultiKeyPollingIndex = channel.ChannelInfo.MultiKeyPollingIndex
+		return tx.Model(&Channel{}).Where("id = ?", channel.Id).Update("channel_info", stored.ChannelInfo).Error
+	})
 }
 
 func (channel *Channel) GetModels() []string {
@@ -346,6 +362,12 @@ func (channel *Channel) GetGroups() []string {
 	for i, group := range groups {
 		groups[i] = strings.TrimSpace(group)
 	}
+	return groups
+}
+
+func (channel *Channel) normalizeGroupNames() []string {
+	groups := normalizeOrderedPolicyValues(channel.GetGroups())
+	channel.Group = strings.Join(groups, ",")
 	return groups
 }
 
@@ -436,33 +458,33 @@ func SetChannelModelDisabled(channelId int, entry hostdto.DisabledModelEntry, di
 	lock.Lock()
 	defer lock.Unlock()
 
-	channel, err := GetChannelById(channelId, true)
+	key := disabledModelKey(entry.Group, entry.Model)
+	var enabled bool
+	_, err := UpdateChannelOtherInfo(channelId, func(_ *gorm.DB, channel *Channel) (map[string]any, error) {
+		next := make([]hostdto.DisabledModelEntry, 0, len(channel.GetDisabledModels())+1)
+		for _, existing := range channel.GetDisabledModels() {
+			if disabledModelKey(existing.Group, existing.Model) != key {
+				next = append(next, existing)
+			}
+		}
+		if disabled {
+			next = append(next, entry)
+		}
+
+		info := channel.GetOtherInfo()
+		if len(next) == 0 {
+			delete(info, disabledModelsOtherInfoKey)
+		} else {
+			info[disabledModelsOtherInfoKey] = next
+		}
+		channel.SetOtherInfo(info)
+		enabled = !disabled && channel.Status == common.ChannelStatusEnabled
+		return map[string]any{}, nil
+	})
 	if err != nil {
 		return err
 	}
-	key := disabledModelKey(entry.Group, entry.Model)
-	next := make([]hostdto.DisabledModelEntry, 0, len(channel.GetDisabledModels())+1)
-	for _, existing := range channel.GetDisabledModels() {
-		if disabledModelKey(existing.Group, existing.Model) != key {
-			next = append(next, existing)
-		}
-	}
-	if disabled {
-		next = append(next, entry)
-	}
 
-	info := channel.GetOtherInfo()
-	if len(next) == 0 {
-		delete(info, disabledModelsOtherInfoKey)
-	} else {
-		info[disabledModelsOtherInfoKey] = next
-	}
-	channel.SetOtherInfo(info)
-	if err := DB.Model(&Channel{}).Where("id = ?", channelId).Update("other_info", channel.OtherInfo).Error; err != nil {
-		return err
-	}
-
-	enabled := !disabled && channel.Status == common.ChannelStatusEnabled
 	return UpdateAbilityEnabledForModel(channelId, entry.Model, entry.Group, enabled)
 }
 
@@ -477,65 +499,39 @@ func (channel *Channel) GetAutoBan() bool {
 	return *channel.AutoBan == 1
 }
 
-// ErrChannelOtherInfoBusy reports a channel whose other_info other writers
-// kept changing through every attempt of UpdateChannelOtherInfo.
-var ErrChannelOtherInfoBusy = errors.New("channel other_info kept changing during the update")
-
-const channelOtherInfoAttempts = 5
-
-// UpdateChannelOtherInfo runs update on the stored channel and writes the
-// other_info it leaves, with the columns update returns, only while the
-// stored other_info is still the one read. When another writer, on any node,
-// changed it in between, the channel is read again and update runs on that,
-// so neither change is lost: update may run more than once and must not wait
-// on the network. It returns nil to write nothing, and written reports a
-// write. Only the returned columns and other_info are written, so a stale
-// read never puts back the key, counters or settings. On SQLite, which serves
-// one node, the channel's key lock also keeps the locked updates of this
-// process out.
-func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[string]any, error)) (written bool, err error) {
+// UpdateChannelOtherInfo runs update against a locked channel row and writes
+// the other_info it leaves with the columns update returns. The database row
+// lock serializes these short updates across MySQL/PostgreSQL nodes; the
+// process lock does the same on SQLite, which serves one node. The callback
+// runs once, must stay local, and returns nil to write nothing. Only its
+// returned columns and other_info are written, so a stale channel copy never
+// puts back the key, counters or settings.
+func UpdateChannelOtherInfo(channelID int, update func(tx *gorm.DB, channel *Channel) (map[string]any, error)) (written bool, err error) {
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		lock := sqliteChannelKeyLock(channelID)
 		lock.Lock()
 		defer lock.Unlock()
 	}
-	for range channelOtherInfoAttempts {
+	err = DB.Transaction(func(tx *gorm.DB) error {
 		var channel Channel
-		if err := DB.First(&channel, "id = ?", channelID).Error; err != nil {
-			return false, err
+		if err := lockForUpdate(tx).First(&channel, "id = ?", channelID).Error; err != nil {
+			return err
 		}
-		read := channel.OtherInfo
-		updates, err := update(&channel)
+		updates, err := update(tx, &channel)
 		if err != nil || updates == nil {
-			return false, err
+			return err
 		}
 		updates["other_info"] = channel.OtherInfo
-		query := DB.Model(&Channel{}).Where("id = ?", channelID)
-		if read == "" {
-			query = query.Where("(other_info IS NULL OR other_info = ?)", "")
-		} else {
-			query = query.Where("other_info = ?", read)
+		if err := tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error; err != nil {
+			return err
 		}
-		result := query.Updates(updates)
-		if result.Error != nil {
-			return false, result.Error
-		}
-		if result.RowsAffected > 0 {
-			return true, nil
-		}
-		// MySQL counts changed rows only: when other_info is still the one
-		// read, the row matched and already held every value written.
-		if common.UsingMainDatabase(common.DatabaseTypeMySQL) && channel.OtherInfo == read {
-			var stored Channel
-			if err := DB.Select("other_info").First(&stored, "id = ?", channelID).Error; err != nil {
-				return false, err
-			}
-			if stored.OtherInfo == read {
-				return true, nil
-			}
-		}
+		written = true
+		return nil
+	})
+	if err != nil {
+		return false, err
 	}
-	return false, ErrChannelOtherInfoBusy
+	return written, nil
 }
 
 func GetAllChannels(startIdx int, num int, selectAll bool, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
@@ -769,6 +765,14 @@ func BatchInsertChannels(channels []Channel) error {
 			panic(r)
 		}
 	}()
+	groupNames := make([]string, 0)
+	for index := range channels {
+		groupNames = append(groupNames, channels[index].normalizeGroupNames()...)
+	}
+	if err := lockGroupNamesWithTx(tx, groupNames); err != nil {
+		tx.Rollback()
+		return err
+	}
 
 	aggregateIds := make(map[int]struct{})
 	for index := range channels {
@@ -824,8 +828,31 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
+	_, deletedCount, err := deleteChannels(false, func(tx *gorm.DB) ([]int, error) {
+		channelIds := make([]int, 0, len(ids))
+		for _, chunk := range lo.Chunk(ids, 200) {
+			var existingIds []int
+			query := lockForUpdate(tx.Model(&Channel{})).
+				Where("id IN ?", chunk).
+				Order("id ASC")
+			if err := query.Pluck("id", &existingIds).Error; err != nil {
+				return nil, err
+			}
+			channelIds = append(channelIds, existingIds...)
+		}
+		return channelIds, nil
+	})
+	return deletedCount, err
+}
 
-	return deleteChannels(func(tx *gorm.DB) ([]int, error) {
+// BatchDeleteChannelsWithSnapshots returns the locked channel rows that were
+// deleted so callers can clean up credentials from the exact values removed.
+func BatchDeleteChannelsWithSnapshots(ids []int) ([]*Channel, int64, error) {
+	if len(ids) == 0 {
+		return nil, 0, nil
+	}
+
+	return deleteChannels(true, func(tx *gorm.DB) ([]int, error) {
 		channelIds := make([]int, 0, len(ids))
 		for _, chunk := range lo.Chunk(ids, 200) {
 			var existingIds []int
@@ -845,10 +872,11 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 // transaction. The route-table checks happen before the transaction because a
 // missing-table query aborts PostgreSQL transactions even when the error is
 // otherwise safe to ignore during rolling upgrades and narrow model tests.
-func deleteChannels(loadChannelIds func(tx *gorm.DB) ([]int, error)) (int64, error) {
+func deleteChannels(captureSnapshots bool, loadChannelIds func(tx *gorm.DB) ([]int, error)) ([]*Channel, int64, error) {
 	hasRouteChannels := DB.Migrator().HasTable(&UserModelRouteChannel{})
 	hasRoutes := hasRouteChannels && DB.Migrator().HasTable(&UserModelRoute{})
 	var deletedCount int64
+	var deletedChannels []*Channel
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		channelIds, err := loadChannelIds(tx)
@@ -862,6 +890,13 @@ func deleteChannels(loadChannelIds func(tx *gorm.DB) ([]int, error)) (int64, err
 		sort.Ints(channelIds)
 		channelIds = lo.Uniq(channelIds)
 		for _, chunk := range lo.Chunk(channelIds, 200) {
+			if captureSnapshots {
+				var channels []*Channel
+				if err := tx.Where("id IN ?", chunk).Order("id ASC").Find(&channels).Error; err != nil {
+					return err
+				}
+				deletedChannels = append(deletedChannels, channels...)
+			}
 			if err := tx.Where("channel_id IN ?", chunk).Delete(&Ability{}).Error; err != nil {
 				return err
 			}
@@ -928,13 +963,13 @@ func deleteChannels(loadChannelIds func(tx *gorm.DB) ([]int, error)) (int64, err
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	if deletedCount > 0 {
 		InvalidatePricingCache()
 	}
 	BumpSyncTopic(SyncTopicChannels)
-	return deletedCount, nil
+	return deletedChannels, deletedCount, nil
 }
 
 func (channel *Channel) GetPriority() int64 {
@@ -1010,7 +1045,11 @@ func (channel *Channel) GetStatusCodeMapping() string {
 }
 
 func (channel *Channel) Insert() error {
+	groups := channel.normalizeGroupNames()
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockGroupNamesWithTx(tx, groups); err != nil {
+			return err
+		}
 		if err := validateChannelAggregateLinkWithTx(tx, channel, true); err != nil {
 			return err
 		}
@@ -1032,55 +1071,95 @@ func (channel *Channel) prepareMultiKeyState() {
 	// Update writes an edited channel, all but its key: a key changes only through
 	// UpdateChannelLocked, so an edit never writes back a key a refresh replaced
 	// after the edit read it.
-	if channel.ChannelInfo.IsMultiKey {
-		var keyStr string
-		if existing, err := GetChannelById(channel.Id, true); err == nil {
-			keyStr = existing.Key
-		}
-		// Parse the key list (supports newline separation or JSON array)
-		keys := []string{}
-		if keyStr != "" {
-			trimmed := strings.TrimSpace(keyStr)
-			if strings.HasPrefix(trimmed, "[") {
-				var arr []json.RawMessage
-				if err := common.Unmarshal([]byte(trimmed), &arr); err == nil {
-					keys = make([]string, len(arr))
-					for i, v := range arr {
-						keys[i] = string(v)
-					}
+	var keyStr string
+	if existing, err := GetChannelById(channel.Id, true); err == nil {
+		keyStr = existing.Key
+	}
+	channel.prepareMultiKeyStateFromKey(keyStr)
+}
+
+func (channel *Channel) prepareMultiKeyStateFromKey(keyStr string) {
+	if !channel.ChannelInfo.IsMultiKey {
+		return
+	}
+	keys := []string{}
+	if keyStr != "" {
+		trimmed := strings.TrimSpace(keyStr)
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []json.RawMessage
+			if err := common.Unmarshal([]byte(trimmed), &arr); err == nil {
+				keys = make([]string, len(arr))
+				for i, value := range arr {
+					keys[i] = string(value)
 				}
 			}
-			if len(keys) == 0 { // fallback to newline split
-				keys = strings.Split(strings.Trim(keyStr, "\n"), "\n")
-			}
 		}
-		channel.ChannelInfo.MultiKeySize = len(keys)
-		// Clean up status data that exceeds the new key count to prevent index out of range
-		if channel.ChannelInfo.MultiKeyStatusList != nil {
-			for idx := range channel.ChannelInfo.MultiKeyStatusList {
-				if idx >= channel.ChannelInfo.MultiKeySize {
-					delete(channel.ChannelInfo.MultiKeyStatusList, idx)
-				}
+		if len(keys) == 0 {
+			keys = strings.Split(strings.Trim(keyStr, "\n"), "\n")
+		}
+	}
+	channel.ChannelInfo.MultiKeySize = len(keys)
+	if channel.ChannelInfo.MultiKeyStatusList != nil {
+		for index := range channel.ChannelInfo.MultiKeyStatusList {
+			if index >= channel.ChannelInfo.MultiKeySize {
+				delete(channel.ChannelInfo.MultiKeyStatusList, index)
 			}
 		}
 	}
 }
 
 func (channel *Channel) update(includeAggregateLink bool) error {
-	return channel.updateWithNullableLimits(includeAggregateLink, false, false)
+	return channel.updateWithNullableLimits(includeAggregateLink, false, false, nil)
 }
 
-func (channel *Channel) updateWithNullableLimits(includeAggregateLink bool, setRpmLimit bool, setConcurrencyLimit bool) error {
-	channel.prepareMultiKeyState()
+func (channel *Channel) updateWithNullableLimits(includeAggregateLink bool, setRpmLimit bool, setConcurrencyLimit bool, keyMutation func(stored *Channel) error) error {
+	if keyMutation == nil {
+		channel.prepareMultiKeyState()
+	}
+	if keyMutation != nil && common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		lock := sqliteChannelKeyLock(channel.Id)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	groups := channel.normalizeGroupNames()
 	aggregateId := channel.AggregateId
 	inheritAggregateBaseURL := channel.InheritAggregateBaseURL
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockGroupNamesWithTx(tx, groups); err != nil {
+			return err
+		}
 		if includeAggregateLink {
 			// Keep the same aggregate -> channel lock order as aggregate deletion.
 			if err := validateChannelAggregateLinkWithTx(tx, channel, true); err != nil {
 				return err
 			}
+		}
+		var stored Channel
+		if keyMutation != nil {
+			if err := lockForUpdate(tx).First(&stored, "id = ?", channel.Id).Error; err != nil {
+				return err
+			}
+			previousKey, previousOtherInfo := stored.Key, stored.OtherInfo
+			if err := keyMutation(&stored); err != nil {
+				return err
+			}
+			channel.Key = stored.Key
+			if stored.Key != previousKey {
+				stored.clearPluginKeyBalanceDetails()
+				channel.OtherInfo = stored.OtherInfo
+			}
+			channel.prepareMultiKeyStateFromKey(stored.Key)
+			if stored.Key != previousKey {
+				updates := map[string]any{"key": stored.Key}
+				if stored.OtherInfo != previousOtherInfo {
+					updates["other_info"] = stored.OtherInfo
+				}
+				if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error; err != nil {
+					return err
+				}
+			}
+		} else if includeAggregateLink {
 			var existing Channel
 			if err := lockForUpdate(tx).Select("id").First(&existing, "id = ?", channel.Id).Error; err != nil {
 				return err
@@ -1095,13 +1174,13 @@ func (channel *Channel) updateWithNullableLimits(includeAggregateLink bool, setR
 			return err
 		}
 		if includeAggregateLink {
-			if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]interface{}{
+			if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
 				"aggregate_id":               aggregateId,
 				"inherit_aggregate_base_url": inheritAggregateBaseURL,
 			}).Error; err != nil {
 				return err
 			}
-			nullableLimits := map[string]interface{}{}
+			nullableLimits := map[string]any{}
 			if setRpmLimit {
 				nullableLimits["rpm_limit"] = channel.RpmLimit
 			}
@@ -1143,7 +1222,19 @@ func (channel *Channel) UpdateWithAggregateLink() error {
 // while preserving the distinction between an omitted nullable limit and an
 // explicitly cleared one.
 func (channel *Channel) UpdateWithAggregateLinkAndNullableLimits(setRpmLimit bool, setConcurrencyLimit bool) error {
-	return channel.updateWithNullableLimits(true, setRpmLimit, setConcurrencyLimit)
+	return channel.updateWithNullableLimits(true, setRpmLimit, setConcurrencyLimit, nil)
+}
+
+// UpdateWithAggregateLinkAndNullableLimitsAndKeyMutation persists a complete
+// channel edit and a key mutation in one transaction. The callback sees the
+// locked row so a concurrent credential refresh cannot make the edit restore
+// an old key, and a failed edit cannot commit the key alone.
+func (channel *Channel) UpdateWithAggregateLinkAndNullableLimitsAndKeyMutation(
+	setRpmLimit bool,
+	setConcurrencyLimit bool,
+	keyMutation func(stored *Channel) error,
+) error {
+	return channel.updateWithNullableLimits(true, setRpmLimit, setConcurrencyLimit, keyMutation)
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
@@ -1398,7 +1489,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	}()
 	// The status, the key statuses and the status reason are written from the
 	// stored row, keeping what another writer stores in other_info meanwhile.
-	written, err := UpdateChannelOtherInfo(channelId, func(channel *Channel) (map[string]any, error) {
+	written, err := UpdateChannelOtherInfo(channelId, func(_ *gorm.DB, channel *Channel) (map[string]any, error) {
 		shouldUpdateAbilities = false
 		// Check the stored row too, since this node's cache may be stale.
 		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
@@ -1496,11 +1587,9 @@ func DisableChannelByTag(tag string) error {
 func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) error {
 	updateData := Channel{}
 	shouldReCreateAbilities := false
-	updatedTag := tag
 	// 如果 newTag 不为空且不等于 tag，则更新 tag
 	if newTag != nil && *newTag != tag {
 		updateData.Tag = newTag
-		updatedTag = *newTag
 	}
 	if modelMapping != nil {
 		updateData.ModelMapping = modelMapping
@@ -1511,7 +1600,12 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 	}
 	if group != nil && *group != "" {
 		shouldReCreateAbilities = true
-		updateData.Group = *group
+		groups := normalizeOrderedPolicyValues(strings.Split(*group, ","))
+		if len(groups) == 0 {
+			return errors.New("channel group cannot be empty")
+		}
+		normalizedGroup := strings.Join(groups, ",")
+		updateData.Group = normalizedGroup
 	}
 	if priority != nil {
 		updateData.Priority = priority
@@ -1526,27 +1620,71 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 		updateData.HeaderOverride = headerOverride
 	}
 
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
 	if shouldReCreateAbilities {
-		channels, err := GetChannelsByTag(updatedTag, false, false)
-		if err == nil {
-			for _, channel := range channels {
-				err = channel.UpdateAbilities(nil)
-				if err != nil {
-					common.SysLog(common.LogText("failed to update abilities: channel_id=%d, tag=%s, error=%v", channel.Id, channel.GetTag(), err))
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			var candidates []Channel
+			if err := tx.Where("tag = ?", tag).Order("id ASC").Find(&candidates).Error; err != nil {
+				return err
+			}
+			if len(candidates) == 0 {
+				return nil
+			}
+			groupNames := make([]string, 0)
+			ids := make([]int, 0, len(candidates))
+			for i := range candidates {
+				ids = append(ids, candidates[i].Id)
+				if updateData.Group != "" {
+					candidates[i].Group = updateData.Group
+				}
+				groupNames = append(groupNames, candidates[i].normalizeGroupNames()...)
+			}
+			if err := lockGroupNamesWithTx(tx, groupNames); err != nil {
+				return err
+			}
+
+			var channels []Channel
+			if err := lockForUpdate(tx).
+				Where("id IN ? AND tag = ?", ids, tag).
+				Order("id ASC").
+				Find(&channels).Error; err != nil {
+				return err
+			}
+			if len(channels) != len(ids) {
+				return errors.New("channels changed during tag update; retry the operation")
+			}
+			for i := range channels {
+				if updateData.Group == "" && !groupNamesCovered(groupNames, channels[i].GetGroups()) {
+					return errors.New("channel groups changed during tag update; retry the operation")
+				}
+				if updateData.Group != "" {
+					channels[i].Group = updateData.Group
+				}
+				if err := tx.Model(&Channel{}).Where("id = ?", channels[i].Id).Updates(updateData).Error; err != nil {
+					return err
+				}
+				if err := tx.First(&channels[i], "id = ?", channels[i].Id).Error; err != nil {
+					return err
+				}
+				if err := channels[i].UpdateAbilities(tx); err != nil {
+					return err
 				}
 			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
+		InvalidatePricingCache()
 	} else {
+		if err := DB.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error; err != nil {
+			return err
+		}
 		err := UpdateAbilityByTag(tag, newTag, priority, weight)
 		if err != nil {
 			return err
 		}
 	}
+	defer BumpSyncTopic(SyncTopicChannels)
 	return nil
 }
 
@@ -1566,7 +1704,21 @@ func updateChannelUsedQuota(id int, quota int) {
 }
 
 func DeleteChannelByStatus(status int64) (int64, error) {
-	return deleteChannels(func(tx *gorm.DB) ([]int, error) {
+	_, deletedCount, err := deleteChannels(false, func(tx *gorm.DB) ([]int, error) {
+		var channelIds []int
+		query := lockForUpdate(tx.Model(&Channel{})).
+			Where("status = ?", status).
+			Order("id ASC")
+		if err := query.Pluck("id", &channelIds).Error; err != nil {
+			return nil, err
+		}
+		return channelIds, nil
+	})
+	return deletedCount, err
+}
+
+func DeleteChannelByStatusWithSnapshots(status int64) ([]*Channel, int64, error) {
+	return deleteChannels(true, func(tx *gorm.DB) ([]int, error) {
 		var channelIds []int
 		query := lockForUpdate(tx.Model(&Channel{})).
 			Where("status = ?", status).
@@ -1579,7 +1731,21 @@ func DeleteChannelByStatus(status int64) (int64, error) {
 }
 
 func DeleteDisabledChannel() (int64, error) {
-	return deleteChannels(func(tx *gorm.DB) ([]int, error) {
+	_, deletedCount, err := deleteChannels(false, func(tx *gorm.DB) ([]int, error) {
+		var channelIds []int
+		query := lockForUpdate(tx.Model(&Channel{})).
+			Where("status IN ?", []int{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled}).
+			Order("id ASC")
+		if err := query.Pluck("id", &channelIds).Error; err != nil {
+			return nil, err
+		}
+		return channelIds, nil
+	})
+	return deletedCount, err
+}
+
+func DeleteDisabledChannelsWithSnapshots() ([]*Channel, int64, error) {
+	return deleteChannels(true, func(tx *gorm.DB) ([]int, error) {
 		var channelIds []int
 		query := lockForUpdate(tx.Model(&Channel{})).
 			Where("status IN ?", []int{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled}).
@@ -1790,36 +1956,53 @@ func GetChannelsByIds(ids []int) ([]*Channel, error) {
 }
 
 func BatchSetChannelTag(ids []int, tag *string) error {
-	// 开启事务
-	tx := DB.Begin()
-	if tx.Error != nil {
-		return tx.Error
+	ids = normalizeChannelBatchIDs(ids)
+	if len(ids) == 0 {
+		return nil
 	}
-
-	// 更新标签
-	err := tx.Model(&Channel{}).Where("id in (?)", ids).Update("tag", tag).Error
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-
-	// update ability status
-	channels, err := GetChannelsByIds(ids)
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-
-	for _, channel := range channels {
-		err = channel.UpdateAbilities(tx)
-		if err != nil {
-			tx.Rollback()
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		var channels []Channel
+		if err := tx.Model(&Channel{}).Select("id, "+commonGroupCol).Where("id IN ?", ids).Order("id ASC").Find(&channels).Error; err != nil {
 			return err
 		}
-	}
+		if len(channels) != len(ids) {
+			return errors.New("one or more target channels no longer exist")
+		}
+		groupNames := make([]string, 0)
+		for i := range channels {
+			groupNames = append(groupNames, channels[i].GetGroups()...)
+		}
+		if err := lockGroupNamesWithTx(tx, groupNames); err != nil {
+			return err
+		}
 
-	// 提交事务
-	if err = tx.Commit().Error; err != nil {
+		channels = nil
+		if err := lockForUpdate(tx.Model(&Channel{})).
+			Select("id, models, status, priority, weight, tag, channel_info, other_info, "+commonGroupCol).
+			Where("id IN ?", ids).
+			Order("id ASC").
+			Find(&channels).Error; err != nil {
+			return err
+		}
+		if len(channels) != len(ids) {
+			return errors.New("one or more target channels no longer exist")
+		}
+		for i := range channels {
+			if !groupNamesCovered(groupNames, channels[i].GetGroups()) {
+				return errors.New("channel groups changed during tag update; retry the operation")
+			}
+		}
+		if err := tx.Model(&Channel{}).Where("id IN ?", ids).Update("tag", tag).Error; err != nil {
+			return err
+		}
+		for i := range channels {
+			channels[i].Tag = tag
+			if err := channels[i].UpdateAbilities(tx); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	BumpSyncTopic(SyncTopicChannels)

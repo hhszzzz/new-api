@@ -339,7 +339,7 @@ export function usePromptAuditColumns(options: {
                   role='status'
                   className='text-destructive mt-1 flex flex-wrap items-center gap-1.5 text-xs'
                 >
-                  <span>{t('Failed to load prompt audits')}</span>
+                  <span>{t('Failed to load prompt logs')}</span>
                   <Button
                     type='button'
                     variant='ghost'

@@ -156,7 +156,7 @@ function PromptAuditSettingsForm({
       const result = await updatePromptAuditConfig(payload)
       if (!result.success || !result.data) {
         throw new Error(
-          result.message || t('Failed to save prompt audit settings')
+          result.message || t('Failed to save prompt log settings')
         )
       }
       return result
@@ -168,7 +168,7 @@ function PromptAuditSettingsForm({
         setConfig(promptAuditConfigDraft(result.data))
         setEndpoints(promptAuditEndpointDrafts(result.data.endpoints))
       }
-      toast.success(t('Prompt audit settings saved'))
+      toast.success(t('Prompt log settings saved'))
     },
     onError: (error) => toast.error(error.message),
   })
@@ -275,7 +275,7 @@ function PromptAuditSettingsForm({
 
   return (
     <SectionPageLayout>
-      <SectionPageLayout.Title>{t('Prompt audit')}</SectionPageLayout.Title>
+      <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         <Button
           disabled={
@@ -350,7 +350,7 @@ export function PromptAuditSettings() {
       const result = await getPromptAuditConfig()
       if (!result.success || !result.data) {
         throw new Error(
-          result.message || t('Failed to load prompt audit settings')
+          result.message || t('Failed to load prompt log settings')
         )
       }
       return result
@@ -383,7 +383,7 @@ export function PromptAuditSettings() {
   ) {
     return (
       <SectionPageLayout>
-        <SectionPageLayout.Title>{t('Prompt audit')}</SectionPageLayout.Title>
+        <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
         <SectionPageLayout.Content>
           <LoadingState />
         </SectionPageLayout.Content>
@@ -395,11 +395,11 @@ export function PromptAuditSettings() {
   if (error || !configQuery.data?.data) {
     return (
       <SectionPageLayout>
-        <SectionPageLayout.Title>{t('Prompt audit')}</SectionPageLayout.Title>
+        <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
         <SectionPageLayout.Content>
           <ErrorState
             description={
-              error?.message || t('Prompt audit settings are unavailable')
+              error?.message || t('Prompt log settings are unavailable')
             }
             onRetry={() =>
               void queryClient.invalidateQueries({ queryKey: ['prompt-audit'] })

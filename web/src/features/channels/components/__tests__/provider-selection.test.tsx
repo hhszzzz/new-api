@@ -817,6 +817,38 @@ test('built-in and plugin providers with the same name remain distinct and plugi
   expect(select).toHaveBeenCalledWith({ kind: 'plugin', key: 'provider-video' })
 })
 
+test('plugin names follow the interface language and remain searchable by their source name', async () => {
+  const language = createInstance()
+  await language.init({
+    lng: 'zh',
+    fallbackLng: 'en',
+    resources: { en: { translation: {} }, zh },
+  })
+  const user = userEvent.setup()
+  render(
+    <I18nextProvider i18n={language}>
+      <ChannelProviderPicker
+        plugins={[
+          {
+            ...extensionPlugin,
+            name_i18n: { en: 'Sora Video', zh: 'Sora 视频' },
+          },
+        ]}
+        canBindPlugin
+        loading={false}
+        failed={false}
+        disabled={false}
+        onRetry={vi.fn()}
+        onSelect={vi.fn()}
+      />
+    </I18nextProvider>
+  )
+  await user.click(screen.getByRole('tab', { name: '插件' }))
+  expect(screen.getByText('Sora 视频')).toBeVisible()
+  await user.type(screen.getByRole('combobox'), 'Sora Video')
+  expect(screen.getByText('Sora 视频')).toBeVisible()
+})
+
 test('searching a known type number selects that type and an unknown positive number remains usable', async () => {
   const select = vi.fn()
   const user = userEvent.setup()

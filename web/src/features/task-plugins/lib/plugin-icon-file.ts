@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { fetchFromPluginSite } from './plugin-site'
+import { pluginDownloadSignal, readPluginResponseBytes } from './plugin-url'
 
 /** Mirrors the gateway's cap on an uploaded plugin logo. */
 export const MAX_PLUGIN_ICON_BYTES = 512 * 1024
@@ -68,11 +69,11 @@ export async function encodePluginIconFile(file: File): Promise<string> {
   return `data:${mediaType};base64,${bytesToBase64(bytes)}`
 }
 
-async function sha256Hex(
-  bytes: Uint8Array<ArrayBuffer>
-): Promise<string | null> {
+async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
   if (!globalThis.crypto?.subtle) return null
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes)
+  const input = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(input).set(bytes)
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', input)
   return [...new Uint8Array(digest)]
     .map((byte) => byte.toString(16).padStart(2, '0'))
     .join('')
@@ -99,6 +100,7 @@ export type FetchPluginIconOptions = {
   /** Index-declared digest; a mismatch yields null so a swapped file is never shown or stored. */
   sha256?: string
   fetchImpl?: typeof fetch
+  signal?: AbortSignal
 }
 
 /**
@@ -114,7 +116,12 @@ export async function fetchPluginIconDataUri(
   url: string,
   options: FetchPluginIconOptions = {}
 ): Promise<string | null> {
-  const pathname = new URL(url).pathname
+  let pathname: string
+  try {
+    pathname = new URL(url).pathname
+  } catch {
+    return null
+  }
   const declared = pluginIconMediaType(pathname)
   // A file named by its digest (community files) has no extension.
   if (!declared && /\.[^/]*$/.test(pathname)) return null
@@ -123,19 +130,32 @@ export async function fetchPluginIconDataUri(
   try {
     // Revalidate so a logo republished in place is not read from a stale
     // cache and dropped by the digest check.
-    response = await fetchImpl(url, { cache: 'no-cache' })
+    response = await fetchImpl(url, {
+      cache: 'no-cache',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      signal: pluginDownloadSignal(options.signal),
+    })
   } catch {
     return null
   }
-  if (!response.ok) return null
-  const bytes = new Uint8Array(await response.arrayBuffer())
-  if (bytes.length === 0 || bytes.length > MAX_PLUGIN_ICON_BYTES) return null
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined)
+    return null
+  }
+  let bytes: Uint8Array
+  try {
+    bytes = await readPluginResponseBytes(response, MAX_PLUGIN_ICON_BYTES)
+  } catch {
+    return null
+  }
+  if (bytes.length === 0) return null
   const mediaType = declared ?? sniffPluginIconMediaType(bytes)
   if (!mediaType) return null
   const expected = options.sha256?.trim().toLowerCase()
   if (expected) {
     const actual = await sha256Hex(bytes)
-    if (actual !== null && actual !== expected) return null
+    if (actual !== expected) return null
   }
   return `data:${mediaType};base64,${bytesToBase64(bytes)}`
 }

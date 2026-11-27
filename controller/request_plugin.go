@@ -114,11 +114,18 @@ func normalizeRequestPluginInstances(instances []request_plugin_setting.Instance
 		if instance.Groups == nil {
 			instance.Groups = []string{}
 		}
+		groups := make([]string, 0, len(instance.Groups))
 		for _, group := range instance.Groups {
+			group = strings.TrimSpace(group)
 			if strings.TrimSpace(group) == "" {
 				return nil, common.NewMessage("Request plugin instance {{name}} has an empty group", map[string]any{"name": instance.Name})
 			}
+			if slices.Contains(groups, group) {
+				continue
+			}
+			groups = append(groups, group)
 		}
+		instance.Groups = groups
 		models := make([]string, 0, len(instance.Models))
 		for _, name := range instance.Models {
 			name = strings.TrimSpace(name)

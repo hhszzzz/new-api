@@ -15,9 +15,8 @@ import (
 
 // Bounds of one public record entry.
 const (
-	maxRecordChanges    = 20
-	maxRecordPathRunes  = 256
-	maxRecordValueRunes = 64
+	maxRecordChanges   = 20
+	maxRecordPathRunes = 256
 )
 
 // pluginName is the plugin name a log shows, in every locale it has.
@@ -33,7 +32,8 @@ func pluginName(meta jsplugin.Meta) map[string]string {
 // leaves out the others.
 func recorded(entry relaycommon.RequestPluginRecord) bool {
 	return len(entry.Changes) > 0 || entry.Headers != nil || entry.ReasoningEffort != "" ||
-		len(entry.Media) > 0 || len(entry.Attachments) > 0 || entry.Masked > 0 || len(entry.Findings) > 0 || entry.Rejected != nil || entry.Unchecked
+		len(entry.Media) > 0 || len(entry.Attachments) > 0 || entry.Masked > 0 || len(entry.Findings) > 0 ||
+		len(entry.Notice) > 0 || entry.Rejected != nil || entry.Unchecked
 }
 
 // describeChanges lists the json.patch operations of effects as users read
@@ -67,14 +67,14 @@ func describeChanges(effects []requestpatch.Effect, before, after []byte) ([]rel
 	return changes, more
 }
 
-// describeValue shows a short scalar new value as it is, and only the type
-// and length of any other.
+// describeValue omits string contents from public logs and shows only their
+// type and length. Other short scalar values stay useful for diagnosing a
+// request without exposing prompt text.
 func describeValue(change *relaycommon.RequestPluginChange, raw []byte) {
 	value := gjson.ParseBytes(raw)
 	length := 0
 	switch {
-	case value.Type == gjson.String && utf8.RuneCountInString(value.Str) <= maxRecordValueRunes,
-		value.Type == gjson.Number, value.Type == gjson.True, value.Type == gjson.False, value.Type == gjson.Null:
+	case value.Type == gjson.Number, value.Type == gjson.True, value.Type == gjson.False, value.Type == gjson.Null:
 		change.Value = append([]byte(nil), value.Raw...)
 		return
 	case value.Type == gjson.String:

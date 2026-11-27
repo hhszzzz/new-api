@@ -106,7 +106,9 @@ test('the callback hides the query, sends it once and tells the login dialog', a
     },
     expect.anything()
   )
-  await waitFor(() => expect(messages).toEqual([{ channel_id: 7, step }]))
+  await waitFor(() =>
+    expect(messages).toEqual([{ channel_id: 7, state: 'xyz', step }])
+  )
 })
 
 test('a rejected callback shows the error and tells the dialog of its flow', async () => {

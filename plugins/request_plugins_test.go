@@ -704,6 +704,10 @@ func TestContentModerationPlugin(t *testing.T) {
 			{http.StatusInternalServerError, `{"error":{"message":"down"}}`, "moderation API returned HTTP 500"},
 			{http.StatusOK, `{"id":"modr-1"}`, "moderation API returned no results"},
 			{http.StatusOK, `not json`, "moderation API returned no results"},
+			{http.StatusOK, `{"results":[]}`, "moderation API returned no results"},
+			{http.StatusOK, `{"results":[{}]}`, "moderation API returned an invalid result"},
+			{http.StatusOK, `{"results":[{"flagged":true}]}`, "moderation API returned an invalid result"},
+			{http.StatusOK, `{"results":[{"flagged":false,"categories":{"violence":"false"}}]}`, "moderation API returned an invalid result"},
 		} {
 			_, calls, err := runModeration(t, defaults, "openai", "/v1/chat/completions", chat, tc.status, tc.reply)
 			var transformErr *jsplugin.TransformError
@@ -713,6 +717,10 @@ func TestContentModerationPlugin(t *testing.T) {
 			assert.NotContains(t, transformErr.Thrown, "question", "the error leaves the request text out")
 			assert.Len(t, calls, 1)
 		}
+		_, _, err := runModeration(t, map[string]any{"scope": "all_user"}, "openai", "/v1/chat/completions", chat, http.StatusOK, moderationResult(map[string]bool{"violence": false}))
+		var transformErr *jsplugin.TransformError
+		require.ErrorAs(t, err, &transformErr)
+		assert.Contains(t, transformErr.Thrown, "moderation API returned an incomplete result")
 	})
 }
 
@@ -851,9 +859,18 @@ func TestContentModerationLongText(t *testing.T) {
 		raw, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
 		assert.LessOrEqual(t, len(raw), mib)
-		inputs = append(inputs, gjson.GetBytes(raw, "input"))
+		input := gjson.GetBytes(raw, "input")
+		inputs = append(inputs, input)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(moderationResult(map[string]bool{"violence": len(inputs) == flagCall})))
+		resultCount := 1
+		if input.IsArray() && input.Get("0").Type == gjson.String {
+			resultCount = len(input.Array())
+		}
+		categories := make([]map[string]bool, resultCount)
+		for index := range categories {
+			categories[index] = map[string]bool{"violence": len(inputs) == flagCall}
+		}
+		_, _ = w.Write([]byte(moderationResult(categories...)))
 	}))
 	t.Cleanup(server.Close)
 	config := map[string]any{"url": server.URL + "/v1/moderations"}
@@ -897,12 +914,13 @@ func TestContentModerationLongText(t *testing.T) {
 	assert.True(t, strings.HasPrefix(result.Rejected.Message, "The request is too long for content moderation"), result.Rejected.Message)
 	assert.Empty(t, inputs)
 
-	// The text takes three requests, so one of the three images is checked.
+	// The text takes three requests; the three images share the fourth request.
 	inputs = nil
 	result = dryRunBuiltIn(t, "content-moderation", config, chat(long, tinyImage, tinyImage, tinyImage))
 	assert.Nil(t, result.Rejected)
 	require.Len(t, inputs, 4)
 	assert.Equal(t, "image_url", inputs[3].Get("0.type").Str)
+	assert.Equal(t, "image_url", inputs[3].Get("2.type").Str)
 	assert.Equal(t, long, joined())
 
 	// A reply too.
@@ -1211,13 +1229,29 @@ func TestRequestFilterKeywords(t *testing.T) {
 		})
 	}
 
-	result = dryRunBuiltIn(t, "request-filter", config, userContent(fileAttachment("a.txt", "text/plain", []byte("fine")), tinyImage, `{"type":"file","file":{"file_id":"file-1"}}`))
+	result = dryRunBuiltIn(t, "request-filter", config, userContent(fileAttachment("a.txt", "text/plain", []byte("fine")), tinyImage))
 	assert.Nil(t, result.Rejected)
 	assert.Equal(t, []relaycommon.RequestPluginAttachment{
 		{Kind: "document", Mime: "text/plain", Status: "checked"},
 		{Kind: "image", Mime: "image/png", Status: "unchecked"},
-		{Kind: "document", Status: "unchecked", Reason: "reference"},
 	}, result.Record[0].Attachments)
+
+	result = dryRunBuiltIn(t, "request-filter", config, userContent(`{"type":"file","file":{"file_id":"file-1"}}`))
+	require.NotNil(t, result.Rejected)
+	assert.Equal(t, "request_filter_unchecked", result.Rejected.Code)
+	assert.Equal(t, []relaycommon.RequestPluginAttachment{{Kind: "document", Status: "unchecked", Reason: "reference"}}, result.Record[0].Attachments)
+
+	for name, attachment := range map[string]string{
+		"truncated text": fileAttachment("long.txt", "text/plain", []byte(strings.Repeat("a", 128*1024+1)+" Forbidden")),
+		"unreadable PDF": fileAttachment("broken.pdf", "application/pdf", []byte("not a PDF")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := dryRunBuiltIn(t, "request-filter", config, userContent(attachment))
+			require.NotNil(t, result.Rejected)
+			assert.Equal(t, "request_filter_unchecked", result.Rejected.Code)
+			assert.Equal(t, "attachment_unchecked", result.Steps[0].RuleID)
+		})
+	}
 
 	// Replies too, holding back the longest keyword.
 	replies := `{"keywords": "Forbidden\nab", "replies": true}`
@@ -1295,6 +1329,7 @@ func TestRequestFilterLegacyCheckedText(t *testing.T) {
 // request, off it goes as it is and the record says so.
 func TestRequestRedactAttachments(t *testing.T) {
 	text := fileAttachment("notes.txt", "text/plain", []byte("mail jane.doe@example.com"))
+	longText := fileAttachment("long.txt", "text/plain", []byte(strings.Repeat("a", 128*1024+1)))
 	pdf := fileAttachment("cv.pdf", "application/pdf", onePagePDF("mail jane.doe@example.com"))
 	clean := fileAttachment("clean.pdf", "application/pdf", onePagePDF("nothing here"))
 
@@ -1313,6 +1348,11 @@ func TestRequestRedactAttachments(t *testing.T) {
 	require.NotNil(t, result.Rejected)
 	assert.Equal(t, "sensitive_content", result.Rejected.Code)
 	assert.Equal(t, "email", result.Steps[0].RuleID)
+
+	result = dryRunBuiltIn(t, "request-redact", map[string]any{}, userContent(longText))
+	require.NotNil(t, result.Rejected)
+	assert.Equal(t, "sensitive_content", result.Rejected.Code)
+	assert.Equal(t, "attachment_truncated", result.Steps[0].RuleID)
 
 	body := userContent(pdf)
 	result = dryRunBuiltIn(t, "request-redact", map[string]any{"finalCheck": "off"}, body)
@@ -1374,8 +1414,8 @@ func changeSummaries(changes []relaycommon.RequestPluginChange) []string {
 	return summaries
 }
 
-// Images in the user message go to the moderation API one per request, an
-// inline one as its data and a remote one by URL; documents go as text.
+// Images in the user message go to the moderation API in one multimodal
+// request when they fit; inline images go as data and remote ones by URL.
 func TestContentModerationImagesAndDocuments(t *testing.T) {
 	var inputs []string
 	flagImages := false
@@ -1385,7 +1425,15 @@ func TestContentModerationImagesAndDocuments(t *testing.T) {
 		input := gjson.GetBytes(raw, "input")
 		inputs = append(inputs, input.Raw)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(moderationResult(map[string]bool{"violence": flagImages && input.Get("0.type").Str == "image_url"})))
+		resultCount := 1
+		if input.IsArray() && input.Get("0").Type == gjson.String {
+			resultCount = len(input.Array())
+		}
+		categories := make([]map[string]bool, resultCount)
+		for index := range categories {
+			categories[index] = map[string]bool{"violence": flagImages && input.Get("0.type").Str == "image_url"}
+		}
+		_, _ = w.Write([]byte(moderationResult(categories...)))
 	}))
 	t.Cleanup(server.Close)
 	url := server.URL + "/v1/moderations"
@@ -1396,8 +1444,7 @@ func TestContentModerationImagesAndDocuments(t *testing.T) {
 	result := dryRunBuiltIn(t, "content-moderation", map[string]any{"url": url}, body)
 	require.Nil(t, result.Rejected)
 	assert.Equal(t, []string{`["Please read.","The plan"]`,
-		`[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]`,
-		`[{"type":"image_url","image_url":{"url":"https://example.com/cat.png"}}]`}, inputs)
+		`[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"image_url","image_url":{"url":"https://example.com/cat.png"}}]`}, inputs)
 	assert.Equal(t, []relaycommon.RequestPluginAttachment{
 		{Kind: "image", Mime: "image/png", Status: "checked"},
 		{Kind: "image", Status: "checked"},
@@ -1415,4 +1462,39 @@ func TestContentModerationImagesAndDocuments(t *testing.T) {
 	require.NotNil(t, result.Rejected)
 	assert.Equal(t, "moderation.flagged", result.Rejected.Code)
 	assert.Equal(t, []string{`[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]`}, inputs)
+}
+
+func TestContentModerationRejectsUncheckedAttachments(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(moderationResult(map[string]bool{"violence": false})))
+	}))
+	t.Cleanup(server.Close)
+	config := map[string]any{"url": server.URL + "/v1/moderations"}
+
+	tooMany := userContent(
+		fileAttachment("one.txt", "text/plain", []byte("one")),
+		fileAttachment("two.txt", "text/plain", []byte("two")),
+		fileAttachment("three.txt", "text/plain", []byte("three")),
+		fileAttachment("four.txt", "text/plain", []byte("four")),
+		fileAttachment("five.txt", "text/plain", []byte("five")),
+	)
+	result := dryRunBuiltIn(t, "content-moderation", config, tooMany)
+	require.NotNil(t, result.Rejected)
+	assert.Equal(t, "moderation.too_long", result.Rejected.Code)
+	assert.Zero(t, calls)
+
+	truncated := userContent(fileAttachment("long.txt", "text/plain", []byte(strings.Repeat("a", 10001))))
+	result = dryRunBuiltIn(t, "content-moderation", config, truncated)
+	require.NotNil(t, result.Rejected)
+	assert.Equal(t, "moderation.too_long", result.Rejected.Code)
+	assert.Zero(t, calls)
+
+	unreadable := userContent(fileAttachment("broken.pdf", "application/pdf", []byte("not a PDF")))
+	result = dryRunBuiltIn(t, "content-moderation", config, unreadable)
+	require.NotNil(t, result.Rejected)
+	assert.Equal(t, "moderation.attachment_unchecked", result.Rejected.Code)
+	assert.Zero(t, calls)
 }

@@ -42,7 +42,7 @@ type UseChannelMutateFormParams = {
   currentRow?: Channel | null
   isEditing: boolean
   isMultiKeyChannel: boolean
-  onSuccess: () => void
+  onSuccess: (channelId: number | undefined, data: ChannelFormValues) => void
 }
 
 type ChannelMutateRequest = {
@@ -130,7 +130,7 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
     onSuccess: (result, request) => {
       if (!request.isCurrent()) return
       toast.success(t(result.messageKey))
-      props.onSuccess()
+      props.onSuccess(result.channelId, request.data)
     },
     onError: (error: unknown, request) => {
       if (!request.isCurrent()) return

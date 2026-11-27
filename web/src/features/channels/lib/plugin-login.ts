@@ -174,31 +174,75 @@ export function isPluginLoginPolling(step: PluginLoginStep | null): boolean {
   return step?.type === 'device' || step?.type === 'pending'
 }
 
-const STEP_TYPES = new Set<string>([
-  'redirect',
-  'paste',
-  'device',
-  'pending',
-  'fields',
-  'done',
+const localizedTextSchema = z
+  .union([z.string(), z.record(z.string(), z.string())])
+  .nullish()
+
+const pluginLoginStepSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('redirect'), url: z.string().min(1) }),
+  z.object({
+    type: z.literal('paste'),
+    url: z.string().min(1),
+    hint: localizedTextSchema,
+  }),
+  z.object({
+    type: z.literal('device'),
+    user_code: z.string().min(1),
+    verification_uri: z.string().min(1),
+    verification_uri_complete: z.string().optional(),
+    interval: z.number().finite().optional(),
+    expires_at: z.number().finite().optional(),
+  }),
+  z.object({
+    type: z.literal('pending'),
+    interval: z.number().finite().optional(),
+  }),
+  z.object({
+    type: z.literal('fields'),
+    fields: z.array(
+      z.object({
+        name: z.string().min(1),
+        label: localizedTextSchema,
+        type: z.enum(['text', 'password', 'textarea']),
+        required: z.boolean().optional(),
+        placeholder: localizedTextSchema,
+        description: localizedTextSchema,
+      })
+    ),
+  }),
+  z.object({
+    type: z.literal('done'),
+    credential: z
+      .object({
+        index: z.number().int().nonnegative(),
+        label: z.string().optional(),
+        account_id: z.string().optional(),
+        expires_at: z.number().finite().optional(),
+        needs_login: z.boolean().optional(),
+      })
+      .optional(),
+  }),
 ])
 
 /**
- * Reads a callback page message for one channel. BroadcastChannel only
- * delivers same-origin messages, so the check covers shape and channel only.
+ * Reads a callback for this flow, including when multiple tabs are logging
+ * into different credentials on the same channel.
  */
 export function readPluginLoginMessage(
   data: unknown,
-  channelId: number
+  channelId: number,
+  flow: string | null
 ): PluginLoginStep | null {
-  if (!data || typeof data !== 'object') return null
-  const message = data as { channel_id?: unknown; step?: unknown }
-  if (message.channel_id !== channelId) return null
-  const step = message.step as { type?: unknown } | null | undefined
-  if (!step || typeof step !== 'object' || typeof step.type !== 'string') {
-    return null
+  if (!flow || !data || typeof data !== 'object') return null
+  const message = data as {
+    channel_id?: unknown
+    state?: unknown
+    step?: unknown
   }
-  return STEP_TYPES.has(step.type) ? (step as PluginLoginStep) : null
+  if (message.channel_id !== channelId || message.state !== flow) return null
+  const result = pluginLoginStepSchema.safeParse(message.step)
+  if (!result.success) return null
+  return result.data
 }
 
 /**

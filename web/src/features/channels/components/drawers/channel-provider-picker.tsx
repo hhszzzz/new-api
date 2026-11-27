@@ -36,6 +36,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { AutoGroupFlowBorder } from '@/features/keys/components/auto-group-visuals'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
+import { localizedPluginName } from '@/features/task-plugins/lib/plugin-name'
 import { useMediaQuery } from '@/hooks/use-media-query'
 import { resolveLocalizedText } from '@/lib/localized-text'
 
@@ -120,16 +121,17 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
           continue
         }
         for (const plugin of props.plugins) {
+          const pluginName = localizedPluginName(plugin, i18n.language)
           entries.push({
             id: `plugin:${plugin.key}`,
-            label: plugin.name,
+            label: pluginName,
             target: { kind: 'plugin', key: plugin.key },
             plugin,
             description: resolveLocalizedText(
               plugin.description,
               i18n.language
             ),
-            searchText: `${plugin.name} ${plugin.key} ${pluginAliases.get(plugin.key) ?? ''}`,
+            searchText: `${pluginName} ${plugin.name} ${plugin.key} ${pluginAliases.get(plugin.key) ?? ''}`,
           })
         }
       } else if (filter !== 'plugin') {
@@ -153,7 +155,7 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
         const extensionSummary = extensions
           .map((plugin) =>
             [
-              plugin.name,
+              localizedPluginName(plugin, i18n.language),
               resolveLocalizedText(plugin.description, i18n.language),
             ]
               .filter(Boolean)
@@ -171,9 +173,11 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
             ? t(presentation.detailKey)
             : undefined,
           badge: presentation?.badge,
-          extensionNames: extensions.map((plugin) => plugin.name).join(' · '),
+          extensionNames: extensions
+            .map((plugin) => localizedPluginName(plugin, i18n.language))
+            .join(' · '),
           extensionSummary,
-          searchText: `${option.value} ${option.label} ${t(option.label)} ${extensions.map((plugin) => `${plugin.name} ${plugin.key}`).join(' ')}`,
+          searchText: `${option.value} ${option.label} ${t(option.label)} ${extensions.map((plugin) => `${localizedPluginName(plugin, i18n.language)} ${plugin.name} ${plugin.key}`).join(' ')}`,
         })
       }
     }

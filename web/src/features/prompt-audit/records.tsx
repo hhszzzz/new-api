@@ -147,7 +147,7 @@ export function PromptAuditRecords() {
         page_size: pagination.pageSize,
       })
       if (!result.success || !result.data) {
-        throw new Error(result.message || t('Failed to load prompt audits'))
+        throw new Error(result.message || t('Failed to load prompt logs'))
       }
       return result.data
     },
@@ -159,7 +159,7 @@ export function PromptAuditRecords() {
       const result = await getPromptAuditStats(statsParams)
       if (!result.success || !result.data) {
         throw new Error(
-          result.message || t('Failed to load prompt audit statistics')
+          result.message || t('Failed to load prompt log statistics')
         )
       }
       return result.data
@@ -225,7 +225,7 @@ export function PromptAuditRecords() {
         queryFn: async () => {
           const result = await listPromptAudits(params)
           if (!result.success || !result.data) {
-            throw createServerError(result, t('Failed to load prompt audits'))
+            throw createServerError(result, t('Failed to load prompt logs'))
           }
           return result.data
         },
@@ -398,7 +398,7 @@ export function PromptAuditRecords() {
   return (
     <>
       <SectionPageLayout fixedContent>
-        <SectionPageLayout.Title>{t('Prompt audit')}</SectionPageLayout.Title>
+        <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
         <SectionPageLayout.Actions>
           {canDelete && selectedIDs.length > 0 && (
             <Button variant='destructive' onClick={() => openDelete()}>
@@ -417,9 +417,9 @@ export function PromptAuditRecords() {
                 isLoading={listQuery.isLoading}
                 isFetching={listQuery.isFetching}
                 compactPagination={isMobile}
-                emptyTitle={t('No prompt audit records found')}
+                emptyTitle={t('No prompt log records found')}
                 emptyDescription={t(
-                  'Prompt audit records will appear after inspected requests.'
+                  'Prompt log records appear after requests are inspected.'
                 )}
                 skeletonKeyPrefix='prompt-audit-skeleton'
                 applyHeaderSize

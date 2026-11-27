@@ -166,6 +166,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
+	if requestChanged {
+		if auditErr := middleware.ReinspectRelayPromptAfterRequestProcessing(c, relayFormat, relayInfo.OriginModelName, request); auditErr != nil {
+			newAPIError = auditErr
+			service.RecordRelayErrorLog(c, relayInfo.ChannelId, auditErr, relayInfo)
+			return
+		}
+	}
 	if relayFormat == types.RelayFormatGemini {
 		relay.ConfigureGeminiBillingModel(relayInfo)
 	}
@@ -319,9 +326,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			c.Request.Body = io.NopCloser(bodyStorage)
 			finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
-			// The request is now handed to the selected channel; only at this
-			// point does a store-only audit row describe something forwarded.
-			service.CommitPromptAuditStored(c)
 			forwarded = true
 
 			switch relayFormat {
@@ -762,10 +766,6 @@ func RelayMidjourney(c *gin.Context) {
 		}
 		service.AppendUsedChannel(c, channel.Id)
 	}
-	// The request is handed to the Midjourney handler; any pending store-only
-	// audit row describes a request that is actually being forwarded now.
-	service.CommitPromptAuditStored(c)
-
 	var mjErr *taskdto.MidjourneyResponse
 	switch relayInfo.RelayMode {
 	case relayconstant.RelayModeMidjourneyNotify:
@@ -827,6 +827,9 @@ func midjourneyRequestPlugins(c *gin.Context, relayInfo *relaycommon.RelayInfo) 
 		channelID = relayInfo.ChannelId
 		_, apiErr = requestplugin.TaskAttempt(c, relayInfo)
 		relayInfo.SetRequestPluginIngress(relayInfo.RequestPluginSteps, relayInfo.RequestPluginRecord)
+		if apiErr == nil {
+			apiErr = service.ReinspectTaskPromptAfterRequestProcessing(c, string(types.RelayFormatMjProxy), common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+		}
 	}
 	if apiErr != nil {
 		service.RecordRelayErrorLog(c, channelID, apiErr, relayInfo)
@@ -1060,6 +1063,12 @@ func executeTaskSubmissionWith(
 			diagnostics.failed(stage, "request_decode", taskErr, false)
 			return nil, taskErr
 		}
+		if auditErr := service.ReinspectTaskPromptAfterRequestProcessing(c, string(format), ingressModel); auditErr != nil {
+			service.RecordRelayErrorLog(c, relayInfo.ChannelId, auditErr, relayInfo)
+			taskErr = requestplugin.TaskError(auditErr)
+			diagnostics.failed(stage, "prompt_audit", taskErr, false)
+			return nil, taskErr
+		}
 	}
 
 	retryParam := buildRelayRetryParam(c, relayInfo)
@@ -1131,7 +1140,6 @@ func executeTaskSubmissionWith(
 			break
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
-		service.CommitPromptAuditStored(c)
 
 		stage = "submit"
 		func() {
@@ -1467,6 +1475,8 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason = "task_accepted"
 	case requestplugin.Stopped(taskErr):
 		stop.Reason, stop.Source = "local_rejection", "plugin"
+	case taskErr.LocalError && taskErr.Code == string(hosttypes.ErrorCodePromptAuditUnavailable):
+		stop.Reason = "local_rejection"
 	case service.ShouldSkipRetryAfterChannelAffinityFailure(c):
 		stop.Reason, stop.Source = "strict_session", "session_rule"
 		if source := service.RequestPolicy(c).SessionModeSource; source != "" {

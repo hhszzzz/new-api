@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -180,31 +181,50 @@ func TaskAttempt(c *gin.Context, info *relaycommon.RelayInfo) (bool, *types.NewA
 // same bytes.
 func TaskEgress(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (io.Reader, *types.NewAPIError) {
 	plan := planOf(c)
-	if plan == nil {
-		return body, nil
-	}
-	call := attemptCall(c, info)
-	// The upstream body is the vendor's, whatever protocol the client used.
-	call.Stage, call.Format = StageEgress, string(relaytypes.RelayFormatTask)
-	if len(plan.scope(StageEgress, call.Group, call.Model, call.Bound)) == 0 {
-		return body, nil
-	}
-	var raw []byte
-	if body != nil {
-		var err error
-		if raw, err = io.ReadAll(body); err != nil {
-			return nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+	if plan != nil {
+		call := attemptCall(c, info)
+		// The upstream body is the vendor's, whatever protocol the client used.
+		call.Stage, call.Format = StageEgress, string(relaytypes.RelayFormatTask)
+		if len(plan.scope(StageEgress, call.Group, call.Model, call.Bound)) > 0 {
+			if body != nil {
+				if buffered, ok := body.(interface{ Bytes() []byte }); ok {
+					if raw := buffered.Bytes(); gjson.ValidBytes(raw) {
+						call.Body = raw
+						body = bytes.NewReader(raw)
+					}
+				} else {
+					raw, err := io.ReadAll(body)
+					if err != nil {
+						return nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+					}
+					body = bytes.NewReader(raw)
+					if gjson.ValidBytes(raw) {
+						call.Body = raw
+					}
+				}
+			}
+			outcome := plan.Run(c.Request.Context(), call)
+			info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
+			info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
+			if apiErr := settle(c, outcome); apiErr != nil {
+				return nil, apiErr
+			}
 		}
-		body = bytes.NewReader(raw)
 	}
-	if gjson.ValidBytes(raw) {
-		call.Body = raw
-	}
-	outcome := plan.Run(c.Request.Context(), call)
-	info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
-	info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
-	if apiErr := settle(c, outcome); apiErr != nil {
-		return nil, apiErr
+	if common.GetContextKeyBool(c, constant.ContextKeyPromptAuditChecked) {
+		if buffered, ok := body.(interface{ Bytes() []byte }); ok {
+			body = bytes.NewReader(buffered.Bytes())
+		}
+		// Task adapters construct fresh, replayable request bodies. Replay after
+		// inspection without allocating a second copy of any uploaded files.
+		if apiErr := service.ReinspectOutboundTaskPrompt(c, string(relaytypes.RelayFormatTask), info.OriginModelName, body); apiErr != nil {
+			return nil, apiErr
+		}
+		if reader, ok := body.(io.Seeker); ok {
+			if _, err := reader.Seek(0, io.SeekStart); err != nil {
+				return nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+			}
+		}
 	}
 	return body, nil
 }
@@ -360,23 +380,29 @@ var attemptStages = []struct {
 // override, which has the last word. It returns the body for the override;
 // the header.patch effects wait on info for ApplyHeaderOverride.
 func Outbound(c *gin.Context, info *relaycommon.RelayInfo, body []byte) ([]byte, *types.NewAPIError) {
+	return OutboundWithFormat(c, info, body, info.GetFinalRequestRelayFormat())
+}
+
+// OutboundWithFormat is used when the body is deliberately prepared before
+// protocol conversion, such as chat-to-Responses. format always names the
+// protocol of body, not the client request or the eventual upstream request.
+func OutboundWithFormat(c *gin.Context, info *relaycommon.RelayInfo, body []byte, format relaytypes.RelayFormat) ([]byte, *types.NewAPIError) {
 	plan := planOf(c)
 	if plan == nil {
 		return body, nil
+	}
+	if format == "" {
+		format = info.GetFinalRequestRelayFormat()
 	}
 	call := attemptCall(c, info)
 	call.Body = body
 	// Egress runs on the body the param override leaves.
 	for _, attempt := range attemptStages[:2] {
 		call.Stage, call.Late = attempt.stage, attempt.late
-		if attempt.stage == StageIngress {
-			// A late ingress hook sees the channel's request before outbound
-			// request hooks, so report the format of that request.
-			call.Format = string(info.GetFinalRequestRelayFormat())
-		} else {
-			// Outbound hooks run on the client-shaped body before conversion.
-			call.Format = plan.format
-		}
+		// Both hooks receive this same body. A channel may have converted it
+		// already, except when the caller explicitly supplies the pre-conversion
+		// format through OutboundWithFormat.
+		call.Format = string(format)
 		outcome := plan.Run(c.Request.Context(), call)
 		info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
 		info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
@@ -397,6 +423,28 @@ func Outbound(c *gin.Context, info *relaycommon.RelayInfo, body []byte) ([]byte,
 // attempt, after the channel param override. It changes nothing; an
 // instance can only stop the request.
 func Egress(c *gin.Context, info *relaycommon.RelayInfo, body []byte) *types.NewAPIError {
+	if common.GetContextKeyBool(c, constant.ContextKeyPromptAuditChecked) {
+		format := info.GetFinalRequestRelayFormat()
+		snapshot, err := service.PromptAuditSnapshotFromBody(format, c.Request.URL.Path, body)
+		if err != nil {
+			if service.PromptAuditEnforcesInput(c) {
+				return service.PromptAuditUnavailableError(c)
+			}
+			service.MarkDeferredPromptAuditCoverageIncomplete(c)
+		} else {
+			auditRequest := service.PromptAuditRequest{
+				Snapshot: snapshot, Protocol: string(format), Model: info.OriginModelName,
+				Stage: "request_processing", Stream: info.IsStream,
+				WordlistOnly: strings.HasPrefix(c.Request.URL.Path, "/v1/messages/count_tokens"),
+			}
+			if format == relaytypes.RelayFormatOpenAIResponses && gjson.GetBytes(body, "previous_response_id").Str != "" {
+				auditRequest.CoverageIncomplete = true
+			}
+			if apiErr := service.ReinspectPromptAfterRequestProcessing(c, auditRequest); apiErr != nil {
+				return apiErr
+			}
+		}
+	}
 	plan := planOf(c)
 	if plan == nil {
 		return nil
@@ -448,6 +496,10 @@ func attemptCall(c *gin.Context, info *relaycommon.RelayInfo) Call {
 		Model:   info.OriginModelName,
 		Group:   requestGroup(c),
 		Attempt: info.RetryIndex,
+	}
+	if info.TieredBillingSnapshot != nil {
+		dependencies, err := billingexpr.RequestInputDependenciesForExpression(info.TieredBillingSnapshot.ExprString)
+		call.BillingInputs, call.BillingInputsError = dependencies, err != nil
 	}
 	if plan := planOf(c); plan != nil && plan.submission != nil {
 		call.Format = plan.submission.format

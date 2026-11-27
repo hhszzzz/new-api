@@ -239,6 +239,33 @@ test('the page shows its title and each instance in order with its scope and plu
   ).not.toBeChecked()
 })
 
+test('keeps plugin-dependent editing disabled when plugin options fail to load', async () => {
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/request_plugin/instances') {
+      return { data: { success: true, data: { instances } } }
+    }
+    if (url === '/api/task_plugin_options') {
+      throw new Error('plugin options unavailable')
+    }
+    if (url === '/api/group/') {
+      return { data: { success: true, data: ['default', 'vip', 'svip'] } }
+    }
+    if (url === '/api/channel/models_enabled') {
+      return { data: { success: true, data: [] } }
+    }
+    throw new Error(`Unexpected GET ${url}`)
+  })
+  renderInstances()
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'plugin options unavailable'
+  )
+  expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+  expect(
+    screen.getByRole('button', { name: 'Edit Block secrets' })
+  ).toBeDisabled()
+})
+
 test('moving an instance down saves the whole list in the new order', async () => {
   const put = mockSave()
   const user = userEvent.setup()

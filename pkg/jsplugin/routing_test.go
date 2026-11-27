@@ -1250,6 +1250,10 @@ func TestReservedRouteNamespacesCoverConsolePages(t *testing.T) {
 		if name == "route" || strings.HasPrefix(name, "-") {
 			continue
 		}
-		assert.Contains(t, reservedRouteNamespaces, "/"+name, "console page /%s", name)
+		// TanStack flat files use dots for nested URLs and a trailing
+		// underscore to opt out of the parent route's layout.
+		root, _, _ := strings.Cut(name, ".")
+		root = strings.TrimSuffix(root, "_")
+		assert.Contains(t, reservedRouteNamespaces, "/"+root, "console page /%s", name)
 	}
 }

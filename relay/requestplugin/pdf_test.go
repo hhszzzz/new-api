@@ -158,6 +158,8 @@ func xrefRows(data []byte) []byte { return flateBytes(pngUp(data, 7)) }
 func TestPDFStreamDecodeBounds(t *testing.T) {
 	deadline := time.Now().Add(time.Minute)
 	content := string(flateBytes([]byte(textContent("Hidden"))))
+	corruptFlate := flateBytes([]byte(textContent("Partial")))
+	corruptFlate[len(corruptFlate)-1] ^= 0xff
 	chain := strings.Repeat("/FlateDecode ", maxPDFFilters+1)
 	predicted := string(flateBytes(pngUp([]byte(textContent("Rows")), 4)))
 	for _, test := range []struct {
@@ -171,6 +173,7 @@ func TestPDFStreamDecodeBounds(t *testing.T) {
 		{"parameters in an array", pdfStream("/Filter [/FlateDecode] /DecodeParms [6 0 R]", content), "<< /Predictor 12 /Columns 1048576 >>", extractedText{unchecked: uncheckedTooLarge}},
 		{"long filter chain", pdfStream("/Filter ["+chain+"]", content), "null", extractedText{unchecked: uncheckedTooLarge}},
 		{"predictor within bounds", pdfStream("/Filter /FlateDecode /DecodeParms 6 0 R", predicted), "<< /Predictor 12 /Columns 4 >>", extractedText{text: "Rows"}},
+		{"partial content stream", pdfStream("/Filter /FlateDecode", string(corruptFlate)), "null", extractedText{text: "Partial", truncated: true}},
 		{"one part past the bounds", "[7 0 R 8 0 R]", "<< /Predictor 12 /Columns 1048576 >>", extractedText{text: "Shown", truncated: true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -185,6 +188,17 @@ func TestPDFStreamDecodeBounds(t *testing.T) {
 			assert.Equal(t, test.want, pdfText(data, 100, deadline))
 		})
 	}
+	writer := newPDFWriter()
+	writer.pages()
+	writer.object(4, pdfStream("", textContent("Hello")))
+	writer.object(5, fontObject)
+	corruptXref := func(data []byte) []byte {
+		encoded := flateBytes(pngUp(data, 7))
+		encoded[len(encoded)-1] ^= 0xff
+		return encoded
+	}
+	data := writer.finish(writer.xref(6, writer.rows(1, 2, 3, 4, 5), xrefPredictor, corruptXref))
+	assert.Equal(t, extractedText{unchecked: uncheckedUnreadable}, pdfText(data, 100, deadline))
 }
 
 // checkPDF builds the cross-reference table the library builds and holds
@@ -309,4 +323,24 @@ func TestPDFToUnicodeBounds(t *testing.T) {
 	decoded := cmap.decode(strings.Repeat("A", 1<<20))
 	assert.Less(t, len(decoded), 1<<20)
 	assert.True(t, cmap.source.expired)
+
+	carry := parseToUnicode([]byte(`1 begincodespacerange <00> <FF> endcodespacerange
+1 beginbfrange <01> <03> <00FE> endbfrange`), &pdfSource{deadline: time.Now().Add(time.Minute)})
+	require.NotNil(t, carry)
+	assert.Equal(t, "\u00fe\u00ff\u0100", carry.decode("\x01\x02\x03"))
+}
+
+func TestPDFPredictorRejectsMalformedRows(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "unknown filter", data: []byte{5, 0}},
+		{name: "incomplete row", data: []byte{0, 0, 1}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := unpredict(test.data, 1)
+			assert.ErrorIs(t, err, errPDFSyntax)
+		})
+	}
 }

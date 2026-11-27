@@ -250,7 +250,7 @@ export function PromptAuditStorage() {
   ]
   return (
     <SectionPageLayout>
-      <SectionPageLayout.Title>{t('Prompt audit')}</SectionPageLayout.Title>
+      <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         {canImport && (
           <Button onClick={() => setImportOpen(true)}>

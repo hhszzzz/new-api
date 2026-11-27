@@ -869,6 +869,11 @@ func formatUserLogs(logs []*Log, startIdx int, canViewModelRouting bool) {
 			logs[i].ChannelId = 0
 			logs[i].ChannelName = ""
 			logs[i].UpstreamRequestId = ""
+		} else {
+			// Admin self-log views still contain user-scoped plugin history. Apply
+			// the stored-string redaction before decoding, then restrict admin_info
+			// below to the model-routing fields allowed in this view.
+			logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityAdmin)
 		}
 		var otherMap map[string]interface{}
 		parseErr := common.DecodeJsonUseNumber(strings.NewReader(logs[i].Other), &otherMap)

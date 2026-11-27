@@ -400,7 +400,7 @@ func runScheduledPlugin(ctx context.Context, channel *model.Channel, plugin *jsp
 // secrets. Credential data changes on refresh; account identity stays stable.
 func scheduledKeyIdentity(plugin *jsplugin.LoadedPlugin, line string) uint64 {
 	identity := "key\x00" + line
-	if credential, ok := jsplugin.ParseCredential(line); ok {
+	if credential, ok := jsplugin.ParseCredential(line); ok && credential.AccountID != "" {
 		identity = "account\x00" + credential.AccountID
 	}
 	sum := sha256.Sum256([]byte(plugin.Meta.Key + "\x00" + identity))

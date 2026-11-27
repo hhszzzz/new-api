@@ -386,6 +386,9 @@ func InspectPrompt(c *gin.Context, request PromptAuditRequest) (PromptAuditResul
 	if direction == "" {
 		direction = PromptAuditDirectionInput
 	}
+	if direction == PromptAuditDirectionInput {
+		setPromptAuditSnapshotBaseline(c, request.Snapshot)
+	}
 
 	// An exempt channel is served without any gate, including the probe gate. The
 	// caller stores the request as an uninspected record while recording is on.

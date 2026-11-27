@@ -178,7 +178,7 @@ func BatchUpdateChannels(ids []int, update ChannelBatchUpdate) (int, error) {
 		channels := make([]*Channel, 0, len(ids))
 		for _, chunk := range lo.Chunk(ids, 200) {
 			batch := make([]*Channel, 0, len(chunk))
-			if err := lockForUpdate(tx.Model(&Channel{})).
+			if err := tx.Model(&Channel{}).
 				Where("id IN ?", chunk).
 				Order("id ASC").
 				Find(&batch).Error; err != nil {
@@ -191,10 +191,44 @@ func BatchUpdateChannels(ids []int, update ChannelBatchUpdate) (int, error) {
 		}
 
 		prepared := make([]preparedChannelBatchUpdate, 0, len(channels))
+		groupNames := make([]string, 0)
 		for _, channel := range channels {
 			item, err := prepareChannelBatchUpdate(channel, update)
 			if err != nil {
 				return fmt.Errorf("channel %d: %w", channel.Id, err)
+			}
+			prepared = append(prepared, item)
+			if item.rebuildAbility {
+				groupNames = append(groupNames, item.channel.GetGroups()...)
+			}
+		}
+		if err := lockGroupNamesWithTx(tx, groupNames); err != nil {
+			return err
+		}
+
+		channels = make([]*Channel, 0, len(ids))
+		for _, chunk := range lo.Chunk(ids, 200) {
+			batch := make([]*Channel, 0, len(chunk))
+			if err := lockForUpdate(tx.Model(&Channel{})).
+				Where("id IN ?", chunk).
+				Order("id ASC").
+				Find(&batch).Error; err != nil {
+				return err
+			}
+			channels = append(channels, batch...)
+		}
+		if len(channels) != len(ids) {
+			return errors.New("one or more target channels no longer exist")
+		}
+
+		prepared = make([]preparedChannelBatchUpdate, 0, len(channels))
+		for _, channel := range channels {
+			item, err := prepareChannelBatchUpdate(channel, update)
+			if err != nil {
+				return fmt.Errorf("channel %d: %w", channel.Id, err)
+			}
+			if item.rebuildAbility && !groupNamesCovered(groupNames, item.channel.GetGroups()) {
+				return errors.New("channel groups changed during batch update; retry the operation")
 			}
 			prepared = append(prepared, item)
 		}
@@ -218,6 +252,7 @@ func BatchUpdateChannels(ids []int, update ChannelBatchUpdate) (int, error) {
 	}
 
 	InitChannelCache()
+	BumpSyncTopic(SyncTopicChannels)
 	return len(ids), nil
 }
 
