@@ -46,6 +46,21 @@ func (*imageReservation) NeedsRefund() bool          { return false }
 
 func (s *imageReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
 
+func TestConvertRequestErrorPreservesRequestPluginDecision(t *testing.T) {
+	for _, tc := range []struct {
+		code   hosttypes.ErrorCode
+		status int
+	}{
+		{code: hosttypes.ErrorCodeRequestRejected, status: http.StatusBadRequest},
+		{code: hosttypes.ErrorCodeRequestPluginFailed, status: http.StatusServiceUnavailable},
+	} {
+		apiErr := hosttypes.NewErrorWithStatusCode(errors.New("request plugin stopped the request"), tc.code, tc.status)
+		converted := newConvertRequestFailedError(nil, nil, apiErr)
+		assert.Equal(t, tc.code, converted.GetErrorCode())
+		assert.Equal(t, tc.status, converted.StatusCode)
+	}
+}
+
 func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 	service.InitHttpClient()
 	previous := common.GetDiskCacheConfig()
@@ -65,9 +80,9 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 		model, member string
 	}{
 		{name: "top-level count", body: `{"model":"gpt-image-2","n":2,"parameters":{}}`, count: 2},
-		{name: "vendor count from the client body", body: `{"model":"flux","prompt":"cat","batch_size":4}`, count: 4,
+		{name: "vendor count from the client body", body: `{"model":"flux","prompt":"cat","batch_size":1}`, count: 1,
 			channelType: constant.ChannelTypeSiliconFlow, model: "flux", member: "batch_size"},
-		{name: "vendor count channel override", body: `{"model":"flux","prompt":"cat","n":1}`, override: 3, count: 3,
+		{name: "vendor count channel override is rejected", body: `{"model":"flux","prompt":"cat","n":1}`, override: 3, status: http.StatusBadRequest,
 			channelType: constant.ChannelTypeSiliconFlow, model: "flux", member: "batch_size"},
 		{name: "nested vendor count channel override", body: `{"model":"imagen-4.0-generate-001","prompt":"cat","n":1}`, override: 3, count: 3,
 			channelType: constant.ChannelTypeGemini, model: "imagen-4.0-generate-001", member: "parameters.sampleCount"},
@@ -84,7 +99,7 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 		{name: "pass-through duplicate quantity uses last value", body: `{"model":"gpt-image-2","n":1,"n":2}`, count: 2, passThrough: true},
 		{name: "pass-through zero quantity", body: `{"model":"gpt-image-2","n":0}`, count: 1, passThrough: true},
 		{name: "pass-through file quantity revalidated", body: `{"model":"gpt-image-2","n":1}`, storedBody: `{"model":"gpt-image-2","n":129}`, passThrough: true, status: http.StatusBadRequest},
-		{name: "pass-through vendor count", body: `{"model":"flux","prompt":"cat","batch_size":3}`, count: 3, passThrough: true,
+		{name: "pass-through vendor count", body: `{"model":"flux","prompt":"cat","batch_size":1}`, count: 1, passThrough: true,
 			channelType: constant.ChannelTypeSiliconFlow, model: "flux", member: "batch_size"},
 		{name: "pass-through file vendor count revalidated", body: `{"model":"flux","prompt":"cat","batch_size":1}`, storedBody: `{"model":"flux","prompt":"cat","batch_size":129}`, passThrough: true, status: http.StatusBadRequest,
 			channelType: constant.ChannelTypeSiliconFlow, model: "flux", member: "batch_size"},
@@ -162,6 +177,8 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 				assert.False(t, ojson.GetBytes(body, member).Exists(), string(body))
 			case tc.passThrough:
 				assert.Equal(t, tc.body, string(body))
+			case tc.channelType == constant.ChannelTypeSiliconFlow:
+				assert.False(t, ojson.GetBytes(body, "batch_size").Exists(), string(body))
 			default:
 				assert.Equal(t, int64(tc.count), ojson.GetBytes(body, member).Int())
 			}

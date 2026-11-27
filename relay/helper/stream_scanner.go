@@ -154,6 +154,10 @@ func (w *streamResponseSinkWriter) WriteMessage(message output.Message) error {
 	return w.sink.WriteMessage(message)
 }
 
+func (w *streamResponseSinkWriter) SupportsSSECommentPing() bool {
+	return output.SupportsSSECommentPing(w.streamResponseWriter.ResponseWriter)
+}
+
 type StreamScannerOptions struct {
 	// PingInterval forces SSE comment heartbeats for this stream even when the
 	// global ping setting is disabled. A non-positive value keeps the global

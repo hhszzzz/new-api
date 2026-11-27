@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	channelaws "github.com/QuantumNous/new-api/relay/channel/aws"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -56,6 +57,44 @@ func TestCountTokensHelperForwardsNativeAnthropicRequest(t *testing.T) {
 	assert.Equal(t, "channel system\nclient system", receivedBody["system"])
 	assert.NotContains(t, receivedBody, "stream")
 	assert.NotContains(t, receivedBody, "temperature")
+	assert.JSONEq(t, `{"input_tokens":37}`, recorder.Body.String())
+}
+
+func TestCountTokensHelperForwardsNativeProviderPluginRoute(t *testing.T) {
+	var (
+		receivedPath string
+		receivedBody map[string]any
+		decodeErr    error
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedPath = r.URL.Path
+		decodeErr = common.DecodeJson(r.Body, &receivedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"input_tokens":37}`))
+	}))
+	t.Cleanup(server.Close)
+
+	plugin, err := jsplugin.DefaultRegistry.Register(`export const meta = {
+		apiVersion: 1, key: "count-tokens-provider", name: "Count tokens provider", version: "1.0.0", author: {name: "Test"},
+		relay: [{incoming_path: "/v1/messages/count_tokens", upstream_path: "/provider/messages/count_tokens"}]
+	};`, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+
+	otherSettings := hostdto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.RelayConfig()}
+	c, info, recorder := newCountTokensTestContext(t, server.URL, constant.ChannelTypeTaskPlugin, hostdto.ChannelSettings{}, otherSettings)
+	pinned := jsplugin.PinnedPlugin{Generation: jsplugin.DefaultRegistry.Generation(), Plugin: plugin}
+	common.SetContextKey(c, constant.ContextKeyProviderPlugin, pinned)
+	common.SetContextKey(c, constant.ContextKeyProtocolPlan, channelcompat.ProtocolPlan{
+		RequestProtocol:  channelcompat.ProtocolMessages,
+		UpstreamProtocol: channelcompat.ProtocolMessages,
+		Status:           channelcompat.StatusNative,
+	})
+
+	require.Nil(t, CountTokensHelper(c, info))
+	require.NoError(t, decodeErr)
+	assert.Equal(t, "/provider/messages/count_tokens", receivedPath)
+	assert.Equal(t, "claude-upstream", receivedBody["model"])
 	assert.JSONEq(t, `{"input_tokens":37}`, recorder.Body.String())
 }
 

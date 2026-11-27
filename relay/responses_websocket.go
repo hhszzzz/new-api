@@ -384,7 +384,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			logger.LogWarn(c, "prompt output storage capture failed: "+err.Error())
 			if outputAuditMode != prompt_audit_setting.ModeOff {
 				service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-					Snapshot: dto.PromptAuditSnapshotOf(validated), Protocol: "openai_responses", Model: modelName,
+					Snapshot: service.PromptAuditOutputContext(c, validated), Protocol: "openai_responses", Model: modelName,
 					Stage: "responses_websocket", Direction: service.PromptAuditDirectionOutput,
 					GenerationID: responseID, DeliveryStatus: outputDeliveryStatus, CoverageComplete: false, Stream: true,
 				}, "output_capture_failed")
@@ -393,7 +393,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		}
 		if outputText != "" {
 			service.RecordPromptAuditStored(c, service.PromptAuditRequest{
-				Snapshot: dto.PromptAuditSnapshotOf(validated), Protocol: "openai_responses", Model: modelName,
+				Snapshot: service.PromptAuditOutputContext(c, validated), Protocol: "openai_responses", Model: modelName,
 				Stage: "responses_websocket", Direction: service.PromptAuditDirectionOutput,
 				GenerationID: responseID, DeliveryStatus: outputDeliveryStatus,
 				CoverageComplete: outputCoverageComplete && !outputAuditCollector.overflow, Output: outputText, Stream: true,
@@ -610,7 +610,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				state.closeReason = "output audit buffer failed"
 				outputText, _ := outputAuditCollector.String()
 				result := service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-					Snapshot: dto.PromptAuditSnapshotOf(validated), Protocol: "openai_responses", Model: modelName,
+					Snapshot: service.PromptAuditOutputContext(c, validated), Protocol: "openai_responses", Model: modelName,
 					Stage: "responses_websocket", Direction: service.PromptAuditDirectionOutput,
 					GenerationID: responseID, DeliveryStatus: "not_delivered", CoverageComplete: false,
 					Output: outputText, Stream: true,
@@ -787,7 +787,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					if err := outputAuditFrames.WriteFrame(incoming.kind, incoming.body); err != nil {
 						outputText, _ := outputAuditCollector.String()
 						result := service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-							Snapshot: dto.PromptAuditSnapshotOf(validated), Protocol: "openai_responses", Model: modelName,
+							Snapshot: service.PromptAuditOutputContext(c, validated), Protocol: "openai_responses", Model: modelName,
 							Stage: "responses_websocket", Direction: service.PromptAuditDirectionOutput,
 							GenerationID: responseID, DeliveryStatus: "not_delivered", CoverageComplete: false,
 							Output: outputText, Stream: true,
@@ -821,7 +821,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					if collectErr != nil {
 						outputCoverageComplete = false
 						service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-							Snapshot: dto.PromptAuditSnapshotOf(validated), Protocol: "openai_responses", Model: modelName,
+							Snapshot: service.PromptAuditOutputContext(c, validated), Protocol: "openai_responses", Model: modelName,
 							Stage: "responses_websocket", Direction: service.PromptAuditDirectionOutput,
 							GenerationID: responseID, DeliveryStatus: outputDeliveryStatus, CoverageComplete: false, Stream: true,
 						}, "output_capture_failed")
@@ -834,7 +834,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 					if (!outputCoverageComplete || outputText == "") && outputAuditMode == prompt_audit_setting.ModeBlocking {
 						result := service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-							Snapshot: dto.PromptAuditSnapshotOf(validated), Protocol: "openai_responses", Model: modelName,
+							Snapshot: service.PromptAuditOutputContext(c, validated), Protocol: "openai_responses", Model: modelName,
 							Stage: "responses_websocket", Direction: service.PromptAuditDirectionOutput,
 							GenerationID: responseID, DeliveryStatus: "not_delivered", CoverageComplete: false,
 							Output: outputText, Stream: true,
@@ -845,7 +845,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 					if outputText == "" {
 						result := service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-							Snapshot: dto.PromptAuditSnapshotOf(validated), Protocol: "openai_responses", Model: modelName,
+							Snapshot: service.PromptAuditOutputContext(c, validated), Protocol: "openai_responses", Model: modelName,
 							Stage: "responses_websocket", Direction: service.PromptAuditDirectionOutput,
 							GenerationID: responseID, DeliveryStatus: "delivered_incomplete", CoverageComplete: false, Stream: true,
 						}, "output_extract_failed")
@@ -858,7 +858,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						outputDeliveryStatus = deliveryStatus
 					}
 					result, outputErr := service.InspectOutput(c, service.PromptAuditRequest{
-						Snapshot: dto.PromptAuditSnapshotOf(validated), Protocol: "openai_responses", Model: modelName,
+						Snapshot: service.PromptAuditOutputContext(c, validated), Protocol: "openai_responses", Model: modelName,
 						Stage: "responses_websocket", Direction: service.PromptAuditDirectionOutput,
 						GenerationID: responseID, DeliveryStatus: deliveryStatus, CoverageComplete: outputCoverageComplete,
 						Output: outputText, Stream: true,
@@ -892,7 +892,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						}
 						_ = appmodel.UpdatePromptAuditDelivery(result.AuditID, "delivered")
 						outputDeliveryStatus = "delivered"
-						state.terminal = nil
+						if stopErr == nil {
+							state.terminal = nil
+						}
 					}
 				}
 				return nil

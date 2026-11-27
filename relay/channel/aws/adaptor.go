@@ -189,6 +189,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	if err := prepareAwsRequest(c, info, a, requestBody); err != nil {
 		return nil, err
 	}
+	service.CommitPromptAuditStored(c)
 	return a.invoke(c, info)
 }
 

@@ -12,6 +12,12 @@ import (
 )
 
 func newConvertRequestFailedError(c *gin.Context, info *relaycommon.RelayInfo, err error) *hosttypes.NewAPIError {
+	// Request-stage hooks return host errors, while conversion currently
+	// returns relaykit errors. Preserve policy decisions from either layer.
+	var hostErr *hosttypes.NewAPIError
+	if errors.As(err, &hostErr) && (hostErr.GetErrorCode() == hosttypes.ErrorCodeRequestRejected || hostErr.GetErrorCode() == hosttypes.ErrorCodeRequestPluginFailed) {
+		return hostErr
+	}
 	// A request plugin's rejection or failure keeps its own status and code.
 	var pluginErr *types.NewAPIError
 	if errors.As(err, &pluginErr) && (pluginErr.GetErrorCode() == types.ErrorCodeRequestRejected || pluginErr.GetErrorCode() == types.ErrorCodeRequestPluginFailed) {

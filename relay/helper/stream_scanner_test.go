@@ -17,6 +17,7 @@ import (
 
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/output"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -588,9 +589,9 @@ func TestPingDataSkipsSSECommentForGoogleGenAISDK(t *testing.T) {
 		path       string
 		wantPing   bool
 	}{
-		{name: "Go SDK user agent", header: "User-Agent", clientHint: "google-genai-sdk/1.71.0 gl-go/go1.28"},
-		{name: "Go SDK client header", header: "X-Goog-Api-Client", clientHint: "google-genai-sdk/1.71.0 gl-go/go1.28"},
-		{name: "Python SDK", header: "User-Agent", clientHint: "google-genai-sdk/1.20.0 gl-python/3.12.4"},
+		{name: "Go SDK user agent cannot parse comments", header: "User-Agent", clientHint: "google-genai-sdk/1.71.0 gl-go/go1.28"},
+		{name: "Go SDK client header cannot parse comments", header: "X-Goog-Api-Client", clientHint: "google-genai-sdk/1.71.0 gl-go/go1.28"},
+		{name: "Python SDK cannot parse comments", header: "User-Agent", clientHint: "google-genai-sdk/1.20.0 gl-python/3.12.4"},
 		{name: "JS SDK 1.32 accepts comments", header: "User-Agent", clientHint: "google-genai-sdk/1.32.0 gl-node/22.3.0", wantPing: true},
 		{name: "ordinary client", header: "User-Agent", clientHint: "curl/8.7.1", wantPing: true},
 		{name: "Go SDK on another endpoint", header: "User-Agent", clientHint: "google-genai-sdk/1.71.0 gl-go/go1.28", path: "/v1/chat/completions", wantPing: true},
@@ -615,25 +616,40 @@ func TestPingDataSkipsSSECommentForGoogleGenAISDK(t *testing.T) {
 	}
 }
 
-func TestStreamScannerHandler_DoesNotCommitForGoogleGenAIHeartbeat(t *testing.T) {
-	pr, pw := io.Pipe()
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		_ = pw.Close()
-	}()
+type testProtocolSink struct {
+	gin.ResponseWriter
+	messages []output.Message
+}
 
+func (writer *testProtocolSink) WriteMessage(message output.Message) error {
+	writer.messages = append(writer.messages, message)
+	return nil
+}
+
+func TestPingDataDoesNotWriteSSECommentsThroughProtocolSink(t *testing.T) {
 	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:streamGenerateContent", nil)
-	c.Request.Header.Set("X-Goog-Api-Client", "google-genai-sdk/1.71.0 gl-go/go1.28")
-	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	sink := &testProtocolSink{ResponseWriter: context.Writer}
+	context.Writer = sink
 
-	StreamScannerHandlerWithOptions(c, &http.Response{Body: pr}, info, StreamScannerOptions{
-		PingInterval: 5 * time.Millisecond,
-	}, func(data string, sr *StreamResult) {})
+	SetEventStreamHeaders(context)
+	require.NoError(t, PingData(context))
 
-	require.Empty(t, recorder.Body.String())
-	require.False(t, info.StreamStatus.Snapshot().ResponseCommitted, "a suppressed heartbeat must not commit the stream")
+	assert.Empty(t, recorder.Body.String())
+	assert.Empty(t, sink.messages)
+}
+
+func TestPingDataWritesSSECommentThroughChatWriter(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	context.Writer = &output.ChatWriter{ResponseWriter: context.Writer}
+
+	SetEventStreamHeaders(context)
+	require.NoError(t, PingData(context))
+
+	assert.Equal(t, ": PING\n\n", recorder.Body.String())
 }
 
 func TestStreamScannerHandler_OptionForcesPingWhenGlobalSettingDisabled(t *testing.T) {

@@ -47,6 +47,11 @@ func TestJSONColumnValuersReturnString(t *testing.T) {
 			want:   `{"key":"k"}`,
 		},
 		{
+			name:   "TaskPrivateDataCredentialAccount",
+			valuer: TaskPrivateData{CredentialAccount: "account-1"},
+			want:   `{"credential_account":"account-1"}`,
+		},
+		{
 			name:   "JSONValue",
 			valuer: JSONValue(`[{"k":"v"}]`),
 			want:   `[{"k":"v"}]`,

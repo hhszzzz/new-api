@@ -35,7 +35,7 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 
-		chatJSON, apiErr := requestplugin.Outbound(c, info, chatJSON)
+		chatJSON, apiErr := requestplugin.OutboundWithFormat(c, info, chatJSON, relaytypes.RelayFormatOpenAI)
 		if apiErr != nil {
 			return nil, apiErr
 		}

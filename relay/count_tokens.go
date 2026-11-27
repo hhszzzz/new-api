@@ -3,7 +3,6 @@ package relay
 import (
 	"errors"
 	"fmt"
-	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
 
@@ -12,11 +11,13 @@ import (
 	channelaws "github.com/QuantumNous/new-api/relay/channel/aws"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/channelcompat"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -87,6 +88,10 @@ func CountTokensHelper(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.N
 		constant.APITypeSub2API,
 		constant.APITypeNewAPI:
 		canForwardNativeMessages = true
+	case constant.APITypeProviderPlugin:
+		// A provider plugin owns a declared route for this request path; it
+		// can forward native Messages count_tokens through its relay adaptor.
+		canForwardNativeMessages = true
 	}
 	if plan.ExplicitCapabilities {
 		switch info.ApiType {
@@ -124,11 +129,18 @@ func CountTokensHelper(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.N
 		if err != nil {
 			return hosttypes.NewError(err, hosttypes.ErrorCodeConvertRequestFailed, hosttypes.ErrOptionWithSkipRetry())
 		}
+		requestData, apiErr := requestplugin.Outbound(c, info, requestData)
+		if apiErr != nil {
+			return apiErr
+		}
 		if len(info.ParamOverride) > 0 {
 			requestData, err = relaycommon.ApplyParamOverrideWithRelayInfo(requestData, info)
 			if err != nil {
 				return newAPIErrorFromParamOverride(err)
 			}
+		}
+		if apiErr := requestplugin.Egress(c, info, requestData); apiErr != nil {
+			return apiErr
 		}
 
 		requestBody, closer, err := relaycommon.NewOutboundJSONBody(requestData)

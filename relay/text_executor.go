@@ -203,7 +203,7 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 		if err != nil {
 			return newConvertRequestFailedError(c, info, err)
 		}
-		chatJSON, apiErr := requestplugin.Outbound(c, info, chatJSON)
+		chatJSON, apiErr := requestplugin.OutboundWithFormat(c, info, chatJSON, types.RelayFormatOpenAI)
 		if apiErr != nil {
 			return apiErr
 		}
@@ -366,7 +366,7 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 				failure = "output_buffer_limit"
 			}
 			service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-				Snapshot: dto.PromptAuditSnapshotOf(info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
+				Snapshot: service.PromptAuditOutputContext(c, info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
 				Stage: "text_executor", Direction: service.PromptAuditDirectionOutput, Output: outputText,
 				DeliveryStatus: "not_delivered", CoverageComplete: false, Stream: info.IsStream,
 			}, failure)
@@ -383,7 +383,7 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 				failure = "output_extract_failed"
 			}
 			service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-				Snapshot: dto.PromptAuditSnapshotOf(info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
+				Snapshot: service.PromptAuditOutputContext(c, info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
 				Stage: "text_executor", Direction: service.PromptAuditDirectionOutput, Output: outputText,
 				DeliveryStatus: "not_delivered", CoverageComplete: false, Stream: info.IsStream,
 			}, failure)
@@ -434,7 +434,7 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 		outputText, extractErr := extractPromptAuditOutput(body)
 		if outputText != "" && captureErr == nil && extractErr == nil {
 			service.RecordPromptAuditStored(c, service.PromptAuditRequest{
-				Snapshot: dto.PromptAuditSnapshotOf(info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
+				Snapshot: service.PromptAuditOutputContext(c, info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
 				Stage: "text_executor", Direction: service.PromptAuditDirectionOutput, Output: outputText,
 				DeliveryStatus: "delivered", CoverageComplete: !outputAuditWriter.capture.overflow, Stream: info.IsStream,
 			})
@@ -446,7 +446,7 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 		coverageComplete := !outputAuditWriter.capture.overflow && captureErr == nil && extractErr == nil
 		if outputAuditWriter.blocking && !coverageComplete {
 			service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-				Snapshot: dto.PromptAuditSnapshotOf(info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
+				Snapshot: service.PromptAuditOutputContext(c, info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
 				Stage: "text_executor", Direction: service.PromptAuditDirectionOutput, Output: outputText,
 				DeliveryStatus: "not_delivered", CoverageComplete: false, Stream: info.IsStream,
 			}, "output_capture_incomplete")
@@ -459,7 +459,7 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 				deliveryStatus = "not_delivered"
 			}
 			result, auditErr := service.InspectOutput(c, service.PromptAuditRequest{
-				Snapshot: dto.PromptAuditSnapshotOf(info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
+				Snapshot: service.PromptAuditOutputContext(c, info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
 				Stage: "text_executor", Direction: service.PromptAuditDirectionOutput, Output: outputText,
 				DeliveryStatus: deliveryStatus, CoverageComplete: coverageComplete, Stream: info.IsStream,
 			})
@@ -493,14 +493,14 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 				// an administrator outside the audit scope. With recording on the
 				// output is still kept.
 				service.RecordPromptAuditStored(c, service.PromptAuditRequest{
-					Snapshot: dto.PromptAuditSnapshotOf(info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
+					Snapshot: service.PromptAuditOutputContext(c, info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
 					Stage: "text_executor", Direction: service.PromptAuditDirectionOutput, Output: outputText,
 					DeliveryStatus: deliveryStatus, CoverageComplete: coverageComplete, Stream: info.IsStream,
 				})
 			}
 		} else if !outputAuditWriter.blocking {
 			service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-				Snapshot: dto.PromptAuditSnapshotOf(info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
+				Snapshot: service.PromptAuditOutputContext(c, info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
 				Stage: "text_executor", Direction: service.PromptAuditDirectionOutput,
 				DeliveryStatus: "delivered", CoverageComplete: false, Stream: info.IsStream,
 			}, "output_extract_failed")
@@ -535,7 +535,7 @@ func auditIncompleteTextOutput(c *gin.Context, info *relaycommon.RelayInfo, writ
 	body, err := writer.capture.Bytes()
 	if err != nil {
 		service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-			Snapshot: dto.PromptAuditSnapshotOf(info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
+			Snapshot: service.PromptAuditOutputContext(c, info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
 			Stage: "text_executor", Direction: service.PromptAuditDirectionOutput,
 			DeliveryStatus: deliveryStatus, CoverageComplete: false, Stream: info.IsStream,
 		}, "output_capture_failed")
@@ -544,14 +544,14 @@ func auditIncompleteTextOutput(c *gin.Context, info *relaycommon.RelayInfo, writ
 	outputText, err := extractPromptAuditOutput(body)
 	if err != nil || outputText == "" {
 		service.RecordOutputAuditUnavailable(c, service.PromptAuditRequest{
-			Snapshot: dto.PromptAuditSnapshotOf(info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
+			Snapshot: service.PromptAuditOutputContext(c, info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
 			Stage: "text_executor", Direction: service.PromptAuditDirectionOutput,
 			DeliveryStatus: deliveryStatus, CoverageComplete: false, Stream: info.IsStream,
 		}, "output_extract_failed")
 		return
 	}
 	request := service.PromptAuditRequest{
-		Snapshot: dto.PromptAuditSnapshotOf(info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
+		Snapshot: service.PromptAuditOutputContext(c, info.Request), Protocol: string(info.RelayFormat), Model: info.OriginModelName,
 		Stage: "text_executor", Direction: service.PromptAuditDirectionOutput, Output: outputText,
 		DeliveryStatus: deliveryStatus, CoverageComplete: false, Stream: info.IsStream,
 	}

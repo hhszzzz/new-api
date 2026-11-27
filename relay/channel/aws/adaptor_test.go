@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -74,6 +75,29 @@ func TestAPIKeyModeBuildsAnthropicInvokeModelRequest(t *testing.T) {
 	assert.Equal(t, "bedrock-2023-05-31", payload["anthropic_version"])
 	assert.Contains(t, payload, "messages")
 	assert.NotContains(t, payload, "inferenceConfig")
+}
+
+func TestRequestPluginHeaderPatchReachesAwsAnthropicRequest(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+		ApiKey: "bedrock-secret|us-west-2",
+		ChannelOtherSettings: hostdto.ChannelOtherSettings{
+			AwsKeyType: hostdto.AwsKeyTypeApiKey,
+		},
+	}}
+	info.RequestPluginHeaders = []requestpatch.Effect{{
+		Type: requestpatch.EffectHeaderPatch,
+		Set:  map[string]string{"Anthropic-Beta": "plugin-beta"},
+	}}
+
+	headers, err := buildAwsRequestHeader(ctx, info, &Adaptor{})
+	require.NoError(t, err)
+	request, err := formatRequest(bytes.NewBufferString(`{"messages":[{"role":"user","content":"hello"}]}`), headers)
+	require.NoError(t, err)
+	var betas []string
+	require.NoError(t, common.Unmarshal(request.AnthropicBeta, &betas))
+	assert.Equal(t, []string{"plugin-beta"}, betas)
 }
 
 func TestAPIKeyModeRejectsMissingCredentialOrRegion(t *testing.T) {

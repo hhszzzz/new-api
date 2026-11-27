@@ -627,10 +627,12 @@ func reasoningPluginContext(t *testing.T, override bool) *gin.Context {
 export function request(ctx) { return {action: "continue", effects: [{type: "reasoning.set", effort: "high", override: ctx.config.override}]}; }`, jsplugin.Options{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
 	instances := fmt.Sprintf(`[{"id":"effort","name":"Effort","plugin":"rp-effort","enabled":true,"global":true,"config":{"override":%t}}]`, override)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
 	t.Cleanup(func() {
-		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previousInstances)}))
 	})
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))

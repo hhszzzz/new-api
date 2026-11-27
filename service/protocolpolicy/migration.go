@@ -204,13 +204,6 @@ func NormalizeChannel(channel *model.Channel, global model_setting.GlobalSetting
 	if settings.ProtocolPolicy == nil && global.ProtocolPolicy != nil {
 		if settings.ProtocolCapabilities == nil && settings.ToolLossPolicy == "" {
 			settings.ProtocolPolicy = &hostdto.ProtocolPolicy{Version: hostdto.ProtocolPolicyVersion}
-			if channel.Type == constant.ChannelTypeAdvancedCustom {
-				// An advanced custom route declares the upstream protocol of every
-				// request path itself, so the channel is the only place a directive
-				// that protocol cannot carry would be rejected. Record the lossy
-				// default the planner applies so the stored policy states it.
-				settings.ProtocolPolicy.Conversion = hostdto.ProtocolConversionLossy
-			}
 			if channel.Setting != nil && *channel.Setting != "" {
 				var requestSettings hostdto.ChannelSettings
 				if err := common.UnmarshalJsonStr(*channel.Setting, &requestSettings); err != nil {
@@ -240,8 +233,8 @@ func NormalizeChannel(channel *model.Channel, global model_setting.GlobalSetting
 		if settings.ToolLossPolicy == "strict" {
 			policy.Conversion = hostdto.ProtocolConversionLossless
 		} else if channel.Type == constant.ChannelTypeAdvancedCustom {
-			// See the branch above: advanced custom routes own their upstream
-			// protocol, so best-effort directives are dropped rather than rejected.
+			// Legacy advanced custom routes have no inherited protocol policy, so
+			// use the channel-specific default that permits best-effort drops.
 			policy.Conversion = hostdto.ProtocolConversionLossy
 		}
 		if channel.Setting != nil && *channel.Setting != "" {

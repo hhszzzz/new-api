@@ -202,6 +202,22 @@ func (e *NewAPIError) MaskSensitiveErrorWithStatusCode(upstreamURLs ...string) s
 
 func (e *NewAPIError) SetMessage(message string) {
 	e.Err = errors.New(message)
+	switch relayError := e.RelayError.(type) {
+	case OpenAIError:
+		relayError.Message = message
+		e.RelayError = relayError
+	case *OpenAIError:
+		if relayError != nil {
+			relayError.Message = message
+		}
+	case ClaudeError:
+		relayError.Message = message
+		e.RelayError = relayError
+	case *ClaudeError:
+		if relayError != nil {
+			relayError.Message = message
+		}
+	}
 }
 
 // ToOpenAIError masks the upstream addresses in the message; pass those of the
@@ -212,9 +228,18 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 	case ErrorTypeOpenAIError:
 		if openAIError, ok := e.RelayError.(OpenAIError); ok {
 			result = openAIError
+		} else if openAIError, ok := e.RelayError.(*OpenAIError); ok && openAIError != nil {
+			result = *openAIError
 		}
 	case ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
+			result = OpenAIError{
+				Message: e.Error(),
+				Type:    claudeError.Type,
+				Param:   "",
+				Code:    e.errorCode,
+			}
+		} else if claudeError, ok := e.RelayError.(*ClaudeError); ok && claudeError != nil {
 			result = OpenAIError{
 				Message: e.Error(),
 				Type:    claudeError.Type,
@@ -230,6 +255,9 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 			Code:    e.errorCode,
 		}
 	}
+	if e.Err != nil {
+		result.Message = e.Error()
+	}
 	if e.errorCode != ErrorCodeCountTokenFailed {
 		result.Message = kitutil.MaskSensitiveInfo(result.Message, upstreamURLs...)
 	}
@@ -244,15 +272,15 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 	var result ClaudeError
 	switch e.errorType {
 	case ErrorTypeOpenAIError:
-		if openAIError, ok := e.RelayError.(OpenAIError); ok {
-			result = ClaudeError{
-				Message: e.Error(),
-				Type:    fmt.Sprintf("%v", openAIError.Code),
-			}
+		result = ClaudeError{
+			Message: e.Error(),
+			Type:    ClaudeErrorTypeForStatus(e.StatusCode),
 		}
 	case ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
 			result = claudeError
+		} else if claudeError, ok := e.RelayError.(*ClaudeError); ok && claudeError != nil {
+			result = *claudeError
 		}
 	default:
 		result = ClaudeError{
@@ -260,11 +288,17 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 			Type:    string(e.errorType),
 		}
 	}
+	if e.Err != nil {
+		result.Message = e.Error()
+	}
 	if e.errorCode != ErrorCodeCountTokenFailed {
 		result.Message = kitutil.MaskSensitiveInfo(result.Message, upstreamURLs...)
 	}
 	if result.Message == "" {
 		result.Message = string(e.errorType)
+	}
+	if result.Type == "" {
+		result.Type = ClaudeErrorTypeForStatus(e.StatusCode)
 	}
 	return result
 }
@@ -274,7 +308,7 @@ type NewAPIErrorOptions func(*NewAPIError)
 func NewError(err error, errorCode ErrorCode, ops ...NewAPIErrorOptions) *NewAPIError {
 	var newErr *NewAPIError
 	// 保留深层传递的 new err
-	if errors.As(err, &newErr) {
+	if errors.As(err, &newErr) && newErr != nil {
 		for _, op := range ops {
 			op(newErr)
 		}
@@ -296,7 +330,7 @@ func NewError(err error, errorCode ErrorCode, ops ...NewAPIErrorOptions) *NewAPI
 func NewOpenAIError(err error, errorCode ErrorCode, statusCode int, ops ...NewAPIErrorOptions) *NewAPIError {
 	var newErr *NewAPIError
 	// 保留深层传递的 new err
-	if errors.As(err, &newErr) {
+	if errors.As(err, &newErr) && newErr != nil {
 		if newErr.RelayError == nil {
 			openaiError := OpenAIError{
 				Message: newErr.Error(),

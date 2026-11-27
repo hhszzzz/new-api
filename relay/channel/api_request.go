@@ -529,41 +529,37 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if err != nil {
 		return nil, fmt.Errorf("setup request header failed: %w", err)
 	}
-	// 在 SetupRequestHeader 之后应用 Header Override，确保用户设置优先级最高
-	// 这样可以覆盖默认的 Authorization header 设置
-	headerOverride, err := processHeaderOverride(info, c)
-	if err != nil {
-		return nil, err
-	}
-	for key, value := range headerOverride {
-		targetHeader.Set(key, value)
-	}
 	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
-	if _, signs := a.(RequestSigner); signs {
-		targetURL, parseErr := url.Parse(fullRequestURL)
-		if parseErr != nil {
-			return nil, fmt.Errorf("get request url failed: %w", parseErr)
-		}
-		if err = signUpstreamRequest(a, c, info, http.MethodGet, targetURL, targetHeader); err != nil {
-			return nil, err
-		}
-		fullRequestURL = targetURL.String()
+	targetURL, err := url.Parse(fullRequestURL)
+	if err != nil {
+		return nil, fmt.Errorf("get request url failed: %w", err)
+	}
+	request := &http.Request{Method: http.MethodGet, URL: targetURL, Header: targetHeader}
+	// Keep the handshake's order identical to HTTP relays: request plugin
+	// header changes first, channel overrides second, and provider signing last.
+	if err = ApplyHeaderOverride(info, c, request); err != nil {
+		return nil, err
 	}
 	dialer := *websocket.DefaultDialer
 	if info.RelayMode == constant.RelayModeResponses {
 		const beta = "responses_websockets=2026-02-06"
-		current := targetHeader.Get("OpenAI-Beta")
+		current := request.Header.Get("OpenAI-Beta")
 		if !strings.Contains(current, beta) {
 			if current == "" {
 				current = beta
 			} else {
 				current += ", " + beta
 			}
-			targetHeader.Set("OpenAI-Beta", current)
+			request.Header.Set("OpenAI-Beta", current)
 		}
-		targetHeader.Del("Sec-WebSocket-Protocol")
+		request.Header.Del("Sec-WebSocket-Protocol")
 		dialer.Subprotocols = []string{"responses"}
 	}
+	if err = signUpstreamRequest(a, c, info, request.Method, request.URL, request.Header); err != nil {
+		return nil, err
+	}
+	fullRequestURL = request.URL.String()
+	targetHeader = request.Header
 	if info.ChannelSetting.Proxy != "" {
 		proxyURL, _, proxyErr := common2.ParseProxyURLRuntime(info.ChannelSetting.Proxy)
 		if proxyErr != nil {
@@ -649,6 +645,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	service.CommitPromptAuditStored(c)
 	resp, err := relayClient.Do(req)
 	if err != nil {
 		// A url.Error quotes the request URL, whose query may carry a

@@ -515,6 +515,10 @@ func TestPlanForRequestExplicitConversionDisableStillWins(t *testing.T) {
 // stricter policy still wins.
 func TestPlanForRequestAdvancedCustomDefaultAllowsDirectiveDrop(t *testing.T) {
 	withProtocolBridgePolicy(t, true, true)
+	globalSettings := model_setting.GetGlobalSettings()
+	previousProtocolPolicy := globalSettings.ProtocolPolicy
+	globalSettings.ProtocolPolicy = nil
+	t.Cleanup(func() { globalSettings.ProtocolPolicy = previousProtocolPolicy })
 	route := func() *hostdto.AdvancedCustomConfig {
 		return &hostdto.AdvancedCustomConfig{Routes: []hostdto.AdvancedCustomRoute{{
 			IncomingPath:   "/v1/messages",
@@ -533,16 +537,18 @@ func TestPlanForRequestAdvancedCustomDefaultAllowsDirectiveDrop(t *testing.T) {
 	assert.Equal(t, hostdto.ProtocolConversionLossy, plan.Conversion)
 	assert.Contains(t, plan.LossyContentTypes, "context_management")
 
-	// "safe" is the value the upgrade starts from, so an explicit "safe" gets
-	// the same treatment; only stricter policies keep rejecting the directive.
+	// An explicit safe policy rejects tuning losses, even for advanced custom
+	// channels; only legacy channels with no configured policy get the lossy
+	// channel-specific default above.
 	explicitSafe := &model.Channel{Type: constant.ChannelTypeAdvancedCustom}
 	explicitSafe.SetOtherSettings(hostdto.ChannelOtherSettings{
 		AdvancedCustom: route(),
 		ProtocolPolicy: &hostdto.ProtocolPolicy{Version: hostdto.ProtocolPolicyVersion, Conversion: hostdto.ProtocolConversionSafe},
 	})
 	safePlan := PlanForRequest(explicitSafe, ProtocolMessages, "gemini-4-carbon", "/v1/messages", features)
-	assert.Equal(t, StatusConvertible, safePlan.Status, safePlan.Reason)
-	assert.Contains(t, safePlan.LossyContentTypes, "context_management")
+	assert.Equal(t, StatusIncompatible, safePlan.Status)
+	assert.Equal(t, hostdto.ProtocolConversionSafe, safePlan.Conversion)
+	assert.Contains(t, safePlan.Reason, "context_management")
 
 	for _, conversion := range []string{hostdto.ProtocolConversionLossless, hostdto.ProtocolConversionNative} {
 		strict := &model.Channel{Type: constant.ChannelTypeAdvancedCustom}

@@ -431,8 +431,14 @@ func PingData(c *gin.Context) error {
 	if requestContextDone(c) {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
-	// Current go-genai and python-genai stream parsers reject valid SSE
-	// comment heartbeats. Avoid terminating those clients' streams on a ping.
+	// A protocol sink may be JSON, WebSocket, or an already-framed response
+	// writer. It must opt in before raw SSE comment heartbeats reach it.
+	if !output.SupportsSSECommentPing(c.Writer) {
+		return nil
+	}
+	// The current Google GenAI Go parser treats non-data SSE frames as errors,
+	// and its Python parser attempts to decode unknown lines as JSON. Avoid
+	// comment heartbeats that would terminate either client's stream.
 	if clientRejectsSSEComments(c) {
 		return nil
 	}

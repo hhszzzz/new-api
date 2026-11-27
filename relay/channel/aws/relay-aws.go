@@ -173,14 +173,11 @@ func buildAwsRequestHeader(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 	if err := adaptor.SetupRequestHeader(c, &requestHeader, info); err != nil {
 		return nil, err
 	}
-	headerOverride, err := channel.ResolveHeaderOverride(info, c)
-	if err != nil {
+	request := &http.Request{Header: requestHeader}
+	if err := channel.ApplyHeaderOverride(info, c, request); err != nil {
 		return nil, err
 	}
-	for key, value := range headerOverride {
-		requestHeader.Set(key, value)
-	}
-	return requestHeader, nil
+	return request.Header, nil
 }
 
 // buildAwsRequestBody prepares the payload for AWS requests, applying passthrough rules when enabled.

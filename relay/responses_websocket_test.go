@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -39,6 +41,76 @@ func normalizeResponsesWSTestMessage(message []byte) (responsesWSCreateRequest, 
 	}
 	create, err := normalizeResponsesWSCreateEvent(message, envelope, streamID)
 	return create, envelope.EventID, err
+}
+
+type responsesWSSigningAdaptor struct {
+	relaychannel.Adaptor
+	seenBeta    string
+	seenPlugin  string
+	seenChannel string
+}
+
+func (a *responsesWSSigningAdaptor) SignUpstreamRequest(_ *gin.Context, _ *relaycommon.RelayInfo, _ string, _ *url.URL, headers http.Header) error {
+	a.seenBeta = headers.Get("OpenAI-Beta")
+	a.seenPlugin = headers.Get("X-Plugin-Only")
+	a.seenChannel = headers.Get("X-Plugin")
+	headers.Set("X-Signature", "signed")
+	return nil
+}
+
+func TestResponsesWebSocketAppliesPluginAndChannelHeadersBeforeSigning(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handshake := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		handshake <- request.Header.Clone()
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		connection, err := upgrader.Upgrade(writer, request, nil)
+		if err == nil {
+			_ = connection.Close()
+		}
+	}))
+	defer server.Close()
+
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	info := &relaycommon.RelayInfo{
+		RelayMode:      relayconstant.RelayModeResponses,
+		RequestURLPath: "/v1/responses",
+		RequestPluginHeaders: []requestpatch.Effect{{
+			Type: requestpatch.EffectHeaderPatch,
+			Set: map[string]string{
+				"X-Plugin":      "plugin",
+				"X-Plugin-Only": "plugin-only",
+			},
+		}},
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:    constant.ChannelTypeOpenAI,
+			ApiType:        constant.APITypeOpenAI,
+			ApiKey:         "channel-key",
+			ChannelBaseUrl: server.URL,
+			HeadersOverride: map[string]any{
+				"X-Plugin": "channel",
+			},
+		},
+	}
+	adaptor := &responsesWSSigningAdaptor{Adaptor: GetAdaptor(constant.APITypeOpenAI)}
+	adaptor.Init(info)
+	target, err := relaychannel.DoWssRequest(adaptor, context, info, nil)
+	require.NoError(t, err)
+	defer target.Close()
+
+	select {
+	case headers := <-handshake:
+		assert.Equal(t, "responses_websockets=2026-02-06", headers.Get("OpenAI-Beta"))
+		assert.Equal(t, "channel", headers.Get("X-Plugin"), "channel overrides remain authoritative")
+		assert.Equal(t, "plugin-only", headers.Get("X-Plugin-Only"))
+		assert.Equal(t, "signed", headers.Get("X-Signature"))
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for websocket handshake")
+	}
+	assert.Equal(t, "responses_websockets=2026-02-06", adaptor.seenBeta)
+	assert.Equal(t, "plugin-only", adaptor.seenPlugin)
+	assert.Equal(t, "channel", adaptor.seenChannel)
 }
 
 func TestNormalizeResponsesWSMaxOutputTokens(t *testing.T) {

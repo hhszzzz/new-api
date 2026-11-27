@@ -308,11 +308,10 @@ func TestProtocolMigrationRulesInheritChannelConversion(t *testing.T) {
 	assert.NotEqual(t, channelcompat.StatusConvertible, plan.Status)
 }
 
-// Advanced custom channels route by their own declared target protocol, so a
-// lossy default is the only setting that lets best-effort directives such as
-// Messages context_management be dropped instead of rejected.
+// Legacy advanced custom channels route by their own declared target protocol,
+// so they receive a lossy default only when no global policy is configured.
 func TestProtocolMigrationAdvancedCustomDefaultsToLossy(t *testing.T) {
-	global := model_setting.GlobalSettings{ProtocolPolicy: common.GetPointer(hostdto.DefaultProtocolPolicy())}
+	global := model_setting.GlobalSettings{}
 	channel := &model.Channel{Type: constant.ChannelTypeAdvancedCustom, Models: "public"}
 	encoded, _, err := NormalizeChannel(channel, global)
 	require.NoError(t, err)
@@ -326,4 +325,23 @@ func TestProtocolMigrationAdvancedCustomDefaultsToLossy(t *testing.T) {
 	require.NoError(t, common.UnmarshalJsonStr(encoded, &settings))
 	require.NotNil(t, settings.ProtocolPolicy)
 	assert.Equal(t, hostdto.ProtocolConversionLossless, settings.ProtocolPolicy.Conversion)
+
+	// When a global policy is already configured, the migrated channel inherits
+	// it instead of replacing an administrator's selected conversion policy.
+	for _, conversion := range []string{hostdto.ProtocolConversionSafe, hostdto.ProtocolConversionLossless} {
+		t.Run("inherit global "+conversion, func(t *testing.T) {
+			globalPolicy := hostdto.ProtocolPolicy{Version: hostdto.ProtocolPolicyVersion, Conversion: conversion}
+			global := model_setting.GlobalSettings{ProtocolPolicy: &globalPolicy}
+			channel := &model.Channel{Type: constant.ChannelTypeAdvancedCustom, Models: "public"}
+			encoded, _, err := NormalizeChannel(channel, global)
+			require.NoError(t, err)
+			var settings hostdto.ChannelOtherSettings
+			require.NoError(t, common.UnmarshalJsonStr(encoded, &settings))
+			require.NotNil(t, settings.ProtocolPolicy)
+			assert.Empty(t, settings.ProtocolPolicy.Conversion)
+			effective, _, denied := hostdto.ResolveProtocolPolicy(globalPolicy, settings.ProtocolPolicy, "public", relayconvert.ProtocolMessages, 0, channel.Type)
+			assert.False(t, denied)
+			assert.Equal(t, conversion, effective.Conversion)
+		})
+	}
 }
