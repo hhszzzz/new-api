@@ -73,7 +73,13 @@ func (a *Adaptor) OutboundImageCount(body []byte) (*uint, error) {
 		} `json:"input"`
 	}
 	err := common.Unmarshal(body, &request)
-	return request.Input.NumOutputs, err
+	if err != nil {
+		return nil, err
+	}
+	if request.Input.NumOutputs == nil {
+		return common.GetPointer(uint(1)), nil
+	}
+	return request.Input.NumOutputs, nil
 }
 
 func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {

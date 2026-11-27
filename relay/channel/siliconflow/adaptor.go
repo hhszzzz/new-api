@@ -57,6 +57,17 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 			sfRequest.BatchSize = lo.FromPtr(request.N)
 		}
 	}
+	if sfRequest.BatchSize > 1 {
+		return nil, hosttypes.NewErrorWithStatusCode(
+			errors.New("siliconflow image generation supports one image per request"),
+			hosttypes.ErrorCodeInvalidRequest,
+			http.StatusBadRequest,
+			hosttypes.ErrOptionWithSkipRetry(),
+		)
+	}
+	// SiliconFlow removed batch_size from /v1/images/generations. Keep the
+	// input for compatibility checks above, but do not send the field upstream.
+	sfRequest.BatchSize = 0
 
 	return sfRequest, nil
 }
@@ -66,9 +77,21 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 func (a *Adaptor) OutboundImageCount(body []byte) (*uint, error) {
 	var request struct {
 		BatchSize *uint `json:"batch_size"`
+		N         *uint `json:"n"`
 	}
 	err := common.Unmarshal(body, &request)
-	return request.BatchSize, err
+	if err != nil {
+		return nil, err
+	}
+	for _, count := range []*uint{request.BatchSize, request.N} {
+		if count != nil && *count > 1 {
+			return nil, errors.New("siliconflow image generation supports one image per request")
+		}
+		if count != nil {
+			return count, nil
+		}
+	}
+	return common.GetPointer(uint(1)), nil
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
