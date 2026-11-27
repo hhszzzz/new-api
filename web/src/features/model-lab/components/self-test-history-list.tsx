@@ -32,6 +32,7 @@ import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { deleteModelLabSelfTestHistory } from '../api'
+import { modelLabRunStatusLabel } from '../lib/display'
 import type {
   BoardResultDTO,
   ModelLabSuite,
@@ -101,7 +102,9 @@ export function SelfTestHistoryList(props: SelfTestHistoryListProps) {
                     {first?.group_name ? (
                       <Badge variant='outline'>{first.group_name}</Badge>
                     ) : null}
-                    <Badge variant='secondary'>{item.run.status}</Badge>
+                    <Badge variant='secondary'>
+                      {modelLabRunStatusLabel(item.run.status, t)}
+                    </Badge>
                     <span className='text-muted-foreground text-xs'>
                       {startedText}
                     </span>

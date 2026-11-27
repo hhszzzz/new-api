@@ -73,6 +73,13 @@ export function ResultStatusBadge(props: {
       </Badge>
     )
   }
+  if (props.status === 'canceled') {
+    return (
+      <Badge variant='secondary' className={props.className}>
+        {t('Canceled')}
+      </Badge>
+    )
+  }
   return (
     <Badge variant='secondary' className={props.className}>
       {t('Unscored')}

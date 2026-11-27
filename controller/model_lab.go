@@ -382,6 +382,14 @@ func RunDegradationSelfTest(c *gin.Context) {
 		respondModelLabError(c, http.StatusBadRequest, "case_keys_required", "Please select at least one test case")
 		return
 	}
+	if err := modellab.ValidateDegradationSelfTestSelection(c.Request.Context(), body.CaseKeys); err != nil {
+		if errors.Is(err, modellab.ErrInvalidSelfTestCaseSelection) {
+			respondModelLabError(c, http.StatusBadRequest, "case_keys_invalid", "Invalid self-test request")
+			return
+		}
+		respondModelLabError(c, http.StatusInternalServerError, "cases_load_failed", "Failed to load test cases")
+		return
+	}
 	release, status, code, retryAfter, msg := defaultModelLabSelfTestGuard.Acquire(c.Request.Context(), userID, cfg)
 	if status != 0 {
 		if retryAfter > 0 {

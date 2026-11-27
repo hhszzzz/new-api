@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import {
   parseSidebarModulesAdmin,
@@ -29,10 +29,15 @@ import {
   getResourceCapability,
   RESOURCE_MODULES,
 } from '@/lib/sidebar-resources-registry'
-import type { AuthUser } from '@/stores/auth-store'
+import { useAuthStore, type AuthUser } from '@/stores/auth-store'
 
-import { parseModelLabSSEChunk } from '../api'
+import { parseModelLabSSEChunk, streamModelLabSelfTest } from '../api'
 import type { ModelLabProgressEvent } from '../types'
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  useAuthStore.getState().auth.reset('idle')
+})
 
 describe('parseModelLabSSEChunk', () => {
   test('parses complete SSE events and returns trailing incomplete fragment', () => {
@@ -56,6 +61,49 @@ describe('parseModelLabSSEChunk', () => {
       key: 'builtin:pelican_svg',
     })
     expect(events[2]).toEqual({ type: 'run_done', run_id: 'r1' })
+  })
+})
+
+describe('streamModelLabSelfTest', () => {
+  test('sends the fresh dashboard access token with the SSE request', async () => {
+    useAuthStore.getState().auth.setBundle({
+      access_token: 'dashboard-access-token',
+      token_type: 'Bearer',
+      access_expires_at: Math.floor(Date.now() / 1000) + 600,
+      user: { id: 42, username: 'test-user', role: 1 },
+      session: {
+        sid: 'session-a',
+        current: true,
+        login_method: 'password',
+        ip: '127.0.0.1',
+        user_agent: 'test',
+        created_at: 100,
+        last_active_at: 100,
+        expires_at: 1000,
+      },
+    })
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response('data: {"type":"run_done"}\n\n', {
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await streamModelLabSelfTest({
+      suite: 'degradation',
+      body: { model: 'test-model' },
+      onEvent: () => undefined,
+    })
+
+    expect(fetchMock).toHaveBeenCalledOnce()
+    const [, request] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(new Headers(request.headers).get('Authorization')).toBe(
+      'Bearer dashboard-access-token'
+    )
+    expect(new Headers(request.headers).get('Content-Type')).toBe(
+      'application/json'
+    )
+    expect(request.credentials).toBe('include')
   })
 })
 

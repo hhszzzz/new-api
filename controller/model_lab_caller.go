@@ -222,7 +222,6 @@ func invokeViaSyntheticRelay(
 		ReasoningContent: reasoning,
 		UpstreamModel:    upstreamModel,
 		LatencyMs:        latency,
-		FirstByteMs:      latency,
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
 		QuotaUsed:        quotaUsed,
@@ -443,7 +442,6 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 		ReasoningContent: reasoning,
 		UpstreamModel:    respModel,
 		LatencyMs:        elapsedMs,
-		FirstByteMs:      elapsedMs,
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
 		QuotaUsed:        quota,
@@ -693,6 +691,9 @@ func extractSSEResponseTextAndUsage(raw []byte) (content string, reasoning strin
 		if m := ojson.GetBytes(payload, "model").String(); m != "" {
 			respModel = m
 		}
+		if m := ojson.GetBytes(payload, "response.model").String(); m != "" {
+			respModel = m
+		}
 		if d := ojson.GetBytes(payload, "choices.0.delta.content").String(); d != "" {
 			contentBuf.WriteString(d)
 		}
@@ -707,6 +708,14 @@ func extractSSEResponseTextAndUsage(raw []byte) (content string, reasoning strin
 				contentBuf.WriteString(t)
 			}
 		}
+		if parts := ojson.GetBytes(payload, "candidates.0.content.parts"); parts.IsArray() {
+			parts.ForEach(func(_, part ojson.Result) bool {
+				if t := part.Get("text").String(); t != "" {
+					contentBuf.WriteString(t)
+				}
+				return true
+			})
+		}
 		if pt := int(ojson.GetBytes(payload, "usage.prompt_tokens").Int()); pt > 0 {
 			promptTokens = pt
 		}
@@ -717,6 +726,21 @@ func extractSSEResponseTextAndUsage(raw []byte) (content string, reasoning strin
 			promptTokens = pt
 		}
 		if ct := int(ojson.GetBytes(payload, "response.usage.output_tokens").Int()); ct > 0 {
+			completionTokens = ct
+		}
+		if pt := int(ojson.GetBytes(payload, "usageMetadata.promptTokenCount").Int()); pt > 0 {
+			promptTokens = pt
+		}
+		if ct := int(ojson.GetBytes(payload, "usageMetadata.candidatesTokenCount").Int()); ct > 0 {
+			completionTokens = ct
+		}
+		if pt := int(ojson.GetBytes(payload, "message.usage.input_tokens").Int()); pt > 0 {
+			promptTokens = pt
+		}
+		if ct := int(ojson.GetBytes(payload, "usage.output_tokens").Int()); ct > 0 {
+			completionTokens = ct
+		}
+		if ct := int(ojson.GetBytes(payload, "delta.usage.output_tokens").Int()); ct > 0 {
 			completionTokens = ct
 		}
 	}

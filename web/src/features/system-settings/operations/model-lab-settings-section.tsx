@@ -27,11 +27,13 @@ import {
   Save,
   Trash2,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { EmptyState } from '@/components/empty-state'
+import { ErrorState } from '@/components/error-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -47,6 +49,7 @@ import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -73,6 +76,11 @@ import {
   updateModelLabAdminSettings,
 } from '@/features/model-lab/api'
 import { CaseEditorDialog } from '@/features/model-lab/components/case-editor-dialog'
+import {
+  modelLabCategoryLabel,
+  modelLabEvaluatorLabel,
+  modelLabRunStatusLabel,
+} from '@/features/model-lab/lib/display'
 import type {
   AdminCasePayload,
   InspectionTarget,
@@ -97,11 +105,43 @@ const VISIBILITY_OPTIONS: ModelLabVisibility[] = [
   'disabled',
 ]
 
+const VISIBILITY_LABELS: Record<ModelLabVisibility, string> = {
+  all_authenticated: 'All authenticated users',
+  allowed_groups: 'Selected groups only',
+  admin_only: 'Admin only',
+  disabled: 'Disabled',
+}
+
+const ENDPOINT_TYPE_OPTIONS = [
+  { value: 'openai', label: 'OpenAI Chat Completions' },
+  { value: 'openai-response', label: 'OpenAI Responses' },
+  { value: 'anthropic', label: 'Claude Messages' },
+  { value: 'gemini', label: 'Gemini GenerateContent' },
+] as const
+
 function splitCSV(value: string): string[] {
   return value
     .split(/[\n,]/)
     .map((item) => item.trim())
     .filter(Boolean)
+}
+
+function readNumberInputValue(value: string): number {
+  return value === '' ? Number.NaN : Number(value)
+}
+
+function numberInputValue(value: number): number | '' {
+  return Number.isFinite(value) ? value : ''
+}
+
+function boundedSettingValue(
+  value: number,
+  minimum: number,
+  maximum: number,
+  fallback: number
+): number {
+  if (!Number.isFinite(value)) return fallback
+  return Math.max(minimum, Math.min(maximum, value))
 }
 
 function createEmptyTarget(publicID: string): InspectionTarget {
@@ -142,7 +182,11 @@ export function ModelLabSettingsSection() {
   const [selfTestGroupsText, setSelfTestGroupsText] = useState('')
   const [bankUrlsText, setBankUrlsText] = useState('')
   const [isDirty, setIsDirty] = useState(false)
+  const editRevision = useRef(0)
   const [targetRowKeys, setTargetRowKeys] = useState<string[]>([])
+  const [targetVisibleGroupsText, setTargetVisibleGroupsText] = useState<
+    Record<string, string>
+  >({})
 
   const [caseDialogOpen, setCaseDialogOpen] = useState(false)
   const [editingCase, setEditingCase] = useState<ModelLabCase | null>(null)
@@ -157,26 +201,39 @@ export function ModelLabSettingsSection() {
     setBoardGroupsText((next.board_allowed_groups ?? []).join(', '))
     setSelfTestGroupsText((next.self_test_allowed_groups ?? []).join(', '))
     setBankUrlsText((next.lmfp_bank_urls ?? []).join('\n'))
-    setTargetRowKeys(
-      (next.inspection_targets ?? []).map(() => crypto.randomUUID())
+    const targets = next.inspection_targets ?? []
+    const rowKeys = targets.map(() => crypto.randomUUID())
+    setTargetRowKeys(rowKeys)
+    setTargetVisibleGroupsText(
+      Object.fromEntries(
+        targets.map((target, index) => [
+          rowKeys[index],
+          (target.visible_groups ?? []).join(', '),
+        ])
+      )
     )
     setIsDirty(false)
   }, [isDirty, settingsQuery.data?.settings])
+
+  const markDirty = () => {
+    editRevision.current += 1
+    setIsDirty(true)
+  }
 
   const updateDraft = (updater: (prev: ModelLabSetting) => ModelLabSetting) => {
     setDraft((prev) => {
       if (!prev) return prev
       return updater(prev)
     })
-    setIsDirty(true)
+    markDirty()
   }
 
   const saveSettingsMutation = useMutation({
-    mutationFn: (payload: ModelLabSetting) =>
-      updateModelLabAdminSettings(payload),
-    onSuccess: (data) => {
+    mutationFn: (request: { payload: ModelLabSetting; revision: number }) =>
+      updateModelLabAdminSettings(request.payload),
+    onSuccess: (data, request) => {
       queryClient.setQueryData(ADMIN_SETTINGS_KEY, data)
-      setIsDirty(false)
+      if (request.revision === editRevision.current) setIsDirty(false)
       toast.success(t('Model Lab settings saved'))
       void queryClient.invalidateQueries({ queryKey: ['model-lab'] })
     },
@@ -242,12 +299,87 @@ export function ModelLabSettingsSection() {
 
   const handleSaveSettings = () => {
     if (!draft || saveSettingsMutation.isPending) return
+    const integerSettings = [
+      draft.self_test_cooldown_seconds,
+      draft.self_test_max_concurrent_per_user,
+      draft.self_test_daily_limit_per_user,
+      draft.schedule_interval_minutes,
+      draft.retention_days,
+    ]
+    if (!integerSettings.every(Number.isInteger)) {
+      toast.error(
+        t('Numeric settings must be whole numbers within the displayed ranges.')
+      )
+      return
+    }
+    if (
+      draft.inspection_targets.some(
+        (target) =>
+          target.mode === 'channel' &&
+          (!Number.isSafeInteger(target.channel_id) || target.channel_id <= 0)
+      )
+    ) {
+      toast.error(t('Enter a valid channel ID.'))
+      return
+    }
     saveSettingsMutation.mutate({
-      ...draft,
-      board_allowed_groups: splitCSV(boardGroupsText),
-      self_test_allowed_groups: splitCSV(selfTestGroupsText),
-      lmfp_bank_urls: splitCSV(bankUrlsText),
+      revision: editRevision.current,
+      payload: {
+        ...draft,
+        self_test_cooldown_seconds: boundedSettingValue(
+          draft.self_test_cooldown_seconds,
+          0,
+          600,
+          0
+        ),
+        self_test_max_concurrent_per_user: boundedSettingValue(
+          draft.self_test_max_concurrent_per_user,
+          1,
+          5,
+          1
+        ),
+        self_test_daily_limit_per_user: boundedSettingValue(
+          draft.self_test_daily_limit_per_user,
+          0,
+          1000,
+          0
+        ),
+        schedule_interval_minutes: boundedSettingValue(
+          draft.schedule_interval_minutes,
+          30,
+          10080,
+          360
+        ),
+        retention_days: boundedSettingValue(draft.retention_days, 1, 365, 30),
+        lmfp_samples: boundedSettingValue(draft.lmfp_samples, 1, 3, 3),
+        lmfp_strict: draft.lmfp_strict && draft.lmfp_samples >= 3,
+        inspection_targets: (draft.inspection_targets ?? []).map(
+          (target, index) => ({
+            ...target,
+            visible_groups: splitCSV(
+              targetVisibleGroupsText[
+                targetRowKeys[index] ?? target.public_id
+              ] ?? (target.visible_groups ?? []).join(', ')
+            ),
+          })
+        ),
+        board_allowed_groups: splitCSV(boardGroupsText),
+        self_test_allowed_groups: splitCSV(selfTestGroupsText),
+        lmfp_bank_urls: splitCSV(bankUrlsText),
+      },
     })
+  }
+
+  if (!draft && settingsQuery.isError) {
+    return (
+      <SettingsSection title={t('Model Lab')}>
+        <ErrorState
+          title={t('Failed to load Model Lab settings')}
+          onRetry={() => void settingsQuery.refetch()}
+          className='min-h-0 py-6'
+        />
+      </SettingsSection>
+    )
   }
 
   if (settingsQuery.isLoading || !draft) {
@@ -256,16 +388,6 @@ export function ModelLabSettingsSection() {
         <div className='space-y-4'>
           <Skeleton className='h-24 w-full rounded-xl' />
           <Skeleton className='h-72 w-full rounded-xl' />
-        </div>
-      </SettingsSection>
-    )
-  }
-
-  if (settingsQuery.isError) {
-    return (
-      <SettingsSection title={t('Model Lab')}>
-        <div className='border-destructive/30 bg-destructive/5 text-destructive rounded-xl border p-4 text-sm'>
-          {t('Failed to load Model Lab settings')}
         </div>
       </SettingsSection>
     )
@@ -347,8 +469,8 @@ export function ModelLabSettingsSection() {
                 </CardTitle>
                 {activeTask ? (
                   <Badge variant='secondary'>
-                    {activeTask.status} ({activeTask.processed}/
-                    {activeTask.total})
+                    {modelLabRunStatusLabel(activeTask.status, t)} (
+                    {activeTask.processed}/{activeTask.total})
                   </Badge>
                 ) : null}
               </div>
@@ -403,12 +525,15 @@ export function ModelLabSettingsSection() {
             <div className='grid gap-4 md:grid-cols-2'>
               <div className='flex items-center justify-between rounded-lg border p-3'>
                 <div>
-                  <Label>{t('Enable Degradation Test')}</Label>
+                  <Label htmlFor='model-lab-degradation-enabled'>
+                    {t('Enable Degradation Test')}
+                  </Label>
                   <p className='text-muted-foreground text-xs'>
                     {t('Expose Degradation Test under Resources in sidebar')}
                   </p>
                 </div>
                 <Switch
+                  id='model-lab-degradation-enabled'
                   checked={draft.degradation_enabled}
                   onCheckedChange={(checked) =>
                     updateDraft((prev) => ({
@@ -420,7 +545,9 @@ export function ModelLabSettingsSection() {
               </div>
               <div className='flex items-center justify-between rounded-lg border p-3'>
                 <div>
-                  <Label>{t('Enable Fingerprint Detection')}</Label>
+                  <Label htmlFor='model-lab-fingerprint-enabled'>
+                    {t('Enable Fingerprint Detection')}
+                  </Label>
                   <p className='text-muted-foreground text-xs'>
                     {t(
                       'Expose Fingerprint Detection under Resources in sidebar'
@@ -428,6 +555,7 @@ export function ModelLabSettingsSection() {
                   </p>
                 </div>
                 <Switch
+                  id='model-lab-fingerprint-enabled'
                   checked={draft.fingerprint_enabled}
                   onCheckedChange={(checked) =>
                     updateDraft((prev) => ({
@@ -441,7 +569,9 @@ export function ModelLabSettingsSection() {
 
             <div className='grid gap-4 md:grid-cols-2'>
               <div className='space-y-1.5'>
-                <Label>{t('Inspection Board Visibility')}</Label>
+                <Label htmlFor='model-lab-board-visibility'>
+                  {t('Inspection Board Visibility')}
+                </Label>
                 <Select
                   value={draft.board_visibility}
                   onValueChange={(val) =>
@@ -452,33 +582,38 @@ export function ModelLabSettingsSection() {
                     }))
                   }
                 >
-                  <SelectTrigger>
+                  <SelectTrigger id='model-lab-board-visibility'>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     {VISIBILITY_OPTIONS.map((opt) => (
                       <SelectItem key={opt} value={opt}>
-                        {opt}
+                        {t(VISIBILITY_LABELS[opt])}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
               </div>
               <div className='space-y-1.5'>
-                <Label>{t('Board Allowed Groups (comma-separated)')}</Label>
+                <Label htmlFor='model-lab-board-groups'>
+                  {t('Board Allowed Groups (comma-separated)')}
+                </Label>
                 <Input
+                  id='model-lab-board-groups'
                   value={boardGroupsText}
                   disabled={draft.board_visibility !== 'allowed_groups'}
                   onChange={(e) => {
                     setBoardGroupsText(e.target.value)
-                    setIsDirty(true)
+                    markDirty()
                   }}
                   placeholder='default, vip'
                 />
               </div>
 
               <div className='space-y-1.5'>
-                <Label>{t('Online Self-Test Visibility')}</Label>
+                <Label htmlFor='model-lab-self-test-visibility'>
+                  {t('Online Self-Test Visibility')}
+                </Label>
                 <Select
                   value={draft.self_test_visibility}
                   onValueChange={(val) =>
@@ -489,26 +624,29 @@ export function ModelLabSettingsSection() {
                     }))
                   }
                 >
-                  <SelectTrigger>
+                  <SelectTrigger id='model-lab-self-test-visibility'>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     {VISIBILITY_OPTIONS.map((opt) => (
                       <SelectItem key={opt} value={opt}>
-                        {opt}
+                        {t(VISIBILITY_LABELS[opt])}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
               </div>
               <div className='space-y-1.5'>
-                <Label>{t('Self-Test Allowed Groups (comma-separated)')}</Label>
+                <Label htmlFor='model-lab-self-test-groups'>
+                  {t('Self-Test Allowed Groups (comma-separated)')}
+                </Label>
                 <Input
+                  id='model-lab-self-test-groups'
                   value={selfTestGroupsText}
                   disabled={draft.self_test_visibility !== 'allowed_groups'}
                   onChange={(e) => {
                     setSelfTestGroupsText(e.target.value)
-                    setIsDirty(true)
+                    markDirty()
                   }}
                   placeholder='default, vip'
                 />
@@ -527,48 +665,66 @@ export function ModelLabSettingsSection() {
           <CardContent className='space-y-4'>
             <div className='grid gap-4 sm:grid-cols-3'>
               <div className='space-y-1.5'>
-                <Label>{t('Self-Test Cooldown (seconds)')}</Label>
+                <Label htmlFor='model-lab-self-test-cooldown'>
+                  {t('Self-Test Cooldown (seconds)')}
+                </Label>
                 <Input
+                  id='model-lab-self-test-cooldown'
                   type='number'
                   min={0}
-                  value={draft.self_test_cooldown_seconds}
+                  max={600}
+                  step={1}
+                  value={numberInputValue(draft.self_test_cooldown_seconds)}
                   onChange={(e) =>
                     updateDraft((prev) => ({
                       ...prev,
-                      self_test_cooldown_seconds: Number(e.target.value) || 0,
+                      self_test_cooldown_seconds: readNumberInputValue(
+                        e.target.value
+                      ),
                     }))
                   }
                 />
               </div>
               <div className='space-y-1.5'>
-                <Label>{t('Max Concurrent Self-Tests / User')}</Label>
+                <Label htmlFor='model-lab-self-test-max-concurrent'>
+                  {t('Max Concurrent Self-Tests / User')}
+                </Label>
                 <Input
+                  id='model-lab-self-test-max-concurrent'
                   type='number'
                   min={1}
-                  max={10}
-                  value={draft.self_test_max_concurrent_per_user}
+                  max={5}
+                  step={1}
+                  value={numberInputValue(
+                    draft.self_test_max_concurrent_per_user
+                  )}
                   onChange={(e) =>
                     updateDraft((prev) => ({
                       ...prev,
-                      self_test_max_concurrent_per_user:
-                        Number(e.target.value) || 1,
+                      self_test_max_concurrent_per_user: readNumberInputValue(
+                        e.target.value
+                      ),
                     }))
                   }
                 />
               </div>
               <div className='space-y-1.5'>
-                <Label>
+                <Label htmlFor='model-lab-self-test-daily-limit'>
                   {t('Daily Self-Test Limit / User (0 = unlimited)')}
                 </Label>
                 <Input
+                  id='model-lab-self-test-daily-limit'
                   type='number'
                   min={0}
-                  value={draft.self_test_daily_limit_per_user}
+                  max={1000}
+                  step={1}
+                  value={numberInputValue(draft.self_test_daily_limit_per_user)}
                   onChange={(e) =>
                     updateDraft((prev) => ({
                       ...prev,
-                      self_test_daily_limit_per_user:
-                        Number(e.target.value) || 0,
+                      self_test_daily_limit_per_user: readNumberInputValue(
+                        e.target.value
+                      ),
                     }))
                   }
                 />
@@ -577,8 +733,11 @@ export function ModelLabSettingsSection() {
 
             <div className='grid gap-4 sm:grid-cols-3'>
               <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
-                <Label>{t('Scheduled Inspection')}</Label>
+                <Label htmlFor='model-lab-schedule-enabled'>
+                  {t('Scheduled Inspection')}
+                </Label>
                 <Switch
+                  id='model-lab-schedule-enabled'
                   checked={draft.schedule_enabled}
                   onCheckedChange={(checked) =>
                     updateDraft((prev) => ({
@@ -589,30 +748,41 @@ export function ModelLabSettingsSection() {
                 />
               </div>
               <div className='space-y-1.5'>
-                <Label>{t('Schedule Interval (minutes)')}</Label>
+                <Label htmlFor='model-lab-schedule-interval'>
+                  {t('Schedule Interval (minutes)')}
+                </Label>
                 <Input
+                  id='model-lab-schedule-interval'
                   type='number'
-                  min={15}
-                  value={draft.schedule_interval_minutes}
+                  min={30}
+                  max={10080}
+                  step={1}
+                  value={numberInputValue(draft.schedule_interval_minutes)}
                   onChange={(e) =>
                     updateDraft((prev) => ({
                       ...prev,
-                      schedule_interval_minutes: Number(e.target.value) || 360,
+                      schedule_interval_minutes: readNumberInputValue(
+                        e.target.value
+                      ),
                     }))
                   }
                 />
               </div>
               <div className='space-y-1.5'>
-                <Label>{t('Result Retention (days)')}</Label>
+                <Label htmlFor='model-lab-retention-days'>
+                  {t('Result Retention (days)')}
+                </Label>
                 <Input
+                  id='model-lab-retention-days'
                   type='number'
                   min={1}
                   max={365}
-                  value={draft.retention_days}
+                  step={1}
+                  value={numberInputValue(draft.retention_days)}
                   onChange={(e) =>
                     updateDraft((prev) => ({
                       ...prev,
-                      retention_days: Number(e.target.value) || 30,
+                      retention_days: readNumberInputValue(e.target.value),
                     }))
                   }
                 />
@@ -621,35 +791,51 @@ export function ModelLabSettingsSection() {
 
             <div className='grid gap-4 sm:grid-cols-3'>
               <div className='space-y-1.5'>
-                <Label>{t('Default Fingerprint Samples (1-5)')}</Label>
-                <Input
-                  type='number'
-                  min={1}
-                  max={5}
-                  value={draft.lmfp_samples}
-                  onChange={(e) =>
+                <Label htmlFor='model-lab-fingerprint-samples'>
+                  {t('Default Fingerprint Samples (1-3)')}
+                </Label>
+                <Select
+                  value={String(draft.lmfp_samples)}
+                  onValueChange={(value) => {
+                    const samples = boundedSettingValue(Number(value), 1, 3, 3)
                     updateDraft((prev) => ({
                       ...prev,
-                      lmfp_samples: Math.max(
-                        1,
-                        Math.min(5, Number(e.target.value) || 3)
-                      ),
+                      lmfp_samples: samples,
+                      lmfp_strict: samples < 3 ? false : prev.lmfp_strict,
                     }))
-                  }
-                />
+                  }}
+                >
+                  <SelectTrigger id='model-lab-fingerprint-samples'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {[1, 2, 3].map((count) => (
+                      <SelectItem key={count} value={String(count)}>
+                        {t('{{count}} samples', { count })}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
               <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
-                <Label>{t('Fingerprint Strict Mode')}</Label>
+                <Label htmlFor='model-lab-fingerprint-strict'>
+                  {t('Fingerprint Strict Mode')}
+                </Label>
                 <Switch
+                  id='model-lab-fingerprint-strict'
                   checked={draft.lmfp_strict}
+                  disabled={draft.lmfp_samples < 3}
                   onCheckedChange={(checked) =>
                     updateDraft((prev) => ({ ...prev, lmfp_strict: checked }))
                   }
                 />
               </div>
               <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
-                <Label>{t('Enable Tokenizer Probe by Default')}</Label>
+                <Label htmlFor='model-lab-tokenizer-probe'>
+                  {t('Enable Tokenizer Probe by Default')}
+                </Label>
                 <Switch
+                  id='model-lab-tokenizer-probe'
                   checked={draft.tokenizer_probe_enabled}
                   onCheckedChange={(checked) =>
                     updateDraft((prev) => ({
@@ -663,8 +849,11 @@ export function ModelLabSettingsSection() {
 
             <div className='grid gap-4 md:grid-cols-2'>
               <div className='space-y-1.5'>
-                <Label>{t('LLM Judge Model (optional)')}</Label>
+                <Label htmlFor='model-lab-judge-model'>
+                  {t('LLM Judge Model (optional)')}
+                </Label>
                 <Input
+                  id='model-lab-judge-model'
                   value={draft.judge_model}
                   onChange={(e) =>
                     updateDraft((prev) => ({
@@ -676,8 +865,11 @@ export function ModelLabSettingsSection() {
                 />
               </div>
               <div className='space-y-1.5'>
-                <Label>{t('LLM Judge Group (optional)')}</Label>
+                <Label htmlFor='model-lab-judge-group'>
+                  {t('LLM Judge Group (optional)')}
+                </Label>
                 <Input
+                  id='model-lab-judge-group'
                   value={draft.judge_group}
                   onChange={(e) =>
                     updateDraft((prev) => ({
@@ -691,17 +883,18 @@ export function ModelLabSettingsSection() {
             </div>
 
             <div className='space-y-1.5'>
-              <Label>
+              <Label htmlFor='model-lab-reference-bank-urls'>
                 {t(
                   'Custom LMFP Reference Bank URLs (optional, one HTTPS URL per line)'
                 )}
               </Label>
               <Textarea
+                id='model-lab-reference-bank-urls'
                 rows={2}
                 value={bankUrlsText}
                 onChange={(e) => {
                   setBankUrlsText(e.target.value)
-                  setIsDirty(true)
+                  markDirty()
                 }}
                 placeholder='https://lm.ikale.io/data.bin'
               />
@@ -737,6 +930,10 @@ export function ModelLabSettingsSection() {
                     ],
                   }))
                   setTargetRowKeys((prev) => [...prev, targetID])
+                  setTargetVisibleGroupsText((prev) => ({
+                    ...prev,
+                    [targetID]: '',
+                  }))
                 }}
               >
                 <Plus className='mr-1.5 size-4' />
@@ -757,8 +954,14 @@ export function ModelLabSettingsSection() {
                 >
                   <div className='grid gap-3 md:grid-cols-4'>
                     <div className='space-y-1'>
-                      <Label className='text-xs'>{t('Display Name')}</Label>
+                      <Label
+                        className='text-xs'
+                        htmlFor={`model-lab-target-${idx}-display-name`}
+                      >
+                        {t('Display Name')}
+                      </Label>
                       <Input
+                        id={`model-lab-target-${idx}-display-name`}
                         value={target.display_name}
                         placeholder='Claude Sonnet'
                         onChange={(e) =>
@@ -774,8 +977,14 @@ export function ModelLabSettingsSection() {
                       />
                     </div>
                     <div className='space-y-1'>
-                      <Label className='text-xs'>{t('Model ID')}</Label>
+                      <Label
+                        className='text-xs'
+                        htmlFor={`model-lab-target-${idx}-model`}
+                      >
+                        {t('Model ID')}
+                      </Label>
                       <Input
+                        id={`model-lab-target-${idx}-model`}
                         value={target.model}
                         placeholder='gpt-4o'
                         onChange={(e) =>
@@ -788,7 +997,12 @@ export function ModelLabSettingsSection() {
                       />
                     </div>
                     <div className='space-y-1'>
-                      <Label className='text-xs'>{t('Mode')}</Label>
+                      <Label
+                        className='text-xs'
+                        htmlFor={`model-lab-target-${idx}-mode`}
+                      >
+                        {t('Mode')}
+                      </Label>
                       <Select
                         value={target.mode}
                         onValueChange={(val) =>
@@ -802,24 +1016,32 @@ export function ModelLabSettingsSection() {
                           })
                         }
                       >
-                        <SelectTrigger>
+                        <SelectTrigger id={`model-lab-target-${idx}-mode`}>
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value='group'>group</SelectItem>
-                          <SelectItem value='channel'>channel</SelectItem>
+                          <SelectItem value='group'>{t('Group')}</SelectItem>
+                          <SelectItem value='channel'>
+                            {t('Channel')}
+                          </SelectItem>
                         </SelectContent>
                       </Select>
                     </div>
                     <div className='space-y-1'>
-                      <Label className='text-xs'>
+                      <Label
+                        className='text-xs'
+                        htmlFor={`model-lab-target-${idx}-${target.mode === 'channel' ? 'channel-id' : 'group'}`}
+                      >
                         {target.mode === 'channel'
                           ? t('Channel ID')
                           : t('Group')}
                       </Label>
                       {target.mode === 'channel' ? (
                         <Input
+                          id={`model-lab-target-${idx}-channel-id`}
                           type='number'
+                          min={1}
+                          step={1}
                           value={target.channel_id || ''}
                           onChange={(e) =>
                             updateDraft((prev) => {
@@ -834,6 +1056,7 @@ export function ModelLabSettingsSection() {
                         />
                       ) : (
                         <Input
+                          id={`model-lab-target-${idx}-group`}
                           value={target.group}
                           placeholder='default'
                           onChange={(e) =>
@@ -849,6 +1072,111 @@ export function ModelLabSettingsSection() {
                         />
                       )}
                     </div>
+                    <div className='space-y-1'>
+                      <Label
+                        className='text-xs'
+                        htmlFor={`model-lab-target-${idx}-endpoint-type`}
+                      >
+                        {t('Endpoint Type')}
+                      </Label>
+                      <Select
+                        value={target.endpoint_type || 'openai'}
+                        onValueChange={(value) =>
+                          updateDraft((prev) => {
+                            const next = [...prev.inspection_targets]
+                            next[idx] = {
+                              ...next[idx],
+                              endpoint_type: value || 'openai',
+                            }
+                            return { ...prev, inspection_targets: next }
+                          })
+                        }
+                      >
+                        <SelectTrigger
+                          id={`model-lab-target-${idx}-endpoint-type`}
+                          className='w-full'
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectGroup>
+                            {ENDPOINT_TYPE_OPTIONS.map((option) => (
+                              <SelectItem
+                                key={option.value}
+                                value={option.value}
+                              >
+                                {t(option.label)}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className='space-y-1'>
+                      <Label
+                        className='text-xs'
+                        htmlFor={`model-lab-target-${idx}-reasoning-effort`}
+                      >
+                        {t('Reasoning Effort')}
+                      </Label>
+                      <Input
+                        id={`model-lab-target-${idx}-reasoning-effort`}
+                        value={target.reasoning_effort}
+                        placeholder='low, medium, high'
+                        onChange={(e) =>
+                          updateDraft((prev) => {
+                            const next = [...prev.inspection_targets]
+                            next[idx] = {
+                              ...next[idx],
+                              reasoning_effort: e.target.value,
+                            }
+                            return { ...prev, inspection_targets: next }
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div className='space-y-1'>
+                    <Label
+                      className='text-xs'
+                      htmlFor={`model-lab-target-${idx}-visible-groups`}
+                    >
+                      {t('Target Visible Groups (comma-separated)')}
+                    </Label>
+                    <Input
+                      id={`model-lab-target-${idx}-visible-groups`}
+                      value={
+                        targetVisibleGroupsText[
+                          targetRowKeys[idx] ?? target.public_id
+                        ] ?? (target.visible_groups ?? []).join(', ')
+                      }
+                      placeholder='default, vip'
+                      aria-describedby={`model-lab-target-${idx}-visible-groups-hint`}
+                      onChange={(e) => {
+                        const rowKey = targetRowKeys[idx] ?? target.public_id
+                        setTargetVisibleGroupsText((prev) => ({
+                          ...prev,
+                          [rowKey]: e.target.value,
+                        }))
+                        updateDraft((prev) => {
+                          const next = [...prev.inspection_targets]
+                          next[idx] = {
+                            ...next[idx],
+                            visible_groups: splitCSV(e.target.value),
+                          }
+                          return { ...prev, inspection_targets: next }
+                        })
+                      }}
+                    />
+                    <p
+                      id={`model-lab-target-${idx}-visible-groups-hint`}
+                      className='text-muted-foreground text-xs'
+                    >
+                      {t(
+                        'Leave empty to show this target to everyone who can view the board.'
+                      )}
+                    </p>
                   </div>
 
                   <div className='flex flex-wrap items-center justify-between gap-3'>
@@ -885,8 +1213,9 @@ export function ModelLabSettingsSection() {
                         />
                         {t('Fingerprint Detection')}
                       </label>
-                      <label className='flex items-center gap-1.5'>
+                      <div className='flex items-center gap-1.5'>
                         <Switch
+                          id={`model-lab-target-${idx}-enabled`}
                           checked={target.enabled}
                           onCheckedChange={(checked) =>
                             updateDraft((prev) => {
@@ -896,13 +1225,16 @@ export function ModelLabSettingsSection() {
                             })
                           }
                         />
-                        {t('Enabled')}
-                      </label>
+                        <Label htmlFor={`model-lab-target-${idx}-enabled`}>
+                          {t('Enabled')}
+                        </Label>
+                      </div>
                     </div>
                     <Button
                       type='button'
                       size='sm'
                       variant='ghost'
+                      aria-label={t('Delete')}
                       onClick={() => {
                         updateDraft((prev) => ({
                           ...prev,
@@ -913,6 +1245,12 @@ export function ModelLabSettingsSection() {
                         setTargetRowKeys((prev) =>
                           prev.filter((_, i) => i !== idx)
                         )
+                        const rowKey = targetRowKeys[idx] ?? target.public_id
+                        setTargetVisibleGroupsText((prev) => {
+                          const next = { ...prev }
+                          delete next[rowKey]
+                          return next
+                        })
                       }}
                     >
                       <Trash2 className='text-destructive size-4' />
@@ -967,76 +1305,108 @@ export function ModelLabSettingsSection() {
             </div>
           </CardHeader>
           <CardContent className='overflow-x-auto'>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t('Title')}</TableHead>
-                  <TableHead>{t('Category')}</TableHead>
-                  <TableHead>{t('Evaluator')}</TableHead>
-                  <TableHead>{t('Scope')}</TableHead>
-                  <TableHead>{t('Status')}</TableHead>
-                  <TableHead className='text-right'>{t('Actions')}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {cases.map((item) => (
-                  <TableRow key={item.id}>
-                    <TableCell>
-                      <div className='font-medium'>{item.title}</div>
-                      <div className='text-muted-foreground font-mono text-xs'>
-                        {item.case_key}
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant='outline'>{item.category}</Badge>
-                    </TableCell>
-                    <TableCell className='font-mono text-xs'>
-                      {item.evaluator_type}
-                    </TableCell>
-                    <TableCell>
-                      <div className='flex flex-wrap gap-1'>
-                        {item.include_in_board ? (
-                          <Badge variant='secondary'>{t('Board')}</Badge>
-                        ) : null}
-                        {item.allow_self_test ? (
-                          <Badge variant='secondary'>{t('Self-Test')}</Badge>
-                        ) : null}
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant={item.enabled ? 'default' : 'outline'}>
-                        {item.enabled ? t('Enabled') : t('Disabled')}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className='text-right'>
-                      <div className='flex justify-end gap-1'>
-                        <Button
-                          size='icon'
-                          variant='ghost'
-                          aria-label={t('Edit')}
-                          onClick={() => {
-                            setEditingCase(item)
-                            setCaseDialogOpen(true)
-                          }}
-                        >
-                          <Edit className='size-4' />
-                        </Button>
-                        {item.source !== 'builtin' ? (
-                          <Button
-                            size='icon'
-                            variant='ghost'
-                            aria-label={t('Delete')}
-                            onClick={() => setDeletingCase(item)}
-                          >
-                            <Trash2 className='text-destructive size-4' />
-                          </Button>
-                        ) : null}
-                      </div>
-                    </TableCell>
-                  </TableRow>
+            {casesQuery.isError && (
+              <ErrorState
+                title={t('Failed to load degradation cases')}
+                onRetry={() => void casesQuery.refetch()}
+                className='min-h-0 py-6'
+              />
+            )}
+            {!casesQuery.isError && casesQuery.isLoading && (
+              <div className='space-y-2 py-2' aria-hidden='true'>
+                {Array.from({ length: 4 }, (_, index) => (
+                  <Skeleton key={index} className='h-10 w-full' />
                 ))}
-              </TableBody>
-            </Table>
+              </div>
+            )}
+            {!casesQuery.isError &&
+              !casesQuery.isLoading &&
+              cases.length === 0 && (
+                <EmptyState
+                  title={t('No degradation cases found')}
+                  className='min-h-0 py-6'
+                />
+              )}
+            {!casesQuery.isError &&
+              !casesQuery.isLoading &&
+              cases.length > 0 && (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t('Title')}</TableHead>
+                      <TableHead>{t('Category')}</TableHead>
+                      <TableHead>{t('Evaluator')}</TableHead>
+                      <TableHead>{t('Scope')}</TableHead>
+                      <TableHead>{t('Status')}</TableHead>
+                      <TableHead className='text-right'>
+                        {t('Actions')}
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {cases.map((item) => (
+                      <TableRow key={item.id}>
+                        <TableCell>
+                          <div className='font-medium'>{item.title}</div>
+                          <div className='text-muted-foreground font-mono text-xs'>
+                            {item.case_key}
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant='outline'>
+                            {modelLabCategoryLabel(item.category, t)}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className='font-mono text-xs'>
+                          {modelLabEvaluatorLabel(item.evaluator_type, t)}
+                        </TableCell>
+                        <TableCell>
+                          <div className='flex flex-wrap gap-1'>
+                            {item.include_in_board ? (
+                              <Badge variant='secondary'>{t('Board')}</Badge>
+                            ) : null}
+                            {item.allow_self_test ? (
+                              <Badge variant='secondary'>
+                                {t('Self-Test')}
+                              </Badge>
+                            ) : null}
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={item.enabled ? 'default' : 'outline'}>
+                            {item.enabled ? t('Enabled') : t('Disabled')}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className='text-right'>
+                          <div className='flex justify-end gap-1'>
+                            <Button
+                              size='icon'
+                              variant='ghost'
+                              aria-label={t('Edit')}
+                              onClick={() => {
+                                setEditingCase(item)
+                                setCaseDialogOpen(true)
+                              }}
+                            >
+                              <Edit className='size-4' />
+                            </Button>
+                            {item.source !== 'builtin' ? (
+                              <Button
+                                size='icon'
+                                variant='ghost'
+                                aria-label={t('Delete')}
+                                onClick={() => setDeletingCase(item)}
+                              >
+                                <Trash2 className='text-destructive size-4' />
+                              </Button>
+                            ) : null}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
           </CardContent>
         </Card>
       </div>

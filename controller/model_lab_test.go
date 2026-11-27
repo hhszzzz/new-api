@@ -230,6 +230,37 @@ func TestModelLabDegradationSelfTestRejectsEmptyCaseSelection(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "case_keys_required")
 }
 
+func TestModelLabDegradationSelfTestRejectsUnavailableCasesBeforeGuard(t *testing.T) {
+	setupModelLabTestDB(t)
+	gin.SetMode(gin.TestMode)
+	previousConfig := *model_lab_setting.GetSettingSnapshot()
+	settings := previousConfig
+	settings.DegradationEnabled = true
+	settings.SelfTestVisibility = model_lab_setting.VisibilityAllAuthenticated
+	settings.PublishConfig()
+	t.Cleanup(func() { previousConfig.PublishConfig() })
+	previousRedisEnabled := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previousRedisEnabled })
+	previousGuard := defaultModelLabSelfTestGuard
+	defaultModelLabSelfTestGuard = &modelLabSelfTestGuard{}
+	t.Cleanup(func() { defaultModelLabSelfTestGuard = previousGuard })
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/model-lab/self-test/degradation", bytes.NewBufferString(`{"model":"gpt-test","case_keys":["missing-case"]}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("id", 17)
+	c.Set("role", common.RoleCommonUser)
+	RunDegradationSelfTest(c)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "case_keys_invalid")
+	assert.Empty(t, defaultModelLabSelfTestGuard.activeByUser)
+	assert.Empty(t, defaultModelLabSelfTestGuard.lastRunAt)
+	assert.Empty(t, defaultModelLabSelfTestGuard.dailyCountByUser)
+}
+
 func TestModelLabCasePayloadRespectsDatabaseStringWidths(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -382,6 +413,16 @@ func TestModelLabGeminiChannelRequestPreservesSystemInstruction(t *testing.T) {
 	require.Len(t, gemini.Contents, 1)
 	assert.Equal(t, "user", gemini.Contents[0].Role)
 	assert.Equal(t, "answer", gemini.Contents[0].Parts[0].Text)
+}
+
+func TestExtractResponseTextAndUsageSupportsGeminiSSE(t *testing.T) {
+	response := []byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"The answer is \"}]}}]}\n" +
+		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"42\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":4}}\n")
+
+	content, _, _, promptTokens, completionTokens := extractResponseTextAndUsage(response, true)
+	assert.Equal(t, "The answer is 42", content)
+	assert.Equal(t, 12, promptTokens)
+	assert.Equal(t, 4, completionTokens)
 }
 
 func TestModelLabBoardRedactionAndVisibleGroups(t *testing.T) {

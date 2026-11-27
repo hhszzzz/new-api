@@ -109,10 +109,15 @@ func ExtractAndSanitizeSVG(raw string) (*SanitizedSVG, error) {
 			}
 
 			cleaned := xml.StartElement{Name: xml.Name{Local: t.Name.Local}}
-			hasXMLNS := false
 			for _, attr := range t.Attr {
 				attrLocal := strings.ToLower(strings.TrimSpace(attr.Name.Local))
 				attrPrefix := strings.ToLower(strings.TrimSpace(attr.Name.Space))
+				// Namespace declarations are normalized below. In particular, keeping
+				// xmlns:xlink while dropping or rewriting its namespace can produce
+				// malformed XML or duplicate xmlns attributes.
+				if attrPrefix == "xmlns" || attrLocal == "xmlns" {
+					continue
+				}
 				if attrLocal == "" || strings.HasPrefix(attrLocal, "on") {
 					strippedItems++
 					continue
@@ -128,16 +133,18 @@ func ExtractAndSanitizeSVG(raw string) (*SanitizedSVG, error) {
 				if local == "svg" && attrLocal == "viewbox" && strings.TrimSpace(attr.Value) != "" {
 					hasViewBox = true
 				}
-				if local == "svg" && attrLocal == "xmlns" && attrPrefix == "" {
-					hasXMLNS = true
-				}
 				name := xml.Name{Local: attr.Name.Local}
-				if attrPrefix == "xlink" || attrPrefix == "http://www.w3.org/1999/xlink" {
-					name = xml.Name{Local: "xlink:" + attr.Name.Local}
+				if attrPrefix == "http://www.w3.org/1999/xlink" && attrLocal == "href" {
+					// SVG 2 uses plain href. Keep only the safe internal fragment
+					// form accepted above, and avoid emitting an undeclared prefix.
+					name = xml.Name{Local: "href"}
+				} else if attrPrefix != "" {
+					strippedItems++
+					continue
 				}
 				cleaned.Attr = append(cleaned.Attr, xml.Attr{Name: name, Value: attr.Value})
 			}
-			if local == "svg" && !hasXMLNS {
+			if local == "svg" {
 				cleaned.Attr = append(cleaned.Attr, xml.Attr{
 					Name:  xml.Name{Local: "xmlns"},
 					Value: "http://www.w3.org/2000/svg",

@@ -30,7 +30,7 @@ import {
   Square,
   Sparkles,
 } from 'lucide-react'
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -80,18 +80,16 @@ import { ResultStatusBadge } from '../components/result-status-badge'
 import { SelfTestHistoryList } from '../components/self-test-history-list'
 import { SelfTestTargetBar } from '../components/self-test-target-bar'
 import { SvgSandboxFrame } from '../components/svg-sandbox-frame'
+import { modelLabCategoryLabel } from '../lib/display'
+import {
+  settleLiveCaseProgress,
+  type LiveCaseProgress,
+} from '../lib/live-progress'
 import type {
   BoardResultDTO,
   ModelLabSelfTestCase,
   ModelLabProgressEvent,
 } from '../types'
-
-type LiveCaseProgress = {
-  caseKey: string
-  status: 'pending' | 'running' | 'done' | 'error'
-  result?: BoardResultDTO
-  error?: string
-}
 
 const EMPTY_BOARD_RESULTS: BoardResultDTO[] = []
 
@@ -295,6 +293,14 @@ export function DegradationTestPage() {
   )
   const abortRef = useRef<AbortController | null>(null)
 
+  useEffect(
+    () => () => {
+      abortRef.current?.abort()
+      abortRef.current = null
+    },
+    []
+  )
+
   const allCases = useMemo(() => {
     const fromCases = casesQuery.data ?? []
     if (fromCases.length > 0) return fromCases
@@ -345,8 +351,6 @@ export function DegradationTestPage() {
 
   const handleStopSelfTest = useCallback(() => {
     abortRef.current?.abort()
-    abortRef.current = null
-    setIsRunning(false)
   }, [])
 
   const handleRunSelfTest = useCallback(async () => {
@@ -392,7 +396,7 @@ export function DegradationTestPage() {
           },
         }))
       } else if (event.type === 'error') {
-        toast.error(event.message || t('Self-test encountered an error'))
+        toast.error(t(event.message || 'Self-test encountered an error'))
       }
     }
 
@@ -416,8 +420,19 @@ export function DegradationTestPage() {
         handleServerError(err, t('Failed to run degradation self-test'))
       }
     } finally {
-      setIsRunning(false)
-      abortRef.current = null
+      if (abortRef.current === controller) {
+        setLiveProgress((prev) =>
+          settleLiveCaseProgress(
+            prev,
+            controller.signal.aborted ? 'canceled' : 'error'
+          )
+        )
+        void queryClient.invalidateQueries({
+          queryKey: ['model-lab', 'history', 'degradation'],
+        })
+        setIsRunning(false)
+        abortRef.current = null
+      }
     }
   }, [group, model, queryClient, reasoningEffort, selectedCaseKeys, t])
 
@@ -851,7 +866,8 @@ export function DegradationTestPage() {
                                 disabled={
                                   isRunning ||
                                   (!checked &&
-                                    selectedCaseKeys.length >= maxSelectedCaseCount)
+                                    selectedCaseKeys.length >=
+                                      maxSelectedCaseCount)
                                 }
                                 onCheckedChange={(val) =>
                                   toggleCaseKey(item.case_key, Boolean(val))
@@ -866,7 +882,7 @@ export function DegradationTestPage() {
                                     variant='outline'
                                     className='text-[10px]'
                                   >
-                                    {item.category}
+                                    {modelLabCategoryLabel(item.category, t)}
                                   </Badge>
                                 </div>
                                 {item.description ? (
@@ -934,6 +950,9 @@ export function DegradationTestPage() {
                               ) : null}
                               {item.status === 'pending' ? (
                                 <Badge variant='outline'>{t('Queued')}</Badge>
+                              ) : null}
+                              {item.status === 'canceled' ? (
+                                <Badge variant='outline'>{t('Canceled')}</Badge>
                               ) : null}
                               {res ? (
                                 <ResultStatusBadge status={res.status} />
@@ -1003,15 +1022,26 @@ export function DegradationTestPage() {
                   <h3 className='text-base font-semibold'>
                     {t('My Self-Test History')}
                   </h3>
-                  {historyQuery.isLoading ? (
+                  {historyQuery.isError ? (
+                    <ErrorState
+                      description={
+                        historyQuery.error instanceof Error
+                          ? historyQuery.error.message
+                          : undefined
+                      }
+                      onRetry={() => void historyQuery.refetch()}
+                    />
+                  ) : null}
+                  {!historyQuery.isError && historyQuery.isLoading ? (
                     <LoadingState />
-                  ) : (
+                  ) : null}
+                  {!historyQuery.isError && !historyQuery.isLoading ? (
                     <SelfTestHistoryList
                       suite='degradation'
                       items={historyQuery.data ?? []}
                       onSelectResult={setSelectedResult}
                     />
-                  )}
+                  ) : null}
                 </div>
               </TabsContent>
             ) : null}

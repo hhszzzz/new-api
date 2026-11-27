@@ -2,14 +2,21 @@ package modellab
 
 import (
 	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
 	"testing"
 
 	lmfpd "github.com/Ikaleio/lm-detector/sdk/go"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/model_lab_setting"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestExtractAndSanitizeSVG_SecurityAndScoring(t *testing.T) {
@@ -51,6 +58,25 @@ func TestExtractAndSanitizeSVG_SecurityAndScoring(t *testing.T) {
 
 	_, err = ExtractAndSanitizeSVG("I cannot draw an SVG right now.")
 	require.Error(t, err)
+}
+
+func TestExtractAndSanitizeSVGNormalizesNamespaces(t *testing.T) {
+	input := `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10"><defs><path id="shape" d="M0 0L1 1"/></defs><use xlink:href="#shape"/></svg>`
+
+	result, err := ExtractAndSanitizeSVG(input)
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(result.SVG, `xmlns="http://www.w3.org/2000/svg"`))
+	assert.Contains(t, result.SVG, `<use href="#shape"`)
+	assert.NotContains(t, result.SVG, "xlink:")
+
+	decoder := xml.NewDecoder(strings.NewReader(result.SVG))
+	for {
+		_, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+	}
 }
 
 func TestEvaluateDegradationCase_RuleMatchAndBuiltins(t *testing.T) {
@@ -127,6 +153,10 @@ func TestEvaluateDegradationCase_RuleMatchAndBuiltins(t *testing.T) {
 	assert.Equal(t, "forbidden_match", badOut.Verdict)
 }
 
+func TestSelectSelfTestCasesRejectsBlankRequestedKeys(t *testing.T) {
+	assert.Empty(t, selectSelfTestCases(BuiltinCases(), []string{" ", "\t"}))
+}
+
 type scriptedModelCaller struct {
 	responses []*CallResponse
 	calls     []CallRequest
@@ -160,6 +190,103 @@ func TestRunSingleDegradationCaseUsesSeparateJudgeCaller(t *testing.T) {
 	assert.Equal(t, "model", primary.calls[0].Model)
 	assert.Equal(t, "judge-model", judge.calls[0].Model)
 	assert.Equal(t, "judge-group", judge.calls[0].Group)
+}
+
+type fatalInspectionCaller struct {
+	calls int
+}
+
+func (c *fatalInspectionCaller) Invoke(_ context.Context, _ CallRequest) (*CallResponse, error) {
+	c.calls++
+	return &CallResponse{ErrorCode: "rate_limit_exceeded"}, fmt.Errorf("429 rate limit")
+}
+
+func TestBoardInspectionStopsAfterFatalRelayError(t *testing.T) {
+	previousDB := model.DB
+	db, err := gorm.Open(sqlite.Open("file:model_lab_board_fatal?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.ModelLabCase{}, &model.ModelLabRun{}, &model.ModelLabResult{}))
+	model.DB = db
+	t.Cleanup(func() { model.DB = previousDB })
+
+	previousSetting := *model_lab_setting.GetSettingSnapshot()
+	settings := previousSetting
+	settings.DegradationEnabled = true
+	settings.FingerprintEnabled = false
+	settings.InspectionTargets = []model_lab_setting.InspectionTarget{
+		{PublicID: "target-one", DisplayName: "Target One", Model: "model-one", Mode: model_lab_setting.TargetModeGroup, Group: "default", Suites: []string{model_lab_setting.SuiteDegradation}, Enabled: true},
+		{PublicID: "target-two", DisplayName: "Target Two", Model: "model-two", Mode: model_lab_setting.TargetModeGroup, Group: "default", Suites: []string{model_lab_setting.SuiteDegradation}, Enabled: true},
+	}
+	settings.PublishConfig()
+	t.Cleanup(func() { previousSetting.PublishConfig() })
+
+	caller := &fatalInspectionCaller{}
+	run, summary, err := ExecuteBoardInspection(context.Background(), "degradation", model.ModelLabTriggerManual, "task-id", caller, nil)
+	require.NoError(t, err)
+	require.NotNil(t, run)
+	assert.Equal(t, 1, caller.calls)
+	assert.Equal(t, 2, run.TotalTargets)
+	assert.Zero(t, run.CompletedTargets)
+	assert.Equal(t, model.ModelLabRunPartial, run.Status)
+	assert.Equal(t, 1, summary.TotalProbes)
+	assert.Equal(t, 1, summary.Error)
+}
+
+func TestBoardInspectionReturnsPersistenceFailures(t *testing.T) {
+	previousDB := model.DB
+	db, err := gorm.Open(sqlite.Open("file:model_lab_persist_fail?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.ModelLabCase{}, &model.ModelLabRun{}, &model.ModelLabResult{}))
+	model.DB = db
+	t.Cleanup(func() { model.DB = previousDB })
+
+	previousSetting := *model_lab_setting.GetSettingSnapshot()
+	settings := previousSetting
+	settings.DegradationEnabled = true
+	settings.FingerprintEnabled = false
+	settings.InspectionTargets = []model_lab_setting.InspectionTarget{
+		{PublicID: "target-one", DisplayName: "Target One", Model: "model-one", Mode: model_lab_setting.TargetModeGroup, Group: "default", Suites: []string{model_lab_setting.SuiteDegradation}, Enabled: true},
+	}
+	settings.PublishConfig()
+	t.Cleanup(func() { previousSetting.PublishConfig() })
+	require.NoError(t, model.CreateModelLabCase(context.Background(), &model.ModelLabCase{
+		CaseKey:        "test:persist_failure",
+		Source:         model.ModelLabCaseSourceCustom,
+		Title:          "Persistence failure case",
+		Prompt:         "Test persistence",
+		Enabled:        true,
+		IncludeInBoard: true,
+	}))
+
+	t.Run("result insert failure marks run failed and returns an error", func(t *testing.T) {
+		require.NoError(t, db.Exec(`CREATE TRIGGER fail_model_lab_result BEFORE INSERT ON model_lab_results BEGIN SELECT RAISE(ABORT, 'result write failed'); END`).Error)
+		caller := &fatalInspectionCaller{}
+		run, summary, runErr := ExecuteBoardInspection(context.Background(), "degradation", model.ModelLabTriggerManual, "task-result-failure", caller, nil)
+		require.ErrorIs(t, runErr, errModelLabResultPersistence)
+		require.NotNil(t, run)
+		assert.Equal(t, model.ModelLabRunFailed, run.Status)
+		assert.Equal(t, errModelLabResultPersistence.Error(), run.ErrorMessage)
+		assert.Zero(t, run.CompletedTargets)
+		assert.Zero(t, summary.TotalProbes)
+		assert.Equal(t, 1, caller.calls)
+
+		savedRun, err := model.GetModelLabRunByRunID(context.Background(), run.RunID)
+		require.NoError(t, err)
+		assert.Equal(t, model.ModelLabRunFailed, savedRun.Status)
+		require.NoError(t, db.Exec(`DROP TRIGGER fail_model_lab_result`).Error)
+	})
+
+	t.Run("run update failure is returned", func(t *testing.T) {
+		settings := *model_lab_setting.GetSettingSnapshot()
+		settings.InspectionTargets = nil
+		settings.PublishConfig()
+		require.NoError(t, db.Exec(`CREATE TRIGGER fail_model_lab_run BEFORE UPDATE ON model_lab_runs BEGIN SELECT RAISE(ABORT, 'run write failed'); END`).Error)
+
+		run, _, runErr := ExecuteBoardInspection(context.Background(), "degradation", model.ModelLabTriggerManual, "task-run-failure", &fatalInspectionCaller{}, nil)
+		require.ErrorIs(t, runErr, errModelLabRunPersistence)
+		require.NotNil(t, run)
+		require.NoError(t, db.Exec(`DROP TRIGGER fail_model_lab_run`).Error)
+	})
 }
 
 func TestFingerprintVerdictAndTokenizerScoring(t *testing.T) {

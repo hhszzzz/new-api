@@ -28,7 +28,7 @@ import {
   Settings2,
   Square,
 } from 'lucide-react'
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -85,6 +85,8 @@ import {
 import { FingerprintVerdictBadge } from '../components/result-status-badge'
 import { SelfTestHistoryList } from '../components/self-test-history-list'
 import { SelfTestTargetBar } from '../components/self-test-target-bar'
+import { modelLabSampleStateLabel } from '../lib/display'
+import { settleFingerprintSamples } from '../lib/live-progress'
 import type {
   BoardResultDTO,
   FingerprintCandidate,
@@ -297,7 +299,9 @@ function FingerprintDetailDialog(props: {
                           <span className='font-medium'>
                             {t('Sample #{{num}}', { num: s.index })}
                           </span>
-                          <Badge variant='outline'>{s.state}</Badge>
+                          <Badge variant='outline'>
+                            {modelLabSampleStateLabel(s.state, t)}
+                          </Badge>
                         </div>
                         <div className='text-muted-foreground mt-1.5 space-y-0.5'>
                           <div>
@@ -400,10 +404,16 @@ export function FingerprintTestPage() {
   )
   const abortRef = useRef<AbortController | null>(null)
 
+  useEffect(
+    () => () => {
+      abortRef.current?.abort()
+      abortRef.current = null
+    },
+    []
+  )
+
   const handleStopSelfTest = useCallback(() => {
     abortRef.current?.abort()
-    abortRef.current = null
-    setIsRunning(false)
   }, [])
 
   const handleRunSelfTest = useCallback(async () => {
@@ -446,7 +456,7 @@ export function FingerprintTestPage() {
       } else if (event.type === 'probe_done' && event.data) {
         setLiveResult(event.data as BoardResultDTO)
       } else if (event.type === 'error') {
-        toast.error(event.message || t('Fingerprint test encountered an error'))
+        toast.error(t(event.message || 'Fingerprint test encountered an error'))
       }
     }
 
@@ -464,16 +474,24 @@ export function FingerprintTestPage() {
         signal: controller.signal,
         onEvent,
       })
-      void queryClient.invalidateQueries({
-        queryKey: ['model-lab', 'history', 'fingerprint'],
-      })
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
         handleServerError(err, t('Failed to run fingerprint self-test'))
       }
     } finally {
-      setIsRunning(false)
-      abortRef.current = null
+      if (abortRef.current === controller) {
+        setLiveSamples((prev) =>
+          settleFingerprintSamples(
+            prev,
+            controller.signal.aborted ? 'canceled' : 'failed'
+          )
+        )
+        void queryClient.invalidateQueries({
+          queryKey: ['model-lab', 'history', 'fingerprint'],
+        })
+        setIsRunning(false)
+        abortRef.current = null
+      }
     }
   }, [
     group,
@@ -890,7 +908,7 @@ export function FingerprintTestPage() {
                                   {s.state === 'waiting' ? (
                                     <Loader2 className='mr-1 size-3 animate-spin' />
                                   ) : null}
-                                  {s.state}
+                                  {modelLabSampleStateLabel(s.state, t)}
                                 </Badge>
                               </div>
                               <div className='text-muted-foreground space-y-1 text-xs'>
@@ -971,15 +989,26 @@ export function FingerprintTestPage() {
                     <h3 className='text-base font-semibold'>
                       {t('My Self-Test History')}
                     </h3>
-                    {historyQuery.isLoading ? (
+                    {historyQuery.isError ? (
+                      <ErrorState
+                        description={
+                          historyQuery.error instanceof Error
+                            ? historyQuery.error.message
+                            : undefined
+                        }
+                        onRetry={() => void historyQuery.refetch()}
+                      />
+                    ) : null}
+                    {!historyQuery.isError && historyQuery.isLoading ? (
                       <LoadingState />
-                    ) : (
+                    ) : null}
+                    {!historyQuery.isError && !historyQuery.isLoading ? (
                       <SelfTestHistoryList
                         suite='fingerprint'
                         items={historyQuery.data ?? []}
                         onSelectResult={setSelectedResult}
                       />
-                    )}
+                    ) : null}
                   </div>
                 </TabsContent>
               ) : null}

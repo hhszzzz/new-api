@@ -20,6 +20,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -65,9 +66,9 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
   const groups = groupsQuery.data ?? EMPTY_GROUPS
 
   useEffect(() => {
-    if (!group && groups.length > 0) {
-      onGroupChange(groups[0].value)
-    }
+    if (groups.length === 0) return
+    if (groups.some((item) => item.value === group)) return
+    onGroupChange(groups[0].value)
   }, [group, groups, onGroupChange])
 
   const modelsQuery = useQuery({
@@ -93,8 +94,13 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
         <Label htmlFor='model-lab-group-select'>{t('Group')}</Label>
         <Select
           value={group}
-          onValueChange={(value) => onGroupChange(value ?? '')}
-          disabled={props.disabled || groupsQuery.isLoading}
+          onValueChange={(value) => {
+            onGroupChange(value ?? '')
+            onModelChange('')
+          }}
+          disabled={
+            props.disabled || groupsQuery.isLoading || groupsQuery.isError
+          }
         >
           <SelectTrigger id='model-lab-group-select' className='w-full'>
             <SelectValue placeholder={t('Select Group')} />
@@ -108,15 +114,54 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
             ))}
           </SelectContent>
         </Select>
+        {groupsQuery.isError ? (
+          <div
+            className='text-destructive flex items-center gap-2 text-xs'
+            role='alert'
+          >
+            <span>{t('Failed to load playground groups')}</span>
+            <Button
+              type='button'
+              variant='link'
+              size='sm'
+              className='h-auto p-0'
+              onClick={() => void groupsQuery.refetch()}
+            >
+              {t('Retry')}
+            </Button>
+          </div>
+        ) : null}
       </div>
 
       <div className='space-y-1.5'>
         <Label htmlFor='model-lab-model-select'>{t('Model')}</Label>
-        {models.length > 0 ? (
+        {modelsQuery.isError ? (
+          <div
+            className='text-destructive flex items-center gap-2 text-xs'
+            role='alert'
+          >
+            <span>{t('Failed to load models')}</span>
+            <Button
+              type='button'
+              variant='link'
+              size='sm'
+              className='h-auto p-0'
+              onClick={() => void modelsQuery.refetch()}
+            >
+              {t('Retry')}
+            </Button>
+          </div>
+        ) : null}
+        {!modelsQuery.isError && models.length > 0 ? (
           <Select
             value={model}
             onValueChange={(value) => onModelChange(value ?? '')}
-            disabled={props.disabled || modelsQuery.isLoading}
+            disabled={
+              props.disabled ||
+              groupsQuery.isLoading ||
+              groupsQuery.isError ||
+              modelsQuery.isLoading
+            }
           >
             <SelectTrigger id='model-lab-model-select' className='w-full'>
               <SelectValue placeholder={t('Select Model')} />
@@ -129,15 +174,21 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
               ))}
             </SelectContent>
           </Select>
-        ) : (
+        ) : null}
+        {!modelsQuery.isError && models.length === 0 ? (
           <Input
             id='model-lab-model-select'
             value={model}
             onChange={(e) => onModelChange(e.target.value)}
             placeholder={t('Enter model ID')}
-            disabled={props.disabled}
+            disabled={
+              props.disabled ||
+              groupsQuery.isLoading ||
+              groupsQuery.isError ||
+              modelsQuery.isLoading
+            }
           />
-        )}
+        ) : null}
       </div>
 
       <div className='space-y-1.5'>

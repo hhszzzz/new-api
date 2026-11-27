@@ -20,6 +20,13 @@ const (
 	MaxProbeMaxTokens = 8192
 )
 
+var ErrInvalidSelfTestCaseSelection = errors.New("invalid degradation self-test case selection")
+
+var (
+	errModelLabResultPersistence = errors.New("Failed to save Model Lab result")
+	errModelLabRunPersistence    = errors.New("Failed to save Model Lab run")
+)
+
 // RunSummary is persisted as JSON in ModelLabRun.SummaryJSON.
 type RunSummary struct {
 	TotalProbes    int      `json:"total_probes"`
@@ -76,16 +83,16 @@ func ExecuteDegradationSelfTest(
 	if err := EnsureBuiltinCases(ctx); err != nil {
 		return nil, err
 	}
+	if len(req.CaseKeys) == 0 || len(req.CaseKeys) > MaxSelfTestCasesPerRun {
+		return nil, ErrInvalidSelfTestCaseSelection
+	}
 	allCases, err := model.ListModelLabCases(ctx, true)
 	if err != nil {
 		return nil, err
 	}
 	selected := selectSelfTestCases(allCases, req.CaseKeys)
 	if len(selected) == 0 {
-		return nil, errors.New("no enabled degradation test cases selected")
-	}
-	if len(selected) > MaxSelfTestCasesPerRun {
-		selected = selected[:MaxSelfTestCasesPerRun]
+		return nil, ErrInvalidSelfTestCaseSelection
 	}
 
 	run := &model.ModelLabRun{
@@ -136,10 +143,9 @@ func ExecuteDegradationSelfTest(
 		})
 
 		res, fatal := runSingleDegradationCase(ctx, run.RunID, model.ModelLabModeSelfTest, targetPublicID, req.Model, req.Model, req.ReasoningEffort, req.EndpointType, req.Group, 0, caseDef, caller, judgeCaller, cfg)
-		if err := model.CreateModelLabResult(ctx, &res); err != nil {
-			res.ErrorMessage = common.MaskSensitiveInfo(err.Error())
+		if err := persistModelLabResult(ctx, run, &results, res); err != nil {
+			return nil, err
 		}
-		results = append(results, res)
 		run.CompletedTargets = idx + 1
 
 		dto := ToBoardResultDTO(res, false)
@@ -157,7 +163,9 @@ func ExecuteDegradationSelfTest(
 	}
 
 	summary := summarizeResults(results)
-	finalizeRun(ctx, run, summary, ctx.Err() != nil, shortCircuited, "")
+	if err := finalizeRun(ctx, run, summary, ctx.Err() != nil, shortCircuited, ""); err != nil {
+		return nil, err
+	}
 
 	dtos := make([]BoardResultDTO, 0, len(results))
 	for _, r := range results {
@@ -171,6 +179,25 @@ func ExecuteDegradationSelfTest(
 		Data:  out,
 	})
 	return out, nil
+}
+
+// ValidateDegradationSelfTestSelection rejects stale, disabled, or over-limit
+// case selections before the controller reserves a user's self-test allowance.
+func ValidateDegradationSelfTestSelection(ctx context.Context, caseKeys []string) error {
+	if len(caseKeys) == 0 || len(caseKeys) > MaxSelfTestCasesPerRun {
+		return ErrInvalidSelfTestCaseSelection
+	}
+	if err := EnsureBuiltinCases(ctx); err != nil {
+		return err
+	}
+	cases, err := model.ListModelLabCases(ctx, true)
+	if err != nil {
+		return err
+	}
+	if len(selectSelfTestCases(cases, caseKeys)) == 0 {
+		return ErrInvalidSelfTestCaseSelection
+	}
+	return nil
 }
 
 // ExecuteFingerprintSelfTest runs an LMFP fingerprint probe via the user's caller and persists results.
@@ -262,8 +289,9 @@ func ExecuteFingerprintSelfTest(
 			execOut.ErrorCode,
 			execOut.ErrorMessage,
 		)
-		_ = model.CreateModelLabResult(ctx, &res)
-		results = append(results, res)
+		if err := persistModelLabResult(ctx, run, &results, res); err != nil {
+			return nil, err
+		}
 		run.CompletedTargets = 1
 		emitProgress(emit, ProgressEvent{
 			Type:  "probe_done",
@@ -292,8 +320,9 @@ func ExecuteFingerprintSelfTest(
 			ErrorMessage:    errMsg,
 			CreatedAt:       common.GetTimestamp(),
 		}
-		_ = model.CreateModelLabResult(ctx, &res)
-		results = append(results, res)
+		if err := persistModelLabResult(ctx, run, &results, res); err != nil {
+			return nil, err
+		}
 		run.CompletedTargets = 1
 		emitProgress(emit, ProgressEvent{
 			Type:  "probe_done",
@@ -309,7 +338,9 @@ func ExecuteFingerprintSelfTest(
 	if runErr != nil {
 		errText = common.MaskSensitiveInfo(runErr.Error())
 	}
-	finalizeRun(ctx, run, summary, ctx.Err() != nil, false, errText)
+	if err := finalizeRun(ctx, run, summary, ctx.Err() != nil, execOut != nil && runErr != nil, errText); err != nil {
+		return nil, err
+	}
 
 	dtos := make([]BoardResultDTO, 0, len(results))
 	for _, r := range results {
@@ -373,13 +404,18 @@ func ExecuteBoardInspection(
 
 	if len(targets) == 0 {
 		summary := RunSummary{}
-		finalizeRun(ctx, run, summary, false, false, "")
+		if err := finalizeRun(ctx, run, summary, false, false, ""); err != nil {
+			return run, summary, err
+		}
 		return run, summary, nil
 	}
 
 	allCases, err := model.ListModelLabCases(ctx, true)
 	if err != nil {
-		finalizeRun(ctx, run, RunSummary{}, false, false, err.Error())
+		finalizeErr := finalizeRun(ctx, run, RunSummary{}, false, false, err.Error())
+		if finalizeErr != nil {
+			return run, RunSummary{}, errors.Join(err, finalizeErr)
+		}
 		return run, RunSummary{}, err
 	}
 	boardCases := make([]model.ModelLabCase, 0, len(allCases))
@@ -390,10 +426,12 @@ func ExecuteBoardInspection(
 	}
 
 	var results []model.ModelLabResult
+	shortCircuited := false
 	for idx, target := range targets {
 		if ctx.Err() != nil {
 			break
 		}
+		targetComplete := true
 		if reportProgress != nil {
 			reportProgress(idx, len(targets), fmt.Sprintf("Inspecting %s", target.DisplayName))
 		}
@@ -413,9 +451,10 @@ func ExecuteBoardInspection(
 		if wantDeg {
 			for _, caseDef := range boardCases {
 				if ctx.Err() != nil {
+					targetComplete = false
 					break
 				}
-				res, _ := runSingleDegradationCase(
+				res, fatal := runSingleDegradationCase(
 					ctx,
 					run.RunID,
 					model.ModelLabModeBoard,
@@ -431,12 +470,18 @@ func ExecuteBoardInspection(
 					caller,
 					cfg,
 				)
-				_ = model.CreateModelLabResult(ctx, &res)
-				results = append(results, res)
+				if err := persistModelLabResult(ctx, run, &results, res); err != nil {
+					return run, summarizeResults(results), err
+				}
+				if fatal {
+					shortCircuited = true
+					targetComplete = false
+					break
+				}
 			}
 		}
 
-		if wantFP && ctx.Err() == nil {
+		if wantFP && ctx.Err() == nil && !shortCircuited {
 			execOut, fpErr := RunFingerprintProbe(ctx, caller, CallRequest{
 				Model:           target.Model,
 				Group:           groupName,
@@ -473,8 +518,13 @@ func ExecuteBoardInspection(
 					execOut.ErrorCode,
 					execOut.ErrorMessage,
 				)
-				_ = model.CreateModelLabResult(ctx, &res)
-				results = append(results, res)
+				if err := persistModelLabResult(ctx, run, &results, res); err != nil {
+					return run, summarizeResults(results), err
+				}
+				if fpErr != nil {
+					shortCircuited = true
+					targetComplete = false
+				}
 			} else if fpErr != nil {
 				errMsg := common.MaskSensitiveInfo(fpErr.Error())
 				res := model.ModelLabResult{
@@ -496,12 +546,19 @@ func ExecuteBoardInspection(
 					ErrorMessage:    errMsg,
 					CreatedAt:       common.GetTimestamp(),
 				}
-				_ = model.CreateModelLabResult(ctx, &res)
-				results = append(results, res)
+				if err := persistModelLabResult(ctx, run, &results, res); err != nil {
+					return run, summarizeResults(results), err
+				}
+				shortCircuited = true
+				targetComplete = false
 			}
 		}
 
-		run.CompletedTargets = idx + 1
+		if targetComplete {
+			run.CompletedTargets = idx + 1
+		} else {
+			break
+		}
 	}
 
 	if reportProgress != nil {
@@ -509,8 +566,22 @@ func ExecuteBoardInspection(
 	}
 
 	summary := summarizeResults(results)
-	finalizeRun(ctx, run, summary, ctx.Err() != nil, false, "")
+	if err := finalizeRun(ctx, run, summary, ctx.Err() != nil, shortCircuited, ""); err != nil {
+		return run, summary, err
+	}
 	return run, summary, nil
+}
+
+func persistModelLabResult(ctx context.Context, run *model.ModelLabRun, results *[]model.ModelLabResult, result model.ModelLabResult) error {
+	if err := model.CreateModelLabResult(ctx, &result); err != nil {
+		common.SysError(fmt.Sprintf("failed to persist Model Lab result run=%s probe=%s: %v", run.RunID, result.ProbeKey, err))
+		if finalizeErr := finalizeRun(ctx, run, summarizeResults(*results), false, true, errModelLabResultPersistence.Error()); finalizeErr != nil {
+			common.SysError(fmt.Sprintf("failed to finalize Model Lab run after result persistence failure run=%s: %v", run.RunID, finalizeErr))
+		}
+		return errModelLabResultPersistence
+	}
+	*results = append(*results, result)
+	return nil
 }
 
 func runSingleDegradationCase(
@@ -683,9 +754,6 @@ func selectSelfTestCases(all []model.ModelLabCase, requestedKeys []string) []mod
 			wanted[trimmed] = struct{}{}
 		}
 	}
-	if len(wanted) == 0 {
-		return allowed
-	}
 	out := make([]model.ModelLabCase, 0, len(wanted))
 	for _, c := range allowed {
 		if _, ok := wanted[c.CaseKey]; ok {
@@ -726,7 +794,7 @@ func summarizeResults(results []model.ModelLabResult) RunSummary {
 	return summary
 }
 
-func finalizeRun(ctx context.Context, run *model.ModelLabRun, summary RunSummary, canceled bool, shortCircuited bool, errText string) {
+func finalizeRun(ctx context.Context, run *model.ModelLabRun, summary RunSummary, canceled bool, shortCircuited bool, errText string) error {
 	if raw, err := common.Marshal(summary); err == nil {
 		run.SummaryJSON = model.ModelLabLongText(raw)
 	}
@@ -736,11 +804,17 @@ func finalizeRun(ctx context.Context, run *model.ModelLabRun, summary RunSummary
 	switch {
 	case canceled:
 		run.Status = model.ModelLabRunCanceled
-	case summary.TotalProbes == 0 && errText != "":
-		run.Status = model.ModelLabRunFailed
+	case errText != "":
+		if summary.TotalProbes > 0 {
+			run.Status = model.ModelLabRunPartial
+		} else {
+			run.Status = model.ModelLabRunFailed
+		}
+	case shortCircuited:
+		run.Status = model.ModelLabRunPartial
 	case summary.TotalProbes > 0 && summary.Error == summary.TotalProbes:
 		run.Status = model.ModelLabRunFailed
-	case shortCircuited || summary.Error > 0:
+	case summary.Error > 0:
 		run.Status = model.ModelLabRunPartial
 	default:
 		run.Status = model.ModelLabRunSucceeded
@@ -752,5 +826,9 @@ func finalizeRun(ctx context.Context, run *model.ModelLabRun, summary RunSummary
 		saveCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 	}
-	_ = model.UpdateModelLabRun(saveCtx, run)
+	if err := model.UpdateModelLabRun(saveCtx, run); err != nil {
+		common.SysError(fmt.Sprintf("failed to persist Model Lab run run=%s: %v", run.RunID, err))
+		return errModelLabRunPersistence
+	}
+	return nil
 }
