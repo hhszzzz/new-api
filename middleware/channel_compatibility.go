@@ -46,7 +46,7 @@ func BuildChannelCandidateFilter(c *gin.Context, modelName string) model.Channel
 			// clients they would accept, which is what the caller needs to fix
 			// the request.
 			common.SetContextKey(c, constant.ContextKeyChannelClientBlocked, true)
-			allowed := clientpolicy.AllowedClients(channel.GetOtherSettings().ClientPolicy)
+			allowed := clientpolicy.AllowedClients(channel.GetEffectiveClientPolicy())
 			if len(allowed) > 0 {
 				seen := common.GetContextKeyStringSlice(c, constant.ContextKeyChannelClientAllowed)
 				for _, name := range allowed {

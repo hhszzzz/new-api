@@ -194,8 +194,16 @@ export const channelSchema = z.object({
   schedule_state: channelScheduleStateSchema.optional(),
   aggregate_id: z.number().nullish(),
   inherit_aggregate_base_url: z.boolean().default(false),
+  inherit_aggregate_proxy: z.boolean().default(false).optional(),
+  inherit_aggregate_client_policy: z.boolean().default(false).optional(),
+  inherit_aggregate_header_override: z.boolean().default(false).optional(),
   aggregate_name: z.string().optional(),
   aggregate_base_url: z.string().optional(),
+  aggregate_remark: z.string().optional(),
+  aggregate_balance_mode: z.enum(['sum', 'shared']).optional(),
+  aggregate_proxy: z.string().optional(),
+  aggregate_client_policy: z.string().optional(),
+  aggregate_header_override: z.string().optional(),
   max_input_tokens: z.number().default(0),
   channel_info: channelInfoSchema.default({
     is_multi_key: false,
@@ -276,19 +284,34 @@ export interface ChannelAdmissionStats {
   minute_series: ChannelAdmissionMetricPoint[]
 }
 
+export type ChannelAggregateBalanceMode = 'sum' | 'shared'
+
 export type ChannelAggregate = {
   id: number
   name: string
   base_url: string
   remark: string
+  balance_mode: ChannelAggregateBalanceMode
+  proxy: string
+  client_policy: string
+  header_override: string
   created_at: number
   updated_at: number
   child_count: number
+  active_count: number
+  auto_disabled_count: number
+  manual_disabled_count: number
 }
 
 export type ChannelAggregateInput = Pick<
   ChannelAggregate,
-  'name' | 'base_url' | 'remark'
+  | 'name'
+  | 'base_url'
+  | 'remark'
+  | 'balance_mode'
+  | 'proxy'
+  | 'client_policy'
+  | 'header_override'
 >
 
 export type ChannelAggregateResponse = {
@@ -308,6 +331,9 @@ export type ChannelAggregateMergeParams = {
   aggregate_id?: number
   new_aggregate?: ChannelAggregateInput
   inherit_aggregate_base_url: boolean
+  inherit_aggregate_proxy?: boolean
+  inherit_aggregate_client_policy?: boolean
+  inherit_aggregate_header_override?: boolean
 }
 
 export type ChannelAggregateMergeResponse = {
@@ -595,6 +621,7 @@ export interface GetChannelsParams {
   status?: string // 'enabled', 'disabled', or empty for all
   type?: number
   group?: string
+  aggregate_id?: number
   id_sort?: boolean
   tag_mode?: boolean
   aggregate_mode?: boolean
@@ -608,6 +635,7 @@ export interface SearchChannelsParams {
   model?: string
   status?: string
   type?: number
+  aggregate_id?: number
   id_sort?: boolean
   tag_mode?: boolean
   aggregate_mode?: boolean
@@ -624,6 +652,12 @@ export interface ChannelTestParams {
 export interface CopyChannelParams {
   suffix?: string
   reset_balance?: boolean
+  aggregate_mode?: 'keep' | 'detach' | 'assign'
+  aggregate_id?: number | null
+  inherit_aggregate_base_url?: boolean
+  inherit_aggregate_proxy?: boolean
+  inherit_aggregate_client_policy?: boolean
+  inherit_aggregate_header_override?: boolean
 }
 
 export interface MultiKeyManageParams {
@@ -657,6 +691,7 @@ export interface ChannelBatchFilter {
   model?: string
   status?: string
   type?: number
+  aggregate_id?: number
 }
 
 export type ChannelBatchTarget =
@@ -700,6 +735,10 @@ export interface ChannelBatchUpdates {
   upstream_model_update_auto_sync_enabled?: { value: boolean }
   upstream_model_update_ignored_models?: { value: string[] }
   disable_model_on_error?: { value: boolean }
+  inherit_aggregate_base_url?: { value: boolean }
+  inherit_aggregate_proxy?: { value: boolean }
+  inherit_aggregate_client_policy?: { value: boolean }
+  inherit_aggregate_header_override?: { value: boolean }
 }
 
 export interface ChannelBatchPreviewResponse {
@@ -759,6 +798,9 @@ export interface ChannelFormData {
   other?: string
   aggregate_id?: number | null
   inherit_aggregate_base_url?: boolean
+  inherit_aggregate_proxy?: boolean
+  inherit_aggregate_client_policy?: boolean
+  inherit_aggregate_header_override?: boolean
   // Multi-key specific
   multi_key_mode?: 'single' | 'batch' | 'multi_to_single'
   multi_key_type?: 'random' | 'polling'

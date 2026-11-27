@@ -25,11 +25,12 @@ const (
 var errChannelBatchTargetChanged = errors.New("filtered channel target changed")
 
 type channelBatchFilter struct {
-	Keyword string `json:"keyword"`
-	Group   string `json:"group"`
-	Model   string `json:"model"`
-	Status  string `json:"status"`
-	Type    *int   `json:"type"`
+	Keyword     string `json:"keyword"`
+	Group       string `json:"group"`
+	Model       string `json:"model"`
+	Status      string `json:"status"`
+	Type        *int   `json:"type"`
+	AggregateID *int   `json:"aggregate_id"`
 }
 
 type channelBatchTarget struct {
@@ -139,6 +140,9 @@ func resolveChannelBatchFilterIDs(filter channelBatchFilter) ([]int, error) {
 	if filter.Type != nil && *filter.Type < 0 {
 		return nil, fmt.Errorf("invalid channel type filter")
 	}
+	if filter.AggregateID != nil && *filter.AggregateID < 0 {
+		return nil, fmt.Errorf("invalid channel aggregate_id filter")
+	}
 
 	statusFilter := parseStatusFilter(status)
 	var query *gorm.DB
@@ -148,12 +152,19 @@ func resolveChannelBatchFilterIDs(filter channelBatchFilter) ([]int, error) {
 		if filter.Type != nil {
 			query = query.Where("type = ?", *filter.Type)
 		}
+		if filter.AggregateID != nil {
+			if *filter.AggregateID == 0 {
+				query = query.Where("aggregate_id IS NULL")
+			} else {
+				query = query.Where("aggregate_id = ?", *filter.AggregateID)
+			}
+		}
 	} else {
 		typeFilter := -1
 		if filter.Type != nil {
 			typeFilter = *filter.Type
 		}
-		query = buildChannelListQuery(filter.Group, statusFilter, typeFilter)
+		query = buildChannelListQuery(filter.Group, statusFilter, typeFilter, filter.AggregateID)
 	}
 
 	ids := make([]int, 0)

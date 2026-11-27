@@ -62,20 +62,28 @@ type Channel struct {
 	ParamOverride           *string               `json:"param_override" gorm:"type:text"`
 	HeaderOverride          *string               `json:"header_override" gorm:"type:text"`
 	Remark                  *string               `json:"remark" gorm:"type:varchar(255)" validate:"max=255"`
-	Schedule                ChannelSchedule       `json:"schedule" gorm:"type:text"`
-	AggregateId             *int                  `json:"aggregate_id,omitempty" gorm:"index"`
-	InheritAggregateBaseURL bool                  `json:"inherit_aggregate_base_url"`
+	Schedule                       ChannelSchedule `json:"schedule" gorm:"type:text"`
+	AggregateId                    *int            `json:"aggregate_id,omitempty" gorm:"index"`
+	InheritAggregateBaseURL        bool            `json:"inherit_aggregate_base_url"`
+	InheritAggregateProxy          bool            `json:"inherit_aggregate_proxy"`
+	InheritAggregateClientPolicy   bool            `json:"inherit_aggregate_client_policy"`
+	InheritAggregateHeaderOverride bool            `json:"inherit_aggregate_header_override"`
 	// add after v0.8.5
 	ChannelInfo ChannelInfo `json:"channel_info" gorm:"type:json"`
 
 	OtherSettings string `json:"settings" gorm:"column:settings"` // 其他设置，存储azure版本等不需要检索的信息，详见dto.ChannelOtherSettings
 
 	// cache info
-	Keys             []string             `json:"-" gorm:"-"`
-	AggregateName    string               `json:"aggregate_name,omitempty" gorm:"-"`
-	AggregateBaseURL string               `json:"aggregate_base_url,omitempty" gorm:"-"`
-	EffectiveStatus  string               `json:"effective_status" gorm:"-"`
-	ScheduleState    ChannelScheduleState `json:"schedule_state" gorm:"-"`
+	Keys                    []string             `json:"-" gorm:"-"`
+	AggregateName           string               `json:"aggregate_name,omitempty" gorm:"-"`
+	AggregateBaseURL        string               `json:"aggregate_base_url,omitempty" gorm:"-"`
+	AggregateRemark         string               `json:"aggregate_remark,omitempty" gorm:"-"`
+	AggregateBalanceMode    string               `json:"aggregate_balance_mode,omitempty" gorm:"-"`
+	AggregateProxy          string               `json:"aggregate_proxy,omitempty" gorm:"-"`
+	AggregateClientPolicy   string               `json:"aggregate_client_policy,omitempty" gorm:"-"`
+	AggregateHeaderOverride string               `json:"aggregate_header_override,omitempty" gorm:"-"`
+	EffectiveStatus         string               `json:"effective_status" gorm:"-"`
+	ScheduleState           ChannelScheduleState `json:"schedule_state" gorm:"-"`
 	// BalanceDetail is the last balance query in channel responses; see
 	// GetBalanceDetail.
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
@@ -704,9 +712,16 @@ func BuildChannelSearchQuery(keyword string, group string, model string) *gorm.D
 
 	baseQuery := DB.Model(&Channel{}).Omit("key")
 
-	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
+	trimmedKeyword := strings.TrimSpace(keyword)
+	likeKeyword := "%" + keyword + "%"
+	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?"
+	args := []any{common.String2Int(keyword), likeKeyword, keyword, likeKeyword}
+	if trimmedKeyword != "" && DB.Migrator().HasTable(&ChannelAggregate{}) {
+		whereClause += " OR EXISTS (SELECT 1 FROM channel_aggregates WHERE channel_aggregates.id = channels.aggregate_id AND (channel_aggregates.name LIKE ? OR channel_aggregates." + baseURLCol + " LIKE ? OR channel_aggregates.remark LIKE ?))"
+		args = append(args, likeKeyword, likeKeyword, likeKeyword)
+	}
+	whereClause += ") AND " + modelsCol + " LIKE ?"
+	args = append(args, "%"+model+"%")
 	return ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
 }
 
@@ -778,9 +793,12 @@ func BatchInsertChannels(channels []Channel) error {
 	for index := range channels {
 		channel := &channels[index]
 		if channel.AggregateId == nil {
-			if channel.InheritAggregateBaseURL {
+			if channel.InheritAggregateBaseURL ||
+				channel.InheritAggregateProxy ||
+				channel.InheritAggregateClientPolicy ||
+				channel.InheritAggregateHeaderOverride {
 				tx.Rollback()
-				return errors.New("cannot inherit an aggregate base URL without an aggregate")
+				return errors.New("cannot inherit aggregate settings without an aggregate")
 			}
 			continue
 		}
@@ -1124,6 +1142,9 @@ func (channel *Channel) updateWithNullableLimits(includeAggregateLink bool, setR
 	groups := channel.normalizeGroupNames()
 	aggregateId := channel.AggregateId
 	inheritAggregateBaseURL := channel.InheritAggregateBaseURL
+	inheritAggregateProxy := channel.InheritAggregateProxy
+	inheritAggregateClientPolicy := channel.InheritAggregateClientPolicy
+	inheritAggregateHeaderOverride := channel.InheritAggregateHeaderOverride
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		if err := lockGroupNamesWithTx(tx, groups); err != nil {
@@ -1169,14 +1190,24 @@ func (channel *Channel) updateWithNullableLimits(includeAggregateLink bool, setR
 		// A generic update must not restore an aggregate relation from a stale
 		// channel snapshot. Full edits opt in through UpdateWithAggregateLink.
 		if err := tx.Model(channel).
-			Omit("key", "aggregate_id", "inherit_aggregate_base_url").
+			Omit(
+				"key",
+				"aggregate_id",
+				"inherit_aggregate_base_url",
+				"inherit_aggregate_proxy",
+				"inherit_aggregate_client_policy",
+				"inherit_aggregate_header_override",
+			).
 			Updates(channel).Error; err != nil {
 			return err
 		}
 		if includeAggregateLink {
 			if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
-				"aggregate_id":               aggregateId,
-				"inherit_aggregate_base_url": inheritAggregateBaseURL,
+				"aggregate_id":                      aggregateId,
+				"inherit_aggregate_base_url":        inheritAggregateBaseURL,
+				"inherit_aggregate_proxy":           inheritAggregateProxy,
+				"inherit_aggregate_client_policy":   inheritAggregateClientPolicy,
+				"inherit_aggregate_header_override": inheritAggregateHeaderOverride,
 			}).Error; err != nil {
 				return err
 			}
@@ -1889,7 +1920,28 @@ func (channel *Channel) GetSetting() hostdto.ChannelSettings {
 			_ = DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("setting", nil).Error
 		}
 	}
+	if channel.AggregateId != nil && channel.InheritAggregateProxy {
+		if aggregateProxy := strings.TrimSpace(channel.AggregateProxy); aggregateProxy != "" {
+			setting.Proxy = aggregateProxy
+		}
+	}
 	return setting
+}
+
+func (channel *Channel) GetEffectiveClientPolicy() operation_setting.ClientAccessPolicy {
+	if channel == nil {
+		return operation_setting.ClientAccessPolicy{}
+	}
+	if channel.AggregateId != nil && channel.InheritAggregateClientPolicy {
+		rawPolicy := strings.TrimSpace(channel.AggregateClientPolicy)
+		if rawPolicy != "" {
+			var policy operation_setting.ClientAccessPolicy
+			if err := common.UnmarshalJsonStr(rawPolicy, &policy); err == nil {
+				return policy
+			}
+		}
+	}
+	return channel.GetOtherSettings().ClientPolicy
 }
 
 func (channel *Channel) SetSetting(setting hostdto.ChannelSettings) {
@@ -1939,6 +1991,16 @@ func (channel *Channel) GetParamOverride() map[string]any {
 }
 
 func (channel *Channel) GetHeaderOverride() map[string]any {
+	aggregateHeaders := make(map[string]any)
+	if channel.AggregateId != nil && channel.InheritAggregateHeaderOverride {
+		rawAggregateHeaders := strings.TrimSpace(channel.AggregateHeaderOverride)
+		if rawAggregateHeaders != "" {
+			if err := common.UnmarshalJsonStr(rawAggregateHeaders, &aggregateHeaders); err != nil {
+				common.SysLog(common.LogText("failed to unmarshal aggregate header override: channel_id=%d, error=%v", channel.Id, err))
+				aggregateHeaders = make(map[string]any)
+			}
+		}
+	}
 	headerOverride := make(map[string]any)
 	if channel.HeaderOverride != nil && *channel.HeaderOverride != "" {
 		err := common.Unmarshal([]byte(*channel.HeaderOverride), &headerOverride)
@@ -1946,13 +2008,22 @@ func (channel *Channel) GetHeaderOverride() map[string]any {
 			common.SysLog(common.LogText("failed to unmarshal header override: channel_id=%d, error=%v", channel.Id, err))
 		}
 	}
+	if len(aggregateHeaders) > 0 {
+		return mergeHeaderOverrideMaps(aggregateHeaders, headerOverride)
+	}
 	return headerOverride
 }
 
 func GetChannelsByIds(ids []int) ([]*Channel, error) {
 	var channels []*Channel
 	err := DB.Where("id in (?)", ids).Find(&channels).Error
-	return channels, err
+	if err != nil {
+		return channels, err
+	}
+	if err := HydrateChannelAggregateSnapshots(channels); err != nil {
+		return nil, err
+	}
+	return channels, nil
 }
 
 func BatchSetChannelTag(ids []int, tag *string) error {
@@ -2035,7 +2106,13 @@ func GetChannelsByType(startIdx int, num int, idSort bool, channelType int) ([]*
 		order = "id desc"
 	}
 	err := DB.Where("type = ?", channelType).Order(order).Limit(num).Offset(startIdx).Omit("key").Find(&channels).Error
-	return channels, err
+	if err != nil {
+		return channels, err
+	}
+	if err := HydrateChannelAggregateSnapshots(channels); err != nil {
+		return nil, err
+	}
+	return channels, nil
 }
 
 // Count channels of specific type

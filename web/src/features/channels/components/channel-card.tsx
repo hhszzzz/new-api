@@ -102,7 +102,7 @@ function ChannelCardComponent({
         <div className='flex items-center justify-between gap-2'>
           <div className='flex min-w-0 flex-1 items-center gap-2'>
             {reorderCell && <span className='shrink-0'>{reorderCell}</span>}
-            {!isSummaryRow && selectCell && (
+            {!isTagRow && selectCell && (
               <span className='shrink-0'>{selectCell}</span>
             )}
             <div className='min-w-0 overflow-hidden'>{typeCell}</div>

@@ -180,14 +180,33 @@ func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
 	return query
 }
 
-func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm.DB {
+func buildChannelListQuery(group string, statusFilter int, typeFilter int, aggregateFilter ...*int) *gorm.DB {
 	query := model.DB.Model(&model.Channel{})
 	query = model.ApplyChannelGroupFilter(query, group)
 	query = applyChannelStatusFilter(query, statusFilter)
 	if typeFilter >= 0 {
 		query = query.Where("type = ?", typeFilter)
 	}
+	if len(aggregateFilter) > 0 && aggregateFilter[0] != nil {
+		if *aggregateFilter[0] == 0 {
+			query = query.Where("aggregate_id IS NULL")
+		} else if *aggregateFilter[0] > 0 {
+			query = query.Where("aggregate_id = ?", *aggregateFilter[0])
+		}
+	}
 	return query
+}
+
+func parseChannelAggregateFilter(raw string) (*int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "all") {
+		return nil, nil
+	}
+	parsed, err := strconv.Atoi(trimmed)
+	if err != nil || parsed < 0 {
+		return nil, fmt.Errorf("invalid aggregate_id filter")
+	}
+	return &parsed, nil
 }
 
 func getChannelTypeCounts(query *gorm.DB) (map[int64]int64, error) {
@@ -260,17 +279,22 @@ func GetAllChannels(c *gin.Context) {
 			typeFilter = t
 		}
 	}
+	aggregateFilter, err := parseChannelAggregateFilter(c.Query("aggregate_id"))
+	if err != nil {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
 
 	var total int64
 
 	if enableTagMode {
-		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter, aggregateFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 		if err != nil {
 			common.SysError("failed to get paginated tags: " + err.Error())
 			common.ApiErrorI18n(c, i18n.MsgChannelGetTagsFailed)
 			return
 		}
-		total, err = model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+		total, err = model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter, aggregateFilter))
 		if err != nil {
 			common.SysError("failed to count tags: " + err.Error())
 			common.ApiErrorI18n(c, i18n.MsgChannelGetTagsFailed)
@@ -281,7 +305,7 @@ func GetAllChannels(c *gin.Context) {
 				continue
 			}
 			var tagChannels []*model.Channel
-			err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
+			err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter, aggregateFilter).Where("tag = ?", *tag)).
 				Omit("key").
 				Find(&tagChannels).Error
 			if err != nil {
@@ -294,7 +318,7 @@ func GetAllChannels(c *gin.Context) {
 	} else if aggregateMode {
 		var err error
 		channelData, total, err = model.GetPaginatedTopLevelChannels(
-			buildChannelListQuery(groupFilter, statusFilter, typeFilter),
+			buildChannelListQuery(groupFilter, statusFilter, typeFilter, aggregateFilter),
 			pageInfo.GetStartIdx(),
 			pageInfo.GetPageSize(),
 			sortOptions,
@@ -305,13 +329,13 @@ func GetAllChannels(c *gin.Context) {
 			return
 		}
 	} else {
-		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
+		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter, aggregateFilter).Count(&total).Error; err != nil {
 			common.SysError("failed to count channels: " + err.Error())
 			common.ApiErrorI18n(c, i18n.MsgChannelGetListFailed)
 			return
 		}
 
-		err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter)).
+		err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter, aggregateFilter)).
 			Limit(pageInfo.GetPageSize()).
 			Offset(pageInfo.GetStartIdx()).
 			Omit("key").
@@ -332,7 +356,7 @@ func GetAllChannels(c *gin.Context) {
 	}
 	populateChannelScheduleStates(channelData)
 
-	typeCounts, err := getChannelTypeCounts(buildChannelListQuery(groupFilter, statusFilter, -1))
+	typeCounts, err := getChannelTypeCounts(buildChannelListQuery(groupFilter, statusFilter, -1, aggregateFilter))
 	if err != nil {
 		common.SysError("failed to count channel types: " + err.Error())
 		common.ApiErrorI18n(c, i18n.MsgChannelTypeStatsFailed)
@@ -434,6 +458,11 @@ func SearchChannels(c *gin.Context) {
 	sortOptions := model.NewChannelSortOptions(c.Query("sort_by"), c.Query("sort_order"), idSort)
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
 	aggregateMode, _ := strconv.ParseBool(c.Query("aggregate_mode"))
+	aggregateFilter, err := parseChannelAggregateFilter(c.Query("aggregate_id"))
+	if err != nil {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
 	channelData := make([]*model.Channel, 0)
 	if aggregateMode && !enableTagMode {
 		typeFilter := -1
@@ -446,6 +475,13 @@ func SearchChannels(c *gin.Context) {
 			model.BuildChannelSearchQuery(keyword, group, modelKeyword),
 			statusFilter,
 		)
+		if aggregateFilter != nil {
+			if *aggregateFilter == 0 {
+				searchQuery = searchQuery.Where("aggregate_id IS NULL")
+			} else {
+				searchQuery = searchQuery.Where("aggregate_id = ?", *aggregateFilter)
+			}
+		}
 		typeCounts, err := getChannelTypeCounts(searchQuery.Session(&gorm.Session{}))
 		if err != nil {
 			common.SysError("failed to count searched channel types: " + err.Error())
@@ -493,7 +529,7 @@ func SearchChannels(c *gin.Context) {
 		for _, tag := range tags {
 			if tag != nil && *tag != "" {
 				var tagChannels []*model.Channel
-				err := sortOptions.Apply(buildChannelListQuery(group, -1, -1).Where("tag = ?", *tag)).
+				err := sortOptions.Apply(buildChannelListQuery(group, -1, -1, aggregateFilter).Where("tag = ?", *tag)).
 					Omit("key").
 					Find(&tagChannels).Error
 				if err != nil {
@@ -508,6 +544,19 @@ func SearchChannels(c *gin.Context) {
 		if err != nil {
 			common.ApiError(c, err)
 			return
+		}
+		if aggregateFilter != nil {
+			filtered := make([]*model.Channel, 0, len(channels))
+			for _, ch := range channels {
+				if *aggregateFilter == 0 {
+					if ch.AggregateId == nil {
+						filtered = append(filtered, ch)
+					}
+				} else if ch.AggregateId != nil && *ch.AggregateId == *aggregateFilter {
+					filtered = append(filtered, ch)
+				}
+			}
+			channels = filtered
 		}
 		channelData = channels
 	}
@@ -740,7 +789,7 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 		if !plugin.Meta.HasTaskPart() && !plugin.Meta.HasProviderPart() {
 			return common.NewMessage("Plugin {{plugin}} only processes requests and cannot be a channel type", map[string]any{"plugin": pluginKey})
 		}
-		if channel.BaseURL == nil || strings.TrimSpace(*channel.BaseURL) == "" {
+		if strings.TrimSpace(channel.GetBaseURL()) == "" {
 			// The plugin default is persisted onto the channel instead of being
 			// resolved per request, so the destination host stays an auditable
 			// channel property that only an administrator edit can change.
@@ -1417,8 +1466,20 @@ func UpdateChannel(c *gin.Context) {
 	if _, inheritProvided := requestData["inherit_aggregate_base_url"]; !inheritProvided {
 		channel.InheritAggregateBaseURL = originChannel.InheritAggregateBaseURL
 	}
+	if _, inheritProxyProvided := requestData["inherit_aggregate_proxy"]; !inheritProxyProvided {
+		channel.InheritAggregateProxy = originChannel.InheritAggregateProxy
+	}
+	if _, inheritPolicyProvided := requestData["inherit_aggregate_client_policy"]; !inheritPolicyProvided {
+		channel.InheritAggregateClientPolicy = originChannel.InheritAggregateClientPolicy
+	}
+	if _, inheritHeaderProvided := requestData["inherit_aggregate_header_override"]; !inheritHeaderProvided {
+		channel.InheritAggregateHeaderOverride = originChannel.InheritAggregateHeaderOverride
+	}
 	if channel.AggregateId == nil {
 		channel.InheritAggregateBaseURL = false
+		channel.InheritAggregateProxy = false
+		channel.InheritAggregateClientPolicy = false
+		channel.InheritAggregateHeaderOverride = false
 	}
 	if err := model.ValidateChannelAggregateLink(&channel.Channel); err != nil {
 		common.ApiError(c, err)
@@ -1426,7 +1487,7 @@ func UpdateChannel(c *gin.Context) {
 	}
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
-	if settingProvided {
+	if settingProvided || !equalIntPtr(channel.AggregateId, originChannel.AggregateId) || channel.InheritAggregateProxy != originChannel.InheritAggregateProxy {
 		newProxy, _ := service.NormalizeProxyURL(channel.GetSetting().Proxy)
 		normalizedOriginProxy, originProxyErr := service.NormalizeProxyURL(originProxy)
 		proxyChanged = originProxyErr != nil || normalizedOriginProxy != newProxy
@@ -1629,6 +1690,21 @@ func UpdateChannel(c *gin.Context) {
 	}
 	if !equalStringPtr(channel.BaseURL, originChannel.BaseURL) {
 		changedFields = append(changedFields, "base_url")
+	}
+	if !equalIntPtr(channel.AggregateId, originChannel.AggregateId) {
+		changedFields = append(changedFields, "aggregate_id")
+	}
+	if channel.InheritAggregateBaseURL != originChannel.InheritAggregateBaseURL {
+		changedFields = append(changedFields, "inherit_aggregate_base_url")
+	}
+	if channel.InheritAggregateProxy != originChannel.InheritAggregateProxy {
+		changedFields = append(changedFields, "inherit_aggregate_proxy")
+	}
+	if channel.InheritAggregateClientPolicy != originChannel.InheritAggregateClientPolicy {
+		changedFields = append(changedFields, "inherit_aggregate_client_policy")
+	}
+	if channel.InheritAggregateHeaderOverride != originChannel.InheritAggregateHeaderOverride {
+		changedFields = append(changedFields, "inherit_aggregate_header_override")
 	}
 	if keyChanged {
 		changedFields = append(changedFields, "key")
@@ -1833,14 +1909,18 @@ func equalStringPtr(a, b *string) bool {
 }
 
 type fetchModelsRequest struct {
-	ChannelID      int     `json:"channel_id"`
-	BaseURL        *string `json:"base_url"`
-	Type           int     `json:"type"`
-	Key            string  `json:"key"`
-	TaskPluginKey  string  `json:"task_plugin_key"`
-	AdvancedCustom *string `json:"advanced_custom"`
-	HeaderOverride *string `json:"header_override"`
-	Proxy          *string `json:"proxy"`
+	ChannelID                      int     `json:"channel_id"`
+	BaseURL                        *string `json:"base_url"`
+	Type                           int     `json:"type"`
+	Key                            string  `json:"key"`
+	TaskPluginKey                  string  `json:"task_plugin_key"`
+	AdvancedCustom                 *string `json:"advanced_custom"`
+	HeaderOverride                 *string `json:"header_override"`
+	Proxy                          *string `json:"proxy"`
+	AggregateID                    *int    `json:"aggregate_id"`
+	InheritAggregateBaseURL        bool    `json:"inherit_aggregate_base_url"`
+	InheritAggregateProxy          bool    `json:"inherit_aggregate_proxy"`
+	InheritAggregateHeaderOverride bool    `json:"inherit_aggregate_header_override"`
 }
 
 func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
@@ -1867,6 +1947,22 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 
 	if channel.Type != constant.ChannelTypeAdvancedCustom {
 		return nil, fmt.Errorf("channel type must be advanced custom")
+	}
+	if req.AggregateID != nil && *req.AggregateID > 0 {
+		channel.AggregateId = req.AggregateID
+	} else if req.AggregateID != nil && *req.AggregateID == 0 {
+		channel.AggregateId = nil
+	}
+	channel.InheritAggregateBaseURL = req.InheritAggregateBaseURL
+	channel.InheritAggregateProxy = req.InheritAggregateProxy
+	channel.InheritAggregateHeaderOverride = req.InheritAggregateHeaderOverride
+	if channel.AggregateId == nil {
+		channel.InheritAggregateBaseURL = false
+		channel.InheritAggregateProxy = false
+		channel.InheritAggregateHeaderOverride = false
+	}
+	if err := model.ValidateChannelAggregateLink(channel); err != nil {
+		return nil, err
 	}
 	if req.BaseURL != nil {
 		baseURL := strings.TrimSpace(*req.BaseURL)
@@ -1992,9 +2088,34 @@ func FetchModels(c *gin.Context) {
 			key = strings.Split(key, "\n")[0]
 		}
 		channel = &model.Channel{
-			Type:    req.Type,
-			Key:     key,
-			BaseURL: &baseURL,
+			Type:                           req.Type,
+			Key:                            key,
+			BaseURL:                        &baseURL,
+			AggregateId:                    req.AggregateID,
+			InheritAggregateBaseURL:        req.InheritAggregateBaseURL,
+			InheritAggregateProxy:          req.InheritAggregateProxy,
+			InheritAggregateHeaderOverride: req.InheritAggregateHeaderOverride,
+		}
+		if channel.AggregateId != nil && *channel.AggregateId <= 0 {
+			channel.AggregateId = nil
+		}
+		if channel.AggregateId == nil {
+			channel.InheritAggregateBaseURL = false
+			channel.InheritAggregateProxy = false
+			channel.InheritAggregateHeaderOverride = false
+		}
+		if err := model.ValidateChannelAggregateLink(channel); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if req.Proxy != nil {
+			channelSettings := channel.GetSetting()
+			channelSettings.Proxy = strings.TrimSpace(*req.Proxy)
+			channel.SetSetting(channelSettings)
+		}
+		if req.HeaderOverride != nil {
+			rawHeaderOverride := strings.TrimSpace(*req.HeaderOverride)
+			channel.HeaderOverride = &rawHeaderOverride
 		}
 		if req.Type == constant.ChannelTypeTaskPlugin {
 			if err := applyTaskPluginModelPreview(channel, req); err != nil {
@@ -2125,6 +2246,27 @@ func CopyChannel(c *gin.Context) {
 	if resetBalance {
 		clone.Balance = 0
 		clone.UsedQuota = 0
+	}
+	aggregateMode := strings.ToLower(strings.TrimSpace(c.DefaultQuery("aggregate_mode", "keep")))
+	switch aggregateMode {
+	case "", "keep":
+		// Keep original aggregate link and inherit flags
+	case "detach":
+		clone.AggregateId = nil
+		clone.InheritAggregateBaseURL = false
+		clone.InheritAggregateProxy = false
+		clone.InheritAggregateClientPolicy = false
+		clone.InheritAggregateHeaderOverride = false
+	case "assign":
+		targetAggregateID, parseErr := strconv.Atoi(strings.TrimSpace(c.Query("aggregate_id")))
+		if parseErr != nil || targetAggregateID <= 0 {
+			common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+			return
+		}
+		clone.AggregateId = &targetAggregateID
+	default:
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
 	}
 	service.DropPluginCredentials(&clone)
 

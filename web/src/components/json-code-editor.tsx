@@ -274,25 +274,25 @@ export function JsonCodeEditor({
       data-form-root={dataFormRoot}
       {...rootProps}
     >
-      <div className='bg-muted/30 flex h-8 items-center justify-between border-b px-2'>
-        <div className='text-muted-foreground flex min-w-0 items-center gap-1.5 text-xs font-medium'>
-          <Braces className='h-3.5 w-3.5' aria-hidden='true' />
+      <div className='bg-muted/30 flex min-h-8 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b px-2 py-1'>
+        <div className='text-muted-foreground flex min-w-0 shrink-0 items-center gap-1.5 text-xs font-medium'>
+          <Braces className='h-3.5 w-3.5 shrink-0' aria-hidden='true' />
           <span>{t('JSON')}</span>
           <span className='text-muted-foreground/70 font-mono'>
             {cursorText}
           </span>
         </div>
-        <div className='flex items-center gap-2'>
+        <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
           <span
             className={cn(
-              'flex items-center gap-1 text-xs',
+              'flex shrink-0 items-center gap-1 text-xs whitespace-nowrap',
               jsonStatus.isValid ? 'text-emerald-600' : 'text-destructive'
             )}
           >
             {jsonStatus.isValid ? (
-              <CheckCircle2 className='h-3.5 w-3.5' aria-hidden='true' />
+              <CheckCircle2 className='h-3.5 w-3.5 shrink-0' aria-hidden='true' />
             ) : (
-              <AlertCircle className='h-3.5 w-3.5' aria-hidden='true' />
+              <AlertCircle className='h-3.5 w-3.5 shrink-0' aria-hidden='true' />
             )}
             {statusMessage}
           </span>
@@ -300,7 +300,7 @@ export function JsonCodeEditor({
             type='button'
             variant='ghost'
             size='sm'
-            className='h-6 px-2 text-xs'
+            className='h-6 shrink-0 px-2 text-xs'
             onClick={handleCopy}
             disabled={disabled || !value}
           >
@@ -311,7 +311,7 @@ export function JsonCodeEditor({
             type='button'
             variant='ghost'
             size='sm'
-            className='h-6 px-2 text-xs'
+            className='h-6 shrink-0 px-2 text-xs'
             onClick={formatJson}
             disabled={disabled || !jsonStatus.isValid || !value.trim()}
           >

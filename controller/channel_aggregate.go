@@ -33,11 +33,34 @@ func CreateChannelAggregate(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
+	service.ResetProxyClientCache()
 	recordManageAudit(c, "channel.aggregate.create", map[string]interface{}{
 		"id":   aggregate.Id,
 		"name": aggregate.Name,
 	})
 	common.ApiSuccess(c, aggregate)
+}
+
+func GetChannelAggregateChannels(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	channels, err := model.GetChannelAggregateChannels(id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+	for _, channel := range channels {
+		clearChannelInfo(channel)
+	}
+	populateChannelScheduleStates(channels)
+	common.ApiSuccess(c, channels)
 }
 
 func UpdateChannelAggregate(c *gin.Context) {
@@ -66,10 +89,13 @@ func UpdateChannelAggregate(c *gin.Context) {
 }
 
 type mergeChannelsIntoAggregateRequest struct {
-	IDs                     []int                   `json:"ids"`
-	AggregateID             *int                    `json:"aggregate_id"`
-	NewAggregate            *model.ChannelAggregate `json:"new_aggregate"`
-	InheritAggregateBaseURL bool                    `json:"inherit_aggregate_base_url"`
+	IDs                            []int                   `json:"ids"`
+	AggregateID                    *int                    `json:"aggregate_id"`
+	NewAggregate                   *model.ChannelAggregate `json:"new_aggregate"`
+	InheritAggregateBaseURL        bool                    `json:"inherit_aggregate_base_url"`
+	InheritAggregateProxy          bool                    `json:"inherit_aggregate_proxy"`
+	InheritAggregateClientPolicy   bool                    `json:"inherit_aggregate_client_policy"`
+	InheritAggregateHeaderOverride bool                    `json:"inherit_aggregate_header_override"`
 }
 
 func MergeChannelsIntoAggregate(c *gin.Context) {
@@ -84,6 +110,12 @@ func MergeChannelsIntoAggregate(c *gin.Context) {
 		request.AggregateID,
 		request.NewAggregate,
 		request.InheritAggregateBaseURL,
+		model.ChannelAggregateInheritOptions{
+			InheritBaseURL:        request.InheritAggregateBaseURL,
+			InheritProxy:          request.InheritAggregateProxy,
+			InheritClientPolicy:   request.InheritAggregateClientPolicy,
+			InheritHeaderOverride: request.InheritAggregateHeaderOverride,
+		},
 	)
 	if err != nil {
 		common.ApiError(c, err)
@@ -93,11 +125,14 @@ func MergeChannelsIntoAggregate(c *gin.Context) {
 	model.InitChannelCache()
 	service.ResetProxyClientCache()
 	recordManageAudit(c, "channel.aggregate.merge", map[string]interface{}{
-		"aggregate_id":               aggregate.Id,
-		"aggregate_name":             aggregate.Name,
-		"count":                      updated,
-		"created":                    request.NewAggregate != nil,
-		"inherit_aggregate_base_url": request.InheritAggregateBaseURL,
+		"aggregate_id":                      aggregate.Id,
+		"aggregate_name":                    aggregate.Name,
+		"count":                             updated,
+		"created":                           request.NewAggregate != nil,
+		"inherit_aggregate_base_url":        request.InheritAggregateBaseURL,
+		"inherit_aggregate_proxy":           request.InheritAggregateProxy,
+		"inherit_aggregate_client_policy":   request.InheritAggregateClientPolicy,
+		"inherit_aggregate_header_override": request.InheritAggregateHeaderOverride,
 	})
 	common.ApiSuccess(c, gin.H{
 		"aggregate": aggregate,

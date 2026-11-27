@@ -481,6 +481,63 @@ export function ChannelBatchMergeDialog(props: Props) {
               </Field>
             )}
           />
+          <Controller
+            control={form.control}
+            name='inherit_aggregate_proxy'
+            render={({ field }) => (
+              <Field orientation='horizontal'>
+                <FieldContent>
+                  <FieldLabel htmlFor='merge-inherit-proxy'>
+                    {t('Inherit aggregate proxy')}
+                  </FieldLabel>
+                </FieldContent>
+                <Switch
+                  id='merge-inherit-proxy'
+                  checked={Boolean(field.value)}
+                  onCheckedChange={field.onChange}
+                  disabled={!canEditSensitive}
+                />
+              </Field>
+            )}
+          />
+          <Controller
+            control={form.control}
+            name='inherit_aggregate_client_policy'
+            render={({ field }) => (
+              <Field orientation='horizontal'>
+                <FieldContent>
+                  <FieldLabel htmlFor='merge-inherit-client-policy'>
+                    {t('Inherit aggregate client policy')}
+                  </FieldLabel>
+                </FieldContent>
+                <Switch
+                  id='merge-inherit-client-policy'
+                  checked={Boolean(field.value)}
+                  onCheckedChange={field.onChange}
+                  disabled={!canEditSensitive}
+                />
+              </Field>
+            )}
+          />
+          <Controller
+            control={form.control}
+            name='inherit_aggregate_header_override'
+            render={({ field }) => (
+              <Field orientation='horizontal'>
+                <FieldContent>
+                  <FieldLabel htmlFor='merge-inherit-header-override'>
+                    {t('Inherit aggregate header override')}
+                  </FieldLabel>
+                </FieldContent>
+                <Switch
+                  id='merge-inherit-header-override'
+                  checked={Boolean(field.value)}
+                  onCheckedChange={field.onChange}
+                  disabled={!canEditSensitive}
+                />
+              </Field>
+            )}
+          />
         </FieldGroup>
       </form>
     </Dialog>

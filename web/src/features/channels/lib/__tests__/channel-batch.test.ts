@@ -189,4 +189,26 @@ describe('channel batch update request builder', () => {
       tag: { value: 'updated' },
     })
   })
+
+  test('includes aggregate inheritance flags only when selected', () => {
+    const values = {
+      ...CHANNEL_BATCH_EDIT_DEFAULT_VALUES,
+      applyInheritAggregateBaseUrl: true,
+      inheritAggregateBaseUrl: false,
+      applyInheritAggregateProxy: true,
+      inheritAggregateProxy: true,
+      applyInheritAggregateClientPolicy: true,
+      inheritAggregateClientPolicy: false,
+      applyInheritAggregateHeaderOverride: true,
+      inheritAggregateHeaderOverride: true,
+    }
+
+    expect(hasChannelBatchUpdates(values)).toBe(true)
+    expect(buildChannelBatchUpdates(values)).toEqual({
+      inherit_aggregate_base_url: { value: false },
+      inherit_aggregate_proxy: { value: true },
+      inherit_aggregate_client_policy: { value: false },
+      inherit_aggregate_header_override: { value: true },
+    })
+  })
 })

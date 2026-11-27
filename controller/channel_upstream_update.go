@@ -61,6 +61,11 @@ var channelUpstreamModelUpdateSelectFields = []string{
 	"channel_info",
 	"header_override",
 	"schedule",
+	"aggregate_id",
+	"inherit_aggregate_base_url",
+	"inherit_aggregate_proxy",
+	"inherit_aggregate_client_policy",
+	"inherit_aggregate_header_override",
 }
 
 var channelUpstreamModelUpdateNotifyState = struct {
@@ -1128,7 +1133,13 @@ func findEnabledChannelsAfterID(lastID int, batchSize int) ([]*model.Channel, er
 	if lastID > 0 {
 		query = query.Where("id > ?", lastID)
 	}
-	return channels, query.Find(&channels).Error
+	if err := query.Find(&channels).Error; err != nil {
+		return nil, err
+	}
+	if err := model.HydrateChannelAggregateSnapshots(channels); err != nil {
+		return nil, err
+	}
+	return channels, nil
 }
 
 func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {

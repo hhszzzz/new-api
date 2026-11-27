@@ -103,7 +103,14 @@ export function CommonLogMobileCard<TData>(props: {
     },
     channel: {
       label: t('Channel'),
-      value: [log.channel_name, `#${log.channel}`].filter(Boolean).join(' '),
+      value: [
+        other?.admin_info?.surface_channel_name ||
+          other?.admin_info?.aggregate_name ||
+          log.channel_name,
+        `#${log.channel}`,
+      ]
+        .filter(Boolean)
+        .join(' '),
       visible: displayable && props.cells.has('channel'),
       sensitive: true,
     },

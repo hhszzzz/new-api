@@ -86,6 +86,7 @@ import {
   channelsQueryKeys,
   handleUpdateChannelField,
   handleUpdateTagField,
+  handleUpdateAggregateField,
   createChannelFieldUpdateScheduler,
   hasAdmissionMonitor,
   isTagAggregateRow,
@@ -109,6 +110,7 @@ import { ChannelBalanceDetails } from './channel-balance-details'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { TaskPluginChannelBadge } from './channel-type-badge'
 import { useChannels } from './channels-provider'
+import { DataTableAggregateRowActions } from './data-table-aggregate-row-actions'
 import { DataTableRowActions } from './data-table-row-actions'
 import { DataTableTagRowActions } from './data-table-tag-row-actions'
 import { BalanceQueryDialog } from './dialogs/balance-query-dialog'
@@ -218,7 +220,7 @@ function PriorityCell({ channel }: { channel: Channel }) {
   }
 
   if (isChannelAggregateRow(channel)) {
-    return <span className='text-muted-foreground'>—</span>
+    return <AggregatePriorityCell channel={channel} />
   }
 
   return (
@@ -228,6 +230,94 @@ function PriorityCell({ channel }: { channel: Channel }) {
       field='priority'
       min={-999}
     />
+  )
+}
+
+function AggregatePriorityCell({ channel }: { channel: ChannelAggregateRow }) {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const priority = channel.priority
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [pendingValue, setPendingValue] = useState<number | null>(null)
+  const childIds = (channel.children || []).map((child) => child.id)
+  const name = channel.aggregate_name || t('Aggregate')
+
+  return (
+    <>
+      <NumericSpinnerInput
+        value={priority ?? 0}
+        onChange={(value) => {
+          setPendingValue(value)
+          setConfirmOpen(true)
+        }}
+        min={-999}
+      />
+      <ConfirmDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title={t('Confirm Batch Update')}
+        desc={t(
+          'This will update the priority to {{value}} for all {{count}} channel(s) in aggregate "{{name}}". Continue?',
+          { value: pendingValue, count: childIds.length, name }
+        )}
+        confirmText={t('Update')}
+        handleConfirm={() => {
+          if (pendingValue !== null) {
+            void handleUpdateAggregateField(
+              childIds,
+              'priority',
+              pendingValue,
+              queryClient
+            )
+          }
+          setConfirmOpen(false)
+        }}
+      />
+    </>
+  )
+}
+
+function AggregateWeightCell({ channel }: { channel: ChannelAggregateRow }) {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const weight = channel.weight
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [pendingValue, setPendingValue] = useState<number | null>(null)
+  const childIds = (channel.children || []).map((child) => child.id)
+  const name = channel.aggregate_name || t('Aggregate')
+
+  return (
+    <>
+      <NumericSpinnerInput
+        value={weight ?? 0}
+        onChange={(value) => {
+          setPendingValue(value)
+          setConfirmOpen(true)
+        }}
+        min={0}
+      />
+      <ConfirmDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title={t('Confirm Batch Update')}
+        desc={t(
+          'This will update the weight to {{value}} for all {{count}} channel(s) in aggregate "{{name}}". Continue?',
+          { value: pendingValue, count: childIds.length, name }
+        )}
+        confirmText={t('Update')}
+        handleConfirm={() => {
+          if (pendingValue !== null) {
+            void handleUpdateAggregateField(
+              childIds,
+              'weight',
+              pendingValue,
+              queryClient
+            )
+          }
+          setConfirmOpen(false)
+        }}
+      />
+    </>
   )
 }
 
@@ -311,7 +401,7 @@ function WeightCell({ channel }: { channel: Channel }) {
   }
 
   if (isChannelAggregateRow(channel)) {
-    return <span className='text-muted-foreground'>—</span>
+    return <AggregateWeightCell channel={channel} />
   }
 
   return (
@@ -696,11 +786,13 @@ export function BalanceCell({ channel }: { channel: Channel }) {
 export function useChannelsColumns(
   options: {
     enableSelection?: boolean
+    onBatchEditAggregate?: (ids: number[]) => void
   } = {}
 ): ColumnDef<Channel>[] {
   const { t, i18n } = useTranslation()
-  const { sensitiveVisible } = useChannels()
+  const { sensitiveVisible, setAggregateFilter } = useChannels()
   const enableSelection = options.enableSelection ?? true
+  const onBatchEditAggregate = options.onBatchEditAggregate
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // The column definitions only depend on the translation function, the active
   // locale, and sensitive-data visibility. Memoizing keeps the array (and every
@@ -830,30 +922,73 @@ export function useChannelsColumns(
             const aggregateChannel = channel as ChannelAggregateRow
             const aggregateName =
               aggregateChannel.aggregate_name || t('Aggregate')
+            const childCount = aggregateChannel.children?.length || 0
+            const autoDisabledCount = aggregateChannel.auto_disabled_count || 0
             const isExpanded = row.getIsExpanded()
+            const sharedURL = aggregateChannel.aggregate_base_url?.trim()
             return (
-              <div className='flex items-center gap-2'>
-                <div className='flex min-w-0 items-center gap-1.5'>
-                  <span className='truncate font-semibold'>
-                    {sensitiveVisible ? aggregateName : SENSITIVE_MASK}
-                  </span>
-                  <AggregateUpstreamUpdateTags
-                    channels={aggregateChannel.children}
-                  />
-                  <Button
-                    variant={isExpanded ? 'secondary' : 'outline'}
-                    size='icon-xs'
-                    onClick={row.getToggleExpandedHandler()}
-                    data-state={isExpanded ? 'open' : 'closed'}
-                    aria-label={isExpanded ? t('Collapse') : t('Expand')}
-                    aria-expanded={isExpanded}
-                  >
-                    {isExpanded ? (
-                      <ChevronDown className='h-4 w-4' />
-                    ) : (
-                      <ChevronRight className='h-4 w-4' />
+              <div className='flex max-w-full min-w-0 items-center gap-2'>
+                <div className='flex max-w-full min-w-0 flex-col gap-0.5'>
+                  <div className='flex min-w-0 items-center gap-1.5'>
+                    <Button
+                      variant={isExpanded ? 'secondary' : 'outline'}
+                      size='icon-xs'
+                      onClick={row.getToggleExpandedHandler()}
+                      data-state={isExpanded ? 'open' : 'closed'}
+                      aria-label={isExpanded ? t('Collapse') : t('Expand')}
+                      aria-expanded={isExpanded}
+                    >
+                      {isExpanded ? (
+                        <ChevronDown className='h-4 w-4' />
+                      ) : (
+                        <ChevronRight className='h-4 w-4' />
+                      )}
+                    </Button>
+                    <button
+                      type='button'
+                      className='truncate font-semibold hover:underline'
+                      onClick={() => {
+                        if (aggregateChannel.aggregate_id) {
+                          setAggregateFilter(aggregateChannel.aggregate_id)
+                        }
+                      }}
+                    >
+                      {sensitiveVisible ? aggregateName : SENSITIVE_MASK}
+                    </button>
+                    <StatusBadge
+                      label={t('{{count}} channels', { count: childCount })}
+                      variant='purple'
+                      size='sm'
+                      copyable={false}
+                    />
+                    {autoDisabledCount > 0 && (
+                      <StatusBadge
+                        label={t('{{count}} auto-disabled', {
+                          count: autoDisabledCount,
+                        })}
+                        variant='warning'
+                        size='sm'
+                        copyable={false}
+                      />
                     )}
-                  </Button>
+                    <AggregateUpstreamUpdateTags
+                      channels={aggregateChannel.children}
+                    />
+                  </div>
+                  {(sharedURL || aggregateChannel.aggregate_remark) && (
+                    <div className='text-muted-foreground flex min-w-0 items-center gap-2 pl-7 text-xs'>
+                      {sharedURL && (
+                        <span className='truncate font-mono'>
+                          {sensitiveVisible ? sharedURL : SENSITIVE_MASK}
+                        </span>
+                      )}
+                      {aggregateChannel.aggregate_remark && (
+                        <span className='truncate'>
+                          {truncateText(aggregateChannel.aggregate_remark, 32)}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             )
@@ -1172,14 +1307,19 @@ export function useChannelsColumns(
           }
 
           if (isChannelAggregate) {
-            const activeCount = (channel as ChannelAggregateRow).active_count
+            const aggRow = channel as ChannelAggregateRow
+            const activeCount = aggRow.active_count
+            const totalCount = aggRow.children?.length || 0
             const hasEnabled = status === 1
             return (
               <StatusBadge
                 label={t(
-                  hasEnabled ? 'Active ({{count}})' : 'Inactive ({{count}})',
+                  hasEnabled
+                    ? 'Active ({{active}}/{{total}})'
+                    : 'Inactive ({{active}}/{{total}})',
                   {
-                    count: activeCount,
+                    active: activeCount,
+                    total: totalCount,
                   }
                 )}
                 variant={hasEnabled ? 'success' : 'neutral'}
@@ -1524,7 +1664,13 @@ export function useChannelsColumns(
           }
 
           if (isChannelAggregate) {
-            return null
+            return (
+              <DataTableAggregateRowActions
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                row={row as any}
+                onBatchEdit={onBatchEditAggregate}
+              />
+            )
           }
 
           return <DataTableRowActions row={row} />
@@ -1534,6 +1680,13 @@ export function useChannelsColumns(
         meta: { pinned: 'right' as const },
       },
     ],
-    [enableSelection, t, locale, sensitiveVisible]
+    [
+      enableSelection,
+      t,
+      locale,
+      sensitiveVisible,
+      setAggregateFilter,
+      onBatchEditAggregate,
+    ]
   )
 }

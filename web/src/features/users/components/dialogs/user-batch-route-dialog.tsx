@@ -53,6 +53,7 @@ export function UserBatchRouteDialog(props: UserBatchRouteDialogProps) {
   const [allGroups, setAllGroups] = useState(true)
   const [groups, setGroups] = useState<string[]>([])
   const [channelIds, setChannelIds] = useState<string[]>([])
+  const [aggregateIds, setAggregateIds] = useState<string[]>([])
   const [injectPrompt, setInjectPrompt] = useState('')
   const [enabled, setEnabled] = useState(true)
   const [submitting, setSubmitting] = useState(false)
@@ -135,16 +136,64 @@ export function UserBatchRouteDialog(props: UserBatchRouteDialogProps) {
       availableExecutionGroups.map((group) => ({ value: group, label: group })),
     [availableExecutionGroups]
   )
-  const channelOptions = useMemo(
-    () =>
-      (channelData?.channels ?? []).map((channel) => ({
-        value: String(channel.id),
-        label: `${channel.name || `#${channel.id}`} (#${channel.id}) · ${t(
-          'Execution groups'
-        )}: ${(channel.execution_groups ?? []).join(', ')}`,
+  const channelOptions = useMemo(() => {
+    const channels = channelData?.channels ?? []
+    const aggregateChildren = new Map<
+      number,
+      { name: string; channelIds: string[] }
+    >()
+    for (const channel of channels) {
+      if (!channel.aggregate_id || !channel.aggregate_name) continue
+      const aggregate = aggregateChildren.get(channel.aggregate_id) ?? {
+        name: channel.aggregate_name,
+        channelIds: [],
+      }
+      aggregate.channelIds.push(String(channel.id))
+      aggregateChildren.set(channel.aggregate_id, aggregate)
+    }
+    return [
+      ...[...aggregateChildren.entries()].map(([aggregateId, aggregate]) => ({
+        value: `aggregate:${aggregateId}`,
+        label: `${t('Aggregate channel (dynamic)')}: ${aggregate.name} (${t(
+          '{{count}} channels',
+          { count: aggregate.channelIds.length }
+        )})`,
       })),
-    [channelData?.channels, t]
+      ...channels.map((channel) => ({
+        value: String(channel.id),
+        label: `${channel.aggregate_name ? `${channel.aggregate_name} / ` : ''}${
+          channel.name || `#${channel.id}`
+        } (#${channel.id}) · ${t('Execution groups')}: ${(
+          channel.execution_groups ?? []
+        ).join(', ')}`,
+      })),
+    ]
+  }, [channelData?.channels, t])
+
+  const selectedPoolValues = useMemo(
+    () => [
+      ...aggregateIds.map((id) => `aggregate:${id}`),
+      ...channelIds,
+    ],
+    [aggregateIds, channelIds]
   )
+
+  const handlePoolSelectionChange = (values: string[]) => {
+    const nextChannels = new Set<string>()
+    const nextAggregates = new Set<string>()
+    for (const value of values) {
+      if (value.startsWith('aggregate:')) {
+        const aggregateId = value.slice('aggregate:'.length).trim()
+        if (aggregateId) {
+          nextAggregates.add(aggregateId)
+        }
+      } else if (value.trim()) {
+        nextChannels.add(value.trim())
+      }
+    }
+    setChannelIds([...nextChannels])
+    setAggregateIds([...nextAggregates])
+  }
 
   const resetState = () => {
     setSourceModel('')
@@ -153,6 +202,7 @@ export function UserBatchRouteDialog(props: UserBatchRouteDialogProps) {
     setAllGroups(true)
     setGroups([])
     setChannelIds([])
+    setAggregateIds([])
     setInjectPrompt('')
     setEnabled(true)
     setSkipped([])
@@ -176,7 +226,7 @@ export function UserBatchRouteDialog(props: UserBatchRouteDialogProps) {
       toast.error(t('Select at least one applicable group'))
       return
     }
-    if (channelIds.length === 0) {
+    if (channelIds.length === 0 && aggregateIds.length === 0) {
       toast.error(t('Select at least one channel'))
       return
     }
@@ -196,6 +246,7 @@ export function UserBatchRouteDialog(props: UserBatchRouteDialogProps) {
         all_groups: allGroups,
         groups: allGroups ? [] : groups,
         channel_ids: channelIds.map(Number).filter((id) => id > 0),
+        aggregate_ids: aggregateIds.map(Number).filter((id) => id > 0),
         enabled,
       })
       if (!result.success || !result.data) {
@@ -309,8 +360,8 @@ export function UserBatchRouteDialog(props: UserBatchRouteDialogProps) {
           <MultiSelect
             id='batch-route-channels'
             options={channelOptions}
-            selected={channelIds}
-            onChange={setChannelIds}
+            selected={selectedPoolValues}
+            onChange={handlePoolSelectionChange}
             placeholder={
               debouncedTargetModel && effectiveExecutionGroups.length > 0
                 ? t('Select at least one channel')

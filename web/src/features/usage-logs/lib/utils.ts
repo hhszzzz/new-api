@@ -214,6 +214,9 @@ export function buildApiParams(config: {
     ...(isAdmin && searchParams.channel
       ? { channel: Number(searchParams.channel) || 0 }
       : {}),
+    ...(isAdmin && searchParams.aggregateId
+      ? { aggregate_id: Number(searchParams.aggregateId) || 0 }
+      : {}),
     ...(isAdmin && searchParams.username
       ? { username: String(searchParams.username) }
       : {}),

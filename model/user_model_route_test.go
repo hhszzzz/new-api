@@ -412,3 +412,39 @@ func TestGetApplicableUserModelRouteUsesOrderedMemberships(t *testing.T) {
 	require.NotNil(t, resolved)
 	assert.Equal(t, "target-premium", resolved.TargetModel)
 }
+
+func TestUserModelRouteDynamicAggregateResolutionAndCleanup(t *testing.T) {
+	setupUserModelRouteTestDB(t)
+	require.NoError(t, DB.AutoMigrate(&ChannelAggregate{}, &UserModelRouteAggregate{}))
+
+	agg := &ChannelAggregate{Name: "route-agg"}
+	require.NoError(t, SaveChannelAggregate(agg))
+	require.NoError(t, DB.Create(&[]Channel{
+		{Id: 201, Name: "agg-ch-1", Key: "k201", Status: common.ChannelStatusEnabled, AggregateId: &agg.Id},
+		{Id: 202, Name: "direct-ch", Key: "k202", Status: common.ChannelStatusEnabled},
+	}).Error)
+
+	route := newTestUserModelRoute(true)
+	route.ChannelIds = []int{202}
+	route.AggregateIds = []int{agg.Id}
+	require.NoError(t, SaveUserModelRoute(route))
+
+	stored, err := GetUserModelRoute(route.UserId, route.Id)
+	require.NoError(t, err)
+	assert.Equal(t, []int{agg.Id}, stored.AggregateIds)
+	resolvedIDs, err := ResolveUserModelRouteChannelIds(stored)
+	require.NoError(t, err)
+	assert.Equal(t, []int{201, 202}, resolvedIDs)
+
+	// New channel joining the aggregate dynamically enters the route pool.
+	require.NoError(t, DB.Create(&Channel{Id: 203, Name: "agg-ch-2", Key: "k203", Status: common.ChannelStatusEnabled, AggregateId: &agg.Id}).Error)
+	resolvedIDs, err = ResolveUserModelRouteChannelIds(stored)
+	require.NoError(t, err)
+	assert.Equal(t, []int{201, 202, 203}, resolvedIDs)
+
+	// Deleting the aggregate cleans up the route aggregate link.
+	require.NoError(t, DeleteChannelAggregate(agg.Id))
+	storedAfterDelete, err := GetUserModelRoute(route.UserId, route.Id)
+	require.NoError(t, err)
+	assert.Empty(t, storedAfterDelete.AggregateIds)
+}

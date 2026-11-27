@@ -251,6 +251,13 @@ export async function getChannelAggregates(): Promise<ChannelAggregatesResponse>
   return res.data
 }
 
+export async function getChannelAggregateChannels(
+  id: number
+): Promise<{ success: boolean; message?: string; data?: Channel[] }> {
+  const res = await api.get(`/api/channel/aggregates/${id}/channels`)
+  return res.data
+}
+
 export async function createChannelAggregate(
   data: ChannelAggregateInput
 ): Promise<ChannelAggregateResponse> {

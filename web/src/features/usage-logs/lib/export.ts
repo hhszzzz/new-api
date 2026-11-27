@@ -69,8 +69,12 @@ export function getLogCsvRow(
     0
   let channel = ''
   if (log.channel) {
-    channel = log.channel_name
-      ? `#${log.channel} ${log.channel_name}`
+    const surfaceName =
+      other?.admin_info?.surface_channel_name ||
+      other?.admin_info?.aggregate_name ||
+      log.channel_name
+    channel = surfaceName
+      ? `#${log.channel} ${surfaceName}`
       : `#${log.channel}`
   }
   return [

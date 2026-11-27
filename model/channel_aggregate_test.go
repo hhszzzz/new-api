@@ -387,3 +387,76 @@ func TestDetachChannelsFromAggregatesIsAtomicAndKeepsStandaloneChannels(t *testi
 	require.NotNil(t, stored[2].AggregateId)
 	assert.Equal(t, relatedAggregate.Id, *stored[2].AggregateId)
 }
+
+func TestChannelAggregateExtendedInheritedConfigAndSearch(t *testing.T) {
+	db := setupChannelAggregateTestDB(t)
+	agg := &ChannelAggregate{
+		Name:           "shared-upstream",
+		BaseURL:        "https://shared.example.com/v1/",
+		Remark:         "edge-proxy-pool",
+		BalanceMode:    ChannelAggregateBalanceModeShared,
+		Proxy:          "http://127.0.0.1:8080",
+		ClientPolicy:   `{"mode":"allow","clients":["claude_code"]}`,
+		HeaderOverride: `{"X-Shared":"agg","X-Override":"from-agg"}`,
+	}
+	require.NoError(t, SaveChannelAggregate(agg))
+	assert.Equal(t, "https://shared.example.com/v1", agg.BaseURL)
+	assert.Equal(t, ChannelAggregateBalanceModeShared, agg.BalanceMode)
+
+	childOwnURL := "https://child-only.example.com/v1"
+	childHeader := `{"X-Override":"from-child","X-Child":"only"}`
+	child := &Channel{
+		Id:                             81,
+		Name:                           "child-alpha",
+		Key:                            "key-81",
+		Status:                         common.ChannelStatusEnabled,
+		BaseURL:                        &childOwnURL,
+		HeaderOverride:                 &childHeader,
+		AggregateId:                    &agg.Id,
+		InheritAggregateBaseURL:        true,
+		InheritAggregateProxy:          true,
+		InheritAggregateClientPolicy:   true,
+		InheritAggregateHeaderOverride: true,
+	}
+	require.NoError(t, db.Create(child).Error)
+	require.NoError(t, HydrateChannelAggregateSnapshots([]*Channel{child}))
+
+	assert.Equal(t, "https://shared.example.com/v1", child.GetBaseURL())
+	assert.Equal(t, "http://127.0.0.1:8080", child.GetSetting().Proxy)
+	assert.Equal(t, []string{"claude_code"}, child.GetEffectiveClientPolicy().Clients)
+	headers := child.GetHeaderOverride()
+	assert.Equal(t, map[string]any{
+		"X-Shared":   "agg",
+		"X-Override": "from-child",
+		"X-Child":    "only",
+	}, headers)
+
+	matchedByName, err := SearchChannels("shared-upstream", "", "", false)
+	require.NoError(t, err)
+	require.Len(t, matchedByName, 1)
+	assert.Equal(t, child.Id, matchedByName[0].Id)
+
+	matchedByRemark, err := SearchChannels("edge-proxy-pool", "", "", false)
+	require.NoError(t, err)
+	require.Len(t, matchedByRemark, 1)
+	assert.Equal(t, child.Id, matchedByRemark[0].Id)
+
+	// Deleting the aggregate materializes inherited settings back to the child.
+	require.NoError(t, DeleteChannelAggregate(agg.Id))
+	var updated Channel
+	require.NoError(t, db.First(&updated, child.Id).Error)
+	assert.Nil(t, updated.AggregateId)
+	assert.False(t, updated.InheritAggregateBaseURL)
+	assert.False(t, updated.InheritAggregateProxy)
+	assert.False(t, updated.InheritAggregateClientPolicy)
+	assert.False(t, updated.InheritAggregateHeaderOverride)
+	assert.Equal(t, "https://shared.example.com/v1", updated.GetBaseURL())
+	assert.Equal(t, "http://127.0.0.1:8080", updated.GetSetting().Proxy)
+	assert.Equal(t, []string{"claude_code"}, updated.GetEffectiveClientPolicy().Clients)
+	updatedHeaders := updated.GetHeaderOverride()
+	assert.Equal(t, map[string]any{
+		"X-Shared":   "agg",
+		"X-Override": "from-child",
+		"X-Child":    "only",
+	}, updatedHeaders)
+}

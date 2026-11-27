@@ -162,7 +162,7 @@ func IsChannelAllowed(channel *model.Channel, client string) bool {
 	if channel == nil {
 		return false
 	}
-	return IsAllowed(channel.GetOtherSettings().ClientPolicy, client)
+	return IsAllowed(channel.GetEffectiveClientPolicy(), client)
 }
 
 func IsGroupAllowed(group string, client string) bool {

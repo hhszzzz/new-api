@@ -39,6 +39,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { getChannelAggregates } from '@/features/channels/api'
 import { getGroupHistory, getGroups } from '@/features/users/api'
 import { useMediaQuery } from '@/hooks'
 import { getUserGroups } from '@/lib/api'
@@ -88,6 +89,7 @@ function buildSearchSourceKey(values: {
   startTime?: unknown
   endTime?: unknown
   channel?: unknown
+  aggregateId?: unknown
   model?: unknown
   token?: unknown
   group?: unknown
@@ -100,6 +102,7 @@ function buildSearchSourceKey(values: {
     values.startTime,
     values.endTime,
     values.channel,
+    values.aggregateId,
     values.model,
     values.token,
     values.group,
@@ -142,6 +145,21 @@ export function CommonLogsFilterBar<TData>(
     queryFn: async () => requireServerSuccess(await getGroupHistory()),
     enabled: isAdmin,
   })
+  const { data: aggregatesData } = useQuery({
+    queryKey: ['channels', 'aggregates'],
+    queryFn: async () => requireServerSuccess(await getChannelAggregates()),
+    enabled: isAdmin,
+  })
+  const aggregateOptions = useMemo(
+    () => [
+      { label: t('All Aggregates'), value: '' },
+      ...(aggregatesData?.data ?? []).map((agg) => ({
+        label: agg.name,
+        value: String(agg.id),
+      })),
+    ],
+    [aggregatesData?.data, t]
+  )
   const groupOptions = useMemo(() => {
     const groups = isAdmin
       ? [
@@ -162,6 +180,7 @@ export function CommonLogsFilterBar<TData>(
       startTime: searchParams.startTime,
       endTime: searchParams.endTime,
       channel: searchParams.channel,
+      aggregateId: searchParams.aggregateId,
       model: searchParams.model,
       token: searchParams.token,
       group: searchParams.group,
@@ -176,6 +195,7 @@ export function CommonLogsFilterBar<TData>(
         : start,
       endTime: searchParams.endTime ? new Date(searchParams.endTime) : end,
       channel: searchParams.channel || undefined,
+      aggregateId: searchParams.aggregateId || undefined,
       model: searchParams.model || undefined,
       token: searchParams.token || undefined,
       group: searchParams.group || undefined,
@@ -192,6 +212,7 @@ export function CommonLogsFilterBar<TData>(
     searchParams.startTime,
     searchParams.endTime,
     searchParams.channel,
+    searchParams.aggregateId,
     searchParams.model,
     searchParams.token,
     searchParams.group,
@@ -276,6 +297,7 @@ export function CommonLogsFilterBar<TData>(
     !!filters.token ||
     !!filters.username ||
     !!filters.channel ||
+    !!filters.aggregateId ||
     !!filters.requestId ||
     !!filters.upstreamRequestId
 
@@ -287,6 +309,7 @@ export function CommonLogsFilterBar<TData>(
     filters.token,
     isAdmin ? filters.username : undefined,
     isAdmin ? filters.channel : undefined,
+    isAdmin ? filters.aggregateId : undefined,
     filters.requestId,
     filters.upstreamRequestId,
   ].filter(Boolean).length
@@ -473,6 +496,29 @@ export function CommonLogsFilterBar<TData>(
             onChange={(e) => handleChange('channel', e.target.value)}
             onKeyDown={handleKeyDown}
           />
+        </LogsFilterField>
+      )}
+      {isAdmin && (
+        <LogsFilterField>
+          <Select
+            value={filters.aggregateId || ''}
+            onValueChange={(value) => handleChange('aggregateId', value ?? '')}
+          >
+            <SelectTrigger aria-label={t('Aggregate')} className='w-full'>
+              <SelectValue placeholder={t('All Aggregates')}>
+                {aggregateOptions.find(
+                  (opt) => opt.value === (filters.aggregateId || '')
+                )?.label ?? t('All Aggregates')}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              {aggregateOptions.map((opt) => (
+                <SelectItem key={opt.value || 'all'} value={opt.value}>
+                  {opt.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </LogsFilterField>
       )}
       <LogsFilterField>

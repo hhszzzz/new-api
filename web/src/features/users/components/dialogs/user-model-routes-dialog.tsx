@@ -74,6 +74,7 @@ type RouteDraft = {
   all_groups: boolean
   groups: string[]
   channel_ids: string[]
+  aggregate_ids: string[]
   enabled: boolean
 }
 
@@ -86,6 +87,7 @@ const EMPTY_DRAFT: RouteDraft = {
   all_groups: true,
   groups: [],
   channel_ids: [],
+  aggregate_ids: [],
   enabled: true,
 }
 
@@ -113,6 +115,7 @@ function draftFromRoute(route: UserModelRoute): RouteDraft {
     all_groups: route.all_groups,
     groups: route.groups || [],
     channel_ids: (route.channel_ids || []).map(String),
+    aggregate_ids: (route.aggregate_ids || []).map(String),
     enabled: route.enabled,
   }
 }
@@ -129,6 +132,7 @@ function routePayload(draft: RouteDraft) {
     all_groups: draft.all_groups,
     groups: draft.all_groups ? [] : draft.groups,
     channel_ids: draft.channel_ids.map(Number).filter((id) => id > 0),
+    aggregate_ids: draft.aggregate_ids.map(Number).filter((id) => id > 0),
     enabled: draft.enabled,
   }
 }
@@ -248,6 +252,7 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
   )
   const channelOptions = useMemo(() => {
     const selectedIds = new Set(draft.channel_ids)
+    const selectedAggregateIds = new Set(draft.aggregate_ids)
     const channels = channelData?.channels ?? []
     const aggregateChildren = new Map<
       number,
@@ -279,7 +284,7 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
     return [
       ...[...aggregateChildren.entries()].map(([aggregateId, aggregate]) => ({
         value: `aggregate:${aggregateId}`,
-        label: `${t('Aggregate channel')}: ${aggregate.name} (${t(
+        label: `${t('Aggregate channel (dynamic)')}: ${aggregate.name} (${t(
           '{{count}} channels',
           { count: aggregate.channelIds.length }
         )})`,
@@ -297,8 +302,14 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
       ...[...selectedIds]
         .filter((id) => !channels.some((channel) => String(channel.id) === id))
         .map((id) => ({ value: id, label: `#${id}` })),
+      ...[...selectedAggregateIds]
+        .filter((id) => !aggregateChildren.has(Number(id)))
+        .map((id) => ({
+          value: `aggregate:${id}`,
+          label: `${t('Aggregate channel (dynamic)')} #${id}`,
+        })),
     ]
-  }, [channelData, draft.channel_ids, t])
+  }, [channelData, draft.aggregate_ids, draft.channel_ids, t])
 
   const routesFailed =
     routesQuery.isError || routesQuery.data?.success === false
@@ -315,7 +326,7 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
     draft.target_model.trim().length > 0 &&
     draft.execution_groups.length > 0 &&
     (draft.all_groups || draft.groups.length > 0) &&
-    draft.channel_ids.length > 0
+    (draft.channel_ids.length > 0 || draft.aggregate_ids.length > 0)
   const canSave =
     props.userId !== null &&
     !saving &&
@@ -399,21 +410,32 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
   }
 
   const updateChannelSelection = (values: string[]) => {
-    const selected = new Set(
-      values.filter((value) => !value.startsWith('aggregate:'))
-    )
-    const channels = channelData?.channels ?? []
+    const selectedChannels = new Set<string>()
+    const selectedAggregates = new Set<string>()
     for (const value of values) {
-      if (!value.startsWith('aggregate:')) continue
-      const aggregateId = Number(value.slice('aggregate:'.length))
-      for (const channel of channels) {
-        if (channel.aggregate_id === aggregateId) {
-          selected.add(String(channel.id))
+      if (value.startsWith('aggregate:')) {
+        const aggregateId = value.slice('aggregate:'.length).trim()
+        if (aggregateId) {
+          selectedAggregates.add(aggregateId)
         }
+      } else if (value.trim()) {
+        selectedChannels.add(value.trim())
       }
     }
-    setDraft((current) => ({ ...current, channel_ids: [...selected] }))
+    setDraft((current) => ({
+      ...current,
+      channel_ids: [...selectedChannels],
+      aggregate_ids: [...selectedAggregates],
+    }))
   }
+
+  const selectedPoolValues = useMemo(
+    () => [
+      ...draft.aggregate_ids.map((id) => `aggregate:${id}`),
+      ...draft.channel_ids,
+    ],
+    [draft.aggregate_ids, draft.channel_ids]
+  )
 
   const resetDraft = () => {
     setDraft({
@@ -438,7 +460,7 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
       toast.error(t('Select at least one applicable group'))
       return
     }
-    if (payload.channel_ids.length === 0) {
+    if (payload.channel_ids.length === 0 && payload.aggregate_ids.length === 0) {
       toast.error(t('Select at least one channel'))
       return
     }
@@ -533,6 +555,7 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
         all_groups: route.all_groups,
         groups: route.groups || [],
         channel_ids: route.channel_ids || [],
+        aggregate_ids: route.aggregate_ids || [],
         enabled: route.enabled,
       })),
       null,
@@ -641,6 +664,11 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
                   {t('{{count}} channels', {
                     count: route.channel_ids?.length || 0,
                   })}
+                  {(route.aggregate_ids?.length || 0) > 0
+                    ? ` · ${t('{{count}} aggregates', {
+                        count: route.aggregate_ids?.length || 0,
+                      })}`
+                    : ''}
                 </span>
               </div>
             </div>
@@ -990,7 +1018,7 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
                         <MultiSelect
                           id='route-channel-pool'
                           options={channelOptions}
-                          selected={draft.channel_ids}
+                          selected={selectedPoolValues}
                           onChange={updateChannelSelection}
                           placeholder={t('Select channels')}
                           emptyText={

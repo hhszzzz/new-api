@@ -83,10 +83,10 @@ func UpdateChannelBalanceDetailForPluginChannel(
 	_, err := UpdateChannelOtherInfo(queried.Id, func(tx *gorm.DB, stored *Channel) (map[string]any, error) {
 		if stored.AggregateId != nil {
 			var aggregate ChannelAggregate
-			if err := tx.Select("id", "base_url").First(&aggregate, "id = ?", *stored.AggregateId).Error; err != nil {
+			if err := tx.First(&aggregate, "id = ?", *stored.AggregateId).Error; err != nil {
 				return nil, err
 			}
-			stored.AggregateBaseURL = aggregate.BaseURL
+			applyChannelAggregateSnapshot(stored, aggregate)
 		}
 		storedPlugin, storedConfig, storedConfigOK := pluginBalanceChannelConfig(stored)
 		queriedPlugin, queriedConfig, queriedConfigOK := pluginBalanceChannelConfig(queried)

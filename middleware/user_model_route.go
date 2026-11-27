@@ -65,7 +65,10 @@ func applyUserModelRoute(c *gin.Context, sourceModel, usingGroup string) (*model
 		return nil, fmt.Errorf("no routed execution group accepts requests from this source")
 	}
 	executionGroup := executionGroups[0]
-	channels := append([]int(nil), route.ChannelIds...)
+	channels, err := model.ResolveUserModelRouteChannelIds(route)
+	if err != nil {
+		return nil, err
+	}
 	common.SetContextKey(c, constant.ContextKeyUserModelRouteId, route.Id)
 	common.SetContextKey(c, constant.ContextKeyUserModelRouteTarget, strings.TrimSpace(route.TargetModel))
 	common.SetContextKey(c, constant.ContextKeyUserModelRouteGroup, executionGroup)

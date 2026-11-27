@@ -110,6 +110,7 @@ const FLOW_NODE_KINDS: readonly FlowNodeKind[] = [
   'token',
   'group',
   'model',
+  'aggregate',
   'channel',
 ]
 const FLOW_NODE_KIND_SET = new Set<FlowNodeKind>(FLOW_NODE_KINDS)
@@ -120,6 +121,7 @@ const OTHER_FLOW_NODE_IDS: Record<FlowNodeKind, string> = {
   token: 'token:__other__',
   group: 'group:__other__',
   model: 'model:__other__',
+  aggregate: 'aggregate:__other__',
   channel: 'channel:__other__',
 }
 
@@ -129,6 +131,7 @@ const DEFAULT_OTHER_FLOW_NODE_LABELS: Record<FlowNodeKind, string> = {
   token: 'Other tokens',
   group: 'Other groups',
   model: 'Other models',
+  aggregate: 'Other aggregates',
   channel: 'Other channels',
 }
 
@@ -139,6 +142,7 @@ const SENSITIVE_FLOW_KINDS = new Set<FlowNodeKind>([
   'node',
   'token',
   'group',
+  'aggregate',
   'channel',
 ])
 
@@ -235,6 +239,22 @@ function channelNode(row: FlowQuotaDataItem): FlowPathNode {
   }
 }
 
+function aggregateNode(row: FlowQuotaDataItem): FlowPathNode {
+  const aggregateID = numberValue(row.aggregate_id)
+  if (aggregateID > 0) {
+    return {
+      id: `aggregate:${aggregateID}`,
+      label: row.aggregate_name || `aggregate-${aggregateID}`,
+      kind: 'aggregate',
+    }
+  }
+  return {
+    id: 'aggregate:standalone',
+    label: 'Standalone',
+    kind: 'aggregate',
+  }
+}
+
 const NODE_BUILDERS: Record<
   FlowNodeKind,
   (row: FlowQuotaDataItem, ctx: FlowPathContext) => FlowPathNode
@@ -244,6 +264,7 @@ const NODE_BUILDERS: Record<
   token: tokenNode,
   group: groupNode,
   model: modelNode,
+  aggregate: aggregateNode,
   channel: channelNode,
 }
 
@@ -257,15 +278,29 @@ const ROLE_FLOW_STAGES: Record<FlowRole, FlowNodeKind[]> = {
 // never collapse the path below this many columns.
 const MIN_FLOW_STAGES = 2
 
-export function getFlowStages(role: FlowRole): FlowNodeKind[] {
+export function getFlowStages(role: FlowRole, includeAggregate = false): FlowNodeKind[] {
+  if (role === 'root') {
+    return includeAggregate
+      ? ['user', 'node', 'token', 'group', 'model', 'aggregate', 'channel']
+      : ROLE_FLOW_STAGES.root
+  }
+  if (role === 'admin') {
+    return includeAggregate
+      ? ['user', 'group', 'model', 'aggregate', 'channel']
+      : ROLE_FLOW_STAGES.admin
+  }
   return ROLE_FLOW_STAGES[role] ?? ROLE_FLOW_STAGES.user
 }
 
 function resolveVisibleStages(
   role: FlowRole,
-  visibleStages?: FlowNodeKind[]
+  visibleStages?: FlowNodeKind[],
+  rows?: FlowQuotaDataItem[]
 ): FlowNodeKind[] {
-  const stages = getFlowStages(role)
+  const hasAggregate = Boolean(
+    rows?.some((row) => numberValue(row.aggregate_id) > 0)
+  )
+  const stages = getFlowStages(role, hasAggregate)
   if (!visibleStages) return stages
   const visible = new Set(visibleStages)
   const filtered = stages.filter((stage) => visible.has(stage))
@@ -747,7 +782,7 @@ function buildFlowGraph(
   ctx: FlowPathContext = EMPTY_FLOW_PATH_CONTEXT,
   options: FlowGraphOptions = {}
 ): DashboardFlowGraph {
-  const stages = resolveVisibleStages(role, visibleStages)
+  const stages = resolveVisibleStages(role, visibleStages, rows)
   const topNodeSets = buildTopNodeSets(
     rows,
     metric,
@@ -890,7 +925,7 @@ function buildNodeFilterOptions(
   ctx: FlowPathContext,
   selectedNodes?: readonly FlowNodeFilter[]
 ): FlowFilterOptions['nodes'] {
-  const stages = resolveVisibleStages(role, visibleStages)
+  const stages = resolveVisibleStages(role, visibleStages, rows)
   const stageOrder = new Map(stages.map((stage, index) => [stage, index]))
   const colorIds = new Set<string>()
   for (const row of rows) {
@@ -983,7 +1018,7 @@ export function buildDashboardFlowData(
   const ctx = {
     deletedTokenLabel: options.deletedTokenLabel,
   }
-  const stages = resolveVisibleStages(role, options.visibleStages)
+  const stages = resolveVisibleStages(role, options.visibleStages, rows)
   const userFilteredRows = filterRows(rows, options)
   const filteredRows = filterRowsByNodes(
     userFilteredRows,

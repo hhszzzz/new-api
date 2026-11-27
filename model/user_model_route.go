@@ -41,6 +41,7 @@ type UserModelRoute struct {
 	Groups          []string `json:"groups" gorm:"-:all"`
 	ExecutionGroups []string `json:"execution_groups" gorm:"-:all"`
 	ChannelIds      []int    `json:"channel_ids" gorm:"-:all"`
+	AggregateIds    []int    `json:"aggregate_ids" gorm:"-:all"`
 }
 
 type UserModelRouteGroup struct {
@@ -53,6 +54,12 @@ type UserModelRouteChannel struct {
 	Id        int `json:"id"`
 	RouteId   int `json:"route_id" gorm:"not null;uniqueIndex:idx_user_model_route_channel,priority:1;index"`
 	ChannelId int `json:"channel_id" gorm:"not null;uniqueIndex:idx_user_model_route_channel,priority:2;index"`
+}
+
+type UserModelRouteAggregate struct {
+	Id          int `json:"id"`
+	RouteId     int `json:"route_id" gorm:"not null;uniqueIndex:idx_user_model_route_aggregate,priority:1;index"`
+	AggregateId int `json:"aggregate_id" gorm:"not null;uniqueIndex:idx_user_model_route_aggregate,priority:2;index"`
 }
 
 type UserModelRouteExecutionGroup struct {
@@ -119,6 +126,7 @@ func hydrateUserModelRoutesWithTx(tx *gorm.DB, routes []*UserModelRoute) error {
 		route.Groups = []string{}
 		route.ExecutionGroups = []string{}
 		route.ChannelIds = []int{}
+		route.AggregateIds = []int{}
 		routeById[route.Id] = route
 		ids = append(ids, route.Id)
 	}
@@ -167,6 +175,18 @@ func hydrateUserModelRoutesWithTx(tx *gorm.DB, routes []*UserModelRoute) error {
 	for _, channel := range channels {
 		if route := routeById[channel.RouteId]; route != nil {
 			route.ChannelIds = append(route.ChannelIds, channel.ChannelId)
+		}
+	}
+	var routeAggregates []UserModelRouteAggregate
+	if err := tx.Where("route_id IN ?", ids).Order("aggregate_id asc").Find(&routeAggregates).Error; err != nil {
+		if !policyTableMissing(err) {
+			return err
+		}
+	} else {
+		for _, item := range routeAggregates {
+			if route := routeById[item.RouteId]; route != nil {
+				route.AggregateIds = append(route.AggregateIds, item.AggregateId)
+			}
 		}
 	}
 	return nil
@@ -535,6 +555,9 @@ func ReplaceUserModelRoutes(userId int, routes []*UserModelRoute) error {
 			if err := tx.Where("route_id IN ?", routeIds).Delete(&UserModelRouteChannel{}).Error; err != nil {
 				return err
 			}
+			if err := tx.Where("route_id IN ?", routeIds).Delete(&UserModelRouteAggregate{}).Error; err != nil && !policyTableMissing(err) {
+				return err
+			}
 			if err := tx.Where("user_id = ?", userId).Delete(&UserModelRoute{}).Error; err != nil {
 				return err
 			}
@@ -562,7 +585,8 @@ func normalizeUserModelRouteForSave(route *UserModelRoute) error {
 	route.InjectPrompt = strings.TrimSpace(route.InjectPrompt)
 	route.Groups = normalizePolicyValues(route.Groups)
 	route.ChannelIds = normalizeRouteChannelIds(route.ChannelIds)
-	if route.SourceModel == "" || route.TargetModel == "" || len(route.ExecutionGroups) == 0 || len(route.ChannelIds) == 0 {
+	route.AggregateIds = normalizeRouteChannelIds(route.AggregateIds)
+	if route.SourceModel == "" || route.TargetModel == "" || len(route.ExecutionGroups) == 0 || (len(route.ChannelIds) == 0 && len(route.AggregateIds) == 0) {
 		return errors.New("incomplete user model route")
 	}
 	if !IsConcreteUserModelRouteTarget(route.TargetModel) {
@@ -643,6 +667,9 @@ func saveUserModelRouteWithTx(tx *gorm.DB, route *UserModelRoute) error {
 	if err := tx.Where("route_id = ?", route.Id).Delete(&UserModelRouteChannel{}).Error; err != nil {
 		return err
 	}
+	if err := tx.Where("route_id = ?", route.Id).Delete(&UserModelRouteAggregate{}).Error; err != nil && !policyTableMissing(err) {
+		return err
+	}
 	if !route.AllGroups {
 		groups := make([]UserModelRouteGroup, 0, len(route.Groups))
 		for _, group := range route.Groups {
@@ -663,11 +690,25 @@ func saveUserModelRouteWithTx(tx *gorm.DB, route *UserModelRoute) error {
 	if err := tx.Create(&executionGroups).Error; err != nil {
 		return err
 	}
-	channels := make([]UserModelRouteChannel, 0, len(route.ChannelIds))
-	for _, channelId := range route.ChannelIds {
-		channels = append(channels, UserModelRouteChannel{RouteId: route.Id, ChannelId: channelId})
+	if len(route.ChannelIds) > 0 {
+		channels := make([]UserModelRouteChannel, 0, len(route.ChannelIds))
+		for _, channelId := range route.ChannelIds {
+			channels = append(channels, UserModelRouteChannel{RouteId: route.Id, ChannelId: channelId})
+		}
+		if err := tx.Create(&channels).Error; err != nil {
+			return err
+		}
 	}
-	return tx.Create(&channels).Error
+	if len(route.AggregateIds) > 0 {
+		aggregates := make([]UserModelRouteAggregate, 0, len(route.AggregateIds))
+		for _, aggregateId := range route.AggregateIds {
+			aggregates = append(aggregates, UserModelRouteAggregate{RouteId: route.Id, AggregateId: aggregateId})
+		}
+		if err := tx.Create(&aggregates).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func DeleteUserModelRoute(userId int, routeId int) error {
@@ -692,6 +733,59 @@ func DeleteUserModelRoute(userId int, routeId int) error {
 		if err := tx.Where("route_id = ?", routeId).Delete(&UserModelRouteChannel{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Where("route_id = ?", routeId).Delete(&UserModelRouteAggregate{}).Error; err != nil && !policyTableMissing(err) {
+			return err
+		}
 		return tx.Delete(&route).Error
 	})
+}
+
+func cleanupUserModelRouteAggregatesWithTx(tx *gorm.DB, aggregateId int) error {
+	if tx == nil || aggregateId <= 0 {
+		return nil
+	}
+	if err := tx.Where("aggregate_id = ?", aggregateId).Delete(&UserModelRouteAggregate{}).Error; err != nil && !policyTableMissing(err) {
+		return err
+	}
+	return nil
+}
+
+// ResolveUserModelRouteChannelIds merges explicitly bound channel IDs with
+// current member channel IDs of any bound aggregates.
+func ResolveUserModelRouteChannelIds(route *UserModelRoute) ([]int, error) {
+	if route == nil {
+		return []int{}, nil
+	}
+	seen := make(map[int]struct{}, len(route.ChannelIds))
+	resolved := make([]int, 0, len(route.ChannelIds))
+	for _, channelId := range route.ChannelIds {
+		if channelId <= 0 {
+			continue
+		}
+		if _, ok := seen[channelId]; ok {
+			continue
+		}
+		seen[channelId] = struct{}{}
+		resolved = append(resolved, channelId)
+	}
+	if len(route.AggregateIds) > 0 {
+		var aggregateChannelIds []int
+		if err := DB.Model(&Channel{}).
+			Where("aggregate_id IN ?", route.AggregateIds).
+			Pluck("id", &aggregateChannelIds).Error; err != nil {
+			return nil, err
+		}
+		for _, channelId := range aggregateChannelIds {
+			if channelId <= 0 {
+				continue
+			}
+			if _, ok := seen[channelId]; ok {
+				continue
+			}
+			seen[channelId] = struct{}{}
+			resolved = append(resolved, channelId)
+		}
+	}
+	sort.Ints(resolved)
+	return resolved, nil
 }

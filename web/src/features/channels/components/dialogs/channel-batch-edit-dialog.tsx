@@ -367,6 +367,38 @@ export function ChannelBatchEditDialog(props: ChannelBatchEditDialogProps) {
   const modelValues = useWatch({ control: formControl, name: 'modelValues' })
   const groupMode = useWatch({ control: formControl, name: 'groupMode' })
   const modelsMode = useWatch({ control: formControl, name: 'modelsMode' })
+  const applyInheritAggregateBaseUrl = useWatch({
+    control: formControl,
+    name: 'applyInheritAggregateBaseUrl',
+  })
+  const inheritAggregateBaseUrl = useWatch({
+    control: formControl,
+    name: 'inheritAggregateBaseUrl',
+  })
+  const applyInheritAggregateProxy = useWatch({
+    control: formControl,
+    name: 'applyInheritAggregateProxy',
+  })
+  const inheritAggregateProxy = useWatch({
+    control: formControl,
+    name: 'inheritAggregateProxy',
+  })
+  const applyInheritAggregateClientPolicy = useWatch({
+    control: formControl,
+    name: 'applyInheritAggregateClientPolicy',
+  })
+  const inheritAggregateClientPolicy = useWatch({
+    control: formControl,
+    name: 'inheritAggregateClientPolicy',
+  })
+  const applyInheritAggregateHeaderOverride = useWatch({
+    control: formControl,
+    name: 'applyInheritAggregateHeaderOverride',
+  })
+  const inheritAggregateHeaderOverride = useWatch({
+    control: formControl,
+    name: 'inheritAggregateHeaderOverride',
+  })
 
   const groupQuery = useQuery({
     queryKey: ['groups'],
@@ -1032,6 +1064,122 @@ export function ChannelBatchEditDialog(props: ChannelBatchEditDialogProps) {
                   />
                 </Field>
               </div>
+            </BatchField>
+          </FieldGroup>
+        </FieldSet>
+
+        <Separator />
+
+        <FieldSet>
+          <FieldLegend>{t('Aggregate inheritance')}</FieldLegend>
+          <FieldDescription>
+            {t(
+              'Only channels belonging to a parent aggregate are affected when updating inheritance flags.'
+            )}
+          </FieldDescription>
+          <FieldGroup className='gap-0'>
+            <BatchField
+              id='batch-apply-inherit-base-url'
+              label={t('Inherit aggregate base URL')}
+              checked={applyInheritAggregateBaseUrl}
+              onCheckedChange={(checked) =>
+                form.setValue('applyInheritAggregateBaseUrl', checked, {
+                  shouldValidate: true,
+                })
+              }
+            >
+              <Field orientation='horizontal'>
+                <FieldContent>
+                  <FieldTitle>
+                    {t('Use parent aggregate base URL')}
+                  </FieldTitle>
+                </FieldContent>
+                <Switch
+                  checked={inheritAggregateBaseUrl}
+                  onCheckedChange={(checked) =>
+                    form.setValue('inheritAggregateBaseUrl', checked)
+                  }
+                  aria-label={t('Inherit aggregate base URL')}
+                />
+              </Field>
+            </BatchField>
+            <Separator />
+            <BatchField
+              id='batch-apply-inherit-proxy'
+              label={t('Inherit aggregate proxy')}
+              checked={applyInheritAggregateProxy}
+              onCheckedChange={(checked) =>
+                form.setValue('applyInheritAggregateProxy', checked, {
+                  shouldValidate: true,
+                })
+              }
+            >
+              <Field orientation='horizontal'>
+                <FieldContent>
+                  <FieldTitle>
+                    {t('Use the parent proxy for this child.')}
+                  </FieldTitle>
+                </FieldContent>
+                <Switch
+                  checked={inheritAggregateProxy}
+                  onCheckedChange={(checked) =>
+                    form.setValue('inheritAggregateProxy', checked)
+                  }
+                  aria-label={t('Inherit aggregate proxy')}
+                />
+              </Field>
+            </BatchField>
+            <Separator />
+            <BatchField
+              id='batch-apply-inherit-client-policy'
+              label={t('Inherit aggregate client policy')}
+              checked={applyInheritAggregateClientPolicy}
+              onCheckedChange={(checked) =>
+                form.setValue('applyInheritAggregateClientPolicy', checked, {
+                  shouldValidate: true,
+                })
+              }
+            >
+              <Field orientation='horizontal'>
+                <FieldContent>
+                  <FieldTitle>
+                    {t('Use the parent client policy for this child.')}
+                  </FieldTitle>
+                </FieldContent>
+                <Switch
+                  checked={inheritAggregateClientPolicy}
+                  onCheckedChange={(checked) =>
+                    form.setValue('inheritAggregateClientPolicy', checked)
+                  }
+                  aria-label={t('Inherit aggregate client policy')}
+                />
+              </Field>
+            </BatchField>
+            <Separator />
+            <BatchField
+              id='batch-apply-inherit-header-override'
+              label={t('Inherit aggregate header override')}
+              checked={applyInheritAggregateHeaderOverride}
+              onCheckedChange={(checked) =>
+                form.setValue('applyInheritAggregateHeaderOverride', checked, {
+                  shouldValidate: true,
+                })
+              }
+            >
+              <Field orientation='horizontal'>
+                <FieldContent>
+                  <FieldTitle>
+                    {t('Merge parent headers as defaults; child keys override.')}
+                  </FieldTitle>
+                </FieldContent>
+                <Switch
+                  checked={inheritAggregateHeaderOverride}
+                  onCheckedChange={(checked) =>
+                    form.setValue('inheritAggregateHeaderOverride', checked)
+                  }
+                  aria-label={t('Inherit aggregate header override')}
+                />
+              </Field>
             </BatchField>
           </FieldGroup>
         </FieldSet>

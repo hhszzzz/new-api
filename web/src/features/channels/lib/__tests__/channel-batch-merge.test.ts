@@ -38,6 +38,9 @@ describe('channel batch merge request', () => {
       ids: [2, 4],
       aggregate_id: 8,
       inherit_aggregate_base_url: true,
+      inherit_aggregate_proxy: false,
+      inherit_aggregate_client_policy: false,
+      inherit_aggregate_header_override: false,
     })
   })
 
@@ -57,8 +60,15 @@ describe('channel batch merge request', () => {
         name: 'Shared endpoint',
         base_url: 'https://shared.example.com/v1/',
         remark: 'selected providers',
+        balance_mode: 'sum',
+        proxy: '',
+        client_policy: '',
+        header_override: '',
       },
       inherit_aggregate_base_url: false,
+      inherit_aggregate_proxy: false,
+      inherit_aggregate_client_policy: false,
+      inherit_aggregate_header_override: false,
     })
   })
 })

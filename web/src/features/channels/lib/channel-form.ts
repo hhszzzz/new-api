@@ -303,6 +303,9 @@ export const channelFormSchema = z
     other: z.string().optional(),
     aggregate_id: z.number().int().positive().nullable().optional(),
     inherit_aggregate_base_url: z.boolean().optional(),
+    inherit_aggregate_proxy: z.boolean().optional(),
+    inherit_aggregate_client_policy: z.boolean().optional(),
+    inherit_aggregate_header_override: z.boolean().optional(),
     client_policy_mode: z.enum(['unrestricted', 'allow', 'deny']).optional(),
     client_policy_clients: z.string().optional(),
     protocol_policy_json: z
@@ -601,6 +604,9 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   other: '',
   aggregate_id: null,
   inherit_aggregate_base_url: false,
+  inherit_aggregate_proxy: false,
+  inherit_aggregate_client_policy: false,
+  inherit_aggregate_header_override: false,
   client_policy_mode: 'unrestricted',
   client_policy_clients: '',
   protocol_policy_json: inheritedProtocolPolicy,
@@ -884,6 +890,11 @@ export function transformChannelToFormDefaults(
     other: channel.other || '',
     aggregate_id: channel.aggregate_id ?? null,
     inherit_aggregate_base_url: channel.inherit_aggregate_base_url === true,
+    inherit_aggregate_proxy: channel.inherit_aggregate_proxy === true,
+    inherit_aggregate_client_policy:
+      channel.inherit_aggregate_client_policy === true,
+    inherit_aggregate_header_override:
+      channel.inherit_aggregate_header_override === true,
     multi_key_mode: 'single',
     multi_key_type: channel.channel_info.multi_key_mode || 'random',
     batch_add_set_key_prefix_2_name: false,
@@ -1327,6 +1338,11 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
     other: formData.other || '',
     aggregate_id: formData.aggregate_id ?? null,
     inherit_aggregate_base_url: formData.inherit_aggregate_base_url === true,
+    inherit_aggregate_proxy: formData.inherit_aggregate_proxy === true,
+    inherit_aggregate_client_policy:
+      formData.inherit_aggregate_client_policy === true,
+    inherit_aggregate_header_override:
+      formData.inherit_aggregate_header_override === true,
   }
 
   // Clean up empty strings to null for optional fields
@@ -1380,6 +1396,11 @@ export function transformFormDataToUpdatePayload(
     other: formData.other || '',
     aggregate_id: formData.aggregate_id ?? null,
     inherit_aggregate_base_url: formData.inherit_aggregate_base_url === true,
+    inherit_aggregate_proxy: formData.inherit_aggregate_proxy === true,
+    inherit_aggregate_client_policy:
+      formData.inherit_aggregate_client_policy === true,
+    inherit_aggregate_header_override:
+      formData.inherit_aggregate_header_override === true,
   }
 
   // Only include key if it was changed (not empty)

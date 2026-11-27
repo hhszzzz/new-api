@@ -86,6 +86,14 @@ export const channelBatchEditSchema = z
     upstreamModelUpdateIgnoredModels: z.string(),
     applyDisableModelOnError: z.boolean(),
     disableModelOnError: z.boolean(),
+    applyInheritAggregateBaseUrl: z.boolean(),
+    inheritAggregateBaseUrl: z.boolean(),
+    applyInheritAggregateProxy: z.boolean(),
+    inheritAggregateProxy: z.boolean(),
+    applyInheritAggregateClientPolicy: z.boolean(),
+    inheritAggregateClientPolicy: z.boolean(),
+    applyInheritAggregateHeaderOverride: z.boolean(),
+    inheritAggregateHeaderOverride: z.boolean(),
   })
   .superRefine((values, ctx) => {
     if (!hasChannelBatchUpdates(values)) {
@@ -302,6 +310,14 @@ export const CHANNEL_BATCH_EDIT_DEFAULT_VALUES: ChannelBatchEditValues = {
   upstreamModelUpdateIgnoredModels: '',
   applyDisableModelOnError: false,
   disableModelOnError: false,
+  applyInheritAggregateBaseUrl: false,
+  inheritAggregateBaseUrl: true,
+  applyInheritAggregateProxy: false,
+  inheritAggregateProxy: false,
+  applyInheritAggregateClientPolicy: false,
+  inheritAggregateClientPolicy: false,
+  applyInheritAggregateHeaderOverride: false,
+  inheritAggregateHeaderOverride: false,
 }
 
 const batchApplyFields = [
@@ -323,6 +339,10 @@ const batchApplyFields = [
   'applyUpstreamModelUpdateAutoSyncEnabled',
   'applyUpstreamModelUpdateIgnoredModels',
   'applyDisableModelOnError',
+  'applyInheritAggregateBaseUrl',
+  'applyInheritAggregateProxy',
+  'applyInheritAggregateClientPolicy',
+  'applyInheritAggregateHeaderOverride',
 ] as const
 
 export function hasChannelBatchUpdates(
@@ -454,6 +474,26 @@ export function buildChannelBatchUpdates(
   if (values.applyDisableModelOnError) {
     updates.disable_model_on_error = {
       value: values.disableModelOnError,
+    }
+  }
+  if (values.applyInheritAggregateBaseUrl) {
+    updates.inherit_aggregate_base_url = {
+      value: values.inheritAggregateBaseUrl,
+    }
+  }
+  if (values.applyInheritAggregateProxy) {
+    updates.inherit_aggregate_proxy = {
+      value: values.inheritAggregateProxy,
+    }
+  }
+  if (values.applyInheritAggregateClientPolicy) {
+    updates.inherit_aggregate_client_policy = {
+      value: values.inheritAggregateClientPolicy,
+    }
+  }
+  if (values.applyInheritAggregateHeaderOverride) {
+    updates.inherit_aggregate_header_override = {
+      value: values.inheritAggregateHeaderOverride,
     }
   }
 

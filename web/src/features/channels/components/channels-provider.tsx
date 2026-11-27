@@ -60,6 +60,12 @@ type ChannelsContextType = {
   setCurrentRow: (row: Channel | null) => void
   currentTag: string | null
   setCurrentTag: (tag: string | null) => void
+  currentAggregateId: number | null
+  setCurrentAggregateId: (aggregateId: number | null) => void
+  aggregateFilter: number | null
+  setAggregateFilter: (aggregateId: number | null) => void
+  prefillAggregateId: number | null
+  setPrefillAggregateId: (aggregateId: number | null) => void
   enableTagMode: boolean
   setEnableTagMode: (enabled: boolean) => void
   sorting: SortingState
@@ -89,6 +95,13 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = useState<DialogType>(null)
   const [currentRow, setCurrentRow] = useState<Channel | null>(null)
   const [currentTag, setCurrentTag] = useState<string | null>(null)
+  const [currentAggregateId, setCurrentAggregateId] = useState<number | null>(
+    null
+  )
+  const [aggregateFilter, setAggregateFilter] = useState<number | null>(null)
+  const [prefillAggregateId, setPrefillAggregateId] = useState<number | null>(
+    null
+  )
   const [enableTagMode, setEnableTagMode] = useState(() => {
     return localStorage.getItem('enable-tag-mode') === 'true'
   })
@@ -126,6 +139,12 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       setCurrentRow,
       currentTag,
       setCurrentTag,
+      currentAggregateId,
+      setCurrentAggregateId,
+      aggregateFilter,
+      setAggregateFilter,
+      prefillAggregateId,
+      setPrefillAggregateId,
       enableTagMode,
       setEnableTagMode,
       sorting,
@@ -142,6 +161,9 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       open,
       currentRow,
       currentTag,
+      currentAggregateId,
+      aggregateFilter,
+      prefillAggregateId,
       enableTagMode,
       sorting,
       batchMode,

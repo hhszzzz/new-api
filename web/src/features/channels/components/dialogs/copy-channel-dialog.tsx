@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -26,8 +26,16 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 
-import { handleCopyChannel } from '../../lib'
+import { getChannelAggregates } from '../../api'
+import { channelsQueryKeys, handleCopyChannel } from '../../lib'
 import { useChannels } from '../channels-provider'
 
 type CopyChannelDialogProps = {
@@ -44,7 +52,17 @@ export function CopyChannelDialog({
   const queryClient = useQueryClient()
   const [suffix, setSuffix] = useState('_copy')
   const [resetBalance, setResetBalance] = useState(true)
+  const [aggregateMode, setAggregateMode] = useState<
+    'keep' | 'detach' | 'assign'
+  >('keep')
+  const [targetAggregateId, setTargetAggregateId] = useState<string>('')
   const [isCopying, setIsCopying] = useState(false)
+
+  const aggregatesQuery = useQuery({
+    queryKey: channelsQueryKeys.aggregates(),
+    queryFn: getChannelAggregates,
+    enabled: open,
+  })
 
   if (!currentRow) return null
 
@@ -56,16 +74,30 @@ export function CopyChannelDialog({
       {
         suffix,
         reset_balance: resetBalance,
+        aggregate_mode: aggregateMode,
+        aggregate_id:
+          aggregateMode === 'assign' && targetAggregateId
+            ? Number(targetAggregateId)
+            : undefined,
       },
       queryClient,
       () => {
         onOpenChange(false)
         setSuffix('_copy')
         setResetBalance(true)
+        setAggregateMode('keep')
+        setTargetAggregateId('')
       }
     )
 
     setIsCopying(false)
+  }
+
+  let aggregateModeLabel = t('Keep source aggregate')
+  if (aggregateMode === 'detach') {
+    aggregateModeLabel = t('Detach (copy as standalone)')
+  } else if (aggregateMode === 'assign') {
+    aggregateModeLabel = t('Assign to another aggregate')
   }
 
   return (
@@ -123,6 +155,54 @@ export function CopyChannelDialog({
           <Label htmlFor='reset-balance' className='text-sm font-normal'>
             {t('Reset balance and used quota')}
           </Label>
+        </div>
+
+        <div className='space-y-2'>
+          <Label>{t('Aggregate Membership')}</Label>
+          <Select
+            disabled={isCopying}
+            value={aggregateMode}
+            onValueChange={(value) =>
+              setAggregateMode(value as 'keep' | 'detach' | 'assign')
+            }
+          >
+            <SelectTrigger className='w-full'>
+              <SelectValue>{aggregateModeLabel}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='keep'>
+                {t('Keep source aggregate')}
+              </SelectItem>
+              <SelectItem value='detach'>
+                {t('Detach (copy as standalone)')}
+              </SelectItem>
+              <SelectItem value='assign'>
+                {t('Assign to another aggregate')}
+              </SelectItem>
+            </SelectContent>
+          </Select>
+          {aggregateMode === 'assign' && (
+            <Select
+              disabled={isCopying}
+              value={targetAggregateId}
+              onValueChange={(value) => setTargetAggregateId(value ?? '')}
+            >
+              <SelectTrigger className='w-full'>
+                <SelectValue placeholder={t('Select a channel aggregate')}>
+                  {(aggregatesQuery.data?.data ?? []).find(
+                    (agg) => String(agg.id) === targetAggregateId
+                  )?.name ?? t('Select a channel aggregate')}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {(aggregatesQuery.data?.data ?? []).map((agg) => (
+                  <SelectItem key={agg.id} value={String(agg.id)}>
+                    {agg.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
         </div>
       </div>
     </Dialog>

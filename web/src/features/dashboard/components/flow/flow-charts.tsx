@@ -143,6 +143,10 @@ const FLOW_STAGE_META: Record<
     labelKey: 'Model',
     descKey: 'The model that was requested',
   },
+  aggregate: {
+    labelKey: 'Aggregate',
+    descKey: 'Channel aggregate pool for the upstream channel',
+  },
   channel: {
     labelKey: 'Channel',
     descKey: 'The upstream channel that served the requests',
@@ -155,6 +159,7 @@ const FLOW_STAGE_LABEL_KEYS: Record<FlowNodeKind, string> = {
   token: FLOW_STAGE_META.token.labelKey,
   group: FLOW_STAGE_META.group.labelKey,
   model: FLOW_STAGE_META.model.labelKey,
+  aggregate: FLOW_STAGE_META.aggregate.labelKey,
   channel: FLOW_STAGE_META.channel.labelKey,
 }
 
@@ -164,6 +169,7 @@ const FLOW_OTHER_NODE_LABEL_KEYS: Record<FlowNodeKind, string> = {
   token: 'Other tokens',
   group: 'Other groups',
   model: 'Other models',
+  aggregate: 'Other aggregates',
   channel: 'Other channels',
 }
 

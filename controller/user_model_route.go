@@ -362,7 +362,7 @@ func validateUserModelRouteForUser(user *model.User, route *model.UserModelRoute
 	route.PoolName = strings.TrimSpace(route.PoolName)
 	model.NormalizeUserModelRouteExecutionGroups(route)
 	route.InjectPrompt = strings.TrimSpace(route.InjectPrompt)
-	if route.SourceModel == "" || route.TargetModel == "" || len(route.ExecutionGroups) == 0 || len(route.ChannelIds) == 0 {
+	if route.SourceModel == "" || route.TargetModel == "" || len(route.ExecutionGroups) == 0 || (len(route.ChannelIds) == 0 && len(route.AggregateIds) == 0) {
 		return i18n.NewError(i18n.MsgUserModelRouteIncomplete, nil)
 	}
 	if !model.IsConcreteUserModelRouteTarget(route.TargetModel) {
@@ -398,6 +398,14 @@ func validateUserModelRouteForUser(user *model.User, route *model.UserModelRoute
 			if _, ok := applicableGroups[group]; !ok {
 				return i18n.NewError(i18n.MsgUserModelRouteGroupNotAuthorized, map[string]any{"Group": group})
 			}
+		}
+	}
+	for _, aggregateId := range route.AggregateIds {
+		if aggregateId <= 0 {
+			return i18n.NewError(i18n.MsgInvalidParams, nil)
+		}
+		if _, err := model.GetChannelAggregateById(aggregateId); err != nil {
+			return i18n.NewError(i18n.MsgInvalidParams, nil)
 		}
 	}
 	for _, channelId := range route.ChannelIds {

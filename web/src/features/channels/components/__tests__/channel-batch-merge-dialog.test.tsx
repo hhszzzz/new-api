@@ -169,8 +169,15 @@ describe('channel batch merge dialog', () => {
           name: 'New parent',
           base_url: 'https://new.example.com',
           remark: '',
+          balance_mode: 'sum',
+          proxy: '',
+          client_policy: '',
+          header_override: '',
         },
         inherit_aggregate_base_url: true,
+        inherit_aggregate_proxy: false,
+        inherit_aggregate_client_policy: false,
+        inherit_aggregate_header_override: false,
       })
     })
     expect(callbacks.onSuccess).toHaveBeenCalledOnce()
@@ -193,6 +200,9 @@ describe('channel batch merge dialog', () => {
         ids: [7, 9],
         aggregate_id: 3,
         inherit_aggregate_base_url: false,
+        inherit_aggregate_proxy: false,
+        inherit_aggregate_client_policy: false,
+        inherit_aggregate_header_override: false,
       })
     })
   })

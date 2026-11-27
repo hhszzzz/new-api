@@ -18,6 +18,15 @@ func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, re
 	if _, ok := requestData["inherit_aggregate_base_url"]; ok && channel.InheritAggregateBaseURL != origin.InheritAggregateBaseURL {
 		return true
 	}
+	if _, ok := requestData["inherit_aggregate_proxy"]; ok && channel.InheritAggregateProxy != origin.InheritAggregateProxy {
+		return true
+	}
+	if _, ok := requestData["inherit_aggregate_client_policy"]; ok && channel.InheritAggregateClientPolicy != origin.InheritAggregateClientPolicy {
+		return true
+	}
+	if _, ok := requestData["inherit_aggregate_header_override"]; ok && channel.InheritAggregateHeaderOverride != origin.InheritAggregateHeaderOverride {
+		return true
+	}
 	if _, ok := requestData["openai_organization"]; ok && !equalStringPtr(channel.OpenAIOrganization, origin.OpenAIOrganization) {
 		return true
 	}
@@ -70,8 +79,11 @@ var channelSensitiveFields = map[string]struct{}{
 	"type":                       {},
 	"key":                        {},
 	"base_url":                   {},
-	"aggregate_id":               {},
-	"inherit_aggregate_base_url": {},
+	"aggregate_id":                      {},
+	"inherit_aggregate_base_url":        {},
+	"inherit_aggregate_proxy":           {},
+	"inherit_aggregate_client_policy":   {},
+	"inherit_aggregate_header_override": {},
 	"openai_organization":        {},
 	"header_override":            {},
 	"param_override":             {},
@@ -151,8 +163,13 @@ var channelNonSensitiveFields = map[string]struct{}{
 	"schedule":            {},
 	"channel_info":        {},
 	"multi_key_mode":      {},
-	"aggregate_name":      {},
-	"aggregate_base_url":  {},
+	"aggregate_name":            {},
+	"aggregate_base_url":        {},
+	"aggregate_remark":          {},
+	"aggregate_balance_mode":    {},
+	"aggregate_proxy":           {},
+	"aggregate_client_policy":   {},
+	"aggregate_header_override": {},
 }
 
 func equalIntPtr(left, right *int) bool {

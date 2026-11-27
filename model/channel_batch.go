@@ -100,6 +100,10 @@ type ChannelBatchUpdate struct {
 	DisableModelOnError                *ChannelBatchBoolUpdate            `json:"disable_model_on_error,omitempty"`
 	RpmLimit                           *ChannelBatchNullableIntUpdate     `json:"rpm_limit,omitempty"`
 	ConcurrencyLimit                   *ChannelBatchNullableIntUpdate     `json:"concurrency_limit,omitempty"`
+	InheritAggregateBaseURL            *ChannelBatchBoolUpdate            `json:"inherit_aggregate_base_url,omitempty"`
+	InheritAggregateProxy              *ChannelBatchBoolUpdate            `json:"inherit_aggregate_proxy,omitempty"`
+	InheritAggregateClientPolicy       *ChannelBatchBoolUpdate            `json:"inherit_aggregate_client_policy,omitempty"`
+	InheritAggregateHeaderOverride     *ChannelBatchBoolUpdate            `json:"inherit_aggregate_header_override,omitempty"`
 }
 
 func (update ChannelBatchUpdate) Empty() bool {
@@ -122,7 +126,11 @@ func (update ChannelBatchUpdate) Empty() bool {
 		update.UpstreamModelUpdateIgnoredModels == nil &&
 		update.DisableModelOnError == nil &&
 		!update.RpmLimit.changed() &&
-		!update.ConcurrencyLimit.changed()
+		!update.ConcurrencyLimit.changed() &&
+		update.InheritAggregateBaseURL == nil &&
+		update.InheritAggregateProxy == nil &&
+		update.InheritAggregateClientPolicy == nil &&
+		update.InheritAggregateHeaderOverride == nil
 }
 
 func (update ChannelBatchUpdate) ChangedFields() []string {
@@ -151,6 +159,10 @@ func (update ChannelBatchUpdate) ChangedFields() []string {
 		{name: "disable_model_on_error", changed: update.DisableModelOnError != nil},
 		{name: "rpm_limit", changed: update.RpmLimit.changed()},
 		{name: "concurrency_limit", changed: update.ConcurrencyLimit.changed()},
+		{name: "inherit_aggregate_base_url", changed: update.InheritAggregateBaseURL != nil},
+		{name: "inherit_aggregate_proxy", changed: update.InheritAggregateProxy != nil},
+		{name: "inherit_aggregate_client_policy", changed: update.InheritAggregateClientPolicy != nil},
+		{name: "inherit_aggregate_header_override", changed: update.InheritAggregateHeaderOverride != nil},
 	} {
 		if field.changed {
 			fields = append(fields, field.name)
@@ -492,6 +504,29 @@ func prepareChannelBatchUpdate(channel *Channel, update ChannelBatchUpdate) (pre
 			return preparedChannelBatchUpdate{}, err
 		}
 		databaseUpdates["settings"] = channel.OtherSettings
+	}
+
+	applyAggregateInherit := func(column string, flag *ChannelBatchBoolUpdate) error {
+		if flag == nil {
+			return nil
+		}
+		if flag.Value && channel.AggregateId == nil {
+			return errors.New("cannot inherit aggregate settings without an aggregate")
+		}
+		databaseUpdates[column] = flag.Value
+		return nil
+	}
+	if err := applyAggregateInherit("inherit_aggregate_base_url", update.InheritAggregateBaseURL); err != nil {
+		return preparedChannelBatchUpdate{}, err
+	}
+	if err := applyAggregateInherit("inherit_aggregate_proxy", update.InheritAggregateProxy); err != nil {
+		return preparedChannelBatchUpdate{}, err
+	}
+	if err := applyAggregateInherit("inherit_aggregate_client_policy", update.InheritAggregateClientPolicy); err != nil {
+		return preparedChannelBatchUpdate{}, err
+	}
+	if err := applyAggregateInherit("inherit_aggregate_header_override", update.InheritAggregateHeaderOverride); err != nil {
+		return preparedChannelBatchUpdate{}, err
 	}
 
 	return preparedChannelBatchUpdate{

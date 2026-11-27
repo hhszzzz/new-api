@@ -62,6 +62,7 @@ var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodPost, path: "/protocol/plan", permission: authz.ChannelRead, handler: controller.PreviewProtocolPlan},
 	{method: http.MethodGet, path: "/protocol/migration", permission: authz.ChannelRead, handler: controller.PreviewProtocolMigration},
 	{method: http.MethodGet, path: "/aggregates", permission: authz.ChannelRead, handler: controller.GetChannelAggregates},
+	{method: http.MethodGet, path: "/aggregates/:id/channels", permission: authz.ChannelRead, handler: controller.GetChannelAggregateChannels},
 	{method: http.MethodPost, path: "/aggregates", permission: authz.ChannelSensitiveWrite, handler: controller.CreateChannelAggregate},
 	{method: http.MethodPost, path: "/aggregates/merge", permission: authz.ChannelSensitiveWrite, handler: controller.MergeChannelsIntoAggregate},
 	{method: http.MethodPost, path: "/aggregates/detach", permission: authz.ChannelSensitiveWrite, handler: controller.DetachChannelsFromAggregates},

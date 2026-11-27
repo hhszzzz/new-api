@@ -629,6 +629,8 @@ export type TagRow = Channel & {
 export type ChannelAggregateRow = Channel & {
   children: Channel[]
   active_count: number
+  auto_disabled_count: number
+  manual_disabled_count: number
   row_kind: 'channel_aggregate'
 }
 
@@ -710,17 +712,21 @@ export function aggregateChannelsByAggregate(
         used_quota: 0,
         balance: 0,
         response_time: 0,
-        priority: null,
-        weight: null,
+        priority: -1 as unknown as number | null,
+        weight: -1 as unknown as number | null,
         test_time: 0,
         created_time: 0,
         balance_updated_time: 0,
         aggregate_id: aggregateId,
         aggregate_name: channel.aggregate_name || '',
         aggregate_base_url: channel.aggregate_base_url || '',
+        aggregate_remark: channel.aggregate_remark || '',
+        aggregate_balance_mode: channel.aggregate_balance_mode || 'sum',
         row_kind: 'channel_aggregate',
         children: [],
         active_count: 0,
+        auto_disabled_count: 0,
+        manual_disabled_count: 0,
       } as ChannelAggregateRow
       aggregateRows.set(aggregateId, aggregateRow)
       result.push(aggregateRow)
@@ -728,17 +734,43 @@ export function aggregateChannelsByAggregate(
 
     aggregateRow.children.push(channel)
     aggregateRow.used_quota += channel.used_quota || 0
-    aggregateRow.balance += channel.balance || 0
+    if (aggregateRow.aggregate_balance_mode === 'shared') {
+      if ((channel.balance || 0) > aggregateRow.balance) {
+        aggregateRow.balance = channel.balance || 0
+      }
+    } else {
+      aggregateRow.balance += channel.balance || 0
+    }
     const childCount = aggregateRow.children.length
     aggregateRow.response_time =
       (aggregateRow.response_time * (childCount - 1) +
         (channel.response_time || 0)) /
       childCount
+    if (aggregateRow.priority === -1) {
+      aggregateRow.priority = channel.priority
+    } else if (aggregateRow.priority !== channel.priority) {
+      aggregateRow.priority = null
+    }
+    if (aggregateRow.weight === -1) {
+      aggregateRow.weight = channel.weight
+    } else if (aggregateRow.weight !== channel.weight) {
+      aggregateRow.weight = null
+    }
     if (isChannelEffectivelyEnabled(channel)) {
       aggregateRow.active_count += 1
       aggregateRow.status = 1
-    } else if (aggregateRow.status === undefined) {
-      aggregateRow.status = channel.status
+    } else {
+      if (channel.status === 3 || channel.effective_status === 'auto_disabled') {
+        aggregateRow.auto_disabled_count += 1
+      } else if (
+        channel.status === 2 ||
+        channel.effective_status === 'manual_disabled'
+      ) {
+        aggregateRow.manual_disabled_count += 1
+      }
+      if (aggregateRow.status === undefined) {
+        aggregateRow.status = channel.status
+      }
     }
 
     const groups = new Set(

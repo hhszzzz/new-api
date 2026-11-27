@@ -44,6 +44,8 @@ export interface FlowQuotaDataItem {
   token_name?: string
   channel_id?: number
   channel_name?: string
+  aggregate_id?: number
+  aggregate_name?: string
   model_name?: string
   token_used?: number
   count?: number
@@ -62,6 +64,7 @@ export type FlowNodeKind =
   | 'token'
   | 'group'
   | 'model'
+  | 'aggregate'
   | 'channel'
 
 export interface FlowNodeFilter {

@@ -8,19 +8,21 @@ import (
 )
 
 type FlowQuotaData struct {
-	UserID      int    `json:"user_id,omitempty" gorm:"column:user_id"`
-	Username    string `json:"username,omitempty" gorm:"column:username"`
-	NodeName    string `json:"node_name,omitempty" gorm:"column:node_name"`
-	TokenID     int    `json:"token_id,omitempty" gorm:"column:token_id"`
-	TokenName   string `json:"token_name,omitempty" gorm:"-"`
-	UseGroup    string `json:"use_group" gorm:"column:use_group"`
-	ChannelID   int    `json:"channel_id,omitempty" gorm:"column:channel_id"`
-	ChannelName string `json:"channel_name,omitempty" gorm:"-"`
-	ModelName   string `json:"model_name" gorm:"column:model_name"`
-	ModelScope  int    `json:"-" gorm:"column:model_scope"`
-	TokenUsed   int    `json:"token_used" gorm:"column:token_used"`
-	Count       int    `json:"count" gorm:"column:count"`
-	Quota       int    `json:"quota" gorm:"column:quota"`
+	UserID        int    `json:"user_id,omitempty" gorm:"column:user_id"`
+	Username      string `json:"username,omitempty" gorm:"column:username"`
+	NodeName      string `json:"node_name,omitempty" gorm:"column:node_name"`
+	TokenID       int    `json:"token_id,omitempty" gorm:"column:token_id"`
+	TokenName     string `json:"token_name,omitempty" gorm:"-"`
+	UseGroup      string `json:"use_group" gorm:"column:use_group"`
+	ChannelID     int    `json:"channel_id,omitempty" gorm:"column:channel_id"`
+	ChannelName   string `json:"channel_name,omitempty" gorm:"-"`
+	AggregateID   *int   `json:"aggregate_id,omitempty" gorm:"-"`
+	AggregateName string `json:"aggregate_name,omitempty" gorm:"-"`
+	ModelName     string `json:"model_name" gorm:"column:model_name"`
+	ModelScope    int    `json:"-" gorm:"column:model_scope"`
+	TokenUsed     int    `json:"token_used" gorm:"column:token_used"`
+	Count         int    `json:"count" gorm:"column:count"`
+	Quota         int    `json:"quota" gorm:"column:quota"`
 }
 
 func GetFlowQuotaData(startTime int64, endTime int64, username string, userID int, role int, canViewPrivate bool) ([]*FlowQuotaData, error) {
@@ -187,28 +189,74 @@ func fillFlowChannelNames(rows []*FlowQuotaData) error {
 		return nil
 	}
 
-	channelNameByID := make(map[int]string, len(channelIDs))
+	type channelFlowMeta struct {
+		Name          string
+		AggregateID   *int
+		AggregateName string
+	}
+	channelMetaByID := make(map[int]channelFlowMeta, len(channelIDs))
 	if common.MemoryCacheEnabled {
 		for _, channelID := range channelIDs {
-			if channel, err := CacheGetChannel(channelID); err == nil {
-				channelNameByID[channelID] = channel.Name
+			if channel, err := CacheGetChannel(channelID); err == nil && channel != nil {
+				channelMetaByID[channelID] = channelFlowMeta{
+					Name:          channel.Name,
+					AggregateID:   channel.AggregateId,
+					AggregateName: channel.AggregateName,
+				}
 			}
 		}
 	} else {
 		var channels []struct {
-			Id   int    `gorm:"column:id"`
-			Name string `gorm:"column:name"`
+			Id          int    `gorm:"column:id"`
+			Name        string `gorm:"column:name"`
+			AggregateId *int   `gorm:"column:aggregate_id"`
 		}
-		if err := DB.Table("channels").Select("id, name").Where("id IN ?", channelIDs).Find(&channels).Error; err != nil {
+		if err := DB.Table("channels").Select("id, name, aggregate_id").Where("id IN ?", channelIDs).Find(&channels).Error; err != nil {
 			return err
 		}
+		aggIDSet := make(map[int]struct{})
+		aggIDs := make([]int, 0)
+		for _, ch := range channels {
+			if ch.AggregateId != nil && *ch.AggregateId > 0 {
+				if _, ok := aggIDSet[*ch.AggregateId]; !ok {
+					aggIDSet[*ch.AggregateId] = struct{}{}
+					aggIDs = append(aggIDs, *ch.AggregateId)
+				}
+			}
+		}
+		aggNameByID := make(map[int]string, len(aggIDs))
+		if len(aggIDs) > 0 {
+			var aggregates []struct {
+				Id   int    `gorm:"column:id"`
+				Name string `gorm:"column:name"`
+			}
+			if err := DB.Table("channel_aggregates").Select("id, name").Where("id IN ?", aggIDs).Find(&aggregates).Error; err == nil {
+				for _, agg := range aggregates {
+					aggNameByID[agg.Id] = agg.Name
+				}
+			}
+		}
 		for _, channel := range channels {
-			channelNameByID[channel.Id] = channel.Name
+			aggName := ""
+			if channel.AggregateId != nil {
+				aggName = aggNameByID[*channel.AggregateId]
+			}
+			channelMetaByID[channel.Id] = channelFlowMeta{
+				Name:          channel.Name,
+				AggregateID:   channel.AggregateId,
+				AggregateName: aggName,
+			}
 		}
 	}
 	for _, row := range rows {
-		if name := channelNameByID[row.ChannelID]; name != "" {
-			row.ChannelName = name
+		if meta, ok := channelMetaByID[row.ChannelID]; ok {
+			if meta.Name != "" {
+				row.ChannelName = meta.Name
+			} else if row.ChannelID > 0 {
+				row.ChannelName = fmt.Sprintf("channel-%d", row.ChannelID)
+			}
+			row.AggregateID = meta.AggregateID
+			row.AggregateName = meta.AggregateName
 			continue
 		}
 		if row.ChannelID > 0 {

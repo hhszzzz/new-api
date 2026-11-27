@@ -71,6 +71,7 @@ export interface CommonFilters {
   startTime?: Date
   endTime?: Date
   channel?: string
+  aggregateId?: string
 }
 
 /**
@@ -618,6 +619,7 @@ export interface GetLogsParams {
   start_timestamp?: number
   end_timestamp?: number
   channel?: number
+  aggregate_id?: number
   group?: string
   request_id?: string
   upstream_request_id?: string
@@ -644,6 +646,7 @@ export interface GetLogStatsParams {
   start_timestamp?: number
   end_timestamp?: number
   channel?: number
+  aggregate_id?: number
   group?: string
   request_id?: string
   upstream_request_id?: string

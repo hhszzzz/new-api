@@ -103,6 +103,7 @@ type LogFilter struct {
 	Username            string
 	TokenName           string
 	Channel             int
+	AggregateId         int
 	Group               string
 	RequestId           string
 	UpstreamRequestId   string
@@ -1028,8 +1029,17 @@ func FormatAdminLogs(logs []*Log) {
 // FormatRootLogs normalizes legacy metadata into the current scoped shape
 // without removing root-only diagnostics.
 func FormatRootLogs(logs []*Log) {
-	for i := range logs {
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityRoot)
+	for _, log := range logs {
+		if log == nil {
+			continue
+		}
+		var other map[string]interface{}
+		if err := common.DecodeJsonUseNumber(strings.NewReader(log.Other), &other); err == nil && other != nil {
+			if surfaceName := adminLogSurfaceName(log, other); surfaceName != "" {
+				log.ChannelName = surfaceName
+			}
+		}
+		log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityRoot)
 	}
 }
 
@@ -1390,6 +1400,17 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if f.Channel != 0 {
 		tx = tx.Where("logs.channel_id = ?", f.Channel)
 	}
+	if f.AggregateId > 0 && DB != nil {
+		var memberChannelIds []int
+		if err := DB.Model(&Channel{}).Where("aggregate_id = ?", f.AggregateId).Pluck("id", &memberChannelIds).Error; err != nil {
+			return nil, err
+		}
+		if len(memberChannelIds) == 0 {
+			tx = tx.Where("1 = 0")
+		} else {
+			tx = tx.Where("logs.channel_id IN ?", memberChannelIds)
+		}
+	}
 	if f.Group != "" {
 		tx = tx.Where("logs."+logGroupCol+" = ?", f.Group)
 	}
@@ -1511,6 +1532,17 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 				channelNames[log.ChannelId] = name
 			}
 			log.ChannelName = name
+		}
+		var other map[string]interface{}
+		if err := common.DecodeJsonUseNumber(strings.NewReader(log.Other), &other); err == nil && other != nil {
+			if surfaceName := adminLogSurfaceName(log, other); surfaceName != "" {
+				log.ChannelName = surfaceName
+			}
+			if role < common.RoleRootUser {
+				delete(other, "root_info")
+				log.Other = formatLogOtherJSON(common.MapToJsonStr(other), visibility)
+				return fn(log)
+			}
 		}
 		log.Other = formatLogOtherJSON(log.Other, visibility)
 		return fn(log)

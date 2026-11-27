@@ -42,12 +42,14 @@ type ChannelPriorityOrder struct {
 }
 
 type ChannelPriorityMove struct {
-	Revision string                  `json:"revision"`
-	ID       int                     `json:"id"`
-	TargetID int                     `json:"target_id"`
-	Position string                  `json:"position"` // before / after use descending priority order
-	Preview  bool                    `json:"preview"`
-	Restore  []ChannelPriorityChange `json:"restore,omitempty"`
+	Revision          string                  `json:"revision"`
+	ID                int                     `json:"id"`
+	TargetID          int                     `json:"target_id"`
+	AggregateID       *int                    `json:"aggregate_id,omitempty"`
+	TargetAggregateID *int                    `json:"target_aggregate_id,omitempty"`
+	Position          string                  `json:"position"` // before / after use descending priority order
+	Preview           bool                    `json:"preview"`
+	Restore           []ChannelPriorityChange `json:"restore,omitempty"`
 }
 
 func channelPriorityRevision(items []ChannelPriority) string {
@@ -78,9 +80,28 @@ func ReorderChannelPriority(move ChannelPriorityMove) (ChannelPriorityOrder, err
 		if move.Revision == "" || move.Revision != channelPriorityRevision(result.Items) {
 			return ErrChannelPriorityConflict
 		}
-		changes, err := planChannelPriorityMove(result.Items, move)
-		if err != nil {
-			return err
+		var changes []ChannelPriorityChange
+		var planErr error
+		if move.AggregateID != nil || move.TargetAggregateID != nil {
+			var rows []struct {
+				ID          int  `gorm:"column:id"`
+				AggregateId *int `gorm:"column:aggregate_id"`
+			}
+			if err := tx.Model(&Channel{}).Select("id", "aggregate_id").Find(&rows).Error; err != nil {
+				return err
+			}
+			aggregateMembers := make(map[int][]int)
+			for _, row := range rows {
+				if row.AggregateId != nil && *row.AggregateId > 0 {
+					aggregateMembers[*row.AggregateId] = append(aggregateMembers[*row.AggregateId], row.ID)
+				}
+			}
+			changes, planErr = planAggregatePriorityMove(result.Items, aggregateMembers, move)
+		} else {
+			changes, planErr = planChannelPriorityMove(result.Items, move)
+		}
+		if planErr != nil {
+			return planErr
 		}
 		result.Changes = changes
 		byID := make(map[int]*ChannelPriority, len(result.Items))
@@ -244,4 +265,163 @@ func equalPriority(a, b *int64) bool {
 		return a == nil && b == nil
 	}
 	return *a == *b
+}
+
+func planAggregatePriorityMove(items []ChannelPriority, aggregateMembers map[int][]int, move ChannelPriorityMove) ([]ChannelPriorityChange, error) {
+	byID := make(map[int]ChannelPriority, len(items))
+	for _, item := range items {
+		if item.value() < -maxSortablePriority || item.value() > maxSortablePriority {
+			return nil, ErrChannelPriorityRange
+		}
+		byID[item.ID] = item
+	}
+
+	var movingIDs []int
+	if move.AggregateID != nil {
+		movingIDs = append([]int(nil), aggregateMembers[*move.AggregateID]...)
+		if len(movingIDs) == 0 {
+			return nil, ErrChannelPriorityInvalid
+		}
+	} else {
+		if _, ok := byID[move.ID]; !ok {
+			return nil, ErrChannelPriorityInvalid
+		}
+		movingIDs = []int{move.ID}
+	}
+
+	var targetIDs []int
+	if move.TargetAggregateID != nil {
+		targetIDs = append([]int(nil), aggregateMembers[*move.TargetAggregateID]...)
+		if len(targetIDs) == 0 {
+			return nil, ErrChannelPriorityInvalid
+		}
+	} else {
+		if _, ok := byID[move.TargetID]; !ok {
+			return nil, ErrChannelPriorityInvalid
+		}
+		targetIDs = []int{move.TargetID}
+	}
+
+	if move.AggregateID != nil && move.TargetAggregateID != nil && *move.AggregateID == *move.TargetAggregateID {
+		return nil, ErrChannelPriorityInvalid
+	}
+	if move.AggregateID == nil && move.TargetAggregateID == nil && move.ID == move.TargetID {
+		return nil, ErrChannelPriorityInvalid
+	}
+	if !slices.Contains([]string{"before", "after", "same"}, move.Position) {
+		return nil, ErrChannelPriorityInvalid
+	}
+
+	movingSet := make(map[int]bool, len(movingIDs))
+	for _, id := range movingIDs {
+		movingSet[id] = true
+	}
+
+	targetPriority := byID[targetIDs[0]].value()
+	for _, id := range targetIDs[1:] {
+		if v := byID[id].value(); v > targetPriority {
+			targetPriority = v
+		}
+	}
+
+	values := make(map[int]int64, len(items))
+	for _, entry := range items {
+		values[entry.ID] = entry.value()
+	}
+
+	if move.Position == "same" {
+		for _, id := range movingIDs {
+			values[id] = targetPriority
+		}
+	} else {
+		counts := make(map[int64]int)
+		for _, entry := range items {
+			if !movingSet[entry.ID] {
+				counts[entry.value()]++
+			}
+		}
+		levels := make([]int64, 0, len(counts))
+		for level := range counts {
+			levels = append(levels, level)
+		}
+		slices.SortFunc(levels, func(a, b int64) int {
+			if a > b {
+				return -1
+			}
+			if a < b {
+				return 1
+			}
+			return 0
+		})
+		index := slices.Index(levels, targetPriority)
+		if index < 0 {
+			return nil, ErrChannelPriorityInvalid
+		}
+		if move.Position == "after" {
+			index++
+		}
+		hi, lo := maxSortablePriority+1, -maxSortablePriority-1
+		if index > 0 {
+			hi = levels[index-1]
+		}
+		if index < len(levels) {
+			lo = levels[index]
+		}
+		if hi-lo < 2 {
+			up, down := index-1, index
+			upCost, downCost := 0, 0
+			for up >= 0 {
+				upCost += counts[levels[up]]
+				if (up == 0 && levels[up] < maxSortablePriority) || (up > 0 && levels[up-1]-levels[up] > 1) {
+					break
+				}
+				up--
+			}
+			for down < len(levels) {
+				downCost += counts[levels[down]]
+				if (down == len(levels)-1 && levels[down] > -maxSortablePriority) || (down+1 < len(levels) && levels[down]-levels[down+1] > 1) {
+					break
+				}
+				down++
+			}
+			canUp, canDown := up >= 0 && index > 0, down < len(levels) && index < len(levels)
+			if !canUp && !canDown {
+				return nil, ErrChannelPriorityRange
+			}
+			if canUp && (!canDown || upCost < downCost) {
+				for id, value := range values {
+					if !movingSet[id] && value >= levels[index-1] && value <= levels[up] {
+						values[id]++
+					}
+				}
+				hi++
+			} else {
+				for id, value := range values {
+					if !movingSet[id] && value <= levels[index] && value >= levels[down] {
+						values[id]--
+					}
+				}
+				lo--
+			}
+		}
+		newValue := lo + (hi-lo)/2
+		if index == 0 {
+			newValue = min(maxSortablePriority, lo+10)
+		} else if index == len(levels) {
+			newValue = max(-maxSortablePriority, hi-10)
+		}
+		for _, id := range movingIDs {
+			values[id] = newValue
+		}
+	}
+
+	changes := make([]ChannelPriorityChange, 0)
+	for _, entry := range items {
+		value := values[entry.ID]
+		if value != entry.value() {
+			v := value
+			changes = append(changes, ChannelPriorityChange{ID: entry.ID, Previous: entry.Priority, Priority: &v})
+		}
+	}
+	return changes, nil
 }

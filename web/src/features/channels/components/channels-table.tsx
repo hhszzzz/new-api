@@ -53,7 +53,12 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getChannels, searchChannels, getGroups } from '../api'
+import {
+  getChannels,
+  searchChannels,
+  getGroups,
+  getChannelAggregates,
+} from '../api'
 import { DEFAULT_PAGE_SIZE, CHANNEL_STATUS_OPTIONS } from '../constants'
 import { useChannelPriorityDrag } from '../hooks/use-channel-priority-drag'
 import { useChannelPriorityOrder } from '../hooks/use-channel-priority-order'
@@ -109,6 +114,8 @@ export function ChannelsTable() {
   const { t } = useTranslation()
   const {
     enableTagMode,
+    aggregateFilter,
+    setAggregateFilter,
     sorting,
     setSorting,
     batchMode,
@@ -120,6 +127,10 @@ export function ChannelsTable() {
   const idSort = sorting[0]?.id === 'id'
   const defaultPageSize = isMobile ? 10 : DEFAULT_PAGE_SIZE
   const [showFilteredBatchEdit, setShowFilteredBatchEdit] = useState(false)
+  const [aggregateBatchEditIds, setAggregateBatchEditIds] = useState<number[]>(
+    []
+  )
+  const [showAggregateBatchEdit, setShowAggregateBatchEdit] = useState(false)
 
   // URL state management
   const {
@@ -147,6 +158,7 @@ export function ChannelsTable() {
       },
       { columnId: 'type', searchKey: 'type', type: 'array' },
       { columnId: 'group', searchKey: 'group', type: 'array' },
+      { columnId: 'aggregate_id', searchKey: 'aggregate_id', type: 'array' },
       { columnId: 'model', searchKey: 'model', type: 'string' },
     ],
   })
@@ -166,6 +178,19 @@ export function ChannelsTable() {
       (columnFilters.find((f) => f.id === 'group')?.value as string[]) || [],
     [columnFilters]
   )
+  const aggregateColumnFilter = useMemo(
+    () =>
+      (columnFilters.find((f) => f.id === 'aggregate_id')
+        ?.value as string[]) || [],
+    [columnFilters]
+  )
+  const activeAggregateId = useMemo(() => {
+    if (aggregateFilter !== null) return aggregateFilter
+    const selected = aggregateColumnFilter.find((v) => v !== 'all')
+    if (selected === undefined) return undefined
+    const parsed = Number(selected)
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined
+  }, [aggregateColumnFilter, aggregateFilter])
   const {
     value: modelFilter,
     inputValue: modelFilterInput,
@@ -198,8 +223,16 @@ export function ChannelsTable() {
         typeFilter.length > 0 && !typeFilter.includes('all')
           ? Number(typeFilter[0])
           : undefined,
+      aggregate_id: activeAggregateId,
     }),
-    [globalFilter, groupFilter, modelFilter, statusFilter, typeFilter]
+    [
+      globalFilter,
+      groupFilter,
+      modelFilter,
+      statusFilter,
+      typeFilter,
+      activeAggregateId,
+    ]
   )
 
   const sortParams = useMemo(() => {
@@ -230,6 +263,11 @@ export function ChannelsTable() {
     queryFn: async () => requireServerSuccess(await getGroups()),
   })
 
+  const { data: aggregatesData } = useQuery({
+    queryKey: channelsQueryKeys.aggregates(),
+    queryFn: async () => requireServerSuccess(await getChannelAggregates()),
+  })
+
   const groupOptions = useMemo(
     () =>
       (groupsData?.data || []).map((g) => ({
@@ -237,6 +275,19 @@ export function ChannelsTable() {
         value: g,
       })),
     [groupsData]
+  )
+
+  const aggregateFilterOptions = useMemo(
+    () => [
+      { label: t('All Aggregates'), value: 'all' },
+      { label: t('Standalone (No Aggregate)'), value: '0' },
+      ...(aggregatesData?.data || []).map((agg) => ({
+        label: sensitiveVisible ? agg.name : '••••',
+        value: String(agg.id),
+        count: agg.child_count,
+      })),
+    ],
+    [aggregatesData?.data, sensitiveVisible, t]
   )
 
   // Fetch channels data
@@ -257,6 +308,7 @@ export function ChannelsTable() {
         typeFilter.length > 0 && !typeFilter.includes('all')
           ? Number(typeFilter[0])
           : undefined,
+      aggregate_id: activeAggregateId,
       tag_mode: enableTagMode,
       aggregate_mode: !enableTagMode,
       id_sort: idSort,
@@ -282,6 +334,7 @@ export function ChannelsTable() {
               typeFilter.length > 0 && !typeFilter.includes('all')
                 ? Number(typeFilter[0])
                 : undefined,
+            aggregate_id: activeAggregateId,
             tag_mode: enableTagMode,
             aggregate_mode: !enableTagMode,
             id_sort: idSort,
@@ -305,6 +358,7 @@ export function ChannelsTable() {
               typeFilter.length > 0 && !typeFilter.includes('all')
                 ? Number(typeFilter[0])
                 : undefined,
+            aggregate_id: activeAggregateId,
             tag_mode: enableTagMode,
             aggregate_mode: !enableTagMode,
             id_sort: idSort,
@@ -409,7 +463,13 @@ export function ChannelsTable() {
   }, [data, refetch])
 
   // Reuse the same handle cell in the table and channel cards.
-  const baseColumns = useChannelsColumns({ enableSelection: batchMode })
+  const baseColumns = useChannelsColumns({
+    enableSelection: batchMode,
+    onBatchEditAggregate: (ids) => {
+      setAggregateBatchEditIds(ids)
+      setShowAggregateBatchEdit(true)
+    },
+  })
   const columns = useMemo<ColumnDef<Channel>[]>(
     () =>
       reorderActive
@@ -584,6 +644,7 @@ export function ChannelsTable() {
           searchDebounceMs: 500,
           onReset: () => {
             resetModelFilterInput()
+            setAggregateFilter(null)
           },
           additionalSearch: (
             <Input
@@ -612,6 +673,12 @@ export function ChannelsTable() {
               columnId: 'group',
               title: t('Group'),
               options: groupFilterOptions,
+              singleSelect: true,
+            },
+            {
+              columnId: 'aggregate_id',
+              title: t('Aggregate'),
+              options: aggregateFilterOptions,
               singleSelect: true,
             },
           ],
@@ -698,6 +765,13 @@ export function ChannelsTable() {
         selectedIds={[]}
         filter={batchFilter}
         onSuccess={() => table.resetRowSelection()}
+      />
+      <ChannelBatchEditDialog
+        open={showAggregateBatchEdit}
+        onOpenChange={setShowAggregateBatchEdit}
+        selectedIds={aggregateBatchEditIds}
+        filter={batchFilter}
+        onSuccess={() => setAggregateBatchEditIds([])}
       />
     </>
   )

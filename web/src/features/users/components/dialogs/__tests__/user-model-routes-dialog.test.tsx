@@ -581,7 +581,8 @@ describe('user model routes dialog', () => {
         execution_groups: ['default'],
         all_groups: true,
         groups: [],
-        channel_ids: [31],
+        channel_ids: [],
+        aggregate_ids: [7],
         enabled: true,
       })
     })
@@ -673,6 +674,7 @@ describe('user model routes dialog', () => {
         all_groups: true,
         groups: [],
         channel_ids: [11, 22],
+        aggregate_ids: [],
         enabled: true,
       })
     })

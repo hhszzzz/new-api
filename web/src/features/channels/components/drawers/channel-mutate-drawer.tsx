@@ -388,6 +388,9 @@ const SENSITIVE_FORM_FIELDS = [
   'upstream_model_update_ignored_models',
   'aggregate_id',
   'inherit_aggregate_base_url',
+  'inherit_aggregate_proxy',
+  'inherit_aggregate_client_policy',
+  'inherit_aggregate_header_override',
   'client_policy_mode',
   'client_policy_clients',
   'plugin_config',
@@ -483,7 +486,7 @@ export function ChannelMutateDrawer({
 }: ChannelMutateDrawerProps) {
   const { t, i18n } = useTranslation()
   const queryClient = useQueryClient()
-  const { setOpen } = useChannels()
+  const { setOpen, prefillAggregateId, setPrefillAggregateId } = useChannels()
   const currentUser = useAuthStore((s) => s.auth.user)
   const canEditSensitive = hasPermission(
     currentUser,
@@ -1324,6 +1327,43 @@ export function ChannelMutateDrawer({
       form.setValue('group', nextGroups, { shouldDirty: false })
     }
   }, [form, groupsData?.data, isEditing, open])
+
+  useEffect(() => {
+    if (!open || isEditing || !prefillAggregateId) return
+    const target = getChannelAggregateById(
+      aggregatesData?.data ?? [],
+      prefillAggregateId
+    )
+    form.setValue('aggregate_id', prefillAggregateId, { shouldDirty: false })
+    if (target) {
+      if (target.base_url) {
+        form.setValue('inherit_aggregate_base_url', true, {
+          shouldDirty: false,
+        })
+      }
+      if (target.proxy) {
+        form.setValue('inherit_aggregate_proxy', true, { shouldDirty: false })
+      }
+      if (target.client_policy) {
+        form.setValue('inherit_aggregate_client_policy', true, {
+          shouldDirty: false,
+        })
+      }
+      if (target.header_override) {
+        form.setValue('inherit_aggregate_header_override', true, {
+          shouldDirty: false,
+        })
+      }
+    }
+    setPrefillAggregateId(null)
+  }, [
+    open,
+    isEditing,
+    prefillAggregateId,
+    aggregatesData?.data,
+    form,
+    setPrefillAggregateId,
+  ])
 
   useEffect(() => {
     if (!currentAggregate || !currentInheritAggregateBaseURL) return
@@ -5275,6 +5315,15 @@ export function ChannelMutateDrawer({
                             field.onChange(nextId)
                             if (!nextId) {
                               form.setValue('inherit_aggregate_base_url', false)
+                              form.setValue('inherit_aggregate_proxy', false)
+                              form.setValue(
+                                'inherit_aggregate_client_policy',
+                                false
+                              )
+                              form.setValue(
+                                'inherit_aggregate_header_override',
+                                false
+                              )
                             }
                           })()
                         }
@@ -5325,7 +5374,98 @@ export function ChannelMutateDrawer({
                       <Switch
                         checked={field.value === true}
                         onCheckedChange={field.onChange}
-                        disabled={sensitiveLocked || !currentAggregateId}
+                        disabled={
+                          sensitiveLocked ||
+                          !currentAggregateId ||
+                          !currentAggregate?.base_url
+                        }
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='inherit_aggregate_proxy'
+                render={({ field }) => (
+                  <FormItem className={sideDrawerSwitchItemClassName()}>
+                    <div>
+                      <FormLabel>{t('Inherit aggregate proxy')}</FormLabel>
+                      <FormDescription className='text-xs'>
+                        {currentAggregate?.proxy
+                          ? t('Use the parent proxy for this child.')
+                          : t('Parent aggregate has no shared proxy.')}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value === true}
+                        onCheckedChange={field.onChange}
+                        disabled={
+                          sensitiveLocked ||
+                          !currentAggregateId ||
+                          !currentAggregate?.proxy
+                        }
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='inherit_aggregate_client_policy'
+                render={({ field }) => (
+                  <FormItem className={sideDrawerSwitchItemClassName()}>
+                    <div>
+                      <FormLabel>
+                        {t('Inherit aggregate client policy')}
+                      </FormLabel>
+                      <FormDescription className='text-xs'>
+                        {currentAggregate?.client_policy
+                          ? t('Use the parent client policy for this child.')
+                          : t('Parent aggregate has no shared client policy.')}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value === true}
+                        onCheckedChange={field.onChange}
+                        disabled={
+                          sensitiveLocked ||
+                          !currentAggregateId ||
+                          !currentAggregate?.client_policy
+                        }
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='inherit_aggregate_header_override'
+                render={({ field }) => (
+                  <FormItem className={sideDrawerSwitchItemClassName()}>
+                    <div>
+                      <FormLabel>
+                        {t('Inherit aggregate header override')}
+                      </FormLabel>
+                      <FormDescription className='text-xs'>
+                        {currentAggregate?.header_override
+                          ? t(
+                              'Merge parent headers as defaults; child keys override.'
+                            )
+                          : t('Parent aggregate has no shared header override.')}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value === true}
+                        onCheckedChange={field.onChange}
+                        disabled={
+                          sensitiveLocked ||
+                          !currentAggregateId ||
+                          !currentAggregate?.header_override
+                        }
                       />
                     </FormControl>
                   </FormItem>

@@ -78,9 +78,16 @@ describe('channel aggregate presentation tree', () => {
         name: 'Shared upstream',
         base_url: 'https://shared.example/v1',
         remark: '',
+        balance_mode: 'sum',
+        proxy: '',
+        client_policy: '',
+        header_override: '',
         created_at: 0,
         updated_at: 0,
         child_count: 2,
+        active_count: 2,
+        auto_disabled_count: 0,
+        manual_disabled_count: 0,
       },
     ]
 

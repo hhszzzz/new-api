@@ -244,6 +244,7 @@ export interface UserModelRoute {
   updated_at?: number
   groups: string[]
   channel_ids: number[]
+  aggregate_ids?: number[]
 }
 
 export interface UserModelRouteCandidateChannel {

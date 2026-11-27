@@ -364,6 +364,7 @@ func migrateDB() error {
 		&UserModelRouteGroup{},
 		&UserModelRouteExecutionGroup{},
 		&UserModelRouteChannel{},
+		&UserModelRouteAggregate{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},
