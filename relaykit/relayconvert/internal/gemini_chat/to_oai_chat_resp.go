@@ -197,7 +197,7 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 			if reasoning.Len() > 0 {
 				reasoningText := reasoning.String()
 				choice.Message.ReasoningContent = &reasoningText
-		}
+			}
 		}
 		if candidate.FinishReason != nil {
 			choice.FinishReason, allowToolFinish = geminiFinishReasonToChat(*candidate.FinishReason)
@@ -497,7 +497,7 @@ func (s *GeminiToChatStreamState) ConvertChunk(geminiResponse *dto.GeminiChatRes
 		}
 	}
 	if usage != nil {
-		s.latestUsage = usage
+		s.latestUsage = dto.MergeUsageNonZero(s.latestUsage, usage)
 	}
 	for _, choice := range response.Choices {
 		if choice.FinishReason != nil && *choice.FinishReason != "" {

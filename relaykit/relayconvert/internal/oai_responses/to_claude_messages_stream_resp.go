@@ -62,7 +62,7 @@ func (s *ResponsesToClaudeStreamState) Done() bool {
 
 func (s *ResponsesToClaudeStreamState) SetUsage(usage *dto.Usage) {
 	if s != nil && usage != nil {
-		s.Usage = usage
+		s.Usage = dto.MergeUsageNonZero(s.Usage, usage)
 	}
 }
 

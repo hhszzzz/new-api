@@ -585,6 +585,53 @@ func TestConvertGeminiStreamToClaudeSkipsThoughtsAndDefersTools(t *testing.T) {
 	assert.Empty(t, finalized)
 }
 
+func TestConvertGeminiStreamToClaudeMergesSplitUsageMetadata(t *testing.T) {
+	state, err := NewResponseStreamState(types.RelayFormatGemini, types.RelayFormatClaude, ResponseStreamOptions{
+		ID:    "msg_split",
+		Model: "gemini-4-neon",
+	})
+	require.NoError(t, err)
+
+	_, err = ConvertStreamResponseChunk(nil, nil, state, &dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{{Text: "Hello"}}},
+		}},
+		UsageMetadata: dto.GeminiUsageMetadata{
+			PromptTokenCount:        1000,
+			CachedContentTokenCount: 900,
+			TotalTokenCount:         1000,
+		},
+		HasUsageMetadata: true,
+	})
+	require.NoError(t, err)
+
+	stop := "STOP"
+	second, err := ConvertStreamResponseChunk(nil, nil, state, &dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			FinishReason: &stop,
+			Content:      dto.GeminiChatContent{Parts: []dto.GeminiPart{{Text: "Hello world"}}},
+		}},
+		UsageMetadata: dto.GeminiUsageMetadata{
+			CandidatesTokenCount: 25,
+			TotalTokenCount:      25,
+		},
+		HasUsageMetadata: true,
+	})
+	require.NoError(t, err)
+
+	var deltaUsage *dto.ClaudeUsage
+	for _, result := range second {
+		resp, ok := result.Value.(*dto.ClaudeResponse)
+		if ok && resp.Type == "message_delta" {
+			deltaUsage = resp.Usage
+		}
+	}
+	require.NotNil(t, deltaUsage)
+	assert.Equal(t, 100, deltaUsage.InputTokens)
+	assert.Equal(t, 900, deltaUsage.CacheReadInputTokens)
+	assert.Equal(t, 25, deltaUsage.OutputTokens)
+}
+
 func assertClaudeStreamHasTextDelta(t *testing.T, results []ResponseResult, expected string) {
 	t.Helper()
 	for _, result := range results {

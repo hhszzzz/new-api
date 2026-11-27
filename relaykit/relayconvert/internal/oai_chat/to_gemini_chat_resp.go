@@ -387,7 +387,7 @@ func (s *ChatToGeminiStreamState) SetUsage(usage *dto.Usage) {
 	if s == nil || usage == nil {
 		return
 	}
-	s.usage = UsageFromChatUsage(usage)
+	s.usage = dto.MergeUsageNonZero(s.usage, UsageFromChatUsage(usage))
 }
 
 func (s *ChatToGeminiStreamState) StreamUsage() *dto.Usage {

@@ -84,13 +84,10 @@ func IsSynthesizedToolCallID(id string) bool {
 
 func IsGemini3Series(model string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(model))
-	if strings.HasPrefix(normalized, "gemini-3") {
-		return true
-	}
 	if slash := strings.LastIndexByte(normalized, '/'); slash >= 0 {
-		return strings.HasPrefix(normalized[slash+1:], "gemini-3")
+		normalized = normalized[slash+1:]
 	}
-	return false
+	return strings.HasPrefix(normalized, "gemini-3") || strings.HasPrefix(normalized, "gemini-4")
 }
 
 const (

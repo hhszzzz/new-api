@@ -107,7 +107,7 @@ func (s *ResponsesToChatStreamState) StreamUsage() *dto.Usage {
 
 func (s *ResponsesToChatStreamState) SetStreamUsage(usage *dto.Usage) {
 	if s != nil && usage != nil {
-		s.Usage = usage
+		s.Usage = dto.MergeUsageNonZero(s.Usage, usage)
 	}
 }
 

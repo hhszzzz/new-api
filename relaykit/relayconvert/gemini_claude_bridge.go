@@ -134,7 +134,7 @@ func convertGeminiChatStreamResponseChunkToClaudeMessages(c context.Context, inf
 	usage := UsageFromGeminiMetadata(geminiResponse.GetUsageMetadata(), fallbackPromptTokens(info))
 	if usage != nil {
 		usage = UsageFromChatUsage(usage)
-		streamState.latestUsage = usage
+		streamState.latestUsage = dto.MergeUsageNonZero(streamState.latestUsage, usage)
 	}
 	if model := publicResponseModelName(info); model != "" {
 		streamState.model = model
@@ -398,6 +398,6 @@ func (s *geminiToClaudeStreamState) StreamUsage() *dto.Usage {
 
 func (s *geminiToClaudeStreamState) SetStreamUsage(usage *dto.Usage) {
 	if s != nil && usage != nil {
-		s.latestUsage = UsageFromChatUsage(usage)
+		s.latestUsage = dto.MergeUsageNonZero(s.latestUsage, UsageFromChatUsage(usage))
 	}
 }

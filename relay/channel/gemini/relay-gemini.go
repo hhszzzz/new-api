@@ -281,6 +281,9 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				if part.Text != "" {
 					info.StreamStatus.MarkSemanticOutput()
 				}
+				if part.FunctionCall != nil || part.ExecutableCode != nil || part.CodeExecutionResult != nil {
+					info.StreamStatus.MarkSemanticOutput()
+				}
 			}
 		}
 		responseText.WriteString(geminiResponseUsageText(&geminiResponse))

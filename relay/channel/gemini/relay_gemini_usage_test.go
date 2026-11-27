@@ -743,6 +743,7 @@ func TestGeminiStreamHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *
 			require.True(t, usage.BillingUsage.Estimated)
 			require.NotNil(t, usage.BillingUsage.GeminiUsageMetadata)
 			require.Equal(t, usage.CompletionTokens, usage.BillingUsage.GeminiUsageMetadata.CandidatesTokenCount)
+			require.True(t, info.StreamStatus.Snapshot().SemanticOutputSeen)
 		})
 	}
 }

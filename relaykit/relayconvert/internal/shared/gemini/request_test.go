@@ -84,6 +84,8 @@ func TestIsGemini3SeriesNormalizesProviderModelNames(t *testing.T) {
 		"gemini-3-pro-preview",
 		"GEMINI-3.6-FLASH",
 		"publishers/google/models/gemini-3.6-flash",
+		"gemini-4-neon",
+		"publishers/google/models/gemini-4-carbon",
 	} {
 		assert.True(t, IsGemini3Series(model), model)
 	}
