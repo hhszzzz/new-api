@@ -54,6 +54,9 @@ export interface DistributionRiskEvidence {
   ips?: string[] | null
   user_agents?: string[] | null
   session_hashes?: string[] | null
+  truncated?: boolean
+  sample_limit?: number
+  token_ids_truncated?: boolean
 }
 
 export interface DistributionRiskEvent {

@@ -32,6 +32,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { Field, FieldLabel } from '@/components/ui/field'
 import { Textarea } from '@/components/ui/textarea'
 import { formatTimestampToDate } from '@/lib/format'
 
@@ -82,12 +83,28 @@ export function DistributionRiskEventDialog(props: Props) {
     ips: event?.evidence?.ips ?? [],
     user_agents: event?.evidence?.user_agents ?? [],
     session_hashes: event?.evidence?.session_hashes ?? [],
+    truncated: event?.evidence?.truncated,
+    sample_limit: event?.evidence?.sample_limit,
+    token_ids_truncated: event?.evidence?.token_ids_truncated,
   }
-  const hasEvidence = Object.values(evidence).some((values) => !!values?.length)
+  const hasEvidence = Boolean(
+    evidence.ips?.length ||
+    evidence.user_agents?.length ||
+    evidence.session_hashes?.length
+  )
 
   return (
     <>
-      <Dialog open={isOpen} onOpenChange={props.onOpenChange}>
+      <Dialog
+        open={isOpen}
+        onOpenChange={(open) => {
+          if (!open) {
+            setReason('')
+            setPendingDecision(null)
+          }
+          props.onOpenChange(open)
+        }}
+      >
         <DialogContent className='sm:max-w-3xl'>
           <DialogHeader>
             <DialogTitle>{t('Risk event')}</DialogTitle>
@@ -147,7 +164,7 @@ export function DistributionRiskEventDialog(props: Props) {
         }
         desc={
           pendingDecision === 'confirmed'
-            ? t('All contributing tokens will be disabled.')
+            ? t('All listed contributing tokens will be disabled.')
             : t(
                 'The hold will be released and this signal will be suppressed for 48 hours.'
               )
@@ -246,6 +263,23 @@ function EventDetail(props: {
 
       <section className='space-y-3'>
         <h3 className='text-sm font-semibold'>{t('Client evidence')}</h3>
+        {props.evidence.truncated && (
+          <p className='text-muted-foreground text-sm' role='note'>
+            {t(
+              'This event shows a sample of up to {{count}} values per evidence type.',
+              {
+                count: props.evidence.sample_limit ?? 100,
+              }
+            )}
+          </p>
+        )}
+        {props.evidence.token_ids_truncated && (
+          <p className='text-muted-foreground text-sm' role='note'>
+            {t(
+              'Additional contributing tokens were omitted after the storage limit was reached.'
+            )}
+          </p>
+        )}
         {props.hasEvidence ? (
           <div className='grid gap-4 sm:grid-cols-2'>
             <EvidenceList
@@ -274,15 +308,18 @@ function EventDetail(props: {
 
       {props.canReview && (
         <section className='space-y-3 border-t pt-4'>
-          <label className='block space-y-1.5'>
-            <span className='text-sm font-medium'>{t('Review reason')}</span>
+          <Field className='gap-1.5'>
+            <FieldLabel htmlFor='distribution-risk-review-reason'>
+              {t('Review reason')}
+            </FieldLabel>
             <Textarea
+              id='distribution-risk-review-reason'
               maxLength={512}
               value={props.reason}
               onChange={(change) => props.onReasonChange(change.target.value)}
               placeholder={t('Record why you made this decision')}
             />
-          </label>
+          </Field>
           <div className='flex flex-wrap justify-end gap-2'>
             <Button
               variant='outline'

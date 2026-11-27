@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -59,6 +60,83 @@ func TestDistributionRiskPercentilesUseNearestRank(t *testing.T) {
 	assert.Equal(t, 5, p99)
 }
 
+func TestDistributionRiskFutureStartTimeDoesNotSkipShadowMode(t *testing.T) {
+	previous := distribution_risk_setting.GetSnapshot()
+	t.Cleanup(func() {
+		_, err := config.GlobalConfig.Update("distribution_risk_setting", map[string]string{
+			"enabled": strconv.FormatBool(previous.Enabled), "started_at": strconv.FormatInt(previous.StartedAt, 10),
+			"ip_floor": strconv.Itoa(previous.IPFloor), "user_agent_floor": strconv.Itoa(previous.UserAgentFloor),
+			"session_floor": strconv.Itoa(previous.SessionFloor), "requests_per_minute_floor": strconv.Itoa(previous.RequestsPerMinute),
+			"concurrency_floor": strconv.Itoa(previous.ConcurrencyFloor), "min_requests": strconv.Itoa(previous.MinRequests),
+			"min_active_days": strconv.Itoa(previous.MinActiveDays),
+		})
+		require.NoError(t, err)
+	})
+
+	_, err := config.GlobalConfig.Update("distribution_risk_setting", map[string]string{
+		"enabled": "true", "started_at": strconv.FormatInt(int64(^uint64(0)>>1), 10),
+		"ip_floor": "3", "user_agent_floor": "3", "session_floor": "5",
+		"requests_per_minute_floor": "60", "concurrency_floor": "20",
+		"min_requests": "100", "min_active_days": "3",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, distribution_risk_setting.ModeShadow, distribution_risk_setting.CurrentMode())
+}
+
+func TestDistributionRiskCachesNegativeHoldChecks(t *testing.T) {
+	previousDB := model.DB
+	previousRedisEnabled := common.RedisEnabled
+	tokenID := 980_001
+	model.DB = nil
+	common.RedisEnabled = false
+	distributionRiskHoldCache.Store(tokenID, distributionRiskHoldCacheEntry{
+		held: false, expiresAt: time.Now().Add(distributionRiskDBCacheTTL),
+	})
+	t.Cleanup(func() {
+		distributionRiskHoldCache.Delete(tokenID)
+		model.DB = previousDB
+		common.RedisEnabled = previousRedisEnabled
+	})
+
+	blocked, err := distributionRiskTokenBlocked(context.Background(), tokenID)
+	require.NoError(t, err)
+	assert.False(t, blocked)
+}
+
+func TestMaybePruneDistributionRiskDataRateLimitsMissedDistributedLock(t *testing.T) {
+	previousDB := model.DB
+	previousRedis := common.RDB
+	previousRedisEnabled := common.RedisEnabled
+	previousLastPrune := distributionRiskLastPrune.Load()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	model.DB = db
+	common.RDB = client
+	common.RedisEnabled = true
+	distributionRiskLastPrune.Store(0)
+	require.NoError(t, client.Set(context.Background(), "dr:v1:prune-lock", "another-node", time.Hour).Err())
+	t.Cleanup(func() {
+		assert.NoError(t, client.Close())
+		server.Close()
+		assert.NoError(t, sqlDB.Close())
+		model.DB = previousDB
+		common.RDB = previousRedis
+		common.RedisEnabled = previousRedisEnabled
+		distributionRiskLastPrune.Store(previousLastPrune)
+	})
+
+	maybePruneDistributionRiskData()
+	firstAttempt := distributionRiskLastPrune.Load()
+	assert.NotZero(t, firstAttempt, "a missed distributed lock must still rate-limit this node's next attempt")
+	maybePruneDistributionRiskData()
+	assert.Equal(t, firstAttempt, distributionRiskLastPrune.Load())
+}
+
 func TestHashDistributionRiskSessionDoesNotStoreClientValue(t *testing.T) {
 	previousSecret := common.SessionSecret
 	common.SessionSecret = "test-distribution-risk-secret"
@@ -70,6 +148,77 @@ func TestHashDistributionRiskSessionDoesNotStoreClientValue(t *testing.T) {
 	assert.Equal(t, first, hashDistributionRiskSession(" client-session-value "))
 	assert.NotEqual(t, first, hashDistributionRiskSession("another-client-session"))
 	assert.Empty(t, hashDistributionRiskSession(strings.Repeat("x", 4097)))
+}
+
+func TestDistributionRiskBoundsAndLabelsEvidenceSamples(t *testing.T) {
+	previousRedis := common.RDB
+	previousRedisEnabled := common.RedisEnabled
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	common.RDB = client
+	common.RedisEnabled = true
+	t.Cleanup(func() {
+		assert.NoError(t, client.Close())
+		server.Close()
+		common.RDB = previousRedis
+		common.RedisEnabled = previousRedisEnabled
+	})
+
+	ctx := context.Background()
+	now := time.Now().Unix()
+	staleBefore := now - int64((36*time.Hour)/time.Second)
+	keys := []string{
+		"dr:v1:{user:7}:day:20261124:stats",
+		"dr:v1:{user:7}:minute:1",
+		"dr:v1:{user:7}:inflight:active",
+		"dr:v1:{user:7}:day:20261124:ips",
+		"dr:v1:{user:7}:day:20261124:agents",
+		"dr:v1:{user:7}:day:20261124:sessions",
+		"dr:v1:{user:7}:day:20261124:tokens",
+		"dr:v1:{user:7}:day:20261124:ips:overflow",
+		"dr:v1:{user:7}:day:20261124:agents:overflow",
+		"dr:v1:{user:7}:day:20261124:sessions:overflow",
+		"dr:v1:{user:7}:day:20261124:tokens:overflow",
+	}
+	require.NoError(t, client.ZAdd(ctx, keys[2], &redis.Z{Score: float64(staleBefore - 1), Member: "stale-request"}).Err())
+	for index := range 3 {
+		_, err := client.Eval(ctx, distributionRiskObserveScript, keys,
+			120, int(distributionRiskEvidenceTTL.Seconds()), int((36 * time.Hour).Seconds()),
+			fmt.Sprintf("ip-%d", index), fmt.Sprintf("agent-%d", index), fmt.Sprintf("session-%d", index), index+1, "user",
+			2, 2, 2, 2,
+			now, staleBefore, fmt.Sprintf("request-%d", index),
+		).Result()
+		require.NoError(t, err)
+	}
+	assert.EqualValues(t, 3, client.ZCard(ctx, keys[2]).Val(), "stale leases must be removed before measuring concurrency")
+	assert.Equal(t, "3", client.HGet(ctx, keys[0], "peak_concurrent").Val())
+	assert.NoError(t, client.Eval(ctx, distributionRiskReleaseScript, []string{keys[2]}, "request-1").Err())
+	assert.EqualValues(t, 2, client.ZCard(ctx, keys[2]).Val(), "releasing a request must remove only its own lease")
+	for _, key := range keys[3:7] {
+		assert.EqualValues(t, 2, client.SCard(ctx, key).Val(), "evidence set %s must stop at its configured cap", key)
+	}
+	for _, key := range keys[7:] {
+		assert.EqualValues(t, 1, client.Exists(ctx, key).Val(), "overflow marker %s must disclose omitted values", key)
+	}
+	storedIPs, truncated, err := distributionRiskSetValues(ctx, keys[3], keys[7])
+	require.NoError(t, err)
+	assert.Len(t, storedIPs, 2)
+	assert.True(t, truncated)
+	tokenIDs, tokenIDsTruncated, err := distributionRiskUserTokenIDs(ctx, "dr:v1:{user:7}:day:20261124", 99)
+	require.NoError(t, err)
+	assert.Equal(t, []int{1, 2, 99}, tokenIDs)
+	assert.True(t, tokenIDsTruncated)
+
+	values := make([]any, distributionRiskEvidenceSample+5)
+	for index := range values {
+		values[index] = fmt.Sprintf("sample-%03d", index)
+	}
+	require.NoError(t, client.SAdd(ctx, "distribution-risk:sample", values...).Err())
+	sampledValues, truncated, err := distributionRiskSetValues(ctx, "distribution-risk:sample", "distribution-risk:sample:overflow")
+	require.NoError(t, err)
+	assert.Len(t, sampledValues, distributionRiskEvidenceSample)
+	assert.True(t, truncated, "a capped event sample must disclose that some evidence is omitted")
 }
 
 func TestDistributionRiskPersistenceDatabaseMatrix(t *testing.T) {
@@ -127,17 +276,20 @@ func TestDistributionRiskPersistenceDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.First(&preserved, token.Id).Error)
 			assert.Equal(t, token.Key, preserved.Key)
 
-			largeTokenIDs := make([]int, 7000)
+			largeTokenIDs := make([]int, distributionRiskMaxUserTokens)
 			for index := range largeTokenIDs {
 				largeTokenIDs[index] = 100_000_000 + index
 			}
 			largeEvidence := `{"padding":"` + strings.Repeat("x", 70*1024) + `"}`
 			largeEvent := &model.DistributionRiskEvent{UserID: 7, Evidence: model.DistributionRiskJSON(largeEvidence)}
-			require.NoError(t, model.CreateDistributionRiskEvent(largeEvent, false, largeTokenIDs))
+			require.NoError(t, model.CreateDistributionRiskEvent(largeEvent, true, largeTokenIDs))
 			var roundTripped model.DistributionRiskEvent
 			require.NoError(t, db.First(&roundTripped, largeEvent.ID).Error)
 			assert.Greater(t, len(roundTripped.TokenIDs), 64*1024)
 			assert.Equal(t, largeEvidence, string(roundTripped.Evidence))
+			var largeHoldCount int64
+			require.NoError(t, db.Model(&model.DistributionRiskHold{}).Where("event_id = ?", largeEvent.ID).Count(&largeHoldCount).Error)
+			assert.EqualValues(t, len(largeTokenIDs), largeHoldCount)
 
 			falsePositive := &model.DistributionRiskEvent{UserID: 7, Score: 65, Level: "medium", Evidence: `{"ips":["192.0.2.1"]}`}
 			require.NoError(t, model.CreateDistributionRiskEvent(falsePositive, true, []int{41}))
@@ -183,6 +335,15 @@ func TestDistributionRiskPersistenceDatabaseMatrix(t *testing.T) {
 			held, err = model.IsDistributionRiskTokenHeld(41)
 			require.NoError(t, err)
 			assert.False(t, held)
+
+			manyTokenIDs := append(slices.Clone(largeTokenIDs), token.Id)
+			largeConfirmed := &model.DistributionRiskEvent{UserID: user.Id, Score: 90, Level: "high"}
+			require.NoError(t, model.CreateDistributionRiskEvent(largeConfirmed, false, manyTokenIDs))
+			reviewedTokens, err = model.ReviewDistributionRiskEvent(largeConfirmed.ID, model.DistributionRiskConfirmed, 9, "large incident review")
+			require.NoError(t, err)
+			assert.Equal(t, manyTokenIDs, reviewedTokens)
+			require.NoError(t, db.First(&preserved, token.Id).Error)
+			assert.Equal(t, common.TokenStatusDisabled, preserved.Status)
 
 			now := time.Now().Unix()
 			resolved := model.DistributionRiskEvent{
@@ -314,6 +475,193 @@ func TestCheckDistributionRiskEnforcesAndKeepsPersistedHoldWithoutRedis(t *testi
 	stillBlocked, err := CheckDistributionRisk(newDistributionRiskTestContext(), 7, 41, "192.0.2.4", "agent-4", "session-4")
 	require.NoError(t, err)
 	assert.True(t, stillBlocked.Blocked, "persisted high-risk holds must survive Redis failure")
+}
+
+func TestRefreshDistributionRiskHoldCacheRetainsOtherPendingIncident(t *testing.T) {
+	previousDB := model.DB
+	previousRedis := common.RDB
+	previousRedisEnabled := common.RedisEnabled
+	previousDatabaseType := common.MainDatabaseType()
+	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/distribution-risk-holds.db"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	model.DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.DistributionRiskEvent{}, &model.DistributionRiskHold{}))
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	common.RDB = client
+	common.RedisEnabled = true
+	distributionRiskHoldCache.Store(41, distributionRiskHoldCacheEntry{held: false, expiresAt: time.Now().Add(time.Minute)})
+	require.NoError(t, client.SAdd(context.Background(), distributionRiskHoldEventsKey(41), "legacy-pending-hold").Err())
+	t.Cleanup(func() {
+		assert.NoError(t, client.Close())
+		server.Close()
+		assert.NoError(t, sqlDB.Close())
+		model.DB = previousDB
+		common.RDB = previousRedis
+		common.RedisEnabled = previousRedisEnabled
+		common.SetMainDatabaseType(previousDatabaseType)
+		distributionRiskHoldCache.Delete(41)
+	})
+
+	first := &model.DistributionRiskEvent{UserID: 7, ScopeKind: "token", ScopeID: 41}
+	second := &model.DistributionRiskEvent{UserID: 7, ScopeKind: "user", ScopeID: 7}
+	require.NoError(t, model.CreateDistributionRiskEvent(first, true, []int{41}))
+	require.NoError(t, model.CreateDistributionRiskEvent(second, true, []int{41}))
+	_, err = model.ReviewDistributionRiskEvent(first.ID, model.DistributionRiskFalsePositive, 9, "shared network")
+	require.NoError(t, err)
+
+	RefreshDistributionRiskHoldCache([]int{41}, first.ID)
+	blocked, err := distributionRiskTokenBlocked(context.Background(), 41)
+	require.NoError(t, err)
+	assert.True(t, blocked, "reviewing one incident must leave the token blocked by the other pending incident")
+}
+
+func TestDistributionRiskEscalationCreatesReviewableHighRiskEvent(t *testing.T) {
+	previousDB := model.DB
+	previousRedis := common.RDB
+	previousRedisEnabled := common.RedisEnabled
+	previousDatabaseType := common.MainDatabaseType()
+	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/distribution-risk-escalation.db"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	model.DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.DistributionRiskEvent{}, &model.DistributionRiskHold{}))
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	common.RDB = client
+	common.RedisEnabled = true
+	t.Cleanup(func() {
+		assert.NoError(t, client.Close())
+		server.Close()
+		assert.NoError(t, sqlDB.Close())
+		model.DB = previousDB
+		common.RDB = previousRedis
+		common.RedisEnabled = previousRedisEnabled
+		common.SetMainDatabaseType(previousDatabaseType)
+	})
+
+	scopeKey := "dr:v1:{user:7}"
+	medium := distributionRiskScopeResult{
+		ScopeKey: scopeKey, DayKey: scopeKey + ":day:20261124", ScopeKind: "user", ScopeID: 7,
+		UserID: 7, TriggerTokenID: 41, Score: 65, Level: "medium",
+		CategoryScores: map[string]int{"network": 30, "activity": 30}, TokenIDs: []int{41},
+	}
+	mediumID, created, err := persistDistributionRiskEvent(context.Background(), &medium, distribution_risk_setting.ModeEnforce, false)
+	require.NoError(t, err)
+	assert.True(t, created)
+	assert.Positive(t, mediumID)
+
+	high := medium
+	high.Score, high.Level = 90, "high"
+	high.CategoryScores = map[string]int{"network": 50, "activity": 50}
+	highID, created, err := persistDistributionRiskEvent(context.Background(), &high, distribution_risk_setting.ModeEnforce, true)
+	require.NoError(t, err)
+	assert.True(t, created, "a same-day escalation must not be suppressed by the earlier medium event")
+	assert.NotEqual(t, mediumID, highID)
+	held, err := model.IsDistributionRiskTokenHeld(41)
+	require.NoError(t, err)
+	assert.True(t, held)
+	assert.Equal(t, int64(1), client.SCard(context.Background(), distributionRiskHoldEventsKey(41)).Val())
+}
+
+func TestCheckDistributionRiskReappliesThrottleForDuplicateEvent(t *testing.T) {
+	previousDB := model.DB
+	previousRedis := common.RDB
+	previousRedisEnabled := common.RedisEnabled
+	previousDatabaseType := common.MainDatabaseType()
+	previousSetting := distribution_risk_setting.GetSnapshot()
+	previousLastPrune := distributionRiskLastPrune.Load()
+	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/distribution-risk-duplicate.db"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	model.DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.DistributionRiskEvent{}, &model.DistributionRiskHold{}))
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	common.RDB = client
+	common.RedisEnabled = true
+	distributionRiskLastPrune.Store(0)
+	t.Cleanup(func() {
+		_, restoreErr := config.GlobalConfig.Update("distribution_risk_setting", map[string]string{
+			"enabled": strconv.FormatBool(previousSetting.Enabled), "started_at": strconv.FormatInt(previousSetting.StartedAt, 10),
+			"ip_floor": strconv.Itoa(previousSetting.IPFloor), "user_agent_floor": strconv.Itoa(previousSetting.UserAgentFloor),
+			"session_floor":             strconv.Itoa(previousSetting.SessionFloor),
+			"requests_per_minute_floor": strconv.Itoa(previousSetting.RequestsPerMinute),
+			"concurrency_floor":         strconv.Itoa(previousSetting.ConcurrencyFloor),
+			"min_requests":              strconv.Itoa(previousSetting.MinRequests), "min_active_days": strconv.Itoa(previousSetting.MinActiveDays),
+		})
+		assert.NoError(t, restoreErr)
+		assert.NoError(t, client.Close())
+		server.Close()
+		assert.NoError(t, sqlDB.Close())
+		model.DB = previousDB
+		common.RDB = previousRedis
+		common.RedisEnabled = previousRedisEnabled
+		common.SetMainDatabaseType(previousDatabaseType)
+		distributionRiskHoldCache.Delete(41)
+		distributionRiskLastPrune.Store(previousLastPrune)
+	})
+
+	now := time.Now().UTC()
+	_, err = config.GlobalConfig.Update("distribution_risk_setting", map[string]string{
+		"enabled": "true", "started_at": strconv.FormatInt(now.Add(-8*24*time.Hour).Unix(), 10),
+		"ip_floor": "1000", "user_agent_floor": "1000", "session_floor": "1000",
+		"requests_per_minute_floor": "100000", "concurrency_floor": "10000",
+		"min_requests": "100", "min_active_days": "3",
+	})
+	require.NoError(t, err)
+	require.Equal(t, distribution_risk_setting.ModeEnforce, distribution_risk_setting.CurrentMode())
+
+	baseline, err := common.Marshal(distributionRiskBaseline{
+		Days: 3, Requests: 300,
+		P95IPs: 100, P99IPs: 100, P95UserAgents: 100, P99UserAgents: 100,
+		P95Sessions: 100, P99Sessions: 100,
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+	date := now.Format("20060102")
+	ipValues, userAgentValues := make([]any, 100), make([]any, 100)
+	for index := range 100 {
+		ipValues[index] = fmt.Sprintf("baseline-ip-%d", index)
+		userAgentValues[index] = fmt.Sprintf("baseline-agent-%d", index)
+	}
+	for _, scopeKey := range []string{"dr:v1:{user:7}", "dr:v1:{token:41}"} {
+		require.NoError(t, client.Set(ctx, scopeKey+":baseline", baseline, 10*time.Minute).Err())
+		dayKey := scopeKey + ":day:" + date
+		require.NoError(t, client.SAdd(ctx, dayKey+":ips", ipValues...).Err())
+		require.NoError(t, client.SAdd(ctx, dayKey+":agents", userAgentValues...).Err())
+	}
+	require.NoError(t, client.SAdd(ctx, "dr:v1:{user:7}:day:"+date+":tokens", 41).Err())
+
+	first, err := CheckDistributionRisk(newDistributionRiskTestContext(), 7, 41, "new-ip-1", "new-agent-1", "session-1")
+	require.NoError(t, err)
+	assert.True(t, first.Blocked)
+	require.NotNil(t, first.Release)
+	first.Release()
+	assert.NoError(t, client.Del(ctx, distributionRiskThrottleKey(41)).Err())
+
+	second, err := CheckDistributionRisk(newDistributionRiskTestContext(), 7, 41, "new-ip-2", "new-agent-2", "session-2")
+	require.NoError(t, err)
+	assert.True(t, second.Blocked, "a deduplicated medium event must still reapply its throttle")
+	require.NotNil(t, second.Release)
+	second.Release()
+
+	var eventCount int64
+	require.NoError(t, db.Model(&model.DistributionRiskEvent{}).Count(&eventCount).Error)
+	assert.EqualValues(t, 2, eventCount, "the duplicate signal must not create another event")
 }
 
 func newDistributionRiskTestContext() *gin.Context {

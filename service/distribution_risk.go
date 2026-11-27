@@ -21,10 +21,15 @@ import (
 )
 
 const (
-	distributionRiskEvidenceTTL = 32 * 24 * time.Hour
-	distributionRiskHoldTTL     = time.Minute
-	distributionRiskThrottleTTL = 5 * time.Minute
-	distributionRiskDBCacheTTL  = 5 * time.Second
+	distributionRiskEvidenceTTL    = 32 * 24 * time.Hour
+	distributionRiskThrottleTTL    = 5 * time.Minute
+	distributionRiskDBCacheTTL     = 5 * time.Second
+	distributionRiskPruneInterval  = time.Hour
+	distributionRiskMaxIPEvidence  = 10_000
+	distributionRiskMaxUAEvidence  = 10_000
+	distributionRiskMaxSessions    = 10_000
+	distributionRiskMaxUserTokens  = 10_000
+	distributionRiskEvidenceSample = 100
 )
 
 type DistributionRiskDecision struct {
@@ -57,23 +62,32 @@ type distributionRiskBaseline struct {
 }
 
 type distributionRiskEvidence struct {
-	IPs        []string `json:"ips"`
-	UserAgents []string `json:"user_agents"`
-	Sessions   []string `json:"session_hashes"`
+	IPs               []string `json:"ips"`
+	UserAgents        []string `json:"user_agents"`
+	Sessions          []string `json:"session_hashes"`
+	Truncated         bool     `json:"truncated,omitempty"`
+	SampleLimit       int      `json:"sample_limit,omitempty"`
+	TokenIDsTruncated bool     `json:"token_ids_truncated,omitempty"`
 }
 
 type distributionRiskScopeResult struct {
-	ScopeKey       string
-	DayKey         string
-	ScopeKind      string
-	ScopeID        int
-	UserID         int
-	TriggerTokenID int
-	Current        distributionRiskSample
-	Score          int
-	Level          string
-	CategoryScores map[string]int
-	TokenIDs       []int
+	ScopeKey          string
+	DayKey            string
+	ScopeKind         string
+	ScopeID           int
+	UserID            int
+	TriggerTokenID    int
+	Current           distributionRiskSample
+	Score             int
+	Level             string
+	CategoryScores    map[string]int
+	TokenIDs          []int
+	TokenIDsTruncated bool
+}
+
+type distributionRiskInflightLease struct {
+	key    string
+	member string
 }
 
 type distributionRiskHoldCacheEntry struct {
@@ -83,12 +97,53 @@ type distributionRiskHoldCacheEntry struct {
 
 var distributionRiskHoldCache sync.Map
 var distributionRiskLastPrune atomic.Int64
+var distributionRiskPruneOnce sync.Once
+
+func StartDistributionRiskPruneTask() {
+	distributionRiskPruneOnce.Do(func() {
+		go func() {
+			maybePruneDistributionRiskData()
+			ticker := time.NewTicker(distributionRiskPruneInterval)
+			defer ticker.Stop()
+			for range ticker.C {
+				maybePruneDistributionRiskData()
+			}
+		}()
+	})
+}
 
 const distributionRiskObserveScript = `
+local evidence_ttl = tonumber(ARGV[2])
+local function add_bounded(set_key, value, limit, overflow_key)
+  if value == '' then
+    return
+  end
+  if redis.call('SISMEMBER', set_key, value) == 1 then
+    redis.call('EXPIRE', set_key, evidence_ttl)
+    if redis.call('EXISTS', overflow_key) == 1 then
+      redis.call('EXPIRE', overflow_key, evidence_ttl)
+    end
+    return
+  end
+  if redis.call('SCARD', set_key) < limit then
+    redis.call('SADD', set_key, value)
+    redis.call('EXPIRE', set_key, evidence_ttl)
+  else
+    redis.call('SET', overflow_key, '1', 'EX', evidence_ttl)
+  end
+end
+add_bounded(KEYS[4], ARGV[4], tonumber(ARGV[9]), KEYS[8])
+add_bounded(KEYS[5], ARGV[5], tonumber(ARGV[10]), KEYS[9])
+add_bounded(KEYS[6], ARGV[6], tonumber(ARGV[11]), KEYS[10])
+if ARGV[8] == 'user' then
+  add_bounded(KEYS[7], ARGV[7], tonumber(ARGV[12]), KEYS[11])
+end
 local requests = redis.call('HINCRBY', KEYS[1], 'requests', 1)
 local rate = redis.call('INCR', KEYS[2])
 redis.call('EXPIRE', KEYS[2], ARGV[1])
-local inflight = redis.call('INCR', KEYS[3])
+redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', ARGV[14])
+redis.call('ZADD', KEYS[3], ARGV[13], ARGV[15])
+local inflight = redis.call('ZCARD', KEYS[3])
 redis.call('EXPIRE', KEYS[3], ARGV[3])
 local peak_rate = tonumber(redis.call('HGET', KEYS[1], 'peak_rate') or '0')
 local peak_concurrent = tonumber(redis.call('HGET', KEYS[1], 'peak_concurrent') or '0')
@@ -104,11 +159,12 @@ redis.call('EXPIRE', KEYS[1], ARGV[2])
 return {requests, peak_rate, peak_concurrent}`
 
 const distributionRiskReleaseScript = `
-local value = redis.call('DECR', KEYS[1])
-if value < 0 then
-  redis.call('SET', KEYS[1], 0)
+redis.call('ZREM', KEYS[1], ARGV[1])
+local value = redis.call('ZCARD', KEYS[1])
+if value == 0 then
+  redis.call('DEL', KEYS[1])
 end
-return math.max(value, 0)`
+return value`
 
 // CheckDistributionRisk observes relay traffic after the request has been
 // validated. The returned release function closes the small concurrency
@@ -158,18 +214,22 @@ func CheckDistributionRisk(c *gin.Context, userID, tokenID int, ip, userAgent, s
 		{kind: "token", id: tokenID},
 	}
 	var releaseOnce sync.Once
-	var scopeKeys []string
+	var leases []distributionRiskInflightLease
 	results := make([]distributionRiskScopeResult, 0, len(scopes))
+	requestMember := c.GetString(common.RequestIdKey)
+	if requestMember == "" {
+		requestMember = common.NewRequestId()
+	}
 	for _, scope := range scopes {
-		result, releaseKey, err := observeDistributionRiskScope(c.Request.Context(), scope.kind, scope.id, tokenID, userID, date, now, ip, userAgent, hashedSession)
+		result, releaseKey, releaseMember, err := observeDistributionRiskScope(c.Request.Context(), scope.kind, scope.id, tokenID, userID, date, now, ip, userAgent, hashedSession, requestMember)
 		if err != nil {
-			for _, key := range scopeKeys {
-				_ = common.RDB.Eval(context.Background(), distributionRiskReleaseScript, []string{key}).Err()
+			for _, lease := range leases {
+				_ = common.RDB.Eval(context.Background(), distributionRiskReleaseScript, []string{lease.key}, lease.member).Err()
 			}
 			common.SysLog(common.LogText("distribution risk observation failed: %s", err.Error()))
 			return decision, nil
 		}
-		scopeKeys = append(scopeKeys, releaseKey)
+		leases = append(leases, distributionRiskInflightLease{key: releaseKey, member: releaseMember})
 		baseline, err := loadDistributionRiskBaseline(c.Request.Context(), result.ScopeKey, now)
 		if err != nil {
 			common.SysLog(common.LogText("distribution risk baseline lookup failed: %s", err.Error()))
@@ -186,8 +246,8 @@ func CheckDistributionRisk(c *gin.Context, userID, tokenID int, ip, userAgent, s
 	}
 	decision.Release = func() {
 		releaseOnce.Do(func() {
-			for _, key := range scopeKeys {
-				if err := common.RDB.Eval(context.Background(), distributionRiskReleaseScript, []string{key}).Err(); err != nil {
+			for _, lease := range leases {
+				if err := common.RDB.Eval(context.Background(), distributionRiskReleaseScript, []string{lease.key}, lease.member).Err(); err != nil {
 					common.SysLog(common.LogText("distribution risk concurrency release failed: %s", err.Error()))
 				}
 			}
@@ -197,9 +257,11 @@ func CheckDistributionRisk(c *gin.Context, userID, tokenID int, ip, userAgent, s
 		return decision, nil
 	}
 	mode := distribution_risk_setting.CurrentMode()
-	for _, result := range results {
+	for index := range results {
+		result := &results[index]
 		persistent := result.Level == "high" && result.Score >= 80 && countPositiveDistributionRiskCategories(result.CategoryScores) >= 2
-		if _, err := persistDistributionRiskEvent(c.Request.Context(), result, mode, persistent && mode == distribution_risk_setting.ModeEnforce); err != nil {
+		_, _, err := persistDistributionRiskEvent(c.Request.Context(), result, mode, persistent && mode == distribution_risk_setting.ModeEnforce)
+		if err != nil {
 			common.SysLog(common.LogText("distribution risk event write failed: %s", err.Error()))
 			continue
 		}
@@ -208,10 +270,7 @@ func CheckDistributionRisk(c *gin.Context, userID, tokenID int, ip, userAgent, s
 		}
 		if persistent {
 			for _, id := range result.TokenIDs {
-				distributionRiskHoldCache.Delete(id)
-				if err := common.RDB.Set(c.Request.Context(), distributionRiskHoldKey(id), "1", distributionRiskHoldTTL).Err(); err != nil {
-					common.SysLog(common.LogText("distribution risk hold cache write failed: %s", err.Error()))
-				}
+				distributionRiskHoldCache.Store(id, distributionRiskHoldCacheEntry{held: true, expiresAt: time.Now().Add(distributionRiskDBCacheTTL)})
 			}
 			decision.Blocked = slicesContainsInt(result.TokenIDs, tokenID)
 		} else if result.Score >= 60 {
@@ -229,70 +288,40 @@ func CheckDistributionRisk(c *gin.Context, userID, tokenID int, ip, userAgent, s
 	return decision, nil
 }
 
-func observeDistributionRiskScope(ctx context.Context, scopeKind string, scopeID, tokenID, userID int, date string, now time.Time, ip, userAgent, session string) (distributionRiskScopeResult, string, error) {
+func observeDistributionRiskScope(ctx context.Context, scopeKind string, scopeID, tokenID, userID int, date string, now time.Time, ip, userAgent, session, requestMember string) (distributionRiskScopeResult, string, string, error) {
 	scopeKey := fmt.Sprintf("dr:v1:{%s:%d}", scopeKind, scopeID)
 	dayKey := scopeKey + ":day:" + date
 	minuteKey := scopeKey + ":minute:" + strconv.FormatInt(now.Unix()/60, 10)
-	inflightKey := scopeKey + ":inflight"
-	pipe := common.RDB.Pipeline()
-	if ip != "" {
-		pipe.SAdd(ctx, dayKey+":ips", ip)
-		pipe.Expire(ctx, dayKey+":ips", distributionRiskEvidenceTTL)
-	}
-	if userAgent != "" {
-		userAgent = trimDistributionRiskValue(userAgent, 512)
-		pipe.SAdd(ctx, dayKey+":agents", userAgent)
-		pipe.Expire(ctx, dayKey+":agents", distributionRiskEvidenceTTL)
-	}
-	if session != "" {
-		pipe.SAdd(ctx, dayKey+":sessions", session)
-		pipe.Expire(ctx, dayKey+":sessions", distributionRiskEvidenceTTL)
-	}
-	pipe.Expire(ctx, dayKey+":stats", distributionRiskEvidenceTTL)
-	if scopeKind == "user" {
-		pipe.SAdd(ctx, dayKey+":tokens", tokenID)
-		pipe.Expire(ctx, dayKey+":tokens", distributionRiskEvidenceTTL)
-	}
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-		return distributionRiskScopeResult{}, "", err
-	}
-	observed, err := common.RDB.Eval(ctx, distributionRiskObserveScript, []string{dayKey + ":stats", minuteKey, inflightKey}, 120, int(distributionRiskEvidenceTTL.Seconds()), int((36 * time.Hour).Seconds())).Slice()
+	inflightKey := scopeKey + ":inflight:active"
+	ip = trimDistributionRiskValue(ip, 128)
+	userAgent = trimDistributionRiskValue(userAgent, 512)
+	observed, err := common.RDB.Eval(ctx, distributionRiskObserveScript, []string{
+		dayKey + ":stats", minuteKey, inflightKey, dayKey + ":ips", dayKey + ":agents",
+		dayKey + ":sessions", dayKey + ":tokens", dayKey + ":ips:overflow",
+		dayKey + ":agents:overflow", dayKey + ":sessions:overflow", dayKey + ":tokens:overflow",
+	}, 120, int(distributionRiskEvidenceTTL.Seconds()), int((36 * time.Hour).Seconds()),
+		ip, userAgent, session, tokenID, scopeKind,
+		distributionRiskMaxIPEvidence, distributionRiskMaxUAEvidence,
+		distributionRiskMaxSessions, distributionRiskMaxUserTokens,
+		now.Unix(), now.Add(-36*time.Hour).Unix(), requestMember,
+	).Slice()
 	if err != nil || len(observed) != 3 {
 		if err == nil {
 			err = errors.New("invalid distribution risk counter response")
 		}
-		return distributionRiskScopeResult{}, "", err
+		return distributionRiskScopeResult{}, "", "", err
 	}
 	countsPipe := common.RDB.Pipeline()
 	ipCount := countsPipe.SCard(ctx, dayKey+":ips")
 	uaCount := countsPipe.SCard(ctx, dayKey+":agents")
 	sessionCount := countsPipe.SCard(ctx, dayKey+":sessions")
-	var tokenIDsCmd *redis.StringSliceCmd
-	if scopeKind == "user" {
-		tokenIDsCmd = countsPipe.SMembers(ctx, dayKey+":tokens")
-	}
 	if _, err := countsPipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-		_ = common.RDB.Eval(context.Background(), distributionRiskReleaseScript, []string{inflightKey}).Err()
-		return distributionRiskScopeResult{}, "", err
+		_ = common.RDB.Eval(context.Background(), distributionRiskReleaseScript, []string{inflightKey}, requestMember).Err()
+		return distributionRiskScopeResult{}, "", "", err
 	}
 	requests := int(toDistributionRiskInt(observed[0]))
 	peakRate := int(toDistributionRiskInt(observed[1]))
 	peakConcurrent := int(toDistributionRiskInt(observed[2]))
-	ids := []int{tokenID}
-	if tokenIDsCmd != nil {
-		values, err := tokenIDsCmd.Result()
-		if err != nil {
-			_ = common.RDB.Eval(context.Background(), distributionRiskReleaseScript, []string{inflightKey}).Err()
-			return distributionRiskScopeResult{}, "", err
-		}
-		ids = make([]int, 0, len(values))
-		for _, value := range values {
-			id, err := strconv.Atoi(value)
-			if err == nil && id > 0 && !slices.Contains(ids, id) {
-				ids = append(ids, id)
-			}
-		}
-	}
 	return distributionRiskScopeResult{
 		ScopeKey: scopeKey, DayKey: dayKey, ScopeKind: scopeKind, ScopeID: scopeID,
 		UserID: userID, TriggerTokenID: tokenID,
@@ -300,17 +329,68 @@ func observeDistributionRiskScope(ctx context.Context, scopeKind string, scopeID
 			IPs: int(ipCount.Val()), UserAgents: int(uaCount.Val()), Sessions: int(sessionCount.Val()),
 			Requests: requests, PeakRate: peakRate, PeakConcurrent: peakConcurrent,
 		},
-		TokenIDs: ids,
-	}, inflightKey, nil
+		TokenIDs: []int{tokenID},
+	}, inflightKey, requestMember, nil
 }
 
-func distributionRiskSetValues(ctx context.Context, key string) []string {
-	values, err := common.RDB.SMembers(ctx, key).Result()
+func distributionRiskSetValues(ctx context.Context, key, overflowKey string) ([]string, bool, error) {
+	pipe := common.RDB.Pipeline()
+	countCommand := pipe.SCard(ctx, key)
+	valuesCommand := pipe.SRandMemberN(ctx, key, int64(distributionRiskEvidenceSample))
+	overflowCommand := pipe.Exists(ctx, overflowKey)
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, false, err
+	}
+	count, err := countCommand.Result()
 	if err != nil {
-		return nil
+		return nil, false, err
+	}
+	values, err := valuesCommand.Result()
+	if err != nil {
+		return nil, false, err
+	}
+	overflow, err := overflowCommand.Result()
+	if err != nil {
+		return nil, false, err
 	}
 	sort.Strings(values)
-	return values
+	return values, overflow > 0 || count > int64(len(values)), nil
+}
+
+func distributionRiskUserTokenIDs(ctx context.Context, dayKey string, triggerTokenID int) ([]int, bool, error) {
+	tokenKey := dayKey + ":tokens"
+	pipe := common.RDB.Pipeline()
+	countCommand := pipe.SCard(ctx, tokenKey)
+	valuesCommand := pipe.SMembers(ctx, tokenKey)
+	overflowCommand := pipe.Exists(ctx, dayKey+":tokens:overflow")
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, false, err
+	}
+	count, err := countCommand.Result()
+	if err != nil {
+		return nil, false, err
+	}
+	values, err := valuesCommand.Result()
+	if err != nil {
+		return nil, false, err
+	}
+	overflow, err := overflowCommand.Result()
+	if err != nil {
+		return nil, false, err
+	}
+	ids := make([]int, 0, len(values)+1)
+	for _, value := range values {
+		id, err := strconv.Atoi(value)
+		if err != nil || id <= 0 {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if triggerTokenID > 0 && !slices.Contains(ids, triggerTokenID) {
+		ids = append(ids, triggerTokenID)
+	}
+	sort.Ints(ids)
+	return ids, overflow > 0 || count > int64(len(values)), nil
 }
 
 func loadDistributionRiskBaseline(ctx context.Context, scopeKey string, now time.Time) (distributionRiskBaseline, error) {
@@ -430,38 +510,61 @@ func assessDistributionRiskCategory(value, p95, p99, floor int) int {
 	return 0
 }
 
-func persistDistributionRiskEvent(ctx context.Context, result distributionRiskScopeResult, mode string, hold bool) (bool, error) {
+func persistDistributionRiskEvent(ctx context.Context, result *distributionRiskScopeResult, mode string, hold bool) (int64, bool, error) {
 	modeKey := "shadow"
 	if mode == distribution_risk_setting.ModeEnforce {
 		modeKey = "enforce"
 	}
-	dedupeKey := result.ScopeKey + ":event:" + strings.TrimPrefix(result.DayKey, result.ScopeKey+":day:") + ":" + modeKey + ":" + strconv.Itoa(result.TriggerTokenID)
-	created, err := common.RDB.SetNX(ctx, dedupeKey, "1", 48*time.Hour).Result()
+	dedupeKey := result.ScopeKey + ":event:" + strings.TrimPrefix(result.DayKey, result.ScopeKey+":day:") + ":" + modeKey + ":" + result.Level + ":" + strconv.Itoa(result.TriggerTokenID)
+	// Keep an in-progress claim short so a process crash before the database
+	// write cannot suppress a reviewable incident for the full retention window.
+	created, err := common.RDB.SetNX(ctx, dedupeKey, "pending", 30*time.Second).Result()
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if !created {
-		return false, nil
+		return 0, false, nil
 	}
-	evidence := distributionRiskEvidence{
-		IPs:        distributionRiskSetValues(ctx, result.DayKey+":ips"),
-		UserAgents: distributionRiskSetValues(ctx, result.DayKey+":agents"),
-		Sessions:   distributionRiskSetValues(ctx, result.DayKey+":sessions"),
+	if result.ScopeKind == "user" {
+		result.TokenIDs, result.TokenIDsTruncated, err = distributionRiskUserTokenIDs(ctx, result.DayKey, result.TriggerTokenID)
+		if err != nil {
+			_ = common.RDB.Del(ctx, dedupeKey).Err()
+			return 0, false, fmt.Errorf("load distribution risk user token evidence: %w", err)
+		}
 	}
+	evidence := distributionRiskEvidence{}
+	var ipTruncated, userAgentTruncated, sessionTruncated bool
+	if evidence.IPs, ipTruncated, err = distributionRiskSetValues(ctx, result.DayKey+":ips", result.DayKey+":ips:overflow"); err != nil {
+		_ = common.RDB.Del(ctx, dedupeKey).Err()
+		return 0, false, fmt.Errorf("load distribution risk IP evidence: %w", err)
+	}
+	if evidence.UserAgents, userAgentTruncated, err = distributionRiskSetValues(ctx, result.DayKey+":agents", result.DayKey+":agents:overflow"); err != nil {
+		_ = common.RDB.Del(ctx, dedupeKey).Err()
+		return 0, false, fmt.Errorf("load distribution risk user-agent evidence: %w", err)
+	}
+	if evidence.Sessions, sessionTruncated, err = distributionRiskSetValues(ctx, result.DayKey+":sessions", result.DayKey+":sessions:overflow"); err != nil {
+		_ = common.RDB.Del(ctx, dedupeKey).Err()
+		return 0, false, fmt.Errorf("load distribution risk session evidence: %w", err)
+	}
+	evidence.Truncated = ipTruncated || userAgentTruncated || sessionTruncated
+	if evidence.Truncated {
+		evidence.SampleLimit = distributionRiskEvidenceSample
+	}
+	evidence.TokenIDsTruncated = result.TokenIDsTruncated
 	tokenIDsJSON, err := common.Marshal(result.TokenIDs)
 	if err != nil {
 		_ = common.RDB.Del(ctx, dedupeKey).Err()
-		return false, err
+		return 0, false, err
 	}
 	categoriesJSON, err := common.Marshal(result.CategoryScores)
 	if err != nil {
 		_ = common.RDB.Del(ctx, dedupeKey).Err()
-		return false, err
+		return 0, false, err
 	}
 	evidenceJSON, err := common.Marshal(evidence)
 	if err != nil {
 		_ = common.RDB.Del(ctx, dedupeKey).Err()
-		return false, err
+		return 0, false, err
 	}
 	event := &model.DistributionRiskEvent{
 		UserID:         result.UserID,
@@ -475,28 +578,34 @@ func persistDistributionRiskEvent(ctx context.Context, result distributionRiskSc
 	}
 	if err := model.CreateDistributionRiskEvent(event, hold, result.TokenIDs); err != nil {
 		_ = common.RDB.Del(ctx, dedupeKey).Err()
-		return false, err
+		return 0, false, err
+	}
+	if err := common.RDB.Set(ctx, dedupeKey, strconv.FormatInt(event.ID, 10), 48*time.Hour).Err(); err != nil {
+		common.SysLog(common.LogText("distribution risk event deduplication cache write failed: %s", err.Error()))
 	}
 	if hold {
 		for _, id := range result.TokenIDs {
 			distributionRiskHoldCache.Delete(id)
+			if err := common.RDB.SAdd(ctx, distributionRiskHoldEventsKey(id), event.ID).Err(); err != nil {
+				common.SysLog(common.LogText("distribution risk hold cache write failed: %s", err.Error()))
+			}
 		}
 	}
-	return true, nil
+	return event.ID, true, nil
 }
 
 func distributionRiskTokenBlocked(ctx context.Context, tokenID int) (bool, error) {
-	key := distributionRiskHoldKey(tokenID)
+	key := distributionRiskHoldEventsKey(tokenID)
 	if common.RedisEnabled && common.RDB != nil {
-		_, err := common.RDB.Get(ctx, key).Result()
-		if err == nil {
+		count, err := common.RDB.SCard(ctx, key).Result()
+		if err == nil && count > 0 {
 			return true, nil
 		}
-		if !errors.Is(err, redis.Nil) {
+		if err != nil {
 			return model.IsDistributionRiskTokenHeld(tokenID)
 		}
-		if cached, ok := cachedDistributionRiskHoldValue(tokenID); ok && !cached.held {
-			return false, nil
+		if cached, ok := cachedDistributionRiskHoldValue(tokenID); ok {
+			return cached.held, nil
 		}
 	}
 	return cachedDistributionRiskHold(tokenID)
@@ -512,7 +621,14 @@ func cachedDistributionRiskHold(tokenID int) (bool, error) {
 	}
 	distributionRiskHoldCache.Store(tokenID, distributionRiskHoldCacheEntry{held: held, expiresAt: time.Now().Add(distributionRiskDBCacheTTL)})
 	if held && common.RedisEnabled && common.RDB != nil {
-		_ = common.RDB.Set(context.Background(), distributionRiskHoldKey(tokenID), "1", distributionRiskHoldTTL).Err()
+		eventIDs, err := model.DistributionRiskTokenHoldEventIDs(tokenID)
+		if err == nil && len(eventIDs) > 0 {
+			members := make([]any, 0, len(eventIDs))
+			for _, eventID := range eventIDs {
+				members = append(members, eventID)
+			}
+			_ = common.RDB.SAdd(context.Background(), distributionRiskHoldEventsKey(tokenID), members...).Err()
+		}
 	}
 	return held, nil
 }
@@ -530,12 +646,37 @@ func cachedDistributionRiskHoldValue(tokenID int) (distributionRiskHoldCacheEntr
 	return entry, true
 }
 
-func InvalidateDistributionRiskHoldCache(tokenIDs []int) {
+func RefreshDistributionRiskHoldCache(tokenIDs []int, reviewedEventID int64) {
 	for _, tokenID := range tokenIDs {
 		distributionRiskHoldCache.Delete(tokenID)
-		if common.RedisEnabled && common.RDB != nil {
-			if err := common.RDB.Del(context.Background(), distributionRiskHoldKey(tokenID)).Err(); err != nil {
-				common.SysLog(common.LogText("distribution risk hold cache clear failed: %s", err.Error()))
+		held, err := model.IsDistributionRiskTokenHeld(tokenID)
+		if err != nil {
+			common.SysLog(common.LogText("distribution risk hold refresh failed: %s", err.Error()))
+			continue
+		}
+		if held {
+			distributionRiskHoldCache.Store(tokenID, distributionRiskHoldCacheEntry{held: true, expiresAt: time.Now().Add(distributionRiskDBCacheTTL)})
+		}
+		if !common.RedisEnabled || common.RDB == nil {
+			continue
+		}
+		if err := common.RDB.SRem(context.Background(), distributionRiskHoldEventsKey(tokenID), reviewedEventID).Err(); err != nil {
+			common.SysLog(common.LogText("distribution risk hold cache clear failed: %s", err.Error()))
+		}
+		if held {
+			eventIDs, err := model.DistributionRiskTokenHoldEventIDs(tokenID)
+			if err != nil {
+				common.SysLog(common.LogText("distribution risk hold refresh failed: %s", err.Error()))
+				continue
+			}
+			members := make([]any, 0, len(eventIDs))
+			for _, eventID := range eventIDs {
+				members = append(members, eventID)
+			}
+			if len(members) > 0 {
+				if err := common.RDB.SAdd(context.Background(), distributionRiskHoldEventsKey(tokenID), members...).Err(); err != nil {
+					common.SysLog(common.LogText("distribution risk hold refresh failed: %s", err.Error()))
+				}
 			}
 		}
 	}
@@ -575,15 +716,15 @@ func maybePruneDistributionRiskData() {
 	if now.Unix()-last < int64(time.Hour/time.Second) {
 		return
 	}
+	if !distributionRiskLastPrune.CompareAndSwap(last, now.Unix()) {
+		return
+	}
 	if common.RedisEnabled && common.RDB != nil {
 		acquired, err := common.RDB.SetNX(context.Background(), "dr:v1:prune-lock", "1", time.Hour).Result()
 		if err != nil || !acquired {
 			return
 		}
-	} else if !distributionRiskLastPrune.CompareAndSwap(last, now.Unix()) {
-		return
 	}
-	distributionRiskLastPrune.Store(now.Unix())
 	if err := model.PruneDistributionRiskData(now); err != nil {
 		common.SysLog(common.LogText("distribution risk data pruning failed: %s", err.Error()))
 	}
@@ -597,8 +738,8 @@ func distributionRiskSuppressKey(scopeKind string, scopeID int) string {
 	return fmt.Sprintf("dr:v1:suppress:%s:%d", scopeKind, scopeID)
 }
 
-func distributionRiskHoldKey(tokenID int) string {
-	return fmt.Sprintf("dr:v1:hold:token:%d", tokenID)
+func distributionRiskHoldEventsKey(tokenID int) string {
+	return fmt.Sprintf("dr:v1:hold:token:%d:events", tokenID)
 }
 
 func distributionRiskFlaggedDayKey(scopeKey, date string) string {

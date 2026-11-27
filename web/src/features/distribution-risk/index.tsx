@@ -27,6 +27,7 @@ import {
   getInitialTablePageSize,
   useDataTable,
 } from '@/components/data-table'
+import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -37,7 +38,7 @@ import {
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
-import { ROLE } from '@/lib/roles'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { listDistributionRiskEvents } from './api'
@@ -84,7 +85,6 @@ export function DistributionRiskPage() {
     pageSize: getInitialTablePageSize(TABLE_STATE_KEY, 20),
   }))
   const [eventID, setEventID] = useState<number | null>(null)
-  const isSuperAdmin = user?.role === ROLE.SUPER_ADMIN
 
   const invalidDateRange =
     draftFilters.start_timestamp !== undefined &&
@@ -189,6 +189,69 @@ export function DistributionRiskPage() {
     setPagination((current) => ({ ...current, pageIndex: 0 }))
   }
 
+  let eventListContent = null
+  if (!canRead) {
+    eventListContent = (
+      <Alert variant='destructive'>
+        <AlertDescription>
+          {t('You do not have permission to view risk events')}
+        </AlertDescription>
+      </Alert>
+    )
+  } else if (eventsQuery.isError && !eventsQuery.data) {
+    eventListContent = (
+      <ErrorState
+        title={t('Failed to load risk events')}
+        description={getServerErrorMessage(eventsQuery.error)}
+        onRetry={() => void eventsQuery.refetch()}
+        className='min-h-0 flex-1'
+      />
+    )
+  } else {
+    eventListContent = (
+      <DataTablePage
+        table={table}
+        columns={columns}
+        isLoading={eventsQuery.isPending}
+        isFetching={eventsQuery.isFetching}
+        emptyTitle={t('No risk events')}
+        className='h-auto min-h-0 flex-1'
+        pinnedColumns={[{ columnId: 'details', side: 'right' }]}
+        applyHeaderSize
+        getColumnClassName={() => 'py-2'}
+        tableClassName='[&_[data-slot=table]]:text-[13px] [&_[data-slot=table]_td]:text-[13px] [&_[data-slot=table]_td_*]:text-[13px] [&_[data-slot=table]_th]:text-[13px] [&_[data-slot=table]_th_*]:text-[13px]'
+        toolbar={
+          <DistributionRiskFilterBar
+            table={table}
+            filters={draftFilters}
+            onChange={onFilterChange}
+            onSearch={applyFilters}
+            onReset={resetFilters}
+            isFetching={eventsQuery.isFetching}
+            actionEnd={
+              <div className='flex items-center gap-2'>
+                <DistributionRiskExportDialog filters={queryFilters} />
+                <Button
+                  type='button'
+                  size='icon-sm'
+                  variant='outline'
+                  aria-label={t('Refresh')}
+                  title={t('Refresh')}
+                  disabled={eventsQuery.isFetching}
+                  onClick={() => void eventsQuery.refetch()}
+                >
+                  <RefreshCw
+                    className={eventsQuery.isFetching ? 'animate-spin' : ''}
+                  />
+                </Button>
+              </div>
+            }
+          />
+        }
+      />
+    )
+  }
+
   return (
     <SectionPageLayout fixedContent>
       <SectionPageLayout.Title>{t('Risk logs')}</SectionPageLayout.Title>
@@ -200,16 +263,11 @@ export function DistributionRiskPage() {
             })}
           </Badge>
         )}
-        {isSuperAdmin && (
+        {canManage && (
           <Button
             size='sm'
             variant='outline'
-            render={
-              <Link
-                to='/system-settings/security/$section'
-                params={{ section: 'distribution-risk' }}
-              />
-            }
+            render={<Link to='/distribution-risk/settings' />}
           >
             <Settings2 data-icon='inline-start' />
             {t('Detection settings')}
@@ -225,56 +283,7 @@ export function DistributionRiskPage() {
               </AlertDescription>
             </Alert>
           )}
-          {canRead ? (
-            <DataTablePage
-              table={table}
-              columns={columns}
-              isLoading={eventsQuery.isPending}
-              isFetching={eventsQuery.isFetching}
-              emptyTitle={t('No risk events')}
-              className='h-auto min-h-0 flex-1'
-              pinnedColumns={[{ columnId: 'details', side: 'right' }]}
-              applyHeaderSize
-              getColumnClassName={() => 'py-2'}
-              tableClassName='[&_[data-slot=table]]:text-[13px] [&_[data-slot=table]_td]:text-[13px] [&_[data-slot=table]_td_*]:text-[13px] [&_[data-slot=table]_th]:text-[13px] [&_[data-slot=table]_th_*]:text-[13px]'
-              toolbar={
-                <DistributionRiskFilterBar
-                  table={table}
-                  filters={draftFilters}
-                  onChange={onFilterChange}
-                  onSearch={applyFilters}
-                  onReset={resetFilters}
-                  isFetching={eventsQuery.isFetching}
-                  actionEnd={
-                    <div className='flex items-center gap-2'>
-                      <DistributionRiskExportDialog filters={queryFilters} />
-                      <Button
-                        type='button'
-                        size='icon-sm'
-                        variant='outline'
-                        aria-label={t('Refresh')}
-                        title={t('Refresh')}
-                        disabled={eventsQuery.isFetching}
-                        onClick={() => void eventsQuery.refetch()}
-                      >
-                        <RefreshCw
-                          className={
-                            eventsQuery.isFetching ? 'animate-spin' : ''
-                          }
-                        />
-                      </Button>
-                    </div>
-                  }
-                />
-              }
-            />
-          ) : (
-            <Alert variant='destructive'>
-              <AlertDescription>
-                {t('You do not have permission to view risk events')}
-              </AlertDescription>
-            </Alert>
-          )}
+          {eventListContent}
         </div>
         <DistributionRiskEventDialog
           key={eventID ?? 'closed'}

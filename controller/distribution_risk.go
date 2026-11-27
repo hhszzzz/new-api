@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -16,9 +17,12 @@ import (
 )
 
 type distributionRiskEvidenceResponse struct {
-	IPs        []string `json:"ips"`
-	UserAgents []string `json:"user_agents"`
-	Sessions   []string `json:"session_hashes"`
+	IPs               []string `json:"ips"`
+	UserAgents        []string `json:"user_agents"`
+	Sessions          []string `json:"session_hashes"`
+	Truncated         bool     `json:"truncated,omitempty"`
+	SampleLimit       int      `json:"sample_limit,omitempty"`
+	TokenIDsTruncated bool     `json:"token_ids_truncated,omitempty"`
 }
 
 type distributionRiskTokenResponse struct {
@@ -67,8 +71,8 @@ func GetDistributionRiskConfig(c *gin.Context) {
 
 func UpdateDistributionRiskConfig(c *gin.Context) {
 	var update distributionRiskConfigUpdate
-	if err := c.ShouldBindJSON(&update); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid distribution risk settings"})
+	if err := common.DecodeJson(c.Request.Body, &update); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid distribution risk settings"))
 		return
 	}
 	current := distribution_risk_setting.GetSnapshot()
@@ -101,7 +105,7 @@ func UpdateDistributionRiskConfig(c *gin.Context) {
 		proposed.MinActiveDays = *update.MinActiveDays
 	}
 	if err := proposed.ValidateConfig(); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid distribution risk settings"))
 		return
 	}
 	values := map[string]string{
@@ -116,7 +120,7 @@ func UpdateDistributionRiskConfig(c *gin.Context) {
 		"distribution_risk_setting.min_active_days":           strconv.Itoa(proposed.MinActiveDays),
 	}
 	if err := model.UpdateOptionsBulk(values); err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to update distribution risk settings"))
 		return
 	}
 	GetDistributionRiskConfig(c)
@@ -125,24 +129,24 @@ func UpdateDistributionRiskConfig(c *gin.Context) {
 func ListDistributionRiskEvents(c *gin.Context) {
 	status := strings.TrimSpace(c.Query("status"))
 	if status != "" && status != "all" && status != model.DistributionRiskPending && status != model.DistributionRiskConfirmed && status != model.DistributionRiskFalsePositive {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid event status"})
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid event status"))
 		return
 	}
 	level := strings.TrimSpace(c.Query("level"))
 	if level != "" && level != "all" && level != "medium" && level != "high" {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid risk level"})
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid risk level"))
 		return
 	}
 	scopeKind := strings.TrimSpace(c.Query("scope_kind"))
 	if scopeKind != "" && scopeKind != "all" && scopeKind != "user" && scopeKind != "token" {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid event scope"})
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid event scope"))
 		return
 	}
 	filters := model.DistributionRiskEventFilters{Status: status, Level: level, ScopeKind: scopeKind}
 	if rawUserID := strings.TrimSpace(c.Query("user_id")); rawUserID != "" {
 		userID, err := strconv.Atoi(rawUserID)
 		if err != nil || userID <= 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid user ID"})
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid user ID"))
 			return
 		}
 		filters.UserID = userID
@@ -152,7 +156,7 @@ func ListDistributionRiskEvents(c *gin.Context) {
 	if startTimestamp != "" {
 		parsed, err := strconv.ParseInt(startTimestamp, 10, 64)
 		if err != nil || parsed <= 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid event time range"})
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid event time range"))
 			return
 		}
 		filters.StartTime = parsed
@@ -161,13 +165,13 @@ func ListDistributionRiskEvents(c *gin.Context) {
 	if endTimestamp != "" {
 		parsed, err := strconv.ParseInt(endTimestamp, 10, 64)
 		if err != nil || parsed <= 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid event time range"})
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid event time range"))
 			return
 		}
 		filters.EndTime = parsed
 	}
 	if filters.StartTime > 0 && filters.EndTime > 0 && filters.StartTime > filters.EndTime {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid event time range"})
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid event time range"))
 		return
 	}
 	page, err := strconv.Atoi(c.DefaultQuery("page", "1"))
@@ -178,26 +182,30 @@ func ListDistributionRiskEvents(c *gin.Context) {
 	if err != nil || pageSize < 1 || pageSize > 100 {
 		pageSize = 20
 	}
+	maxInt := int(^uint(0) >> 1)
+	if page > 1 && page-1 > maxInt/pageSize {
+		page = 1
+	}
 	events, total, err := model.ListDistributionRiskEvents(filters, (page-1)*pageSize, pageSize)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load distribution risk events"))
 		return
 	}
 	pending, err := model.CountPendingDistributionRiskEvents()
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load distribution risk events"))
 		return
 	}
 	displayNames, err := model.GetDistributionRiskEventDisplayNames(events)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load distribution risk events"))
 		return
 	}
 	items := make([]distributionRiskEventResponse, 0, len(events))
 	for index := range events {
 		item, err := distributionRiskEventSummary(&events[index], displayNames)
 		if err != nil {
-			common.ApiError(c, err)
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load distribution risk events"))
 			return
 		}
 		items = append(items, item)
@@ -210,7 +218,7 @@ func ListDistributionRiskEvents(c *gin.Context) {
 func GetDistributionRiskEvent(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid event ID"})
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid event ID"))
 		return
 	}
 	event, err := model.GetDistributionRiskEvent(id)
@@ -220,18 +228,18 @@ func GetDistributionRiskEvent(c *gin.Context) {
 	}
 	displayNames, err := model.GetDistributionRiskEventDisplayNames([]model.DistributionRiskEvent{*event})
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load distribution risk event"))
 		return
 	}
 	response, err := distributionRiskEventSummary(event, displayNames)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load distribution risk event"))
 		return
 	}
 	var evidence distributionRiskEvidenceResponse
 	if event.Evidence != "" {
 		if err := common.UnmarshalJsonStr(string(event.Evidence), &evidence); err != nil {
-			common.ApiError(c, err)
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load distribution risk event"))
 			return
 		}
 	}
@@ -242,21 +250,21 @@ func GetDistributionRiskEvent(c *gin.Context) {
 func ReviewDistributionRiskEvent(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid event ID"})
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid event ID"))
 		return
 	}
 	var request struct {
 		Decision string `json:"decision"`
 		Reason   string `json:"reason"`
 	}
-	if err := c.ShouldBindJSON(&request); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid review request"})
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid review request"))
 		return
 	}
 	request.Decision = strings.TrimSpace(request.Decision)
 	request.Reason = strings.TrimSpace(request.Reason)
-	if request.Reason == "" || len(request.Reason) > 512 {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Review reason is required and must not exceed 512 characters"})
+	if request.Reason == "" || utf8.RuneCountInString(request.Reason) > 512 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Review reason is required and must not exceed 512 characters"))
 		return
 	}
 	event, err := model.GetDistributionRiskEvent(id)
@@ -269,7 +277,7 @@ func ReviewDistributionRiskEvent(c *gin.Context) {
 		writeDistributionRiskEventError(c, err)
 		return
 	}
-	service.InvalidateDistributionRiskHoldCache(tokenIDs)
+	service.RefreshDistributionRiskHoldCache(tokenIDs, id)
 	if request.Decision == model.DistributionRiskFalsePositive {
 		service.SuppressDistributionRisk(event, tokenIDs)
 	}
@@ -279,7 +287,7 @@ func ReviewDistributionRiskEvent(c *gin.Context) {
 		Content: fmt.Sprintf("event_id=%d decision=%s", id, request.Decision),
 	})
 	markAuditLogged(c)
-	c.JSON(http.StatusOK, gin.H{"success": true, "message": "Distribution risk event reviewed"})
+	common.ApiSuccessT(c, "Distribution risk event reviewed", nil)
 }
 
 func distributionRiskEventSummary(event *model.DistributionRiskEvent, displayNames model.DistributionRiskEventDisplayNames) (distributionRiskEventResponse, error) {
@@ -307,11 +315,17 @@ func distributionRiskEventSummary(event *model.DistributionRiskEvent, displayNam
 
 func writeDistributionRiskEventError(c *gin.Context, err error) {
 	status := http.StatusInternalServerError
+	message := "Failed to process distribution risk event"
 	switch {
 	case errors.Is(err, model.ErrDistributionRiskNotFound):
 		status = http.StatusNotFound
-	case errors.Is(err, model.ErrDistributionRiskNotPending), errors.Is(err, model.ErrDistributionRiskDecision):
+		message = "Distribution risk event not found"
+	case errors.Is(err, model.ErrDistributionRiskNotPending):
 		status = http.StatusConflict
+		message = "Distribution risk event is no longer pending"
+	case errors.Is(err, model.ErrDistributionRiskDecision):
+		status = http.StatusBadRequest
+		message = "Invalid distribution risk decision"
 	}
-	c.JSON(status, gin.H{"success": false, "message": err.Error()})
+	common.ApiErrorStatus(c, status, common.NewMessage(message))
 }

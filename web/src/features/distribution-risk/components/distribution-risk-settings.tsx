@@ -20,6 +20,14 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+} from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 
@@ -102,32 +110,41 @@ export function DistributionRiskSettings(props: Props) {
     min_requests: props.config.min_requests,
     min_active_days: props.config.min_active_days,
   })
+  const invalidSetting = numericSettings.find((field) => {
+    const value = draft[field.key]
+    return !Number.isInteger(value) || value < field.min || value > field.max
+  })
   return (
     <section className='space-y-4 border-b pb-5'>
       <div className='flex flex-wrap items-center justify-between gap-3'>
-        <div className='flex items-center gap-3'>
+        <Field orientation='horizontal' className='items-start gap-3'>
           <Switch
+            id='distribution-risk-enabled'
             checked={draft.enabled}
             onCheckedChange={(enabled) =>
               setDraft((current) => ({ ...current, enabled }))
             }
-            aria-label={t('Enable distribution risk detection')}
           />
-          <div>
-            <h3 className='text-sm font-semibold'>{t('Detection settings')}</h3>
-            <p className='text-muted-foreground text-xs'>
+          <FieldContent>
+            <FieldLabel
+              htmlFor='distribution-risk-enabled'
+              className='text-sm font-semibold'
+            >
+              {t('Enable distribution risk detection')}
+            </FieldLabel>
+            <FieldDescription className='text-xs'>
               {t(
                 'Enabling starts a seven-day shadow period before enforcement.'
               )}
-            </p>
-          </div>
-        </div>
+            </FieldDescription>
+          </FieldContent>
+        </Field>
         <div className='flex items-center gap-2'>
           <span className='text-muted-foreground text-sm'>
             {t('Mode')}: {t(modeLabel(props.config.mode))}
           </span>
           <Button
-            disabled={props.isSaving}
+            disabled={props.isSaving || invalidSetting !== undefined}
             onClick={() => props.onSave(draft)}
             size='sm'
           >
@@ -135,15 +152,32 @@ export function DistributionRiskSettings(props: Props) {
           </Button>
         </div>
       </div>
-      <div className='grid grid-cols-1 gap-x-5 gap-y-3 sm:grid-cols-2 lg:grid-cols-4'>
+      <FieldGroup className='grid grid-cols-1 gap-x-5 gap-y-3 sm:grid-cols-2 lg:grid-cols-4'>
         {numericSettings.map((field) => (
-          <label className='space-y-1.5' key={field.key}>
-            <span className='text-xs font-medium'>{t(field.label)}</span>
+          <Field
+            key={field.key}
+            data-invalid={invalidSetting?.key === field.key}
+            className='gap-1.5'
+          >
+            <FieldLabel
+              htmlFor={`distribution-risk-${field.key}`}
+              className='text-xs font-medium'
+            >
+              {t(field.label)}
+            </FieldLabel>
             <Input
+              id={`distribution-risk-${field.key}`}
               type='number'
               min={field.min}
               max={field.max}
+              step={1}
               value={draft[field.key]}
+              aria-invalid={invalidSetting?.key === field.key}
+              aria-describedby={
+                invalidSetting?.key === field.key
+                  ? `${field.key}-error`
+                  : undefined
+              }
               onChange={(event) =>
                 setDraft((current) => ({
                   ...current,
@@ -151,9 +185,17 @@ export function DistributionRiskSettings(props: Props) {
                 }))
               }
             />
-          </label>
+            {invalidSetting?.key === field.key && (
+              <FieldError id={`${field.key}-error`} className='text-xs'>
+                {t('Enter a whole number between {{min}} and {{max}}.', {
+                  min: field.min,
+                  max: field.max,
+                })}
+              </FieldError>
+            )}
+          </Field>
         ))}
-      </div>
+      </FieldGroup>
     </section>
   )
 }

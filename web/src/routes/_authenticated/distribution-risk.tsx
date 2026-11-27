@@ -35,12 +35,7 @@ export const Route = createFileRoute('/_authenticated/distribution-risk')({
       ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK,
       ADMIN_PERMISSION_ACTIONS.READ
     )
-    const canManage = hasPermission(
-      user,
-      ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK,
-      ADMIN_PERMISSION_ACTIONS.MANAGE
-    )
-    if (!user || user.role < ROLE.ADMIN || (!canRead && !canManage)) {
+    if (!user || user.role < ROLE.ADMIN || !canRead) {
       throw redirect({ to: '/403' })
     }
   },

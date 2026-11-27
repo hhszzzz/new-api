@@ -89,7 +89,10 @@ func CurrentMode() string {
 	if !current.Enabled {
 		return ModeDisabled
 	}
-	if current.StartedAt <= 0 || time.Now().Unix() < current.StartedAt+int64(ShadowDays*24*time.Hour/time.Second) {
+	startedAt := current.StartedAt
+	now := time.Now().Unix()
+	shadowPeriod := int64(ShadowDays * 24 * time.Hour / time.Second)
+	if startedAt <= 0 || startedAt > now || now-startedAt < shadowPeriod {
 		return ModeShadow
 	}
 	return ModeEnforce

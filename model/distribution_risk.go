@@ -18,6 +18,7 @@ const (
 	DistributionRiskPending       = "pending"
 	DistributionRiskConfirmed     = "confirmed"
 	DistributionRiskFalsePositive = "false_positive"
+	distributionRiskHoldBatchSize = 500
 )
 
 var (
@@ -139,7 +140,7 @@ func CreateDistributionRiskEvent(event *DistributionRiskEvent, hold bool, tokenI
 				TokenID: tokenID, UserID: event.UserID, EventID: event.ID, CreatedAt: event.CreatedAt,
 			})
 		}
-		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "token_id"}, {Name: "event_id"}}, DoNothing: true}).Create(&holds).Error
+		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "token_id"}, {Name: "event_id"}}, DoNothing: true}).CreateInBatches(&holds, distributionRiskHoldBatchSize).Error
 	})
 }
 
@@ -272,6 +273,18 @@ func IsDistributionRiskTokenHeld(tokenID int) (bool, error) {
 	return count > 0, err
 }
 
+func DistributionRiskTokenHoldEventIDs(tokenID int) ([]int64, error) {
+	if tokenID <= 0 {
+		return nil, nil
+	}
+	if DB == nil {
+		return nil, errors.New("main database is not initialized")
+	}
+	var eventIDs []int64
+	err := DB.Model(&DistributionRiskHold{}).Where("token_id = ?", tokenID).Order("event_id asc").Pluck("event_id", &eventIDs).Error
+	return eventIDs, err
+}
+
 func DistributionRiskEventTokenIDs(event *DistributionRiskEvent) ([]int, error) {
 	if event == nil || strings.TrimSpace(string(event.TokenIDs)) == "" {
 		return nil, nil
@@ -305,15 +318,21 @@ func ReviewDistributionRiskEvent(id int64, decision string, reviewerID int, reas
 			return err
 		}
 		if decision == DistributionRiskConfirmed && len(tokenIDs) > 0 {
-			var tokens []Token
-			if err := tx.Where("user_id = ? AND id IN ?", event.UserID, tokenIDs).Find(&tokens).Error; err != nil {
-				return err
+			tokens := make([]Token, 0)
+			for chunk := range slices.Chunk(tokenIDs, 500) {
+				var chunkTokens []Token
+				if err := tx.Where("user_id = ? AND id IN ?", event.UserID, chunk).Find(&chunkTokens).Error; err != nil {
+					return err
+				}
+				tokens = append(tokens, chunkTokens...)
 			}
 			if err := invalidateTokensCache(tokens); err != nil {
 				return fmt.Errorf("invalidate contributing token cache: %w", err)
 			}
-			if err := tx.Model(&Token{}).Where("user_id = ? AND id IN ?", event.UserID, tokenIDs).Update("status", common.TokenStatusDisabled).Error; err != nil {
-				return err
+			for chunk := range slices.Chunk(tokenIDs, 500) {
+				if err := tx.Model(&Token{}).Where("user_id = ? AND id IN ?", event.UserID, chunk).Update("status", common.TokenStatusDisabled).Error; err != nil {
+					return err
+				}
 			}
 		}
 		now := time.Now().Unix()

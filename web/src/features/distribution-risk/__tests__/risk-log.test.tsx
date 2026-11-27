@@ -100,24 +100,24 @@ describe('risk log listing', () => {
     const user = userEvent.setup()
     renderListing()
     await screen.findByRole('button', { name: 'Details' })
-    const main = within(screen.getByRole('main'))
-    expect(main.getByRole('columnheader', { name: 'User' })).toBeVisible()
-    expect(main.getByRole('columnheader', { name: 'Token' })).toBeVisible()
-    expect(main.getByRole('columnheader', { name: 'Risk' })).toBeVisible()
-    expect(main.getByText('Confirmed')).toBeVisible()
-    expect(main.queryByRole('columnheader', { name: 'Status' })).toBeNull()
+    const page = within(document.body)
+    expect(page.getByRole('columnheader', { name: 'User' })).toBeVisible()
+    expect(page.getByRole('columnheader', { name: 'Token' })).toBeVisible()
+    expect(page.getByRole('columnheader', { name: 'Risk' })).toBeVisible()
+    expect(page.getByText('Confirmed')).toBeVisible()
+    expect(page.queryByRole('columnheader', { name: 'Status' })).toBeNull()
     expect(
-      main.queryByRole('columnheader', { name: 'Risk event ID' })
+      page.queryByRole('columnheader', { name: 'Risk event ID' })
     ).toBeNull()
-    expect(main.queryByRole('columnheader', { name: 'Scope' })).toBeNull()
+    expect(page.queryByRole('columnheader', { name: 'Scope' })).toBeNull()
     expect(
-      main.queryByRole('columnheader', { name: 'Review reason' })
+      page.queryByRole('columnheader', { name: 'Review reason' })
     ).toBeNull()
-    expect(main.getByText('alice')).toBeVisible()
-    expect(main.getByText('production')).toBeVisible()
-    expect(main.queryByText('#17')).not.toBeInTheDocument()
+    expect(page.getByText('alice')).toBeVisible()
+    expect(page.getByText('production')).toBeVisible()
+    expect(page.queryByText('#17')).not.toBeInTheDocument()
     expect(
-      main.getByRole('button', { name: /\d{4}-\d{2}-\d{2} 00:00:00 ~/ })
+      page.getByRole('button', { name: /\d{4}-\d{2}-\d{2} 00:00:00 ~/ })
     ).toBeVisible()
     expect(listDistributionRiskEvents).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -128,7 +128,7 @@ describe('risk log listing', () => {
       20,
       expect.any(AbortSignal)
     )
-    expect(main.queryByText('SYNTHETIC DEMO DATA')).not.toBeInTheDocument()
+    expect(page.queryByText('SYNTHETIC DEMO DATA')).not.toBeInTheDocument()
     vi.mocked(listDistributionRiskEvents).mockResolvedValue({
       items: [event(43)],
       total: 1,
@@ -137,11 +137,23 @@ describe('risk log listing', () => {
       page_size: 20,
     })
     await user.click(
-      within(screen.getByRole('main')).getByRole('button', {
+      within(document.body).getByRole('button', {
         name: 'Search',
       })
     )
     expect(await screen.findByRole('button', { name: 'Details' })).toBeVisible()
+  })
+
+  it('shows a retryable error instead of an empty state when the first load fails', async () => {
+    vi.mocked(listDistributionRiskEvents).mockRejectedValue(
+      new Error('risk listing unavailable')
+    )
+    renderListing()
+
+    expect(await screen.findByText('Failed to load risk events')).toBeVisible()
+    expect(screen.getByText('risk listing unavailable')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible()
+    expect(screen.queryByText('No risk events')).not.toBeInTheDocument()
   })
 
   it('keeps the last result and pending count after a failed refresh', async () => {
@@ -158,7 +170,7 @@ describe('risk log listing', () => {
     renderListing()
     await screen.findByRole('button', { name: 'Details' })
     await user.click(
-      within(screen.getByRole('main')).getByRole('button', {
+      within(document.body).getByRole('button', {
         name: 'Refresh',
       })
     )
@@ -181,6 +193,45 @@ describe('risk log listing', () => {
 })
 
 describe('risk event details', () => {
+  it('discloses when event evidence is a bounded sample', async () => {
+    vi.mocked(getDistributionRiskEvent).mockResolvedValueOnce({
+      ...event(42),
+      evidence: {
+        ips: ['198.51.100.25'],
+        user_agents: ['synthetic-browser'],
+        session_hashes: ['session-hash-value'],
+        truncated: true,
+        sample_limit: 100,
+        token_ids_truncated: true,
+      },
+    })
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DistributionRiskEventDialog
+          eventID={42}
+          canManage={false}
+          onOpenChange={vi.fn()}
+          onReviewed={vi.fn()}
+        />
+      </QueryClientProvider>
+    )
+
+    expect(
+      await screen.findByText(
+        'This event shows a sample of up to 100 values per evidence type.'
+      )
+    ).toBeVisible()
+    expect(
+      await screen.findByText(
+        'Additional contributing tokens were omitted after the storage limit was reached.'
+      )
+    ).toBeVisible()
+  })
+
   it('shows review attribution and handles an event whose detailed evidence expired', async () => {
     vi.mocked(getDistributionRiskEvent).mockResolvedValueOnce({
       ...event(42),
@@ -271,5 +322,41 @@ describe('risk event details', () => {
       await screen.findByRole('heading', { name: 'Risk event' })
     ).toBeVisible()
     expect(getDistributionRiskEvent).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears a review reason when closing before opening another event', async () => {
+    vi.mocked(getDistributionRiskEvent).mockImplementation(async (id) => ({
+      ...event(id),
+      status: 'pending',
+      reviewed_at: 0,
+      reviewer_id: 0,
+      review_reason: '',
+    }))
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const onOpenChange = vi.fn()
+    const user = userEvent.setup()
+    const view = (eventID: number) => (
+      <QueryClientProvider client={queryClient}>
+        <DistributionRiskEventDialog
+          eventID={eventID}
+          canManage
+          onOpenChange={onOpenChange}
+          onReviewed={vi.fn()}
+        />
+      </QueryClientProvider>
+    )
+
+    const rendered = render(view(42))
+    const reason = await screen.findByRole('textbox', { name: 'Review reason' })
+    await user.type(reason, 'Reviewed the first event')
+    await user.keyboard('{Escape}')
+
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+    rendered.rerender(view(43))
+    expect(
+      await screen.findByRole('textbox', { name: 'Review reason' })
+    ).toHaveValue('')
   })
 })
