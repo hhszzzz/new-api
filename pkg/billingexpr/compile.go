@@ -291,6 +291,69 @@ func extractUsedUsageKeys(prog *vm.Program) map[string]bool {
 	return keys
 }
 
+type requestInputDependencyCollector struct {
+	dependencies  RequestInputDependencies
+	uninspectable bool
+}
+
+func (collector *requestInputDependencyCollector) Visit(node *ast.Node) {
+	call, ok := (*node).(*ast.CallNode)
+	if !ok {
+		return
+	}
+	callee, ok := call.Callee.(*ast.IdentifierNode)
+	if !ok || callee.Value != "param" && callee.Value != "header" {
+		return
+	}
+	if len(call.Arguments) != 1 {
+		collector.uninspectable = true
+		return
+	}
+	value, ok := call.Arguments[0].(*ast.StringNode)
+	if !ok {
+		collector.uninspectable = true
+		return
+	}
+	if callee.Value == "param" {
+		if path := strings.TrimSpace(value.Value); path != "" {
+			collector.dependencies.ParamPaths = append(collector.dependencies.ParamPaths, path)
+		}
+	} else {
+		if name := strings.ToLower(strings.TrimSpace(value.Value)); name != "" {
+			collector.dependencies.HeaderNames = append(collector.dependencies.HeaderNames, name)
+		}
+	}
+}
+
+// RequestInputDependencies lists the request body paths and headers read by
+// a tiered billing expression. Request processors use these paths to prevent
+// a priced request from changing the values the frozen expression evaluated.
+type RequestInputDependencies struct {
+	ParamPaths  []string
+	HeaderNames []string
+}
+
+func RequestInputDependenciesForExpression(exprStr string) (RequestInputDependencies, error) {
+	if exprStr == "" {
+		return RequestInputDependencies{}, nil
+	}
+	_, body := ParseExprVersion(exprStr)
+	tree, err := parser.Parse(body)
+	if err != nil {
+		return RequestInputDependencies{}, fmt.Errorf("expr parse error: %w", err)
+	}
+	collector := requestInputDependencyCollector{}
+	ast.Walk(&tree.Node, &collector)
+	if collector.uninspectable {
+		return RequestInputDependencies{}, fmt.Errorf("billing request dependencies must use literal param/header names")
+	}
+	slices.Sort(collector.dependencies.ParamPaths)
+	collector.dependencies.ParamPaths = slices.Compact(collector.dependencies.ParamPaths)
+	slices.Sort(collector.dependencies.HeaderNames)
+	collector.dependencies.HeaderNames = slices.Compact(collector.dependencies.HeaderNames)
+	return collector.dependencies, nil
+}
+
 // UsedVars returns the set of identifier names referenced by an expression.
 // The result is cached alongside the compiled program. Returns nil for empty input.
 func UsedVars(exprStr string) map[string]bool {

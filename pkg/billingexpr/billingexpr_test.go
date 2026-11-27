@@ -41,6 +41,21 @@ func TestFixedPriceBranches(t *testing.T) {
 	}
 }
 
+func TestRequestInputDependencies(t *testing.T) {
+	dependencies, err := billingexpr.RequestInputDependenciesForExpression(`v1:p * (param("fast") == true ? 2 : 1) * (param("messages.#") > 20 ? 1.2 : 1) + param(" fast ") + (header("Anthropic-Beta") == "fast" ? 1 : 0)`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"fast", "messages.#"}, dependencies.ParamPaths)
+	assert.Equal(t, []string{"anthropic-beta"}, dependencies.HeaderNames)
+	dependencies, err = billingexpr.RequestInputDependenciesForExpression(`tier("base", p * 2)`)
+	require.NoError(t, err)
+	assert.Empty(t, dependencies.ParamPaths)
+	assert.Empty(t, dependencies.HeaderNames)
+	_, err = billingexpr.RequestInputDependenciesForExpression(`param("fast" + "_mode") == true ? tier("fast", p * 2) : tier("normal", p)`)
+	require.ErrorContains(t, err, "literal param/header names")
+	_, err = billingexpr.RequestInputDependenciesForExpression(`param("fast", "mode") == true ? tier("fast", p * 2) : tier("normal", p)`)
+	require.ErrorContains(t, err, "literal param/header names")
+}
+
 func TestFixedPriceRejectsInvalidLeavesIncludingUnselectedBranches(t *testing.T) {
 	for _, expression := range []string{
 		`true ? tier("ok", p) : tier("bad", fixed(-0.01))`,
