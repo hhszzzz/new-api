@@ -34,6 +34,7 @@ import {
 } from 'react'
 
 import {
+  createPriorityDrop,
   previewPriorityDrop,
   type PriorityDrop,
   type PriorityPosition,
@@ -573,7 +574,12 @@ export function useChannelPriorityDrag(options: DragOptions) {
           let position: PriorityPosition = 'same'
           if (offset < leadingEdge) position = leading
           else if (offset > trailingEdge) position = trailing
-          next = { id: current.id, target_id: current.hitTarget, position }
+          next = createPriorityDrop(
+            current.items,
+            current.id,
+            current.hitTarget,
+            position
+          )
         }
       } else {
         current.hitIndex = -1
@@ -703,11 +709,14 @@ export function useChannelPriorityDrag(options: DragOptions) {
       const target = latest.current.items[index + delta]
       if (!target) return
       latest.current.begin()
-      latest.current.select({
-        id,
-        target_id: target.id,
-        position: delta < 0 === latest.current.desc ? 'before' : 'after',
-      })
+      latest.current.select(
+        createPriorityDrop(
+          latest.current.items,
+          id,
+          target.id,
+          delta < 0 === latest.current.desc ? 'before' : 'after'
+        )
+      )
       void latest.current.commit()
     },
     [stop]

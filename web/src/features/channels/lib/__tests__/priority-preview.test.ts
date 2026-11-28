@@ -21,8 +21,10 @@ import { expect, test } from 'vitest'
 import type { Channel } from '../../types'
 import {
   applyPriorityPreview,
+  createPriorityDrop,
   previewPriorityDrop,
 } from '../channel-priority-order'
+import { aggregateChannelsByAggregate } from '../channel-utils'
 
 const channels = [
   { id: 4, priority: 100 },
@@ -91,4 +93,72 @@ test('server preview applies visible changes and keeps deterministic null-zero o
     [4, 0],
   ])
   expect(channels[0].priority).toBe(100)
+})
+
+test('aggregate-row priority moves carry aggregate IDs and preview the block priority', () => {
+  const children = [
+    {
+      id: 11,
+      name: 'child-11',
+      status: 1,
+      priority: 80,
+      weight: 1,
+      balance: 0,
+      used_quota: 0,
+      response_time: 1,
+      models: 'model',
+      group: 'default',
+      aggregate_id: 8,
+      aggregate_name: 'Shared upstream',
+    } as Channel,
+    {
+      id: 12,
+      name: 'child-12',
+      status: 1,
+      priority: 80,
+      weight: 1,
+      balance: 0,
+      used_quota: 0,
+      response_time: 1,
+      models: 'model',
+      group: 'default',
+      aggregate_id: 8,
+      aggregate_name: 'Shared upstream',
+    } as Channel,
+  ] as Channel[]
+  const solo = {
+    ...children[0],
+    id: 13,
+    name: 'solo',
+    aggregate_id: undefined,
+  }
+  const rows = aggregateChannelsByAggregate([...children, solo]) as Channel[]
+
+  expect(createPriorityDrop(rows, -8, 13, 'before')).toEqual({
+    id: -8,
+    target_id: 13,
+    position: 'before',
+    aggregate_id: 8,
+  })
+  expect(createPriorityDrop(rows, 13, -8, 'after')).toEqual({
+    id: 13,
+    target_id: -8,
+    position: 'after',
+    target_aggregate_id: 8,
+  })
+
+  const preview = applyPriorityPreview(
+    rows,
+    {
+      revision: 'aggregate-moved',
+      changes: [],
+      items: [
+        { id: 11, priority: 90 },
+        { id: 12, priority: 90 },
+        { id: 13, priority: 100 },
+      ],
+    },
+    true
+  )
+  expect(preview.find((row) => row.id === -8)?.priority).toBe(90)
 })

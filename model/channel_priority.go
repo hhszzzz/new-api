@@ -316,6 +316,11 @@ func planAggregatePriorityMove(items []ChannelPriority, aggregateMembers map[int
 	for _, id := range movingIDs {
 		movingSet[id] = true
 	}
+	for _, id := range targetIDs {
+		if movingSet[id] {
+			return nil, ErrChannelPriorityInvalid
+		}
+	}
 
 	targetPriority := byID[targetIDs[0]].value()
 	for _, id := range targetIDs[1:] {

@@ -68,6 +68,7 @@ const applied: PriorityOrder = {
 let current: PriorityOrder
 let requests: PriorityMove[]
 let failSave: boolean
+let aggregateRowsEnabled: boolean
 const pointerMethods = [
   'setPointerCapture',
   'releasePointerCapture',
@@ -111,6 +112,7 @@ beforeEach(() => {
   current = initial
   requests = []
   failSave = false
+  aggregateRowsEnabled = false
   localStorage.clear()
   for (const key of Object.values(CHANNEL_PRIORITY_GUIDE_KEYS)) {
     localStorage.setItem(key, 'seen')
@@ -132,6 +134,15 @@ beforeEach(() => {
         const desc = config?.params?.sort_order !== 'asc'
         const items = current.items
           .map(channel)
+          .map((item) =>
+            aggregateRowsEnabled && (item.id === 1 || item.id === 2)
+              ? {
+                  ...item,
+                  aggregate_id: 8,
+                  aggregate_name: 'Shared upstream',
+                }
+              : item
+          )
           .sort(
             (a, b) =>
               ((Number(a[field as keyof Channel]) || 0) -
@@ -192,7 +203,12 @@ async function mount(view: 'table' | 'card' = 'card', enabled = true) {
   const channels = createRoute({
     getParentRoute: () => authenticated,
     path: '/channels/',
-    validateSearch: (search) => ({ page: 1, pageSize: 10, ...search }),
+    validateSearch: (search) => ({
+      page: 1,
+      pageSize: 10,
+      aggregate_id: undefined as string[] | undefined,
+      ...search,
+    }),
     component: () => (
       <ChannelsProvider>
         <header>
@@ -256,6 +272,33 @@ test.each(['table', 'card'] as const)(
     expect(requests).toEqual([])
   }
 )
+
+test('aggregate-row reorder sends aggregate IDs to the server', async () => {
+  aggregateRowsEnabled = true
+  await mount()
+  fireEvent.keyDown(
+    screen.getByRole('button', { name: 'Reorder channel -8' }),
+    { key: 'ArrowDown' }
+  )
+  await waitFor(() =>
+    expect(requests.some((request) => !request.preview)).toBe(true)
+  )
+  expect(requests.find((request) => !request.preview)).toMatchObject({
+    aggregate_id: 8,
+    target_id: 3,
+  })
+})
+
+test('clicking an aggregate name writes the visible aggregate filter to the URL', async () => {
+  aggregateRowsEnabled = true
+  const { router } = await mount('card', false)
+  await userEvent
+    .setup()
+    .click(await screen.findByRole('button', { name: 'Shared upstream' }))
+  await waitFor(() =>
+    expect(router.state.location.search.aggregate_id).toEqual(['8'])
+  )
+})
 
 test.each(['table', 'card'] as const)(
   '%s keyboard reorder saves priority and undo restores it',
@@ -431,7 +474,11 @@ test.each([
       screen.getByRole('button', { name: 'Reorder channel 3' }),
       { pointerId: 1, button: 0, clientX: 20, clientY: 250 }
     )
-    fireEvent.pointerMove(scope, { pointerId: 1, clientX: 20, clientY: startY })
+    fireEvent.pointerMove(scope, {
+      pointerId: 1,
+      clientX: 20,
+      clientY: startY,
+    })
     await screen.findByText(hint)
     fireEvent.pointerMove(scope, {
       pointerId: 1,
