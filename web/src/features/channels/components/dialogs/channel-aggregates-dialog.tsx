@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { getRouteApi } from '@tanstack/react-router'
 import {
   Filter,
   Pencil,
@@ -73,6 +74,7 @@ import type {
 import { useChannels } from '../channels-provider'
 
 type Props = { open: boolean; onOpenChange: (open: boolean) => void }
+const route = getRouteApi('/_authenticated/channels/')
 
 type ClientPolicyValue = {
   mode: 'unrestricted' | 'allow' | 'deny'
@@ -122,10 +124,10 @@ function serializeClientPolicy(policy: ClientPolicyValue): string {
 export function ChannelAggregatesDialog(props: Props) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const navigate = route.useNavigate()
   const {
     currentAggregateId,
     setCurrentAggregateId,
-    setAggregateFilter,
     setPrefillAggregateId,
     setOpen,
   } = useChannels()
@@ -452,7 +454,7 @@ export function ChannelAggregatesDialog(props: Props) {
                         <div className='mt-1.5 flex flex-wrap gap-1'>
                           {aggregate.base_url && (
                             <StatusBadge
-                              label='URL'
+                              label={t('URL')}
                               variant='blue'
                               size='sm'
                               copyable={false}
@@ -460,7 +462,7 @@ export function ChannelAggregatesDialog(props: Props) {
                           )}
                           {aggregate.proxy && (
                             <StatusBadge
-                              label='Proxy'
+                              label={t('Proxy')}
                               variant='purple'
                               size='sm'
                               copyable={false}
@@ -468,7 +470,7 @@ export function ChannelAggregatesDialog(props: Props) {
                           )}
                           {aggregate.client_policy && (
                             <StatusBadge
-                              label='Policy'
+                              label={t('Policy')}
                               variant='warning'
                               size='sm'
                               copyable={false}
@@ -476,7 +478,7 @@ export function ChannelAggregatesDialog(props: Props) {
                           )}
                           {aggregate.header_override && (
                             <StatusBadge
-                              label='Headers'
+                              label={t('Headers')}
                               variant='neutral'
                               size='sm'
                               copyable={false}
@@ -502,7 +504,13 @@ export function ChannelAggregatesDialog(props: Props) {
                           variant='ghost'
                           size='icon-xs'
                           onClick={() => {
-                            setAggregateFilter(aggregate.id)
+                            navigate({
+                              search: (previous) => ({
+                                ...previous,
+                                page: undefined,
+                                aggregate_id: [String(aggregate.id)],
+                              }),
+                            })
                             props.onOpenChange(false)
                           }}
                           aria-label={t('Filter channels by this aggregate')}

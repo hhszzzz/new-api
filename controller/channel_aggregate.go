@@ -8,6 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -17,6 +18,14 @@ func GetChannelAggregates(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		for _, aggregate := range aggregates {
+			aggregate.BaseURL = ""
+			aggregate.Proxy = ""
+			aggregate.ClientPolicy = ""
+			aggregate.HeaderOverride = ""
+		}
 	}
 	common.ApiSuccess(c, aggregates)
 }
@@ -56,8 +65,23 @@ func GetChannelAggregateChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	canViewSensitiveConfig := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
 	for _, channel := range channels {
 		clearChannelInfo(channel)
+		if !canViewSensitiveConfig {
+			channel.Key = ""
+			channel.OpenAIOrganization = nil
+			channel.BaseURL = nil
+			channel.Other = ""
+			channel.Setting = nil
+			channel.ParamOverride = nil
+			channel.HeaderOverride = nil
+			channel.OtherSettings = ""
+			channel.AggregateBaseURL = ""
+			channel.AggregateProxy = ""
+			channel.AggregateClientPolicy = ""
+			channel.AggregateHeaderOverride = ""
+		}
 	}
 	populateChannelScheduleStates(channels)
 	common.ApiSuccess(c, channels)

@@ -9992,6 +9992,24 @@
     "{{count}} aggregates": "{{count}} 件の集約",
     "{{count}} auto-disabled": "{{count}} 件が自動無効化",
     "Active ({{active}}/{{total}})": "有効 ({{active}}/{{total}})",
-    "Inactive ({{active}}/{{total}})": "無効 ({{active}}/{{total}})"
+    "Inactive ({{active}}/{{total}})": "無効 ({{active}}/{{total}})",
+    "Channel is required": "チャネルが必要です",
+    "Invalid channel aggregate ID": "チャネル集約 ID が無効です",
+    "Channel aggregate {{id}} does not exist": "チャネル集約 {{id}} は存在しません",
+    "Channel aggregate is required": "チャネル集約が必要です",
+    "Balance mode must be Sum or Shared": "残高モードは合計または共有にしてください",
+    "Channel aggregate name is required": "チャネル集約名が必要です",
+    "Channel aggregate name is too long": "チャネル集約名が長すぎます",
+    "Channel aggregate remark is too long": "チャネル集約の備考が長すぎます",
+    "Channel aggregate base URL must be a valid HTTP or HTTPS URL": "チャネル集約のベース URL は有効な HTTP または HTTPS URL にしてください",
+    "Invalid channel aggregate proxy": "チャネル集約のプロキシが無効です",
+    "Invalid channel aggregate client policy": "チャネル集約のクライアントポリシーが無効です",
+    "Channel aggregate header override must be a JSON object": "チャネル集約のヘッダー上書きは JSON オブジェクトにしてください",
+    "Cannot inherit aggregate settings without an aggregate": "チャネル集約がない場合は集約設定を継承できません",
+    "No target channels selected": "対象チャネルが選択されていません",
+    "Select either an existing aggregate or a new aggregate": "既存の集約を選択するか、新しい集約を作成してください",
+    "One or more target channels no longer exist": "対象チャネルの一部が存在しません",
+    "Channel aggregate membership changed; retry the operation": "チャネル集約のメンバーが変更されました。操作を再試行してください",
+    "Invalid channel aggregate filter": "チャネル集約フィルターが無効です"
   }
 }

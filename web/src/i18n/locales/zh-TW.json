@@ -9992,6 +9992,24 @@
     "{{count}} aggregates": "{{count}} 個聚合",
     "{{count}} auto-disabled": "{{count}} 個自動停用",
     "Active ({{active}}/{{total}})": "啟用 ({{active}}/{{total}})",
-    "Inactive ({{active}}/{{total}})": "未啟用 ({{active}}/{{total}})"
+    "Inactive ({{active}}/{{total}})": "未啟用 ({{active}}/{{total}})",
+    "Channel is required": "必須指定渠道",
+    "Invalid channel aggregate ID": "渠道聚合 ID 無效",
+    "Channel aggregate {{id}} does not exist": "渠道聚合 {{id}} 不存在",
+    "Channel aggregate is required": "必須指定渠道聚合",
+    "Balance mode must be Sum or Shared": "餘額模式必須為加總或共用",
+    "Channel aggregate name is required": "渠道聚合名稱不得為空",
+    "Channel aggregate name is too long": "渠道聚合名稱過長",
+    "Channel aggregate remark is too long": "渠道聚合備註過長",
+    "Channel aggregate base URL must be a valid HTTP or HTTPS URL": "渠道聚合基礎 URL 必須是有效的 HTTP 或 HTTPS 網址",
+    "Invalid channel aggregate proxy": "渠道聚合代理網址無效",
+    "Invalid channel aggregate client policy": "渠道聚合用戶端原則無效",
+    "Channel aggregate header override must be a JSON object": "渠道聚合標頭覆寫必須是 JSON 物件",
+    "Cannot inherit aggregate settings without an aggregate": "未連結渠道聚合時無法繼承聚合設定",
+    "No target channels selected": "未選取目標渠道",
+    "Select either an existing aggregate or a new aggregate": "請選取現有聚合或建立新聚合",
+    "One or more target channels no longer exist": "一個或多個目標渠道已不存在",
+    "Channel aggregate membership changed; retry the operation": "渠道聚合成員關係已變更，請重試操作",
+    "Invalid channel aggregate filter": "渠道聚合篩選條件無效"
   }
 }

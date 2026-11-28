@@ -9992,6 +9992,24 @@
     "{{count}} aggregates": "{{count}} aggregates",
     "{{count}} auto-disabled": "{{count}} auto-disabled",
     "Active ({{active}}/{{total}})": "Active ({{active}}/{{total}})",
-    "Inactive ({{active}}/{{total}})": "Inactive ({{active}}/{{total}})"
+    "Inactive ({{active}}/{{total}})": "Inactive ({{active}}/{{total}})",
+    "Channel is required": "Channel is required",
+    "Invalid channel aggregate ID": "Invalid channel aggregate ID",
+    "Channel aggregate {{id}} does not exist": "Channel aggregate {{id}} does not exist",
+    "Channel aggregate is required": "Channel aggregate is required",
+    "Balance mode must be Sum or Shared": "Balance mode must be Sum or Shared",
+    "Channel aggregate name is required": "Channel aggregate name is required",
+    "Channel aggregate name is too long": "Channel aggregate name is too long",
+    "Channel aggregate remark is too long": "Channel aggregate remark is too long",
+    "Channel aggregate base URL must be a valid HTTP or HTTPS URL": "Channel aggregate base URL must be a valid HTTP or HTTPS URL",
+    "Invalid channel aggregate proxy": "Invalid channel aggregate proxy",
+    "Invalid channel aggregate client policy": "Invalid channel aggregate client policy",
+    "Channel aggregate header override must be a JSON object": "Channel aggregate header override must be a JSON object",
+    "Cannot inherit aggregate settings without an aggregate": "Cannot inherit aggregate settings without an aggregate",
+    "No target channels selected": "No target channels selected",
+    "Select either an existing aggregate or a new aggregate": "Select either an existing aggregate or a new aggregate",
+    "One or more target channels no longer exist": "One or more target channels no longer exist",
+    "Channel aggregate membership changed; retry the operation": "Channel aggregate membership changed; retry the operation",
+    "Invalid channel aggregate filter": "Invalid channel aggregate filter"
   }
 }

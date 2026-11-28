@@ -9992,6 +9992,24 @@
     "{{count}} aggregates": "{{count}} nhóm tổng hợp",
     "{{count}} auto-disabled": "{{count}} tự động tắt",
     "Active ({{active}}/{{total}})": "Hoạt động ({{active}}/{{total}})",
-    "Inactive ({{active}}/{{total}})": "Không hoạt động ({{active}}/{{total}})"
+    "Inactive ({{active}}/{{total}})": "Không hoạt động ({{active}}/{{total}})",
+    "Channel is required": "Cần có kênh",
+    "Invalid channel aggregate ID": "ID nhóm kênh không hợp lệ",
+    "Channel aggregate {{id}} does not exist": "Nhóm kênh {{id}} không tồn tại",
+    "Channel aggregate is required": "Cần có nhóm kênh",
+    "Balance mode must be Sum or Shared": "Chế độ số dư phải là cộng dồn hoặc dùng chung",
+    "Channel aggregate name is required": "Cần có tên nhóm kênh",
+    "Channel aggregate name is too long": "Tên nhóm kênh quá dài",
+    "Channel aggregate remark is too long": "Ghi chú nhóm kênh quá dài",
+    "Channel aggregate base URL must be a valid HTTP or HTTPS URL": "URL cơ sở của nhóm kênh phải là URL HTTP hoặc HTTPS hợp lệ",
+    "Invalid channel aggregate proxy": "Proxy của nhóm kênh không hợp lệ",
+    "Invalid channel aggregate client policy": "Chính sách client của nhóm kênh không hợp lệ",
+    "Channel aggregate header override must be a JSON object": "Ghi đè header của nhóm kênh phải là đối tượng JSON",
+    "Cannot inherit aggregate settings without an aggregate": "Không thể kế thừa cài đặt khi chưa có nhóm kênh",
+    "No target channels selected": "Chưa chọn kênh đích",
+    "Select either an existing aggregate or a new aggregate": "Chọn nhóm hiện có hoặc tạo nhóm mới",
+    "One or more target channels no longer exist": "Một hoặc nhiều kênh đích không còn tồn tại",
+    "Channel aggregate membership changed; retry the operation": "Thành viên nhóm kênh đã thay đổi; hãy thử lại thao tác",
+    "Invalid channel aggregate filter": "Bộ lọc nhóm kênh không hợp lệ"
   }
 }

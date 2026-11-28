@@ -154,7 +154,7 @@ func TestChannelInsertRejectsMissingAggregate(t *testing.T) {
 
 	err := channel.Insert()
 
-	require.ErrorContains(t, err, "channel aggregate 999 does not exist")
+	require.ErrorContains(t, err, "Channel aggregate 999 does not exist")
 	var count int64
 	require.NoError(t, db.Model(&Channel{}).Count(&count).Error)
 	assert.Zero(t, count)
@@ -330,6 +330,69 @@ func TestMergeChannelsIntoAggregateSupportsExistingAndNewTargets(t *testing.T) {
 	assert.True(t, stored[2].InheritAggregateBaseURL)
 }
 
+func TestMergeChannelsIntoAggregateMaterializesSourceInheritanceWhenDestinationDoesNotInherit(t *testing.T) {
+	db := setupChannelAggregateTestDB(t)
+	source := &ChannelAggregate{
+		Name:           "source aggregate",
+		BaseURL:        "https://source.example/v1",
+		Proxy:          "http://source-proxy.example:8080",
+		ClientPolicy:   `{"mode":"allow","clients":["agy_cli"]}`,
+		HeaderOverride: `{"X-Shared":"source","X-Override":"source"}`,
+	}
+	destination := &ChannelAggregate{Name: "destination aggregate"}
+	require.NoError(t, SaveChannelAggregate(source))
+	require.NoError(t, SaveChannelAggregate(destination))
+	childURL := "https://child.example/v1"
+	childSetting := `{"proxy":"http://child-proxy.example:8080","http_protocol":"http1"}`
+	childSettings := `{"client_policy":{"mode":"deny","clients":["child-only"]},"allow_speed":true}`
+	childHeaders := `{"X-Override":"child","X-Child":"only"}`
+	require.NoError(t, db.Create(&Channel{
+		Id:                             91,
+		Name:                           "moving child",
+		Key:                            "key-91",
+		BaseURL:                        &childURL,
+		Setting:                        &childSetting,
+		OtherSettings:                  childSettings,
+		HeaderOverride:                 &childHeaders,
+		AggregateId:                    &source.Id,
+		InheritAggregateBaseURL:        true,
+		InheritAggregateProxy:          true,
+		InheritAggregateClientPolicy:   true,
+		InheritAggregateHeaderOverride: true,
+	}).Error)
+
+	merged, updated, err := MergeChannelsIntoAggregate(
+		[]int{91},
+		&destination.Id,
+		nil,
+		false,
+		ChannelAggregateInheritOptions{},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 1, updated)
+	assert.Equal(t, destination.Id, merged.Id)
+
+	var stored Channel
+	require.NoError(t, db.First(&stored, 91).Error)
+	require.NotNil(t, stored.AggregateId)
+	assert.Equal(t, destination.Id, *stored.AggregateId)
+	assert.False(t, stored.InheritAggregateBaseURL)
+	assert.False(t, stored.InheritAggregateProxy)
+	assert.False(t, stored.InheritAggregateClientPolicy)
+	assert.False(t, stored.InheritAggregateHeaderOverride)
+	require.NotNil(t, stored.BaseURL)
+	assert.Equal(t, source.BaseURL, *stored.BaseURL)
+	assert.Equal(t, source.Proxy, stored.GetSetting().Proxy)
+	assert.Equal(t, "http1", stored.GetSetting().HTTPProtocol)
+	policyBytes, err := common.Marshal(stored.GetOtherSettings().ClientPolicy)
+	require.NoError(t, err)
+	assert.JSONEq(t, source.ClientPolicy, string(policyBytes))
+	assert.True(t, stored.GetOtherSettings().AllowSpeed)
+	var headers map[string]string
+	require.NoError(t, common.Unmarshal([]byte(*stored.HeaderOverride), &headers))
+	assert.Equal(t, map[string]string{"X-Shared": "source", "X-Override": "child", "X-Child": "only"}, headers)
+}
+
 func TestMergeChannelsIntoNewAggregateRollsBackWhenATargetIsMissing(t *testing.T) {
 	db := setupChannelAggregateTestDB(t)
 	require.NoError(t, db.Create(&Channel{Id: 61, Name: "existing", Key: "key"}).Error)
@@ -340,7 +403,7 @@ func TestMergeChannelsIntoNewAggregateRollsBackWhenATargetIsMissing(t *testing.T
 		&ChannelAggregate{Name: "must roll back"},
 		false,
 	)
-	require.ErrorContains(t, err, "one or more target channels no longer exist")
+	require.ErrorContains(t, err, "One or more target channels no longer exist")
 	assert.Nil(t, merged)
 	assert.Zero(t, updated)
 
@@ -354,13 +417,22 @@ func TestMergeChannelsIntoNewAggregateRollsBackWhenATargetIsMissing(t *testing.T
 
 func TestDetachChannelsFromAggregatesIsAtomicAndKeepsStandaloneChannels(t *testing.T) {
 	db := setupChannelAggregateTestDB(t)
-	aggregate := &ChannelAggregate{Name: "detachable aggregate"}
+	aggregate := &ChannelAggregate{
+		Name:           "detachable aggregate",
+		BaseURL:        "https://shared.example.com/v1",
+		Proxy:          "http://shared-proxy.example:8080",
+		ClientPolicy:   `{"mode":"allow","clients":["agy_cli"]}`,
+		HeaderOverride: `{"X-Shared":"parent","X-Override":"parent"}`,
+	}
 	relatedAggregate := &ChannelAggregate{Name: "unselected aggregate"}
 	require.NoError(t, SaveChannelAggregate(aggregate))
 	require.NoError(t, SaveChannelAggregate(relatedAggregate))
 	childURL := "https://child.example.com/v1"
+	childSetting := `{"proxy":"http://child-proxy.example:8080","http_protocol":"http1"}`
+	childSettings := `{"client_policy":{"mode":"deny","clients":["child-only"]},"allow_speed":true}`
+	childHeaders := `{"X-Override":"child","X-Child":"only"}`
 	require.NoError(t, db.Create(&[]Channel{
-		{Id: 71, Name: "selected child", Key: "key-71", AggregateId: &aggregate.Id, InheritAggregateBaseURL: true, BaseURL: &childURL},
+		{Id: 71, Name: "selected child", Key: "key-71", AggregateId: &aggregate.Id, InheritAggregateBaseURL: true, InheritAggregateProxy: true, InheritAggregateClientPolicy: true, InheritAggregateHeaderOverride: true, BaseURL: &childURL, Setting: &childSetting, OtherSettings: childSettings, HeaderOverride: &childHeaders},
 		{Id: 72, Name: "selected standalone", Key: "key-72"},
 		{Id: 73, Name: "unselected child", Key: "key-73", AggregateId: &relatedAggregate.Id, InheritAggregateBaseURL: true},
 	}).Error)
@@ -374,14 +446,26 @@ func TestDetachChannelsFromAggregatesIsAtomicAndKeepsStandaloneChannels(t *testi
 	require.Len(t, stored, 3)
 	assert.Nil(t, stored[0].AggregateId)
 	assert.False(t, stored[0].InheritAggregateBaseURL)
+	assert.False(t, stored[0].InheritAggregateProxy)
+	assert.False(t, stored[0].InheritAggregateClientPolicy)
+	assert.False(t, stored[0].InheritAggregateHeaderOverride)
 	require.NotNil(t, stored[0].BaseURL)
-	assert.Equal(t, childURL, *stored[0].BaseURL)
+	assert.Equal(t, aggregate.BaseURL, *stored[0].BaseURL)
+	assert.Equal(t, aggregate.Proxy, stored[0].GetSetting().Proxy)
+	assert.Equal(t, "http1", stored[0].GetSetting().HTTPProtocol)
+	policyBytes, err := common.Marshal(stored[0].GetOtherSettings().ClientPolicy)
+	require.NoError(t, err)
+	assert.JSONEq(t, aggregate.ClientPolicy, string(policyBytes))
+	assert.True(t, stored[0].GetOtherSettings().AllowSpeed)
+	var materializedHeaders map[string]string
+	require.NoError(t, common.Unmarshal([]byte(*stored[0].HeaderOverride), &materializedHeaders))
+	assert.Equal(t, map[string]string{"X-Shared": "parent", "X-Override": "child", "X-Child": "only"}, materializedHeaders)
 	assert.Nil(t, stored[1].AggregateId)
 	require.NotNil(t, stored[2].AggregateId)
 	assert.Equal(t, relatedAggregate.Id, *stored[2].AggregateId)
 
 	failedCount, err := DetachChannelsFromAggregates([]int{73, 999})
-	require.ErrorContains(t, err, "one or more target channels no longer exist")
+	require.ErrorContains(t, err, "One or more target channels no longer exist")
 	assert.Zero(t, failedCount)
 	require.NoError(t, db.First(&stored[2], 73).Error)
 	require.NotNil(t, stored[2].AggregateId)

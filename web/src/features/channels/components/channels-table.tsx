@@ -25,7 +25,7 @@ import type {
   SortingState,
 } from '@tanstack/react-table'
 import { AlertTriangle, Eye, EyeOff, Pencil, RefreshCw } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 
@@ -112,10 +112,9 @@ function isDisabledChannelRow(channel: Channel) {
 
 export function ChannelsTable() {
   const { t } = useTranslation()
+  const navigate = route.useNavigate()
   const {
     enableTagMode,
-    aggregateFilter,
-    setAggregateFilter,
     sorting,
     setSorting,
     batchMode,
@@ -162,6 +161,18 @@ export function ChannelsTable() {
       { columnId: 'model', searchKey: 'model', type: 'string' },
     ],
   })
+  const handleAggregateFilter = useCallback(
+    (aggregateId: number) => {
+      navigate({
+        search: (previous) => ({
+          ...previous,
+          page: undefined,
+          aggregate_id: [String(aggregateId)],
+        }),
+      })
+    },
+    [navigate]
+  )
 
   // Extract filters from column filters
   const statusFilter = useMemo(
@@ -180,17 +191,16 @@ export function ChannelsTable() {
   )
   const aggregateColumnFilter = useMemo(
     () =>
-      (columnFilters.find((f) => f.id === 'aggregate_id')
-        ?.value as string[]) || [],
+      (columnFilters.find((f) => f.id === 'aggregate_id')?.value as string[]) ||
+      [],
     [columnFilters]
   )
   const activeAggregateId = useMemo(() => {
-    if (aggregateFilter !== null) return aggregateFilter
     const selected = aggregateColumnFilter.find((v) => v !== 'all')
     if (selected === undefined) return undefined
     const parsed = Number(selected)
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined
-  }, [aggregateColumnFilter, aggregateFilter])
+  }, [aggregateColumnFilter])
   const {
     value: modelFilter,
     inputValue: modelFilterInput,
@@ -469,6 +479,7 @@ export function ChannelsTable() {
       setAggregateBatchEditIds(ids)
       setShowAggregateBatchEdit(true)
     },
+    onAggregateFilter: handleAggregateFilter,
   })
   const columns = useMemo<ColumnDef<Channel>[]>(
     () =>
@@ -644,7 +655,6 @@ export function ChannelsTable() {
           searchDebounceMs: 500,
           onReset: () => {
             resetModelFilterInput()
-            setAggregateFilter(null)
           },
           additionalSearch: (
             <Input

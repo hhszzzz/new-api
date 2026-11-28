@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	hostdto "github.com/QuantumNous/new-api/dto"
 	"math"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +16,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -1384,6 +1385,86 @@ type PatchChannel struct {
 	KeyMode      *string `json:"key_mode"` // 多key模式下密钥覆盖或者追加
 }
 
+func materializeAggregateSettingsForChannelUpdate(updated, origin *model.Channel, requestData map[string]any) error {
+	if updated == nil || origin == nil || origin.AggregateId == nil {
+		return nil
+	}
+	aggregate := &model.ChannelAggregate{
+		Id:             *origin.AggregateId,
+		BaseURL:        origin.AggregateBaseURL,
+		Proxy:          origin.AggregateProxy,
+		ClientPolicy:   origin.AggregateClientPolicy,
+		HeaderOverride: origin.AggregateHeaderOverride,
+	}
+	materialized := *origin
+	if err := model.MaterializeAggregateInheritance(&materialized, aggregate); err != nil {
+		return err
+	}
+	if origin.InheritAggregateBaseURL && !updated.InheritAggregateBaseURL && strings.TrimSpace(aggregate.BaseURL) != "" {
+		_, baseURLProvided := requestData["base_url"]
+		if !baseURLProvided || equalStringPtr(updated.BaseURL, origin.BaseURL) {
+			updated.BaseURL = materialized.BaseURL
+		}
+	}
+
+	if origin.InheritAggregateProxy && !updated.InheritAggregateProxy && strings.TrimSpace(aggregate.Proxy) != "" {
+		storedSetting := hostdto.ChannelSettings{}
+		if origin.Setting != nil && strings.TrimSpace(*origin.Setting) != "" {
+			if err := common.UnmarshalJsonStr(*origin.Setting, &storedSetting); err != nil {
+				return err
+			}
+		}
+		updatedSetting := storedSetting
+		_, settingProvided := requestData["setting"]
+		if settingProvided {
+			updatedSetting = hostdto.ChannelSettings{}
+			if updated.Setting != nil && strings.TrimSpace(*updated.Setting) != "" {
+				if err := common.UnmarshalJsonStr(*updated.Setting, &updatedSetting); err != nil {
+					return err
+				}
+			}
+		}
+		if !settingProvided || strings.TrimSpace(updatedSetting.Proxy) == strings.TrimSpace(storedSetting.Proxy) {
+			updatedSetting.Proxy = aggregate.Proxy
+			encoded, err := common.Marshal(updatedSetting)
+			if err != nil {
+				return err
+			}
+			updated.Setting = common.GetPointer[string](string(encoded))
+		}
+	}
+
+	_, settingsProvided := requestData["settings"]
+	if origin.InheritAggregateClientPolicy && !updated.InheritAggregateClientPolicy && strings.TrimSpace(aggregate.ClientPolicy) != "" {
+		storedOther := origin.GetOtherSettings()
+		updatedOther := storedOther
+		if settingsProvided {
+			updatedOther = updated.GetOtherSettings()
+		}
+		if !settingsProvided || reflect.DeepEqual(updatedOther.ClientPolicy, storedOther.ClientPolicy) {
+			updatedOther.ClientPolicy = materialized.GetOtherSettings().ClientPolicy
+			updated.SetOtherSettings(updatedOther)
+		}
+	}
+
+	if origin.InheritAggregateHeaderOverride && !updated.InheritAggregateHeaderOverride && strings.TrimSpace(aggregate.HeaderOverride) != "" {
+		_, headerOverrideProvided := requestData["header_override"]
+		headerOverrideUnchanged := equalStringPtr(updated.HeaderOverride, origin.HeaderOverride)
+		if headerOverrideProvided && updated.HeaderOverride != nil && origin.HeaderOverride != nil {
+			var updatedHeaders, originHeaders map[string]any
+			if err := common.UnmarshalJsonStr(*updated.HeaderOverride, &updatedHeaders); err == nil {
+				if err := common.UnmarshalJsonStr(*origin.HeaderOverride, &originHeaders); err == nil {
+					headerOverrideUnchanged = reflect.DeepEqual(updatedHeaders, originHeaders)
+				}
+			}
+		}
+		if !headerOverrideProvided || headerOverrideUnchanged {
+			updated.HeaderOverride = materialized.HeaderOverride
+		}
+	}
+	return nil
+}
+
 type ChannelStatusRequest struct {
 	Status int `json:"status"`
 }
@@ -1420,6 +1501,36 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgChannelTaskPluginBindPermissionRequired)
 		return
 	}
+	originChannel, err := model.GetChannelById(channel.Id, true)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if _, aggregateProvided := requestData["aggregate_id"]; !aggregateProvided {
+		channel.AggregateId = originChannel.AggregateId
+	}
+	if _, inheritProvided := requestData["inherit_aggregate_base_url"]; !inheritProvided {
+		channel.InheritAggregateBaseURL = originChannel.InheritAggregateBaseURL
+	}
+	if _, inheritProxyProvided := requestData["inherit_aggregate_proxy"]; !inheritProxyProvided {
+		channel.InheritAggregateProxy = originChannel.InheritAggregateProxy
+	}
+	if _, inheritPolicyProvided := requestData["inherit_aggregate_client_policy"]; !inheritPolicyProvided {
+		channel.InheritAggregateClientPolicy = originChannel.InheritAggregateClientPolicy
+	}
+	if _, inheritHeaderProvided := requestData["inherit_aggregate_header_override"]; !inheritHeaderProvided {
+		channel.InheritAggregateHeaderOverride = originChannel.InheritAggregateHeaderOverride
+	}
+	if channel.AggregateId == nil {
+		channel.InheritAggregateBaseURL = false
+		channel.InheritAggregateProxy = false
+		channel.InheritAggregateClientPolicy = false
+		channel.InheritAggregateHeaderOverride = false
+	}
+	if err := materializeAggregateSettingsForChannelUpdate(&channel.Channel, originChannel, requestData); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
 	baseURLFromPluginDefault := channel.Type == constant.ChannelTypeTaskPlugin &&
 		(channel.BaseURL == nil || strings.TrimSpace(*channel.BaseURL) == "")
@@ -1432,11 +1543,6 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
-	originChannel, err := model.GetChannelById(channel.Id, true)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	originProxy := originChannel.GetSetting().Proxy
 	// A partial edit (models-only save, inline priority or weight change, ...) carries
 	// no settings field. validateChannel already ran above and normalized that absent
@@ -1460,26 +1566,9 @@ func UpdateChannel(c *gin.Context) {
 	if _, scheduleProvided := requestData["schedule"]; !scheduleProvided {
 		channel.Schedule = originChannel.Schedule
 	}
-	if _, aggregateProvided := requestData["aggregate_id"]; !aggregateProvided {
-		channel.AggregateId = originChannel.AggregateId
-	}
-	if _, inheritProvided := requestData["inherit_aggregate_base_url"]; !inheritProvided {
-		channel.InheritAggregateBaseURL = originChannel.InheritAggregateBaseURL
-	}
-	if _, inheritProxyProvided := requestData["inherit_aggregate_proxy"]; !inheritProxyProvided {
-		channel.InheritAggregateProxy = originChannel.InheritAggregateProxy
-	}
-	if _, inheritPolicyProvided := requestData["inherit_aggregate_client_policy"]; !inheritPolicyProvided {
-		channel.InheritAggregateClientPolicy = originChannel.InheritAggregateClientPolicy
-	}
-	if _, inheritHeaderProvided := requestData["inherit_aggregate_header_override"]; !inheritHeaderProvided {
-		channel.InheritAggregateHeaderOverride = originChannel.InheritAggregateHeaderOverride
-	}
-	if channel.AggregateId == nil {
-		channel.InheritAggregateBaseURL = false
-		channel.InheritAggregateProxy = false
-		channel.InheritAggregateClientPolicy = false
-		channel.InheritAggregateHeaderOverride = false
+	if err := materializeAggregateSettingsForChannelUpdate(&channel.Channel, originChannel, requestData); err != nil {
+		common.ApiError(c, err)
+		return
 	}
 	if err := model.ValidateChannelAggregateLink(&channel.Channel); err != nil {
 		common.ApiError(c, err)
@@ -2252,6 +2341,20 @@ func CopyChannel(c *gin.Context) {
 	case "", "keep":
 		// Keep original aggregate link and inherit flags
 	case "detach":
+		if clone.AggregateId != nil {
+			aggregate := &model.ChannelAggregate{
+				Id:             *clone.AggregateId,
+				BaseURL:        clone.AggregateBaseURL,
+				Proxy:          clone.AggregateProxy,
+				ClientPolicy:   clone.AggregateClientPolicy,
+				HeaderOverride: clone.AggregateHeaderOverride,
+			}
+			if err := model.MaterializeAggregateInheritance(&clone, aggregate); err != nil {
+				common.SysError("failed to materialize aggregate settings while copying channel: " + err.Error())
+				common.ApiErrorI18n(c, i18n.MsgChannelCopyFailed)
+				return
+			}
+		}
 		clone.AggregateId = nil
 		clone.InheritAggregateBaseURL = false
 		clone.InheritAggregateProxy = false

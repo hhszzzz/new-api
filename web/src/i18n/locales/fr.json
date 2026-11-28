@@ -9992,6 +9992,24 @@
     "{{count}} aggregates": "{{count}} agrégats",
     "{{count}} auto-disabled": "{{count}} désactivé(s) auto",
     "Active ({{active}}/{{total}})": "Actif ({{active}}/{{total}})",
-    "Inactive ({{active}}/{{total}})": "Inactif ({{active}}/{{total}})"
+    "Inactive ({{active}}/{{total}})": "Inactif ({{active}}/{{total}})",
+    "Channel is required": "Un canal est requis",
+    "Invalid channel aggregate ID": "L’identifiant du groupe de canaux est invalide",
+    "Channel aggregate {{id}} does not exist": "Le groupe de canaux {{id}} n’existe pas",
+    "Channel aggregate is required": "Un groupe de canaux est requis",
+    "Balance mode must be Sum or Shared": "Le mode de solde doit être Somme ou Partagé",
+    "Channel aggregate name is required": "Le nom du groupe de canaux est requis",
+    "Channel aggregate name is too long": "Le nom du groupe de canaux est trop long",
+    "Channel aggregate remark is too long": "La remarque du groupe de canaux est trop longue",
+    "Channel aggregate base URL must be a valid HTTP or HTTPS URL": "L’URL de base du groupe doit être une URL HTTP ou HTTPS valide",
+    "Invalid channel aggregate proxy": "Le proxy du groupe de canaux est invalide",
+    "Invalid channel aggregate client policy": "La politique client du groupe de canaux est invalide",
+    "Channel aggregate header override must be a JSON object": "La surcharge d’en-têtes du groupe doit être un objet JSON",
+    "Cannot inherit aggregate settings without an aggregate": "Impossible d’hériter des paramètres sans groupe de canaux",
+    "No target channels selected": "Aucun canal cible n’est sélectionné",
+    "Select either an existing aggregate or a new aggregate": "Sélectionnez un groupe existant ou créez-en un nouveau",
+    "One or more target channels no longer exist": "Un ou plusieurs canaux cibles n’existent plus",
+    "Channel aggregate membership changed; retry the operation": "L’appartenance au groupe de canaux a changé ; réessayez l’opération",
+    "Invalid channel aggregate filter": "Le filtre du groupe de canaux est invalide"
   }
 }

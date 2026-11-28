@@ -511,7 +511,7 @@ func prepareChannelBatchUpdate(channel *Channel, update ChannelBatchUpdate) (pre
 			return nil
 		}
 		if flag.Value && channel.AggregateId == nil {
-			return errors.New("cannot inherit aggregate settings without an aggregate")
+			return common.NewMessage("Cannot inherit aggregate settings without an aggregate")
 		}
 		databaseUpdates[column] = flag.Value
 		return nil

@@ -62,8 +62,6 @@ type ChannelsContextType = {
   setCurrentTag: (tag: string | null) => void
   currentAggregateId: number | null
   setCurrentAggregateId: (aggregateId: number | null) => void
-  aggregateFilter: number | null
-  setAggregateFilter: (aggregateId: number | null) => void
   prefillAggregateId: number | null
   setPrefillAggregateId: (aggregateId: number | null) => void
   enableTagMode: boolean
@@ -98,7 +96,6 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
   const [currentAggregateId, setCurrentAggregateId] = useState<number | null>(
     null
   )
-  const [aggregateFilter, setAggregateFilter] = useState<number | null>(null)
   const [prefillAggregateId, setPrefillAggregateId] = useState<number | null>(
     null
   )
@@ -141,8 +138,6 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       setCurrentTag,
       currentAggregateId,
       setCurrentAggregateId,
-      aggregateFilter,
-      setAggregateFilter,
       prefillAggregateId,
       setPrefillAggregateId,
       enableTagMode,
@@ -162,7 +157,6 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       currentRow,
       currentTag,
       currentAggregateId,
-      aggregateFilter,
       prefillAggregateId,
       enableTagMode,
       sorting,

@@ -2,9 +2,9 @@ package model
 
 import (
 	"errors"
-	"fmt"
 	"maps"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -47,14 +47,14 @@ func NormalizeChannelAggregateBalanceMode(mode string) string {
 
 func normalizeChannelAggregate(aggregate *ChannelAggregate) error {
 	if aggregate == nil {
-		return errors.New("channel aggregate is required")
+		return common.NewMessage("Channel aggregate is required")
 	}
 	aggregate.Name = strings.TrimSpace(aggregate.Name)
 	aggregate.BaseURL = strings.TrimRight(strings.TrimSpace(aggregate.BaseURL), "/")
 	aggregate.Remark = strings.TrimSpace(aggregate.Remark)
 	balanceMode := strings.ToLower(strings.TrimSpace(aggregate.BalanceMode))
 	if balanceMode != "" && balanceMode != ChannelAggregateBalanceModeSum && balanceMode != ChannelAggregateBalanceModeShared {
-		return errors.New("channel aggregate balance_mode must be sum or shared")
+		return common.NewMessage("Balance mode must be Sum or Shared")
 	}
 	aggregate.BalanceMode = NormalizeChannelAggregateBalanceMode(balanceMode)
 	aggregate.Proxy = strings.TrimSpace(aggregate.Proxy)
@@ -62,25 +62,25 @@ func normalizeChannelAggregate(aggregate *ChannelAggregate) error {
 	aggregate.HeaderOverride = strings.TrimSpace(aggregate.HeaderOverride)
 
 	if aggregate.Name == "" {
-		return errors.New("channel aggregate name is required")
+		return common.NewMessage("Channel aggregate name is required")
 	}
 	if len(aggregate.Name) > 191 {
-		return errors.New("channel aggregate name is too long")
+		return common.NewMessage("Channel aggregate name is too long")
 	}
 	if len(aggregate.Remark) > 255 {
-		return errors.New("channel aggregate remark is too long")
+		return common.NewMessage("Channel aggregate remark is too long")
 	}
 	if aggregate.BaseURL != "" {
 		parsed, err := url.Parse(aggregate.BaseURL)
 		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
 			parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
-			return errors.New("channel aggregate base URL must be a valid HTTP or HTTPS URL")
+			return common.NewMessage("Channel aggregate base URL must be a valid HTTP or HTTPS URL")
 		}
 	}
 	if aggregate.Proxy != "" {
 		parsedProxy, err := common.ParseProxyURLStrict(aggregate.Proxy)
 		if err != nil {
-			return fmt.Errorf("invalid channel aggregate proxy: %w", err)
+			return common.NewMessage("Invalid channel aggregate proxy")
 		}
 		if parsedProxy != nil {
 			aggregate.Proxy = parsedProxy.String()
@@ -89,10 +89,10 @@ func normalizeChannelAggregate(aggregate *ChannelAggregate) error {
 	if aggregate.ClientPolicy != "" {
 		var policy hostdto.ClientAccessPolicy
 		if err := common.UnmarshalJsonStr(aggregate.ClientPolicy, &policy); err != nil {
-			return fmt.Errorf("invalid channel aggregate client policy: %w", err)
+			return common.NewMessage("Invalid channel aggregate client policy")
 		}
 		if err := operation_setting.ValidateClientAccessPolicy(policy); err != nil {
-			return fmt.Errorf("invalid channel aggregate client policy: %w", err)
+			return common.NewMessage("Invalid channel aggregate client policy")
 		}
 		policy.Mode = operation_setting.NormalizeClientPolicyMode(policy.Mode)
 		if policy.Mode == operation_setting.ClientPolicyModeUnrestricted && len(policy.Clients) == 0 {
@@ -107,11 +107,11 @@ func normalizeChannelAggregate(aggregate *ChannelAggregate) error {
 	}
 	if aggregate.HeaderOverride != "" {
 		if common.GetJsonType([]byte(aggregate.HeaderOverride)) != "object" {
-			return errors.New("channel aggregate header_override must be a JSON object")
+			return common.NewMessage("Channel aggregate header override must be a JSON object")
 		}
 		var headerOverride map[string]any
 		if err := common.UnmarshalJsonStr(aggregate.HeaderOverride, &headerOverride); err != nil {
-			return fmt.Errorf("channel aggregate header_override must be a JSON object: %w", err)
+			return common.NewMessage("Channel aggregate header override must be a JSON object")
 		}
 		if len(headerOverride) == 0 {
 			aggregate.HeaderOverride = ""
@@ -211,7 +211,7 @@ func hydrateChannelAggregateStats(aggregates []*ChannelAggregate) error {
 
 func GetChannelAggregateById(id int) (*ChannelAggregate, error) {
 	if id <= 0 {
-		return nil, errors.New("invalid channel aggregate id")
+		return nil, common.NewMessage("Invalid channel aggregate ID")
 	}
 	aggregate := &ChannelAggregate{}
 	if err := DB.First(aggregate, "id = ?", id).Error; err != nil {
@@ -236,7 +236,7 @@ func GetChannelAggregates() ([]*ChannelAggregate, error) {
 
 func GetChannelAggregateChannels(id int) ([]*Channel, error) {
 	if id <= 0 {
-		return nil, errors.New("invalid channel aggregate id")
+		return nil, common.NewMessage("Invalid channel aggregate ID")
 	}
 	var aggregate ChannelAggregate
 	if err := DB.Select("id").First(&aggregate, "id = ?", id).Error; err != nil {
@@ -326,20 +326,20 @@ func ValidateChannelAggregateLink(channel *Channel) error {
 
 func validateChannelAggregateLinkWithTx(tx *gorm.DB, channel *Channel, lock bool) error {
 	if channel == nil {
-		return errors.New("channel is required")
+		return common.NewMessage("Channel is required")
 	}
 	if channel.AggregateId == nil {
 		if channel.InheritAggregateBaseURL ||
 			channel.InheritAggregateProxy ||
 			channel.InheritAggregateClientPolicy ||
 			channel.InheritAggregateHeaderOverride {
-			return errors.New("cannot inherit aggregate settings without an aggregate")
+			return common.NewMessage("Cannot inherit aggregate settings without an aggregate")
 		}
 		clearChannelAggregateSnapshots(channel)
 		return nil
 	}
 	if *channel.AggregateId <= 0 {
-		return errors.New("invalid channel aggregate id")
+		return common.NewMessage("Invalid channel aggregate ID")
 	}
 	aggregate := &ChannelAggregate{}
 	query := tx
@@ -349,7 +349,7 @@ func validateChannelAggregateLinkWithTx(tx *gorm.DB, channel *Channel, lock bool
 	err := query.First(aggregate, "id = ?", *channel.AggregateId).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return fmt.Errorf("channel aggregate %d does not exist", *channel.AggregateId)
+			return common.NewMessage("Channel aggregate {{id}} does not exist", map[string]any{"id": *channel.AggregateId})
 		}
 		return err
 	}
@@ -358,58 +358,78 @@ func validateChannelAggregateLinkWithTx(tx *gorm.DB, channel *Channel, lock bool
 }
 
 type ChannelAggregateInheritOptions struct {
-	InheritBaseURL       bool `json:"inherit_aggregate_base_url"`
-	InheritProxy         bool `json:"inherit_aggregate_proxy"`
-	InheritClientPolicy  bool `json:"inherit_aggregate_client_policy"`
+	InheritBaseURL        bool `json:"inherit_aggregate_base_url"`
+	InheritProxy          bool `json:"inherit_aggregate_proxy"`
+	InheritClientPolicy   bool `json:"inherit_aggregate_client_policy"`
 	InheritHeaderOverride bool `json:"inherit_aggregate_header_override"`
+}
+
+// MaterializeAggregateInheritance copies the effective shared settings onto a
+// child channel so it can keep serving the same requests after inheritance ends.
+func MaterializeAggregateInheritance(child *Channel, aggregate *ChannelAggregate) error {
+	if child == nil || aggregate == nil {
+		return nil
+	}
+	applyChannelAggregateSnapshot(child, *aggregate)
+	if child.InheritAggregateBaseURL && strings.TrimSpace(aggregate.BaseURL) != "" {
+		baseURL := aggregate.BaseURL
+		child.BaseURL = &baseURL
+	}
+	if child.InheritAggregateProxy && strings.TrimSpace(aggregate.Proxy) != "" {
+		setting := child.GetSetting()
+		setting.Proxy = aggregate.Proxy
+		child.SetSetting(setting)
+	}
+	if child.InheritAggregateClientPolicy && strings.TrimSpace(aggregate.ClientPolicy) != "" {
+		var policy hostdto.ClientAccessPolicy
+		if err := common.UnmarshalJsonStr(aggregate.ClientPolicy, &policy); err != nil {
+			return err
+		}
+		otherSettings := child.GetOtherSettings()
+		otherSettings.ClientPolicy = policy
+		child.SetOtherSettings(otherSettings)
+	}
+	if child.InheritAggregateHeaderOverride && strings.TrimSpace(aggregate.HeaderOverride) != "" {
+		merged := child.GetHeaderOverride()
+		if len(merged) > 0 {
+			encoded, err := common.Marshal(merged)
+			if err != nil {
+				return err
+			}
+			headerOverride := string(encoded)
+			child.HeaderOverride = &headerOverride
+		}
+	}
+	return nil
 }
 
 func materializeAggregateConfigToChildUpdates(child *Channel, aggregate *ChannelAggregate) (map[string]any, error) {
 	updates := map[string]any{
-		"aggregate_id":                     nil,
-		"inherit_aggregate_base_url":       false,
-		"inherit_aggregate_proxy":          false,
-		"inherit_aggregate_client_policy":  false,
+		"aggregate_id":                      nil,
+		"inherit_aggregate_base_url":        false,
+		"inherit_aggregate_proxy":           false,
+		"inherit_aggregate_client_policy":   false,
 		"inherit_aggregate_header_override": false,
 	}
 	if child == nil || aggregate == nil {
 		return updates, nil
 	}
+	materialized := *child
+	if err := MaterializeAggregateInheritance(&materialized, aggregate); err != nil {
+		return nil, err
+	}
 	if child.InheritAggregateBaseURL && strings.TrimSpace(aggregate.BaseURL) != "" {
-		updates["base_url"] = aggregate.BaseURL
+		updates["base_url"] = materialized.BaseURL
 	}
 	if child.InheritAggregateProxy && strings.TrimSpace(aggregate.Proxy) != "" {
-		setting := child.GetSetting()
-		setting.Proxy = aggregate.Proxy
-		encoded, err := common.Marshal(setting)
-		if err != nil {
-			return nil, err
-		}
-		updates["setting"] = string(encoded)
+		updates["setting"] = materialized.Setting
 	}
 	if child.InheritAggregateClientPolicy && strings.TrimSpace(aggregate.ClientPolicy) != "" {
-		var policy hostdto.ClientAccessPolicy
-		if err := common.UnmarshalJsonStr(aggregate.ClientPolicy, &policy); err == nil {
-			otherSettings := child.GetOtherSettings()
-			otherSettings.ClientPolicy = policy
-			encoded, err := common.Marshal(otherSettings)
-			if err != nil {
-				return nil, err
-			}
-			updates["settings"] = string(encoded)
-		}
+		updates["settings"] = materialized.OtherSettings
 	}
 	if child.InheritAggregateHeaderOverride && strings.TrimSpace(aggregate.HeaderOverride) != "" {
-		childCopy := *child
-		childCopy.AggregateId = &aggregate.Id
-		childCopy.AggregateHeaderOverride = aggregate.HeaderOverride
-		merged := childCopy.GetHeaderOverride()
-		if len(merged) > 0 {
-			encoded, err := common.Marshal(merged)
-			if err != nil {
-				return nil, err
-			}
-			updates["header_override"] = string(encoded)
+		if materialized.HeaderOverride != nil {
+			updates["header_override"] = materialized.HeaderOverride
 		}
 	}
 	return updates, nil
@@ -417,7 +437,7 @@ func materializeAggregateConfigToChildUpdates(child *Channel, aggregate *Channel
 
 func UpdateChannelAggregateLink(channelId int, aggregateId *int, inheritBaseURL bool) error {
 	if channelId <= 0 {
-		return errors.New("invalid channel id")
+		return common.NewMessage("Invalid channel ID")
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		channel := &Channel{Id: channelId, AggregateId: aggregateId, InheritAggregateBaseURL: inheritBaseURL}
@@ -457,10 +477,10 @@ func MergeChannelsIntoAggregate(
 ) (*ChannelAggregate, int, error) {
 	channelIds = normalizeChannelBatchIDs(channelIds)
 	if len(channelIds) == 0 {
-		return nil, 0, errors.New("no target channels selected")
+		return nil, 0, common.NewMessage("No target channels selected")
 	}
 	if (aggregateId == nil) == (newAggregate == nil) {
-		return nil, 0, errors.New("select either an existing aggregate or a new aggregate")
+		return nil, 0, common.NewMessage("Select either an existing aggregate or a new aggregate")
 	}
 
 	opts := ChannelAggregateInheritOptions{InheritBaseURL: inheritBaseURL}
@@ -471,14 +491,12 @@ func MergeChannelsIntoAggregate(
 
 	var mergedAggregate *ChannelAggregate
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		createdDestination := aggregateId == nil
 		if aggregateId != nil {
 			if *aggregateId <= 0 {
-				return errors.New("invalid channel aggregate id")
+				return common.NewMessage("Invalid channel aggregate ID")
 			}
-			mergedAggregate = &ChannelAggregate{}
-			if err := lockForUpdate(tx).First(mergedAggregate, "id = ?", *aggregateId).Error; err != nil {
-				return err
-			}
+			mergedAggregate = &ChannelAggregate{Id: *aggregateId}
 		} else {
 			candidate := *newAggregate
 			candidate.Id = 0
@@ -495,23 +513,108 @@ func MergeChannelsIntoAggregate(
 			mergedAggregate = &candidate
 		}
 
-		lockedCount := 0
+		type aggregateChannelRef struct {
+			ID          int  `gorm:"column:id"`
+			AggregateId *int `gorm:"column:aggregate_id"`
+		}
+		channelRefs := make([]aggregateChannelRef, 0, len(channelIds))
+		if err := tx.Model(&Channel{}).
+			Select("id", "aggregate_id").
+			Where("id IN ?", channelIds).
+			Find(&channelRefs).Error; err != nil {
+			return err
+		}
+		if len(channelRefs) != len(channelIds) {
+			return common.NewMessage("One or more target channels no longer exist")
+		}
+
+		aggregateIDs := []int{mergedAggregate.Id}
+		seenAggregateIDs := map[int]struct{}{mergedAggregate.Id: {}}
+		for _, channel := range channelRefs {
+			if channel.AggregateId == nil || *channel.AggregateId <= 0 {
+				continue
+			}
+			if _, exists := seenAggregateIDs[*channel.AggregateId]; exists {
+				continue
+			}
+			seenAggregateIDs[*channel.AggregateId] = struct{}{}
+			aggregateIDs = append(aggregateIDs, *channel.AggregateId)
+		}
+		slices.Sort(aggregateIDs)
+		aggregatesByID := make(map[int]*ChannelAggregate, len(aggregateIDs))
+		for _, id := range aggregateIDs {
+			if createdDestination && id == mergedAggregate.Id {
+				aggregatesByID[id] = mergedAggregate
+				continue
+			}
+			aggregate := &ChannelAggregate{}
+			if err := lockForUpdate(tx).First(aggregate, "id = ?", id).Error; err != nil {
+				if !createdDestination && id == mergedAggregate.Id {
+					return err
+				}
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					continue
+				}
+				return err
+			}
+			aggregatesByID[id] = aggregate
+			if id == mergedAggregate.Id {
+				mergedAggregate = aggregate
+			}
+		}
+
+		lockedChannels := make([]Channel, 0, len(channelIds))
 		for _, chunk := range lo.Chunk(channelIds, 200) {
 			channels := make([]Channel, 0, len(chunk))
 			if err := lockForUpdate(tx.Model(&Channel{})).
-				Select("id").
 				Where("id IN ?", chunk).
 				Order("id ASC").
 				Find(&channels).Error; err != nil {
 				return err
 			}
-			lockedCount += len(channels)
+			lockedChannels = append(lockedChannels, channels...)
 		}
-		if lockedCount != len(channelIds) {
-			return errors.New("one or more target channels no longer exist")
+		if len(lockedChannels) != len(channelIds) {
+			return common.NewMessage("One or more target channels no longer exist")
 		}
 
-		for _, chunk := range lo.Chunk(channelIds, 200) {
+		bulkChannelIDs := make([]int, 0, len(lockedChannels))
+		for _, channel := range lockedChannels {
+			if channel.AggregateId == nil || *channel.AggregateId <= 0 {
+				bulkChannelIDs = append(bulkChannelIDs, channel.Id)
+				continue
+			}
+			oldAggregate := aggregatesByID[*channel.AggregateId]
+			if oldAggregate == nil {
+				return common.NewMessage("Channel aggregate membership changed; retry the operation")
+			}
+			aggregateChanged := *channel.AggregateId != mergedAggregate.Id
+			needsMaterialization :=
+				channel.InheritAggregateBaseURL && (aggregateChanged || !opts.InheritBaseURL) ||
+					channel.InheritAggregateProxy && (aggregateChanged || !opts.InheritProxy) ||
+					channel.InheritAggregateClientPolicy && (aggregateChanged || !opts.InheritClientPolicy) ||
+					channel.InheritAggregateHeaderOverride && (aggregateChanged || !opts.InheritHeaderOverride)
+			if !needsMaterialization {
+				bulkChannelIDs = append(bulkChannelIDs, channel.Id)
+				continue
+			}
+			updates, err := materializeAggregateConfigToChildUpdates(&channel, oldAggregate)
+			if err != nil {
+				return err
+			}
+			maps.Copy(updates, map[string]any{
+				"aggregate_id":                      mergedAggregate.Id,
+				"inherit_aggregate_base_url":        opts.InheritBaseURL,
+				"inherit_aggregate_proxy":           opts.InheritProxy,
+				"inherit_aggregate_client_policy":   opts.InheritClientPolicy,
+				"inherit_aggregate_header_override": opts.InheritHeaderOverride,
+			})
+			if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error; err != nil {
+				return err
+			}
+		}
+
+		for _, chunk := range lo.Chunk(bulkChannelIDs, 200) {
 			if err := tx.Model(&Channel{}).
 				Where("id IN ?", chunk).
 				Updates(map[string]any{
@@ -539,7 +642,7 @@ func MergeChannelsIntoAggregate(
 func DetachChannelsFromAggregates(channelIds []int) (int, error) {
 	channelIds = normalizeChannelBatchIDs(channelIds)
 	if len(channelIds) == 0 {
-		return 0, errors.New("no target channels selected")
+		return 0, common.NewMessage("No target channels selected")
 	}
 
 	detached := 0
@@ -556,7 +659,7 @@ func DetachChannelsFromAggregates(channelIds []int) (int, error) {
 			lockedChannels = append(lockedChannels, channels...)
 		}
 		if len(lockedChannels) != len(channelIds) {
-			return errors.New("one or more target channels no longer exist")
+			return common.NewMessage("One or more target channels no longer exist")
 		}
 
 		aggIdSet := make(map[int]struct{})
@@ -612,7 +715,7 @@ func DetachChannelsFromAggregates(channelIds []int) (int, error) {
 
 func DeleteChannelAggregate(id int) error {
 	if id <= 0 {
-		return errors.New("invalid channel aggregate id")
+		return common.NewMessage("Invalid channel aggregate ID")
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		aggregate := &ChannelAggregate{}

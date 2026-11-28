@@ -141,7 +141,7 @@ func resolveChannelBatchFilterIDs(filter channelBatchFilter) ([]int, error) {
 		return nil, fmt.Errorf("invalid channel type filter")
 	}
 	if filter.AggregateID != nil && *filter.AggregateID < 0 {
-		return nil, fmt.Errorf("invalid channel aggregate_id filter")
+		return nil, common.NewMessage("Invalid channel aggregate filter")
 	}
 
 	statusFilter := parseStatusFilter(status)

@@ -787,12 +787,14 @@ export function useChannelsColumns(
   options: {
     enableSelection?: boolean
     onBatchEditAggregate?: (ids: number[]) => void
+    onAggregateFilter?: (aggregateId: number) => void
   } = {}
 ): ColumnDef<Channel>[] {
   const { t, i18n } = useTranslation()
-  const { sensitiveVisible, setAggregateFilter } = useChannels()
+  const { sensitiveVisible } = useChannels()
   const enableSelection = options.enableSelection ?? true
   const onBatchEditAggregate = options.onBatchEditAggregate
+  const onAggregateFilter = options.onAggregateFilter
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // The column definitions only depend on the translation function, the active
   // locale, and sensitive-data visibility. Memoizing keeps the array (and every
@@ -949,7 +951,7 @@ export function useChannelsColumns(
                       className='truncate font-semibold hover:underline'
                       onClick={() => {
                         if (aggregateChannel.aggregate_id) {
-                          setAggregateFilter(aggregateChannel.aggregate_id)
+                          onAggregateFilter?.(aggregateChannel.aggregate_id)
                         }
                       }}
                     >
@@ -1685,7 +1687,7 @@ export function useChannelsColumns(
       t,
       locale,
       sensitiveVisible,
-      setAggregateFilter,
+      onAggregateFilter,
       onBatchEditAggregate,
     ]
   )

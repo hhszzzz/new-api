@@ -9992,6 +9992,24 @@
     "{{count}} aggregates": "{{count}} агрегатов",
     "{{count}} auto-disabled": "{{count}} автоотключено",
     "Active ({{active}}/{{total}})": "Активно ({{active}}/{{total}})",
-    "Inactive ({{active}}/{{total}})": "Неактивно ({{active}}/{{total}})"
+    "Inactive ({{active}}/{{total}})": "Неактивно ({{active}}/{{total}})",
+    "Channel is required": "Требуется канал",
+    "Invalid channel aggregate ID": "Недопустимый идентификатор группы каналов",
+    "Channel aggregate {{id}} does not exist": "Группа каналов {{id}} не существует",
+    "Channel aggregate is required": "Требуется группа каналов",
+    "Balance mode must be Sum or Shared": "Режим баланса должен быть суммарным или общим",
+    "Channel aggregate name is required": "Укажите название группы каналов",
+    "Channel aggregate name is too long": "Название группы каналов слишком длинное",
+    "Channel aggregate remark is too long": "Примечание группы каналов слишком длинное",
+    "Channel aggregate base URL must be a valid HTTP or HTTPS URL": "Базовый URL группы каналов должен быть корректным URL HTTP или HTTPS",
+    "Invalid channel aggregate proxy": "Недопустимый прокси группы каналов",
+    "Invalid channel aggregate client policy": "Недопустимая политика клиентов группы каналов",
+    "Channel aggregate header override must be a JSON object": "Переопределение заголовков группы каналов должно быть объектом JSON",
+    "Cannot inherit aggregate settings without an aggregate": "Нельзя наследовать настройки без группы каналов",
+    "No target channels selected": "Целевые каналы не выбраны",
+    "Select either an existing aggregate or a new aggregate": "Выберите существующую группу или создайте новую",
+    "One or more target channels no longer exist": "Один или несколько целевых каналов больше не существуют",
+    "Channel aggregate membership changed; retry the operation": "Состав группы каналов изменился; повторите операцию",
+    "Invalid channel aggregate filter": "Недопустимый фильтр группы каналов"
   }
 }
