@@ -80,6 +80,7 @@ func TestHardDeleteUserFailsClosedWhenAuthFenceCannotPublish(t *testing.T) {
 
 func TestHardDeleteUserPublishesTombstoneAndPurgesAuthenticationData(t *testing.T) {
 	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&UserModelRoute{}, &UserModelRouteAggregate{}))
 	server := useUserCacheMiniRedis(t)
 
 	user := User{
@@ -101,6 +102,12 @@ func TestHardDeleteUserPublishesTombstoneAndPurgesAuthenticationData(t *testing.
 		Status: UserSessionStatusActive, RefreshHash: "refresh-hash", LoginMethod: "password",
 		LastActiveAt: 1, ExpiresAt: 2,
 	}).Error)
+	route := UserModelRoute{
+		UserId: user.Id, SourceModel: "source-model", TargetModel: "target-model",
+		PoolName: "route-pool", ExecutionGroup: "default",
+	}
+	require.NoError(t, DB.Create(&route).Error)
+	require.NoError(t, DB.Create(&UserModelRouteAggregate{RouteId: route.Id, AggregateId: 999}).Error)
 	require.NoError(t, DB.Create(&AuthFlow{
 		TokenHash: "hard-delete-success-flow", Purpose: AuthFlowPurposeTwoFALogin,
 		UserId: user.Id, ExpiresAt: time.Now().Add(time.Minute),
@@ -131,6 +138,8 @@ func TestHardDeleteUserPublishesTombstoneAndPurgesAuthenticationData(t *testing.
 		require.NoError(t, DB.Unscoped().Model(record).Where("user_id = ?", user.Id).Count(&count).Error)
 		assert.Zero(t, count)
 	}
+	require.NoError(t, DB.Unscoped().Model(&UserModelRouteAggregate{}).Where("route_id = ?", route.Id).Count(&count).Error)
+	assert.Zero(t, count)
 	assert.False(t, server.Exists(getUserAuthFenceKey(user.Id)))
 	committed, err := common.RDB.Get(t.Context(), getUserAuthVersionKey(user.Id)).Result()
 	require.NoError(t, err)
