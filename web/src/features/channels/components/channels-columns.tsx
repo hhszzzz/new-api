@@ -924,8 +924,6 @@ export function useChannelsColumns(
             const aggregateChannel = channel as ChannelAggregateRow
             const aggregateName =
               aggregateChannel.aggregate_name || t('Aggregate')
-            const childCount = aggregateChannel.children?.length || 0
-            const autoDisabledCount = aggregateChannel.auto_disabled_count || 0
             const isExpanded = row.getIsExpanded()
             const sharedURL = aggregateChannel.aggregate_base_url?.trim()
             return (
@@ -957,22 +955,6 @@ export function useChannelsColumns(
                     >
                       {sensitiveVisible ? aggregateName : SENSITIVE_MASK}
                     </button>
-                    <StatusBadge
-                      label={t('{{count}} channels', { count: childCount })}
-                      variant='purple'
-                      size='sm'
-                      copyable={false}
-                    />
-                    {autoDisabledCount > 0 && (
-                      <StatusBadge
-                        label={t('{{count}} auto-disabled', {
-                          count: autoDisabledCount,
-                        })}
-                        variant='warning'
-                        size='sm'
-                        copyable={false}
-                      />
-                    )}
                     <AggregateUpstreamUpdateTags
                       channels={aggregateChannel.children}
                     />
@@ -1134,14 +1116,43 @@ export function useChannelsColumns(
           }
 
           if (isChannelAggregate) {
-            return (
+            const aggregateChannel = row.original as ChannelAggregateRow
+            const childCount = aggregateChannel.children?.length || 0
+            const autoDisabledCount = aggregateChannel.auto_disabled_count || 0
+            const channelCountBadge = (
               <StatusBadge
-                label={t('Channel Aggregate')}
-                variant='purple'
+                label={t('{{count}} channels', { count: childCount })}
+                variant='neutral'
                 size='sm'
                 copyable={false}
-                className='-ml-1.5'
               />
+            )
+
+            return (
+              <div className='flex max-w-full min-w-0 items-center gap-1.5'>
+                <StatusBadge
+                  label={t('Channel Aggregate')}
+                  variant='neutral'
+                  size='sm'
+                  copyable={false}
+                />
+                {autoDisabledCount > 0 ? (
+                  <TooltipProvider delay={100}>
+                    <Tooltip>
+                      <TooltipTrigger render={<span className='inline-flex' />}>
+                        {channelCountBadge}
+                      </TooltipTrigger>
+                      <TooltipContent side='top'>
+                        {t('{{count}} auto-disabled', {
+                          count: autoDisabledCount,
+                        })}
+                      </TooltipContent>
+                    </Tooltip>
+                  </TooltipProvider>
+                ) : (
+                  channelCountBadge
+                )}
+              </div>
             )
           }
 
