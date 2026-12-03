@@ -180,9 +180,9 @@ export function SidebarModulesSection({
         description: t('Manage subscription plans and pricing.'),
       },
       requestProcessing: {
-        title: t('Request plugins'),
+        title: t('Request processing'),
         description: t(
-          'Manage request processing plugins and transformations.'
+          'Manage request plugins, protocol, client, audit, and risk rules.'
         ),
       },
       promptAudit: {

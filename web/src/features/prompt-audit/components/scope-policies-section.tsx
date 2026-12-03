@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useTranslation } from 'react-i18next'
 
 import { MultiSelect } from '@/components/multi-select'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Label } from '@/components/ui/label'
 import { SettingsSwitchField } from '@/features/system-settings/components/settings-form-layout'
 import { SettingsSection } from '@/features/system-settings/components/settings-section'
@@ -37,6 +38,7 @@ interface ScopePoliciesSectionProps {
   policies: PromptScopePolicies
   libraries: PromptWordlist[]
   wordFilterEnabled: boolean
+  hideWordFilterToggle?: boolean
   onChange: (policies: PromptScopePolicies) => void
   onWordFilterChange: (enabled: boolean) => void
 }
@@ -60,15 +62,27 @@ export function ScopePoliciesSection(props: ScopePoliciesSectionProps) {
         )}
       </p>
 
-      <SettingsSwitchField
-        controlId='word-filter-enabled'
-        checked={props.wordFilterEnabled}
-        onCheckedChange={props.onWordFilterChange}
-        label={t('Enable wordlist filtering')}
-        description={t(
-          'Sensitive words are now managed with prompt inspection rules and wordlists.'
-        )}
-      />
+      {props.hideWordFilterToggle ? (
+        !props.wordFilterEnabled && (
+          <Alert>
+            <AlertDescription>
+              {t(
+                'Wordlist filtering is currently disabled in Wordlists. Saved assignments below are preserved.'
+              )}
+            </AlertDescription>
+          </Alert>
+        )
+      ) : (
+        <SettingsSwitchField
+          controlId='word-filter-enabled'
+          checked={props.wordFilterEnabled}
+          onCheckedChange={props.onWordFilterChange}
+          label={t('Enable wordlist filtering')}
+          description={t(
+            'Sensitive words are now managed with prompt inspection rules and wordlists.'
+          )}
+        />
+      )}
 
       <div className='divide-y'>
         {PROMPT_AUDIT_SCOPES.map((scope) => {

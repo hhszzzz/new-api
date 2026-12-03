@@ -29,6 +29,7 @@ type AuditModelsSectionProps = {
   endpoints: PromptAuditEndpointDraft[]
   persistedEndpointIDs: Set<string>
   pendingTestID: string | null
+  hideTitle?: boolean
   onAdd: (clientKey: string) => void
   onChange: (index: number, update: Partial<PromptAuditEndpointDraft>) => void
   onMove: (index: number, offset: -1 | 1) => void
@@ -43,6 +44,7 @@ export function AuditModelsSection({
   endpoints,
   persistedEndpointIDs,
   pendingTestID,
+  hideTitle = false,
   onAdd,
   onChange,
   onMove,
@@ -75,18 +77,34 @@ export function AuditModelsSection({
 
   return (
     <section className='flex flex-col gap-4'>
-      <div className='flex flex-wrap items-center justify-between gap-3'>
-        <h3 className='text-base font-semibold'>{t('Audit models')}</h3>
-        <Button variant='outline' size='sm' onClick={handleAdd}>
-          <CirclePlus className='size-4' />
-          {t('Add audit model')}
-        </Button>
-      </div>
-      <p className='text-muted-foreground text-xs leading-relaxed'>
-        {t(
-          'Add an OpenAI-compatible chat model used to review content, for example a Qwen3Guard deployment. Models are tried in order; tokens are write-only, so leave the field untouched to preserve the saved token. Save first, then test.'
-        )}
-      </p>
+      {hideTitle ? (
+        <div className='flex flex-wrap items-start justify-between gap-3'>
+          <p className='text-muted-foreground min-w-0 flex-1 text-xs leading-relaxed'>
+            {t(
+              'Add an OpenAI-compatible chat model used to review content, for example a Qwen3Guard deployment. Models are tried in order; tokens are write-only, so leave the field untouched to preserve the saved token. Save first, then test.'
+            )}
+          </p>
+          <Button variant='outline' size='sm' onClick={handleAdd}>
+            <CirclePlus className='size-4' />
+            {t('Add audit model')}
+          </Button>
+        </div>
+      ) : (
+        <>
+          <div className='flex flex-wrap items-center justify-between gap-3'>
+            <h3 className='text-base font-semibold'>{t('Audit models')}</h3>
+            <Button variant='outline' size='sm' onClick={handleAdd}>
+              <CirclePlus className='size-4' />
+              {t('Add audit model')}
+            </Button>
+          </div>
+          <p className='text-muted-foreground text-xs leading-relaxed'>
+            {t(
+              'Add an OpenAI-compatible chat model used to review content, for example a Qwen3Guard deployment. Models are tried in order; tokens are write-only, so leave the field untouched to preserve the saved token. Save first, then test.'
+            )}
+          </p>
+        </>
+      )}
 
       {endpoints.length === 0 ? (
         <p className='text-muted-foreground rounded-lg border border-dashed p-6 text-center text-sm'>

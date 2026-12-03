@@ -16,25 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { ClientPolicySettingsSection } from '../operations/client-policy-settings-section'
-/*
-Copyright (C) 2023-2026 QuantumNous
-
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU Affero General Public License as
-published by the Free Software Foundation, either version 3 of the
-License, or (at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU Affero General Public License for more details.
-
-You should have received a copy of the GNU Affero General Public License
-along with this program. If not, see <https://www.gnu.org/licenses/>.
-
-For commercial licensing, please contact support@quantumnous.com
-*/
 import { RateLimitSection } from '../request-limits/rate-limit-section'
 import { SSRFSection } from '../request-limits/ssrf-section'
 import { TokenLimitSection } from '../request-limits/token-limit-section'
@@ -104,20 +85,6 @@ const SECURITY_SECTIONS = [
         defaultValues={{
           'token_setting.max_user_tokens':
             settings['token_setting.max_user_tokens'],
-        }}
-      />
-    ),
-  },
-  {
-    id: 'client-policy',
-    titleKey: 'Client Policies',
-    build: (settings: SecuritySettings) => (
-      <ClientPolicySettingsSection
-        defaultValues={{
-          'client_policy_setting.rules':
-            settings['client_policy_setting.rules'] ?? '[]',
-          'client_policy_setting.group_policies':
-            settings['client_policy_setting.group_policies'] ?? '{}',
         }}
       />
     ),

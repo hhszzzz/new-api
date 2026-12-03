@@ -10010,6 +10010,21 @@
     "Select either an existing aggregate or a new aggregate": "既存の集約を選択するか、新しい集約を作成してください",
     "One or more target channels no longer exist": "対象チャネルの一部が存在しません",
     "Channel aggregate membership changed; retry the operation": "チャネル集約のメンバーが変更されました。操作を再試行してください",
-    "Invalid channel aggregate filter": "チャネル集約フィルターが無効です"
+    "Invalid channel aggregate filter": "チャネル集約フィルターが無効です",
+    "Pick a plugin or built-in policy to start. You can change its settings at any time.": "プラグインまたは組み込みポリシーを選択して開始します。設定はいつでも変更できます。",
+    "Manage global protocol conversion, upstream selection, and conversation continuity.": "グローバルなプロトコル変換、アップストリーム選択、会話の継続性を一元管理します。",
+    "Identify clients from request headers and allow or deny them per user group.": "リクエストヘッダーからクライアントを識別し、ユーザーグループごとに許可または拒否を設定します。",
+    "Inspect prompts and replies with guard models, risk categories, and blocking modes.": "ガードモデル、リスクカテゴリ、ブロックモードを使用してプロンプトと応答を検査します。",
+    "Manage keyword libraries and remote wordlist sources used by prompt auditing.": "プロンプト監査で使用するキーワードライブラリとリモートワードリストソースを管理します。",
+    "Detect abnormal multi-IP, multi-client, or high-concurrency token sharing.": "複数 IP、複数クライアント、高並列など異常なトークン共有を検出します。",
+    "Manage request plugins, protocol, client, audit, and risk rules.": "リクエストプラグインおよびプロトコル、クライアント、監査、リスクルールを管理します。",
+    "Enable client policies": "クライアントポリシーを有効にする",
+    "Pause group client restrictions and custom identification rules without losing saved settings.": "保存済みの設定を保持したまま、グループのクライアント制限とカスタム識別ルールを一時停止します。",
+    "Configure and enable an audit model first": "まず監査モデルを1つ以上設定して有効にしてください",
+    "Probe blocking": "疎通確認ブロック",
+    "Recording": "記録のみ",
+    "Client policies are currently disabled. Saved rules and group policies are kept until you re-enable them.": "クライアントポリシーは現在無効です。保存済みのルールとグループポリシーは再度有効にするまで保持されます。",
+    "Wordlist filtering is currently disabled in Wordlists. Saved assignments below are preserved.": "単語リストフィルタは現在「単語リスト」で無効になっています。以下の割り当て設定は保持されます。",
+    "Wordlist filtering is currently disabled. Saved wordlists and scope assignments are preserved.": "単語リストフィルタは現在無効です。保存済みの単語リストとソース割り当ては保持されます。"
   }
 }

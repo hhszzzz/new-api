@@ -24,11 +24,18 @@ import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/system-settings')({
   beforeLoad: ({ location }) => {
-    if (
-      location.pathname.replace(/\/$/, '') ===
-      '/system-settings/security/distribution-risk'
-    ) {
-      throw redirect({ to: '/distribution-risk/settings', replace: true })
+    const pathname = location.pathname.replace(/\/$/, '')
+    if (pathname === '/system-settings/security/distribution-risk') {
+      throw redirect({
+        to: '/request-processing/risk-detection',
+        replace: true,
+      })
+    }
+    if (pathname === '/system-settings/security/client-policy') {
+      throw redirect({ to: '/request-processing/client-policy', replace: true })
+    }
+    if (pathname === '/system-settings/models/protocols') {
+      throw redirect({ to: '/request-processing/protocols', replace: true })
     }
     const { auth } = useAuthStore.getState()
 

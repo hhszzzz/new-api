@@ -25,6 +25,7 @@ import { ClientMultiSelect } from '@/components/client-multi-select'
 import { ClientPolicyIndicator } from '@/components/client-policy-indicator'
 import { MultiSelect, type Option } from '@/components/multi-select'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
 import { Input } from '@/components/ui/input'
@@ -36,6 +37,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { getGroups } from '@/features/users/api'
 import {
@@ -48,10 +51,15 @@ import {
 
 import { updateClientPolicyOptions } from '../api'
 import {
+  SettingsControlGroup,
   SettingsForm,
   SettingsSwitchField,
 } from '../components/settings-form-layout'
-import { SettingsPageFormActions } from '../components/settings-page-context'
+import {
+  SettingsPageFooterStartPortal,
+  SettingsPageFormActions,
+  useSettingsPageDialog,
+} from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 
 type MatchConfig = {
@@ -68,9 +76,11 @@ type Policy = { mode: ClientPolicyMode; clients: string[] }
 type RestrictedPolicyMode = Extract<ClientPolicyMode, 'allow' | 'deny'>
 type Props = {
   defaultValues: {
+    'client_policy_setting.enabled'?: string
     'client_policy_setting.rules': string
     'client_policy_setting.group_policies': string
   }
+  layout?: 'stacked' | 'tabs'
 }
 
 const SAFE_HEADER_OPTIONS = [
@@ -289,6 +299,7 @@ function uniqueRuleName(base: string, rules: Rule[]): string {
 
 export function ClientPolicySettingsSection(props: Props) {
   const { t } = useTranslation()
+  const { isDialog, onSaveSuccess } = useSettingsPageDialog()
   const queryClient = useQueryClient()
   const editRevisionRef = useRef(0)
   const synchronizedRevisionRef = useRef(0)
@@ -305,11 +316,14 @@ export function ClientPolicySettingsSection(props: Props) {
       }
       queryClient.invalidateQueries({ queryKey: ['system-options'] })
       toast.success(t('Setting updated successfully'))
+      onSaveSuccess?.()
     },
     onError: (error: Error) => {
       toast.error(error.message || t('Failed to update setting'))
     },
   })
+  const rawEnabled = props.defaultValues['client_policy_setting.enabled']
+  const parsedEnabled = rawEnabled !== 'false'
   const rawRules = props.defaultValues['client_policy_setting.rules']
   const rawPolicies =
     props.defaultValues['client_policy_setting.group_policies']
@@ -318,6 +332,7 @@ export function ClientPolicySettingsSection(props: Props) {
     () => parsePolicies(rawPolicies),
     [rawPolicies]
   )
+  const [enabled, setEnabled] = useState<boolean>(parsedEnabled)
   const [rules, setRules] = useState<Rule[]>(parsedRules)
   const [policies, setPolicies] =
     useState<Record<string, Policy>>(parsedPolicies)
@@ -325,10 +340,15 @@ export function ClientPolicySettingsSection(props: Props) {
 
   useEffect(() => {
     if (editRevisionRef.current !== synchronizedRevisionRef.current) return
+    setEnabled(parsedEnabled)
     setRules(parsedRules)
     setPolicies(parsedPolicies)
-  }, [parsedPolicies, parsedRules])
+  }, [parsedEnabled, parsedPolicies, parsedRules])
 
+  const editEnabled = (nextEnabled: boolean) => {
+    editRevisionRef.current += 1
+    setEnabled(nextEnabled)
+  }
   const editRules: typeof setRules = (updater) => {
     editRevisionRef.current += 1
     setRules(updater)
@@ -513,18 +533,296 @@ export function ClientPolicySettingsSection(props: Props) {
     if (clientPolicyMutation.isPending) return
     submittedRevisionRef.current = editRevisionRef.current
     clientPolicyMutation.mutate({
+      enabled,
       rules: cleanRules,
       group_policies: cleanPolicies,
     })
   }
 
+  const restrictedGroupCount = Object.values(policies).filter(
+    (policy) => policy.mode !== 'unrestricted'
+  ).length
+
+  const rulesBlock = (
+    <div className='space-y-4 lg:col-span-2'>
+      <div className='space-y-2'>
+        <div>
+          <div className='text-sm font-medium'>
+            {t('Custom client identification rules')}
+          </div>
+          <div className='text-muted-foreground text-xs'>
+            {t(
+              'All matches in a rule must match. Use exact or prefix matching on a path, User-Agent, or safe header.'
+            )}
+          </div>
+        </div>
+        <MultiSelect
+          options={rulePickerOptions}
+          selected={selectedRuleValues}
+          onChange={updateSelectedRules}
+          placeholder={t('Select clients or add custom names')}
+          allowCreate
+          createLabel='Add custom client "{{value}}"'
+          maxVisibleChips={8}
+        />
+      </div>
+      {rules.map((rule, ruleIndex) => (
+        <div key={rule.draftId} className='space-y-3 rounded-lg border p-3'>
+          <div className='flex gap-2'>
+            <Input
+              value={rule.name}
+              placeholder={t('Client name')}
+              onChange={(event) =>
+                updateRule(ruleIndex, { name: event.target.value })
+              }
+            />
+            <Button
+              type='button'
+              variant='ghost'
+              onClick={() =>
+                editRules((current) =>
+                  current.filter((_, index) => index !== ruleIndex)
+                )
+              }
+            >
+              {t('Remove')}
+            </Button>
+          </div>
+          {rule.matches.map((match, matchIndex) => (
+            <div
+              key={match.draftId}
+              className='grid gap-2 md:grid-cols-[10rem_8rem_minmax(0,1fr)_auto]'
+            >
+              <Select
+                value={match.source}
+                onValueChange={(value) =>
+                  updateMatch(ruleIndex, matchIndex, {
+                    source: value as Match['source'],
+                  })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue>
+                    {t(CLIENT_MATCH_SOURCE_LABEL_KEYS[match.source])}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value='path'>{t('Path')}</SelectItem>
+                    <SelectItem value='user_agent'>
+                      {t('User-Agent')}
+                    </SelectItem>
+                    <SelectItem value='header'>{t('Safe header')}</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+              <Select
+                value={match.mode}
+                onValueChange={(value) =>
+                  updateMatch(ruleIndex, matchIndex, {
+                    mode: value as Match['mode'],
+                  })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue>
+                    {t(CLIENT_MATCH_MODE_LABEL_KEYS[match.mode])}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value='prefix'>{t('Prefix')}</SelectItem>
+                    <SelectItem value='exact'>{t('Exact')}</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+              {match.source === 'header' ? (
+                <div className='flex gap-2'>
+                  <Combobox
+                    options={SAFE_HEADER_OPTIONS}
+                    value={match.header ?? ''}
+                    onValueChange={(value) =>
+                      updateMatch(ruleIndex, matchIndex, {
+                        header: value ?? '',
+                      })
+                    }
+                    placeholder={t('Header name')}
+                    searchPlaceholder={t('Header name')}
+                    emptyText={t('No matching items')}
+                    allowCustomValue
+                  />
+                  <Input
+                    value={match.value}
+                    placeholder={t('Value')}
+                    onChange={(event) =>
+                      updateMatch(ruleIndex, matchIndex, {
+                        value: event.target.value,
+                      })
+                    }
+                  />
+                </div>
+              ) : (
+                <Input
+                  value={match.value}
+                  placeholder={t('Match value')}
+                  onChange={(event) =>
+                    updateMatch(ruleIndex, matchIndex, {
+                      value: event.target.value,
+                    })
+                  }
+                />
+              )}
+              <Button
+                type='button'
+                variant='ghost'
+                onClick={() =>
+                  updateRule(ruleIndex, {
+                    matches: rule.matches.filter(
+                      (_, index) => index !== matchIndex
+                    ),
+                  })
+                }
+              >
+                {t('Remove')}
+              </Button>
+            </div>
+          ))}
+          <Button
+            type='button'
+            variant='ghost'
+            size='sm'
+            onClick={() =>
+              updateRule(ruleIndex, {
+                matches: [
+                  ...rule.matches,
+                  {
+                    draftId: createDraftId(),
+                    source: 'user_agent',
+                    mode: 'prefix',
+                    value: '',
+                  },
+                ],
+              })
+            }
+          >
+            {t('Add match')}
+          </Button>
+        </div>
+      ))}
+    </div>
+  )
+
+  const groupPoliciesBlock = (
+    <div className='space-y-4 lg:col-span-2'>
+      <div>
+        <div className='text-sm font-medium'>{t('Group client policies')}</div>
+        <div className='text-muted-foreground text-xs'>
+          {t(
+            'Allow lists reject unknown clients; deny lists allow unknown clients. Policies apply to both requested and routed execution groups.'
+          )}{' '}
+          {t('Turning off client restrictions does not disable the group.')}
+        </div>
+      </div>
+      <div className='space-y-2'>
+        {availableGroups.map((group) => {
+          const policy = policies[group] ?? {
+            mode: 'unrestricted' as const,
+            clients: [],
+          }
+          const groupId = encodeURIComponent(group)
+          return (
+            <div
+              key={group}
+              data-testid={`client-policy-group-${groupId}`}
+              className='grid gap-3 rounded-lg border p-3 md:grid-cols-[minmax(0,1fr)_minmax(12rem,auto)_minmax(0,2fr)] md:items-start'
+            >
+              <div className='flex min-w-0 items-center gap-2'>
+                <span className='truncate font-medium'>{group}</span>
+                <ClientPolicyIndicator policy={policy} />
+              </div>
+              <div className='min-w-0'>
+                <SettingsSwitchField
+                  controlId={`group-client-policy-enabled-${groupId}`}
+                  label={t('Restrict clients')}
+                  description={t(
+                    'Turn on to allow only selected clients or block selected clients.'
+                  )}
+                  checked={policy.mode !== 'unrestricted'}
+                  onCheckedChange={(enabled) =>
+                    setGroupRestriction(group, enabled)
+                  }
+                  className='py-1'
+                />
+                {policy.mode !== 'unrestricted' && (
+                  <ToggleGroup
+                    value={[policy.mode]}
+                    onValueChange={(values) => {
+                      const nextMode = values.find(
+                        (value) => value !== policy.mode
+                      )
+                      if (nextMode === 'allow' || nextMode === 'deny') {
+                        updateGroupPolicy(group, {
+                          ...policy,
+                          mode: nextMode,
+                        })
+                      }
+                    }}
+                    variant='outline'
+                    size='sm'
+                    aria-label={t('Policy mode')}
+                    className='w-full'
+                  >
+                    <ToggleGroupItem
+                      value='allow'
+                      className='min-w-0 flex-1 px-2 text-xs whitespace-normal'
+                    >
+                      {t('Allow only selected clients')}
+                    </ToggleGroupItem>
+                    <ToggleGroupItem
+                      value='deny'
+                      className='min-w-0 flex-1 px-2 text-xs whitespace-normal'
+                    >
+                      {t('Block selected clients')}
+                    </ToggleGroupItem>
+                  </ToggleGroup>
+                )}
+              </div>
+              <div className='min-w-0 space-y-1'>
+                <ClientMultiSelect
+                  id={`group-client-policy-${groupId}`}
+                  selected={policy.clients}
+                  availableClients={availableClients}
+                  disabled={policy.mode === 'unrestricted'}
+                  onChange={(clients) =>
+                    updateGroupPolicy(group, { ...policy, clients })
+                  }
+                />
+                {policy.mode === 'allow' && policy.clients.length === 0 && (
+                  <p className='text-destructive text-xs'>
+                    {t(
+                      'No clients selected; an allow list blocks every client.'
+                    )}
+                  </p>
+                )}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+
   return (
     <SettingsSection title={t('Client Policies')}>
       <Alert>
         <AlertDescription>
-          {t(
-            'Client detection is a spoofable policy signal, not authentication. With no policy configured, existing behavior is unchanged.'
-          )}
+          {isDialog && !enabled
+            ? t(
+                'Client policies are currently disabled. Saved rules and group policies are kept until you re-enable them.'
+              )
+            : t(
+                'Client detection is a spoofable policy signal, not authentication. With no policy configured, existing behavior is unchanged.'
+              )}
         </AlertDescription>
       </Alert>
       <SettingsForm
@@ -533,277 +831,67 @@ export function ClientPolicySettingsSection(props: Props) {
           onSubmit()
         }}
       >
+        {isDialog && (
+          <SettingsPageFooterStartPortal>
+            <label className='flex items-center gap-2.5 text-sm'>
+              <Switch
+                aria-label={t('Enable client policies')}
+                checked={enabled}
+                disabled={clientPolicyMutation.isPending}
+                onCheckedChange={editEnabled}
+              />
+              {t('Enabled')}
+            </label>
+          </SettingsPageFooterStartPortal>
+        )}
         <SettingsPageFormActions
           onSave={onSubmit}
           isSaving={clientPolicyMutation.isPending}
         />
-        <div className='space-y-4 lg:col-span-2'>
-          <div className='space-y-2'>
-            <div>
-              <div className='text-sm font-medium'>
-                {t('Custom client identification rules')}
-              </div>
-              <div className='text-muted-foreground text-xs'>
-                {t(
-                  'All matches in a rule must match. Use exact or prefix matching on a path, User-Agent, or safe header.'
+        {!isDialog && (
+          <div className='lg:col-span-2'>
+            <SettingsControlGroup>
+              <SettingsSwitchField
+                controlId='client-policy-enabled'
+                label={t('Enable client policies')}
+                description={t(
+                  'Pause group client restrictions and custom identification rules without losing saved settings.'
                 )}
-              </div>
-            </div>
-            <MultiSelect
-              options={rulePickerOptions}
-              selected={selectedRuleValues}
-              onChange={updateSelectedRules}
-              placeholder={t('Select clients or add custom names')}
-              allowCreate
-              createLabel='Add custom client "{{value}}"'
-              maxVisibleChips={8}
-            />
+                checked={enabled}
+                onCheckedChange={editEnabled}
+              />
+            </SettingsControlGroup>
           </div>
-          {rules.map((rule, ruleIndex) => (
-            <div key={rule.draftId} className='space-y-3 rounded-lg border p-3'>
-              <div className='flex gap-2'>
-                <Input
-                  value={rule.name}
-                  placeholder={t('Client name')}
-                  onChange={(event) =>
-                    updateRule(ruleIndex, { name: event.target.value })
-                  }
-                />
-                <Button
-                  type='button'
-                  variant='ghost'
-                  onClick={() =>
-                    editRules((current) =>
-                      current.filter((_, index) => index !== ruleIndex)
-                    )
-                  }
-                >
-                  {t('Remove')}
-                </Button>
-              </div>
-              {rule.matches.map((match, matchIndex) => (
-                <div
-                  key={match.draftId}
-                  className='grid gap-2 md:grid-cols-[10rem_8rem_minmax(0,1fr)_auto]'
-                >
-                  <Select
-                    value={match.source}
-                    onValueChange={(value) =>
-                      updateMatch(ruleIndex, matchIndex, {
-                        source: value as Match['source'],
-                      })
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue>
-                        {t(CLIENT_MATCH_SOURCE_LABEL_KEYS[match.source])}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        <SelectItem value='path'>{t('Path')}</SelectItem>
-                        <SelectItem value='user_agent'>
-                          {t('User-Agent')}
-                        </SelectItem>
-                        <SelectItem value='header'>
-                          {t('Safe header')}
-                        </SelectItem>
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                  <Select
-                    value={match.mode}
-                    onValueChange={(value) =>
-                      updateMatch(ruleIndex, matchIndex, {
-                        mode: value as Match['mode'],
-                      })
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue>
-                        {t(CLIENT_MATCH_MODE_LABEL_KEYS[match.mode])}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        <SelectItem value='prefix'>{t('Prefix')}</SelectItem>
-                        <SelectItem value='exact'>{t('Exact')}</SelectItem>
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                  {match.source === 'header' ? (
-                    <div className='flex gap-2'>
-                      <Combobox
-                        options={SAFE_HEADER_OPTIONS}
-                        value={match.header ?? ''}
-                        onValueChange={(value) =>
-                          updateMatch(ruleIndex, matchIndex, {
-                            header: value ?? '',
-                          })
-                        }
-                        placeholder={t('Header name')}
-                        searchPlaceholder={t('Header name')}
-                        emptyText={t('No matching items')}
-                        allowCustomValue
-                      />
-                      <Input
-                        value={match.value}
-                        placeholder={t('Value')}
-                        onChange={(event) =>
-                          updateMatch(ruleIndex, matchIndex, {
-                            value: event.target.value,
-                          })
-                        }
-                      />
-                    </div>
-                  ) : (
-                    <Input
-                      value={match.value}
-                      placeholder={t('Match value')}
-                      onChange={(event) =>
-                        updateMatch(ruleIndex, matchIndex, {
-                          value: event.target.value,
-                        })
-                      }
-                    />
-                  )}
-                  <Button
-                    type='button'
-                    variant='ghost'
-                    onClick={() =>
-                      updateRule(ruleIndex, {
-                        matches: rule.matches.filter(
-                          (_, index) => index !== matchIndex
-                        ),
-                      })
-                    }
-                  >
-                    {t('Remove')}
-                  </Button>
-                </div>
-              ))}
-              <Button
-                type='button'
-                variant='ghost'
-                size='sm'
-                onClick={() =>
-                  updateRule(ruleIndex, {
-                    matches: [
-                      ...rule.matches,
-                      {
-                        draftId: createDraftId(),
-                        source: 'user_agent',
-                        mode: 'prefix',
-                        value: '',
-                      },
-                    ],
-                  })
-                }
-              >
-                {t('Add match')}
-              </Button>
-            </div>
-          ))}
-        </div>
-        <div className='space-y-4 lg:col-span-2'>
-          <div>
-            <div className='text-sm font-medium'>
-              {t('Group client policies')}
-            </div>
-            <div className='text-muted-foreground text-xs'>
-              {t(
-                'Allow lists reject unknown clients; deny lists allow unknown clients. Policies apply to both requested and routed execution groups.'
-              )}{' '}
-              {t('Turning off client restrictions does not disable the group.')}
-            </div>
-          </div>
-          <div className='space-y-2'>
-            {availableGroups.map((group) => {
-              const policy = policies[group] ?? {
-                mode: 'unrestricted' as const,
-                clients: [],
-              }
-              const groupId = encodeURIComponent(group)
-              return (
-                <div
-                  key={group}
-                  data-testid={`client-policy-group-${groupId}`}
-                  className='grid gap-3 rounded-lg border p-3 md:grid-cols-[minmax(0,1fr)_minmax(12rem,auto)_minmax(0,2fr)] md:items-start'
-                >
-                  <div className='flex min-w-0 items-center gap-2'>
-                    <span className='truncate font-medium'>{group}</span>
-                    <ClientPolicyIndicator policy={policy} />
-                  </div>
-                  <div className='min-w-0'>
-                    <SettingsSwitchField
-                      controlId={`group-client-policy-enabled-${groupId}`}
-                      label={t('Restrict clients')}
-                      description={t(
-                        'Turn on to allow only selected clients or block selected clients.'
-                      )}
-                      checked={policy.mode !== 'unrestricted'}
-                      onCheckedChange={(enabled) =>
-                        setGroupRestriction(group, enabled)
-                      }
-                      className='py-1'
-                    />
-                    {policy.mode !== 'unrestricted' && (
-                      <ToggleGroup
-                        value={[policy.mode]}
-                        onValueChange={(values) => {
-                          const nextMode = values.find(
-                            (value) => value !== policy.mode
-                          )
-                          if (nextMode === 'allow' || nextMode === 'deny') {
-                            updateGroupPolicy(group, {
-                              ...policy,
-                              mode: nextMode,
-                            })
-                          }
-                        }}
-                        variant='outline'
-                        size='sm'
-                        aria-label={t('Policy mode')}
-                        className='w-full'
-                      >
-                        <ToggleGroupItem
-                          value='allow'
-                          className='min-w-0 flex-1 px-2 text-xs whitespace-normal'
-                        >
-                          {t('Allow only selected clients')}
-                        </ToggleGroupItem>
-                        <ToggleGroupItem
-                          value='deny'
-                          className='min-w-0 flex-1 px-2 text-xs whitespace-normal'
-                        >
-                          {t('Block selected clients')}
-                        </ToggleGroupItem>
-                      </ToggleGroup>
-                    )}
-                  </div>
-                  <div className='min-w-0 space-y-1'>
-                    <ClientMultiSelect
-                      id={`group-client-policy-${groupId}`}
-                      selected={policy.clients}
-                      availableClients={availableClients}
-                      disabled={policy.mode === 'unrestricted'}
-                      onChange={(clients) =>
-                        updateGroupPolicy(group, { ...policy, clients })
-                      }
-                    />
-                    {policy.mode === 'allow' && policy.clients.length === 0 && (
-                      <p className='text-destructive text-xs'>
-                        {t(
-                          'No clients selected; an allow list blocks every client.'
-                        )}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        </div>
+        )}
+        {props.layout === 'tabs' ? (
+          <Tabs defaultValue='groups' className='w-full gap-4 lg:col-span-2'>
+            <TabsList>
+              <TabsTrigger value='groups' className='px-3'>
+                <span>{t('Group client policies')}</span>
+                {restrictedGroupCount > 0 && (
+                  <Badge variant='secondary' className='h-4 px-1.5 text-[11px]'>
+                    {restrictedGroupCount}
+                  </Badge>
+                )}
+              </TabsTrigger>
+              <TabsTrigger value='rules' className='px-3'>
+                <span>{t('Custom client identification rules')}</span>
+                {rules.length > 0 && (
+                  <Badge variant='secondary' className='h-4 px-1.5 text-[11px]'>
+                    {rules.length}
+                  </Badge>
+                )}
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value='groups'>{groupPoliciesBlock}</TabsContent>
+            <TabsContent value='rules'>{rulesBlock}</TabsContent>
+          </Tabs>
+        ) : (
+          <>
+            {rulesBlock}
+            {groupPoliciesBlock}
+          </>
+        )}
       </SettingsForm>
     </SettingsSection>
   )

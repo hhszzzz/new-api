@@ -159,7 +159,7 @@ export async function getPromptAuditConfig() {
 }
 
 export async function updatePromptAuditConfig(
-  payload: PromptAuditConfigUpdate
+  payload: Partial<PromptAuditConfigUpdate>
 ) {
   const response = await api.put<ApiResponse<PromptAuditConfig>>(
     '/api/prompt-audit/config',

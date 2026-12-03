@@ -32,22 +32,13 @@ export function PromptAuditNavigation() {
   const navigate = useNavigate()
   const location = useLocation()
   const user = useAuthStore((state) => state.auth.user)
-  const canManage = hasPermission(
-    user,
-    ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
-    ADMIN_PERMISSION_ACTIONS.MANAGE
-  )
   const canRead = hasPermission(
     user,
     ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
     ADMIN_PERMISSION_ACTIONS.READ
   )
   let active = 'records'
-  if (location.pathname === '/prompt-audit/wordlists') {
-    active = 'wordlists'
-  } else if (location.pathname === '/prompt-audit/settings') {
-    active = 'settings'
-  } else if (location.pathname === '/prompt-audit/storage') {
+  if (location.pathname === '/prompt-audit/storage') {
     active = 'storage'
   }
 
@@ -58,12 +49,8 @@ export function PromptAuditNavigation() {
         onValueChange={(value) => {
           if (value === 'records') {
             void navigate({ to: '/prompt-audit' })
-          } else if (value === 'wordlists') {
-            void navigate({ to: '/prompt-audit/wordlists' })
           } else if (value === 'storage') {
             void navigate({ to: '/prompt-audit/storage' })
-          } else {
-            void navigate({ to: '/prompt-audit/settings' })
           }
         }}
       >
@@ -74,12 +61,6 @@ export function PromptAuditNavigation() {
               <TabsTrigger value='storage'>
                 {t('Storage and archives')}
               </TabsTrigger>
-            </>
-          )}
-          {canManage && (
-            <>
-              <TabsTrigger value='settings'>{t('Settings')}</TabsTrigger>
-              <TabsTrigger value='wordlists'>{t('Wordlists')}</TabsTrigger>
             </>
           )}
         </TabsList>

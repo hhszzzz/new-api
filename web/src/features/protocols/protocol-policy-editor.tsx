@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { ErrorState } from '@/components/error-state'
 import { JsonCodeEditor } from '@/components/json-code-editor'
 import { LoadingState } from '@/components/loading-state'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -39,6 +40,7 @@ type ProtocolPolicyEditorProps = {
   onChange: (value: string) => void
   disabled?: boolean
   inherit?: boolean
+  hideConversionSwitch?: boolean
 }
 
 export function ProtocolPolicyEditor(props: ProtocolPolicyEditorProps) {
@@ -113,28 +115,39 @@ export function ProtocolPolicyEditor(props: ProtocolPolicyEditorProps) {
 
   return (
     <div className='flex min-w-0 flex-col gap-5'>
-      <SettingsControlGroup>
-        <SettingsSwitchField
-          controlId={`${id}-conversion-enabled`}
-          label={t('Cross-protocol conversion')}
-          description={t(
-            'When off, this policy uses native protocols only. Model rules and channel overrides still apply.'
-          )}
-          checked={conversionEnabled}
-          disabled={disabled}
-          onCheckedChange={(checked) => {
-            if (!checked) {
-              let previous: 'lossless' | 'safe' | 'lossy' = 'safe'
-              if (effective.conversion === 'lossless') previous = 'lossless'
-              if (effective.conversion === 'lossy') previous = 'lossy'
-              previousConversion.current = previous
-            }
-            updatePolicy({
-              conversion: checked ? previousConversion.current : 'native_only',
-            })
-          }}
-        />
-      </SettingsControlGroup>
+      {!props.hideConversionSwitch && (
+        <SettingsControlGroup>
+          <SettingsSwitchField
+            controlId={`${id}-conversion-enabled`}
+            label={t('Cross-protocol conversion')}
+            description={t(
+              'When off, this policy uses native protocols only. Model rules and channel overrides still apply.'
+            )}
+            checked={conversionEnabled}
+            disabled={disabled}
+            onCheckedChange={(checked) => {
+              if (!checked) {
+                let previous: 'lossless' | 'safe' | 'lossy' = 'safe'
+                if (effective.conversion === 'lossless') previous = 'lossless'
+                if (effective.conversion === 'lossy') previous = 'lossy'
+                previousConversion.current = previous
+              }
+              updatePolicy({
+                conversion: checked ? previousConversion.current : 'native_only',
+              })
+            }}
+          />
+        </SettingsControlGroup>
+      )}
+      {props.hideConversionSwitch && !conversionEnabled && (
+        <Alert>
+          <AlertDescription>
+            {t(
+              'When off, this policy uses native protocols only. Model rules and channel overrides still apply.'
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
       <div className='grid min-w-0 gap-x-5 gap-y-5 sm:grid-cols-2'>
         {fields.map((field) => {
           const options = field.options.filter(

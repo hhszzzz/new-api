@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/clientpolicy"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -157,4 +158,76 @@ func TestUpdateClientPolicyOptionsPersistsAndPublishesCompleteSetting(t *testing
 	common.OptionMapRWMutex.RUnlock()
 	assert.JSONEq(t, wantRules, publishedRules)
 	assert.JSONEq(t, wantGroups, publishedGroups)
+}
+
+func TestClientPolicyEnabledSwitchPausesEnforcementWithoutLosingRules(t *testing.T) {
+	db := setupClientPolicyOptionControllerTest(t)
+	saved := operation_setting.ClientPolicySetting{
+		Rules: []operation_setting.ClientIdentificationRule{
+			{
+				Name: "desktop",
+				Matches: []operation_setting.ClientIdentificationMatch{
+					{Source: "user_agent", Mode: "prefix", Value: "desktop-app/"},
+				},
+			},
+		},
+		GroupPolicies: map[string]operation_setting.ClientAccessPolicy{
+			"default": {Mode: operation_setting.ClientPolicyModeAllow, Clients: []string{"desktop"}},
+		},
+	}
+	require.NoError(t, model.UpdateClientPolicySetting(saved))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("User-Agent", "desktop-app/1.0")
+	assert.Equal(t, "desktop", clientpolicy.Identify(req).Client)
+	assert.False(t, clientpolicy.IsGroupAllowed("default", "unknown"))
+
+	// Reject non-boolean enabled option values.
+	invalidBody, err := common.Marshal(map[string]any{
+		"key":   operation_setting.ClientPolicyEnabledOptionKey,
+		"value": "maybe",
+	})
+	require.NoError(t, err)
+	invalidRecorder := httptest.NewRecorder()
+	invalidCtx, _ := gin.CreateTestContext(invalidRecorder)
+	invalidCtx.Request = httptest.NewRequest(http.MethodPut, "/api/option", bytes.NewReader(invalidBody))
+	UpdateOption(invalidCtx)
+	var invalidResp map[string]any
+	require.NoError(t, common.Unmarshal(invalidRecorder.Body.Bytes(), &invalidResp))
+	assert.Equal(t, false, invalidResp["success"])
+	assert.True(t, operation_setting.GetClientPolicySettingSnapshot().IsEnabled())
+
+	// Disabling pauses both custom rules and group restrictions while preserving saved config.
+	disableBody, err := common.Marshal(map[string]any{
+		"key":   operation_setting.ClientPolicyEnabledOptionKey,
+		"value": "false",
+	})
+	require.NoError(t, err)
+	disableRecorder := httptest.NewRecorder()
+	disableCtx, _ := gin.CreateTestContext(disableRecorder)
+	disableCtx.Request = httptest.NewRequest(http.MethodPut, "/api/option", bytes.NewReader(disableBody))
+	UpdateOption(disableCtx)
+	var disableResp map[string]any
+	require.NoError(t, common.Unmarshal(disableRecorder.Body.Bytes(), &disableResp))
+	assert.Equal(t, true, disableResp["success"])
+	assert.False(t, operation_setting.GetClientPolicySettingSnapshot().IsEnabled())
+	assert.Equal(t, "false", requireClientPolicyOptionValue(t, db, operation_setting.ClientPolicyEnabledOptionKey))
+	assert.Equal(t, clientpolicy.ClientUnknown, clientpolicy.Identify(req).Client)
+	assert.True(t, clientpolicy.IsGroupAllowed("default", "unknown"))
+	assert.Len(t, operation_setting.GetClientPolicySettingSnapshot().Rules, 1)
+	assert.Equal(t, operation_setting.ClientPolicyModeAllow, operation_setting.GetClientPolicySettingSnapshot().GroupPolicies["default"].Mode)
+
+	// Saving rules/group policies without enabled preserves the disabled switch.
+	resp := performClientPolicyOptionUpdate(t, saved)
+	assert.Equal(t, true, resp["success"])
+	assert.False(t, operation_setting.GetClientPolicySettingSnapshot().IsEnabled())
+
+	// Passing enabled=true re-enables enforcement immediately.
+	enable := true
+	saved.Enabled = &enable
+	resp = performClientPolicyOptionUpdate(t, saved)
+	assert.Equal(t, true, resp["success"])
+	assert.True(t, operation_setting.GetClientPolicySettingSnapshot().IsEnabled())
+	assert.Equal(t, "desktop", clientpolicy.Identify(req).Client)
+	assert.False(t, clientpolicy.IsGroupAllowed("default", "unknown"))
 }

@@ -60,6 +60,11 @@ import { Route as AuthenticatedPromptAuditStorageRouteImport } from './routes/_a
 import { Route as AuthenticatedPromptAuditWordlistsRouteImport } from './routes/_authenticated/prompt-audit/wordlists'
 import { Route as AuthenticatedRedemptionCodesIndexRouteImport } from './routes/_authenticated/redemption-codes/index'
 import { Route as AuthenticatedRequestProcessingIndexRouteImport } from './routes/_authenticated/request-processing/index'
+import { Route as AuthenticatedRequestProcessingClientPolicyRouteImport } from './routes/_authenticated/request-processing/client-policy'
+import { Route as AuthenticatedRequestProcessingPromptAuditRouteImport } from './routes/_authenticated/request-processing/prompt-audit'
+import { Route as AuthenticatedRequestProcessingProtocolsRouteImport } from './routes/_authenticated/request-processing/protocols'
+import { Route as AuthenticatedRequestProcessingRiskDetectionRouteImport } from './routes/_authenticated/request-processing/risk-detection'
+import { Route as AuthenticatedRequestProcessingWordlistsRouteImport } from './routes/_authenticated/request-processing/wordlists'
 import { Route as AuthenticatedSecurityIndexRouteImport } from './routes/_authenticated/security/index'
 import { Route as AuthenticatedSubscriptionsIndexRouteImport } from './routes/_authenticated/subscriptions/index'
 import { Route as AuthenticatedSystemInfoIndexRouteImport } from './routes/_authenticated/system-info/index'
@@ -363,6 +368,36 @@ const AuthenticatedRequestProcessingIndexRoute =
     path: '/request-processing/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedRequestProcessingClientPolicyRoute =
+  AuthenticatedRequestProcessingClientPolicyRouteImport.update({
+    id: '/request-processing/client-policy',
+    path: '/request-processing/client-policy',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedRequestProcessingPromptAuditRoute =
+  AuthenticatedRequestProcessingPromptAuditRouteImport.update({
+    id: '/request-processing/prompt-audit',
+    path: '/request-processing/prompt-audit',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedRequestProcessingProtocolsRoute =
+  AuthenticatedRequestProcessingProtocolsRouteImport.update({
+    id: '/request-processing/protocols',
+    path: '/request-processing/protocols',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedRequestProcessingRiskDetectionRoute =
+  AuthenticatedRequestProcessingRiskDetectionRouteImport.update({
+    id: '/request-processing/risk-detection',
+    path: '/request-processing/risk-detection',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedRequestProcessingWordlistsRoute =
+  AuthenticatedRequestProcessingWordlistsRouteImport.update({
+    id: '/request-processing/wordlists',
+    path: '/request-processing/wordlists',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedSecurityIndexRoute =
   AuthenticatedSecurityIndexRouteImport.update({
     id: '/security/',
@@ -568,6 +603,11 @@ export interface FileRoutesByFullPath {
   '/prompt-audit/settings': typeof AuthenticatedPromptAuditSettingsRoute
   '/prompt-audit/storage': typeof AuthenticatedPromptAuditStorageRoute
   '/prompt-audit/wordlists': typeof AuthenticatedPromptAuditWordlistsRoute
+  '/request-processing/client-policy': typeof AuthenticatedRequestProcessingClientPolicyRoute
+  '/request-processing/prompt-audit': typeof AuthenticatedRequestProcessingPromptAuditRoute
+  '/request-processing/protocols': typeof AuthenticatedRequestProcessingProtocolsRoute
+  '/request-processing/risk-detection': typeof AuthenticatedRequestProcessingRiskDetectionRoute
+  '/request-processing/wordlists': typeof AuthenticatedRequestProcessingWordlistsRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/account-pool/': typeof AuthenticatedAccountPoolIndexRoute
@@ -646,6 +686,11 @@ export interface FileRoutesByTo {
   '/prompt-audit/settings': typeof AuthenticatedPromptAuditSettingsRoute
   '/prompt-audit/storage': typeof AuthenticatedPromptAuditStorageRoute
   '/prompt-audit/wordlists': typeof AuthenticatedPromptAuditWordlistsRoute
+  '/request-processing/client-policy': typeof AuthenticatedRequestProcessingClientPolicyRoute
+  '/request-processing/prompt-audit': typeof AuthenticatedRequestProcessingPromptAuditRoute
+  '/request-processing/protocols': typeof AuthenticatedRequestProcessingProtocolsRoute
+  '/request-processing/risk-detection': typeof AuthenticatedRequestProcessingRiskDetectionRoute
+  '/request-processing/wordlists': typeof AuthenticatedRequestProcessingWordlistsRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/account-pool': typeof AuthenticatedAccountPoolIndexRoute
@@ -728,6 +773,11 @@ export interface FileRoutesById {
   '/_authenticated/prompt-audit/settings': typeof AuthenticatedPromptAuditSettingsRoute
   '/_authenticated/prompt-audit/storage': typeof AuthenticatedPromptAuditStorageRoute
   '/_authenticated/prompt-audit/wordlists': typeof AuthenticatedPromptAuditWordlistsRoute
+  '/_authenticated/request-processing/client-policy': typeof AuthenticatedRequestProcessingClientPolicyRoute
+  '/_authenticated/request-processing/prompt-audit': typeof AuthenticatedRequestProcessingPromptAuditRoute
+  '/_authenticated/request-processing/protocols': typeof AuthenticatedRequestProcessingProtocolsRoute
+  '/_authenticated/request-processing/risk-detection': typeof AuthenticatedRequestProcessingRiskDetectionRoute
+  '/_authenticated/request-processing/wordlists': typeof AuthenticatedRequestProcessingWordlistsRoute
   '/_authenticated/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/_authenticated/account-pool/': typeof AuthenticatedAccountPoolIndexRoute
@@ -809,6 +859,11 @@ export interface FileRouteTypes {
     | '/prompt-audit/settings'
     | '/prompt-audit/storage'
     | '/prompt-audit/wordlists'
+    | '/request-processing/client-policy'
+    | '/request-processing/prompt-audit'
+    | '/request-processing/protocols'
+    | '/request-processing/risk-detection'
+    | '/request-processing/wordlists'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
     | '/account-pool/'
@@ -887,6 +942,11 @@ export interface FileRouteTypes {
     | '/prompt-audit/settings'
     | '/prompt-audit/storage'
     | '/prompt-audit/wordlists'
+    | '/request-processing/client-policy'
+    | '/request-processing/prompt-audit'
+    | '/request-processing/protocols'
+    | '/request-processing/risk-detection'
+    | '/request-processing/wordlists'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
     | '/account-pool'
@@ -968,6 +1028,11 @@ export interface FileRouteTypes {
     | '/_authenticated/prompt-audit/settings'
     | '/_authenticated/prompt-audit/storage'
     | '/_authenticated/prompt-audit/wordlists'
+    | '/_authenticated/request-processing/client-policy'
+    | '/_authenticated/request-processing/prompt-audit'
+    | '/_authenticated/request-processing/protocols'
+    | '/_authenticated/request-processing/risk-detection'
+    | '/_authenticated/request-processing/wordlists'
     | '/_authenticated/usage-logs/$section'
     | '/_authenticated/usage-logs/audit'
     | '/_authenticated/account-pool/'
@@ -1392,6 +1457,41 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedRequestProcessingIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/request-processing/client-policy': {
+      id: '/_authenticated/request-processing/client-policy'
+      path: '/request-processing/client-policy'
+      fullPath: '/request-processing/client-policy'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingClientPolicyRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/request-processing/prompt-audit': {
+      id: '/_authenticated/request-processing/prompt-audit'
+      path: '/request-processing/prompt-audit'
+      fullPath: '/request-processing/prompt-audit'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingPromptAuditRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/request-processing/protocols': {
+      id: '/_authenticated/request-processing/protocols'
+      path: '/request-processing/protocols'
+      fullPath: '/request-processing/protocols'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingProtocolsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/request-processing/risk-detection': {
+      id: '/_authenticated/request-processing/risk-detection'
+      path: '/request-processing/risk-detection'
+      fullPath: '/request-processing/risk-detection'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingRiskDetectionRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/request-processing/wordlists': {
+      id: '/_authenticated/request-processing/wordlists'
+      path: '/request-processing/wordlists'
+      fullPath: '/request-processing/wordlists'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingWordlistsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/security/': {
       id: '/_authenticated/security/'
       path: '/security'
@@ -1693,6 +1793,11 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedPromptAuditSettingsRoute: typeof AuthenticatedPromptAuditSettingsRoute
   AuthenticatedPromptAuditStorageRoute: typeof AuthenticatedPromptAuditStorageRoute
   AuthenticatedPromptAuditWordlistsRoute: typeof AuthenticatedPromptAuditWordlistsRoute
+  AuthenticatedRequestProcessingClientPolicyRoute: typeof AuthenticatedRequestProcessingClientPolicyRoute
+  AuthenticatedRequestProcessingPromptAuditRoute: typeof AuthenticatedRequestProcessingPromptAuditRoute
+  AuthenticatedRequestProcessingProtocolsRoute: typeof AuthenticatedRequestProcessingProtocolsRoute
+  AuthenticatedRequestProcessingRiskDetectionRoute: typeof AuthenticatedRequestProcessingRiskDetectionRoute
+  AuthenticatedRequestProcessingWordlistsRoute: typeof AuthenticatedRequestProcessingWordlistsRoute
   AuthenticatedUsageLogsSectionRoute: typeof AuthenticatedUsageLogsSectionRoute
   AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
   AuthenticatedAccountPoolIndexRoute: typeof AuthenticatedAccountPoolIndexRoute
@@ -1733,6 +1838,16 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedPromptAuditStorageRoute: AuthenticatedPromptAuditStorageRoute,
   AuthenticatedPromptAuditWordlistsRoute:
     AuthenticatedPromptAuditWordlistsRoute,
+  AuthenticatedRequestProcessingClientPolicyRoute:
+    AuthenticatedRequestProcessingClientPolicyRoute,
+  AuthenticatedRequestProcessingPromptAuditRoute:
+    AuthenticatedRequestProcessingPromptAuditRoute,
+  AuthenticatedRequestProcessingProtocolsRoute:
+    AuthenticatedRequestProcessingProtocolsRoute,
+  AuthenticatedRequestProcessingRiskDetectionRoute:
+    AuthenticatedRequestProcessingRiskDetectionRoute,
+  AuthenticatedRequestProcessingWordlistsRoute:
+    AuthenticatedRequestProcessingWordlistsRoute,
   AuthenticatedUsageLogsSectionRoute: AuthenticatedUsageLogsSectionRoute,
   AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
   AuthenticatedAccountPoolIndexRoute: AuthenticatedAccountPoolIndexRoute,

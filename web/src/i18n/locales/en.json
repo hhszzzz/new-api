@@ -10010,6 +10010,21 @@
     "Select either an existing aggregate or a new aggregate": "Select either an existing aggregate or a new aggregate",
     "One or more target channels no longer exist": "One or more target channels no longer exist",
     "Channel aggregate membership changed; retry the operation": "Channel aggregate membership changed; retry the operation",
-    "Invalid channel aggregate filter": "Invalid channel aggregate filter"
+    "Invalid channel aggregate filter": "Invalid channel aggregate filter",
+    "Pick a plugin or built-in policy to start. You can change its settings at any time.": "Pick a plugin or built-in policy to start. You can change its settings at any time.",
+    "Manage global protocol conversion, upstream selection, and conversation continuity.": "Manage global protocol conversion, upstream selection, and conversation continuity.",
+    "Identify clients from request headers and allow or deny them per user group.": "Identify clients from request headers and allow or deny them per user group.",
+    "Inspect prompts and replies with guard models, risk categories, and blocking modes.": "Inspect prompts and replies with guard models, risk categories, and blocking modes.",
+    "Manage keyword libraries and remote wordlist sources used by prompt auditing.": "Manage keyword libraries and remote wordlist sources used by prompt auditing.",
+    "Detect abnormal multi-IP, multi-client, or high-concurrency token sharing.": "Detect abnormal multi-IP, multi-client, or high-concurrency token sharing.",
+    "Manage request plugins, protocol, client, audit, and risk rules.": "Manage request plugins, protocol, client, audit, and risk rules.",
+    "Enable client policies": "Enable client policies",
+    "Pause group client restrictions and custom identification rules without losing saved settings.": "Pause group client restrictions and custom identification rules without losing saved settings.",
+    "Configure and enable an audit model first": "Configure and enable an audit model first",
+    "Probe blocking": "Probe blocking",
+    "Recording": "Recording",
+    "Client policies are currently disabled. Saved rules and group policies are kept until you re-enable them.": "Client policies are currently disabled. Saved rules and group policies are kept until you re-enable them.",
+    "Wordlist filtering is currently disabled in Wordlists. Saved assignments below are preserved.": "Wordlist filtering is currently disabled in Wordlists. Saved assignments below are preserved.",
+    "Wordlist filtering is currently disabled. Saved wordlists and scope assignments are preserved.": "Wordlist filtering is currently disabled. Saved wordlists and scope assignments are preserved."
   }
 }

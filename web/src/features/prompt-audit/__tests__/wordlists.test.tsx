@@ -158,14 +158,21 @@ afterEach(() => {
 })
 
 describe('wordlist management', () => {
-  test('uses one settings destination for prompt audit configuration', async () => {
+  test('only keeps audit records and storage tabs in prompt logs navigation', async () => {
     renderManagement(<PromptAuditNavigation />)
 
     expect(
       await screen.findByRole('tab', { name: 'Audit records' })
     ).toBeVisible()
-    expect(screen.getByRole('tab', { name: 'Settings' })).toBeVisible()
-    expect(screen.getByRole('tab', { name: 'Wordlists' })).toBeVisible()
+    expect(
+      screen.getByRole('tab', { name: 'Storage and archives' })
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('tab', { name: 'Settings' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('tab', { name: 'Wordlists' })
+    ).not.toBeInTheDocument()
     expect(
       screen.queryByRole('tab', { name: 'Inspection rules' })
     ).not.toBeInTheDocument()

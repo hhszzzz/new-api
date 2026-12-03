@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Field,
@@ -30,6 +31,11 @@ import {
 } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+import {
+  SettingsPageFooterStartPortal,
+  SettingsPageFormActions,
+} from '@/features/system-settings/components/settings-page-context'
+import { cn } from '@/lib/utils'
 
 import type {
   DistributionRiskConfig,
@@ -96,10 +102,12 @@ type Props = {
   config: DistributionRiskConfig
   isSaving: boolean
   onSave: (update: DistributionRiskConfigUpdate) => void
+  layout?: 'page' | 'dialog'
 }
 
 export function DistributionRiskSettings(props: Props) {
   const { t } = useTranslation()
+  const isDialog = props.layout === 'dialog'
   const [draft, setDraft] = useState<DistributionRiskConfigUpdate>({
     enabled: props.config.enabled,
     ip_floor: props.config.ip_floor,
@@ -115,44 +123,86 @@ export function DistributionRiskSettings(props: Props) {
     return !Number.isInteger(value) || value < field.min || value > field.max
   })
   return (
-    <section className='space-y-4 border-b pb-5'>
-      <div className='flex flex-wrap items-center justify-between gap-3'>
-        <Field orientation='horizontal' className='items-start gap-3'>
-          <Switch
-            id='distribution-risk-enabled'
-            checked={draft.enabled}
-            onCheckedChange={(enabled) =>
-              setDraft((current) => ({ ...current, enabled }))
-            }
+    <section
+      className={cn('space-y-5', !isDialog && 'space-y-4 border-b pb-5')}
+    >
+      {isDialog ? (
+        <>
+          <SettingsPageFooterStartPortal>
+            <div className='flex items-center gap-3'>
+              <label className='flex items-center gap-2.5 text-sm'>
+                <Switch
+                  id='distribution-risk-enabled'
+                  aria-label={t('Enable distribution risk detection')}
+                  checked={draft.enabled}
+                  disabled={props.isSaving}
+                  onCheckedChange={(enabled) =>
+                    setDraft((current) => ({ ...current, enabled }))
+                  }
+                />
+                {t('Enabled')}
+              </label>
+              <Badge variant={props.config.enabled ? 'default' : 'secondary'}>
+                {t('Mode')}: {t(modeLabel(props.config.mode))}
+              </Badge>
+            </div>
+          </SettingsPageFooterStartPortal>
+          <SettingsPageFormActions
+            onSave={() => props.onSave(draft)}
+            isSaving={props.isSaving}
+            isSaveDisabled={invalidSetting !== undefined}
           />
-          <FieldContent>
-            <FieldLabel
-              htmlFor='distribution-risk-enabled'
-              className='text-sm font-semibold'
-            >
-              {t('Enable distribution risk detection')}
-            </FieldLabel>
-            <FieldDescription className='text-xs'>
-              {t(
-                'Enabling starts a seven-day shadow period before enforcement.'
-              )}
-            </FieldDescription>
-          </FieldContent>
-        </Field>
-        <div className='flex items-center gap-2'>
-          <span className='text-muted-foreground text-sm'>
-            {t('Mode')}: {t(modeLabel(props.config.mode))}
-          </span>
-          <Button
-            disabled={props.isSaving || invalidSetting !== undefined}
-            onClick={() => props.onSave(draft)}
-            size='sm'
+          <p className='text-muted-foreground text-sm'>
+            {t('Enabling starts a seven-day shadow period before enforcement.')}
+          </p>
+        </>
+      ) : (
+        <div className='flex flex-wrap items-center justify-between gap-3'>
+          <Field
+            orientation='horizontal'
+            className='w-auto min-w-0 flex-1 items-start gap-3'
           >
-            {props.isSaving ? t('Saving...') : t('Save settings')}
-          </Button>
+            <Switch
+              id='distribution-risk-enabled'
+              checked={draft.enabled}
+              onCheckedChange={(enabled) =>
+                setDraft((current) => ({ ...current, enabled }))
+              }
+            />
+            <FieldContent>
+              <FieldLabel
+                htmlFor='distribution-risk-enabled'
+                className='text-sm font-semibold'
+              >
+                {t('Enable distribution risk detection')}
+              </FieldLabel>
+              <FieldDescription className='text-xs'>
+                {t(
+                  'Enabling starts a seven-day shadow period before enforcement.'
+                )}
+              </FieldDescription>
+            </FieldContent>
+          </Field>
+          <div className='flex items-center gap-2'>
+            <span className='text-muted-foreground text-sm'>
+              {t('Mode')}: {t(modeLabel(props.config.mode))}
+            </span>
+            <Button
+              disabled={props.isSaving || invalidSetting !== undefined}
+              onClick={() => props.onSave(draft)}
+              size='sm'
+            >
+              {props.isSaving ? t('Saving...') : t('Save settings')}
+            </Button>
+          </div>
         </div>
-      </div>
-      <FieldGroup className='grid grid-cols-1 gap-x-5 gap-y-3 sm:grid-cols-2 lg:grid-cols-4'>
+      )}
+      <FieldGroup
+        className={cn(
+          'grid grid-cols-1 gap-x-5 sm:grid-cols-2',
+          isDialog ? 'gap-y-4 lg:grid-cols-3' : 'gap-y-3 lg:grid-cols-4'
+        )}
+      >
         {numericSettings.map((field) => (
           <Field
             key={field.key}

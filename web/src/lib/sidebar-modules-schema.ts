@@ -100,6 +100,26 @@ function buildUrlToConfigMap(): Record<
     '/redemption-codes': { section: 'admin', module: 'redemption' },
     '/subscriptions': { section: 'admin', module: 'subscription' },
     '/request-processing': { section: 'admin', module: 'requestProcessing' },
+    '/request-processing/protocols': {
+      section: 'admin',
+      module: 'requestProcessing',
+    },
+    '/request-processing/client-policy': {
+      section: 'admin',
+      module: 'requestProcessing',
+    },
+    '/request-processing/prompt-audit': {
+      section: 'admin',
+      module: 'promptAudit',
+    },
+    '/request-processing/wordlists': {
+      section: 'admin',
+      module: 'promptAudit',
+    },
+    '/request-processing/risk-detection': {
+      section: 'admin',
+      module: 'distributionRisk',
+    },
     '/distribution-risk': { section: 'admin', module: 'distributionRisk' },
     '/distribution-risk/settings': {
       section: 'admin',
@@ -111,7 +131,11 @@ function buildUrlToConfigMap(): Record<
     },
     '/system-settings/security/client-policy': {
       section: 'admin',
-      module: 'setting',
+      module: 'requestProcessing',
+    },
+    '/system-settings/models/protocols': {
+      section: 'admin',
+      module: 'requestProcessing',
     },
     '/system-settings/request-policies': {
       section: 'admin',

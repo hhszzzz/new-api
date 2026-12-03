@@ -54,7 +54,10 @@ import {
 } from '../lib/request-plugins'
 import type { RequestPluginInstance } from '../types'
 import { RequestPluginConfigForm } from './request-plugin-config-form'
-import { RequestPluginPicker } from './request-plugin-picker'
+import {
+  RequestPluginPicker,
+  type RequestProcessingBuiltinOption,
+} from './request-plugin-picker'
 import {
   RequestPluginIconTile,
   RequestPluginRunLine,
@@ -68,6 +71,7 @@ type RequestPluginInstanceEditorProps = {
   plugins: TaskPluginOption[]
   /** How many instances each plugin already has, by plugin key. */
   instanceCounts: Record<string, number>
+  builtinItems?: readonly RequestProcessingBuiltinOption[]
   groups: string[]
   /** Model names to pick from; other names can be typed in. */
   models: string[]
@@ -76,6 +80,7 @@ type RequestPluginInstanceEditorProps = {
   error?: string
   onOpenChange: (open: boolean) => void
   onSave: (instance: RequestPluginInstance) => void
+  onPickBuiltin?: (id: string) => void
 }
 
 /** Which requests an instance processes besides the channels that add it. */
@@ -279,20 +284,29 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
   }
 
   if (!pluginKey) {
+    const hasBuiltins = Boolean(props.builtinItems?.length)
     return (
       <Dialog
         open={props.open}
         onOpenChange={props.onOpenChange}
         title={t('Add request processing')}
-        description={t(
-          'Pick a plugin to start. You can change its settings at any time.'
-        )}
+        description={
+          hasBuiltins
+            ? t(
+                'Pick a plugin or built-in policy to start. You can change its settings at any time.'
+              )
+            : t(
+                'Pick a plugin to start. You can change its settings at any time.'
+              )
+        }
         contentClassName='sm:max-w-3xl'
       >
         <RequestPluginPicker
           plugins={props.plugins}
           instanceCounts={props.instanceCounts}
+          builtinItems={props.builtinItems}
           onPick={pick}
+          onPickBuiltin={props.onPickBuiltin}
         />
       </Dialog>
     )

@@ -79,20 +79,23 @@ func Identify(request *http.Request) Identity {
 	if request == nil {
 		return Identity{Client: ClientUnknown}
 	}
-	for _, rule := range operation_setting.GetClientPolicySettingSnapshot().Rules {
-		name := normalizeClientName(rule.Name)
-		if name == "" || len(rule.Matches) == 0 {
-			continue
-		}
-		matched := true
-		for _, match := range rule.Matches {
-			if !matchesRequest(request, match) {
-				matched = false
-				break
+	snapshot := operation_setting.GetClientPolicySettingSnapshot()
+	if snapshot.IsEnabled() {
+		for _, rule := range snapshot.Rules {
+			name := normalizeClientName(rule.Name)
+			if name == "" || len(rule.Matches) == 0 {
+				continue
 			}
-		}
-		if matched {
-			return Identity{Client: name, Rule: "custom:" + name}
+			matched := true
+			for _, match := range rule.Matches {
+				if !matchesRequest(request, match) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return Identity{Client: name, Rule: "custom:" + name}
+			}
 		}
 	}
 
@@ -170,7 +173,11 @@ func IsGroupAllowed(group string, client string) bool {
 	if group == "" {
 		return true
 	}
-	policy := operation_setting.GetClientPolicySettingSnapshot().GroupPolicies[group]
+	snapshot := operation_setting.GetClientPolicySettingSnapshot()
+	if !snapshot.IsEnabled() {
+		return true
+	}
+	policy := snapshot.GroupPolicies[group]
 	return IsAllowed(policy, client)
 }
 

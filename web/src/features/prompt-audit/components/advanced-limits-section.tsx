@@ -72,6 +72,7 @@ type AdvancedNumericGroupSpec = {
 type AdvancedLimitsSectionProps = {
   config: PromptAuditConfigUpdate
   onChange: (patch: Partial<PromptAuditConfigUpdate>) => void
+  collapsible?: boolean
 }
 
 // Bounds mirror validatePromptAuditConfig() in ../lib.ts, which validates in
@@ -89,6 +90,7 @@ function numericPatch<K extends NumericConfigKey>(
 export function AdvancedLimitsSection({
   config,
   onChange,
+  collapsible = true,
 }: AdvancedLimitsSectionProps) {
   const { t } = useTranslation()
   const groups: AdvancedNumericGroupSpec[] = [
@@ -130,7 +132,6 @@ export function AdvancedLimitsSection({
           min: 0,
           max: 86400,
           description: t('Use 0 to disable result caching.'),
-          full: true,
         },
       ],
     },
@@ -231,6 +232,60 @@ export function AdvancedLimitsSection({
     },
   ]
 
+  const content = (
+    <>
+      <p className='text-muted-foreground text-xs leading-relaxed'>
+        {t(
+          'Limits are measured in Unicode characters, milliseconds, seconds, or concurrent requests as labeled.'
+        )}
+      </p>
+      {groups.map((group) => (
+        <div key={group.title} className='flex flex-col gap-3'>
+          <div className='text-muted-foreground border-b pb-2 text-xs font-medium'>
+            {group.title}
+          </div>
+          <SettingsFormGrid>
+            {group.fields.map((spec) => {
+              const stored = config[spec.key]
+              return (
+                <SettingsFormGridItem
+                  key={spec.id}
+                  span={spec.full ? 'full' : undefined}
+                >
+                  <NumberField
+                    id={spec.id}
+                    label={spec.label}
+                    value={spec.display ? spec.display(stored) : stored}
+                    min={spec.min}
+                    max={
+                      typeof spec.max === 'number'
+                        ? spec.max
+                        : spec.max(config)
+                    }
+                    description={spec.description}
+                    onChange={(next) =>
+                      onChange(
+                        numericPatch(
+                          spec.key,
+                          spec.persist ? spec.persist(next) : next
+                        )
+                      )
+                    }
+                  />
+                </SettingsFormGridItem>
+              )
+            })}
+          </SettingsFormGrid>
+          {group.footer}
+        </div>
+      ))}
+    </>
+  )
+
+  if (!collapsible) {
+    return <div className='flex flex-col gap-6'>{content}</div>
+  }
+
   return (
     <Collapsible className='flex flex-col gap-4'>
       <CollapsibleTrigger
@@ -249,51 +304,7 @@ export function AdvancedLimitsSection({
         />
       </CollapsibleTrigger>
       <CollapsibleContent className='flex flex-col gap-6'>
-        <p className='text-muted-foreground text-xs leading-relaxed'>
-          {t(
-            'Limits are measured in Unicode characters, milliseconds, seconds, or concurrent requests as labeled.'
-          )}
-        </p>
-        {groups.map((group) => (
-          <div key={group.title} className='flex flex-col gap-3'>
-            <div className='text-muted-foreground border-b pb-2 text-xs font-medium'>
-              {group.title}
-            </div>
-            <SettingsFormGrid>
-              {group.fields.map((spec) => {
-                const stored = config[spec.key]
-                return (
-                  <SettingsFormGridItem
-                    key={spec.id}
-                    span={spec.full ? 'full' : undefined}
-                  >
-                    <NumberField
-                      id={spec.id}
-                      label={spec.label}
-                      value={spec.display ? spec.display(stored) : stored}
-                      min={spec.min}
-                      max={
-                        typeof spec.max === 'number'
-                          ? spec.max
-                          : spec.max(config)
-                      }
-                      description={spec.description}
-                      onChange={(next) =>
-                        onChange(
-                          numericPatch(
-                            spec.key,
-                            spec.persist ? spec.persist(next) : next
-                          )
-                        )
-                      }
-                    />
-                  </SettingsFormGridItem>
-                )
-              })}
-            </SettingsFormGrid>
-            {group.footer}
-          </div>
-        ))}
+        {content}
       </CollapsibleContent>
     </Collapsible>
   )

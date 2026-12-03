@@ -4,6 +4,7 @@ import (
 	"fmt"
 	hostdto "github.com/QuantumNous/new-api/dto"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -16,6 +17,7 @@ const (
 	ClientPolicyModeAllow        = "allow"
 	ClientPolicyModeDeny         = "deny"
 	ClientPolicyUnknown          = "unknown"
+	ClientPolicyEnabledOptionKey = "client_policy_setting.enabled"
 	ClientPolicyRulesOptionKey   = "client_policy_setting.rules"
 	ClientPolicyGroupsOptionKey  = "client_policy_setting.group_policies"
 )
@@ -35,11 +37,19 @@ type ClientIdentificationRule struct {
 type ClientAccessPolicy = hostdto.ClientAccessPolicy
 
 type ClientPolicySetting struct {
+	Enabled       *bool                         `json:"enabled,omitempty"`
 	Rules         []ClientIdentificationRule    `json:"rules"`
 	GroupPolicies map[string]ClientAccessPolicy `json:"group_policies"`
 }
 
+func (setting ClientPolicySetting) IsEnabled() bool {
+	return setting.Enabled == nil || *setting.Enabled
+}
+
+var defaultClientPolicyEnabled = true
+
 var clientPolicySetting = ClientPolicySetting{
+	Enabled:       &defaultClientPolicyEnabled,
 	Rules:         []ClientIdentificationRule{},
 	GroupPolicies: map[string]ClientAccessPolicy{},
 }
@@ -119,6 +129,7 @@ func PublishClientPolicySetting(setting ClientPolicySetting) error {
 		return err
 	}
 	handled, err := config.GlobalConfig.Update("client_policy_setting", map[string]string{
+		"enabled":        strconv.FormatBool(prepared.IsEnabled()),
 		"rules":          string(rulesJSON),
 		"group_policies": string(policiesJSON),
 	})
@@ -132,6 +143,8 @@ func PublishClientPolicySetting(setting ClientPolicySetting) error {
 }
 
 func normalizeClientPolicySettingValue(setting ClientPolicySetting) ClientPolicySetting {
+	enabled := setting.IsEnabled()
+	setting.Enabled = &enabled
 	normalizedRules := make([]ClientIdentificationRule, 0, minPolicyInt(len(setting.Rules), 64))
 	seenRuleNames := make(map[string]struct{}, minPolicyInt(len(setting.Rules), 64))
 	for _, rule := range setting.Rules {
@@ -316,7 +329,9 @@ func publishClientPolicySnapshot() {
 		policy.Clients = append([]string(nil), policy.Clients...)
 		policies[group] = policy
 	}
+	enabled := clientPolicySetting.IsEnabled()
 	clientPolicySnapshot.Store(&ClientPolicySetting{
+		Enabled:       &enabled,
 		Rules:         rules,
 		GroupPolicies: policies,
 	})

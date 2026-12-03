@@ -44,7 +44,7 @@ export async function getDistributionRiskConfig(): Promise<DistributionRiskConfi
 }
 
 export async function updateDistributionRiskConfig(
-  update: DistributionRiskConfigUpdate
+  update: Partial<DistributionRiskConfigUpdate>
 ): Promise<DistributionRiskConfig> {
   const response = await api.put<ApiResponse<DistributionRiskConfig>>(
     '/api/distribution-risk/config',

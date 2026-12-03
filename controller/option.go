@@ -520,19 +520,30 @@ func UpdateOption(c *gin.Context) {
 		}
 	}
 	if strings.HasPrefix(option.Key, "client_policy_setting.") {
-		if option.Key != operation_setting.ClientPolicyRulesOptionKey && option.Key != operation_setting.ClientPolicyGroupsOptionKey {
+		if option.Key != operation_setting.ClientPolicyEnabledOptionKey &&
+			option.Key != operation_setting.ClientPolicyRulesOptionKey &&
+			option.Key != operation_setting.ClientPolicyGroupsOptionKey {
 			common.ApiErrorI18n(c, i18n.MsgOptionUnsupportedClientPolicy)
 			return
 		}
 		candidate := *operation_setting.GetClientPolicySettingSnapshot()
-		if option.Key == operation_setting.ClientPolicyRulesOptionKey {
+		switch option.Key {
+		case operation_setting.ClientPolicyEnabledOptionKey:
+			enabled, parseErr := strconv.ParseBool(strings.TrimSpace(option.Value.(string)))
+			if parseErr != nil {
+				common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+				return
+			}
+			option.Value = strconv.FormatBool(enabled)
+			candidate.Enabled = &enabled
+		case operation_setting.ClientPolicyRulesOptionKey:
 			var rules []operation_setting.ClientIdentificationRule
 			if err := common.UnmarshalJsonStr(option.Value.(string), &rules); err != nil {
 				common.ApiErrorI18n(c, i18n.MsgOptionClientRulesInvalid)
 				return
 			}
 			candidate.Rules = rules
-		} else {
+		default:
 			var groupPolicies map[string]operation_setting.ClientAccessPolicy
 			if err := common.UnmarshalJsonStr(option.Value.(string), &groupPolicies); err != nil {
 				common.ApiErrorI18n(c, i18n.MsgOptionGroupClientPolicyInvalid)

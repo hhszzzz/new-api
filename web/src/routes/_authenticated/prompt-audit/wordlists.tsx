@@ -18,29 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
-import { PromptWordlists } from '@/features/prompt-audit/wordlists'
-import {
-  ADMIN_PERMISSION_ACTIONS,
-  ADMIN_PERMISSION_RESOURCES,
-  hasPermission,
-} from '@/lib/admin-permissions'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
-
 export const Route = createFileRoute('/_authenticated/prompt-audit/wordlists')({
   beforeLoad: () => {
-    const user = useAuthStore.getState().auth.user
-    if (
-      !user ||
-      user.role < ROLE.ADMIN ||
-      !hasPermission(
-        user,
-        ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
-        ADMIN_PERMISSION_ACTIONS.MANAGE
-      )
-    ) {
-      throw redirect({ to: '/403' })
-    }
+    throw redirect({ to: '/request-processing/wordlists', replace: true })
   },
-  component: PromptWordlists,
 })

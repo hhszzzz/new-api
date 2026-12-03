@@ -17,7 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import type { PaginationState } from '@tanstack/react-table'
+import { BookText, Settings2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -69,13 +71,12 @@ export function PromptAuditStorage() {
     ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
     ADMIN_PERMISSION_ACTIONS.VIEW_FULL_PROMPT
   )
-  const canImport =
-    canView &&
-    hasPermission(
-      user,
-      ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
-      ADMIN_PERMISSION_ACTIONS.MANAGE
-    )
+  const canManage = hasPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
+    ADMIN_PERMISSION_ACTIONS.MANAGE
+  )
+  const canImport = canView && canManage
   const [importOpen, setImportOpen] = useState(false)
   const [job, setJob] = useState<PromptAuditImportJob | null>(null)
   const [selection, setSelection] = useState('')
@@ -252,8 +253,28 @@ export function PromptAuditStorage() {
     <SectionPageLayout>
       <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
+        {canManage && (
+          <>
+            <Button
+              size='sm'
+              variant='outline'
+              render={<Link to='/request-processing/wordlists' />}
+            >
+              <BookText data-icon='inline-start' />
+              {t('Wordlists')}
+            </Button>
+            <Button
+              size='sm'
+              variant='outline'
+              render={<Link to='/request-processing/prompt-audit' />}
+            >
+              <Settings2 data-icon='inline-start' />
+              {t('Prompt audit settings')}
+            </Button>
+          </>
+        )}
         {canImport && (
-          <Button onClick={() => setImportOpen(true)}>
+          <Button size='sm' onClick={() => setImportOpen(true)}>
             {t('Import day packages')}
           </Button>
         )}

@@ -32,6 +32,15 @@ export const Route = createFileRoute(
     if (params.section === 'sensitive-words') {
       throw redirect({ to: '/request-processing', replace: true })
     }
+    if (params.section === 'client-policy') {
+      throw redirect({ to: '/request-processing/client-policy', replace: true })
+    }
+    if (params.section === 'distribution-risk') {
+      throw redirect({
+        to: '/request-processing/risk-detection',
+        replace: true,
+      })
+    }
     const validSections = SECURITY_SECTION_IDS as unknown as string[]
     if (!validSections.includes(params.section)) {
       throw redirect({

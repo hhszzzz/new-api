@@ -10010,6 +10010,21 @@
     "Select either an existing aggregate or a new aggregate": "请选择现有聚合或创建新聚合",
     "One or more target channels no longer exist": "一个或多个目标渠道已不存在",
     "Channel aggregate membership changed; retry the operation": "渠道聚合成员关系已变化，请重试操作",
-    "Invalid channel aggregate filter": "渠道聚合筛选条件无效"
+    "Invalid channel aggregate filter": "渠道聚合筛选条件无效",
+    "Pick a plugin or built-in policy to start. You can change its settings at any time.": "选一个插件或内置策略开始，设置之后随时可以改。",
+    "Manage global protocol conversion, upstream selection, and conversation continuity.": "统一管理全局协议转换、上游模式选择与多轮对话状态连续性。",
+    "Identify clients from request headers and allow or deny them per user group.": "根据请求头识别客户端类型，并按用户分组配置允许或拒绝策略。",
+    "Inspect prompts and replies with guard models, risk categories, and blocking modes.": "使用审核模型、风险分类与拦截模式检查请求提示词和模型回复。",
+    "Manage keyword libraries and remote wordlist sources used by prompt auditing.": "管理提示词审计所使用的敏感词库与远程词库自动同步来源。",
+    "Detect abnormal multi-IP, multi-client, or high-concurrency token sharing.": "检测多 IP、多客户端或高并发等异常的凭证分发与共享风控行为。",
+    "Manage request plugins, protocol, client, audit, and risk rules.": "管理请求插件、协议、客户端、审计与风控规则。",
+    "Enable client policies": "启用客户端策略",
+    "Pause group client restrictions and custom identification rules without losing saved settings.": "关闭后将暂停分组客户端限制与自定义识别规则，同时保留已保存的配置。",
+    "Configure and enable an audit model first": "请先配置并启用至少一个审查模型",
+    "Probe blocking": "测活拦截",
+    "Recording": "仅记录",
+    "Client policies are currently disabled. Saved rules and group policies are kept until you re-enable them.": "客户端策略当前已关闭，已保存的识别规则与分组策略会在重新启用前保留。",
+    "Wordlist filtering is currently disabled in Wordlists. Saved assignments below are preserved.": "词库过滤当前已在词库管理中关闭，下方的来源分配会继续保留。",
+    "Wordlist filtering is currently disabled. Saved wordlists and scope assignments are preserved.": "词库过滤当前已关闭，已保存的词库与来源分配会继续保留。"
   }
 }

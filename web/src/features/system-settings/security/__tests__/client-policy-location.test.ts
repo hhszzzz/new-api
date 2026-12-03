@@ -25,14 +25,13 @@ import { getSecuritySectionNavItems } from '../section-registry'
 const translate = ((key: string) => key) as TFunction
 
 describe('client policy settings location', () => {
-  test('lists client policies under security instead of operations', () => {
+  test('keeps client policies out of security and operations system settings', () => {
     const securityItems = getSecuritySectionNavItems(translate)
     const operationsItems = getOperationsSectionNavItems(translate)
 
-    expect(securityItems).toContainEqual({
-      title: 'Client Policies',
-      url: '/system-settings/security/client-policy',
-    })
+    expect(securityItems).not.toContainEqual(
+      expect.objectContaining({ title: 'Client Policies' })
+    )
     expect(operationsItems).not.toContainEqual(
       expect.objectContaining({ title: 'Client Policies' })
     )

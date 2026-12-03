@@ -18,14 +18,23 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Save } from 'lucide-react'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { LoadingState } from '@/components/loading-state'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { RequestProcessingBreadcrumb } from '@/features/request-processing/builtin-items'
+import {
+  SettingsPageFooterStartPortal,
+  SettingsPageFormActions,
+  useSettingsPageDialog,
+} from '@/features/system-settings/components/settings-page-context'
 import { getGroups } from '@/features/users/api'
 
 import {
@@ -38,7 +47,6 @@ import {
 import { AdvancedLimitsSection } from './components/advanced-limits-section'
 import { AuditModelsSection } from './components/audit-models-section'
 import { EnforcementSection } from './components/enforcement-section'
-import { PromptAuditNavigation } from './components/prompt-audit-navigation'
 import { ScopePoliciesSection } from './components/scope-policies-section'
 import {
   FULL_PROMPT_DEFAULT_RUNES,
@@ -60,6 +68,7 @@ import type {
   PromptAuditCategory,
   PromptAuditConfig,
   PromptAuditConfigUpdate,
+  PromptAuditMode,
 } from './types'
 
 function promptAuditConfigDraft(
@@ -110,14 +119,17 @@ type PromptAuditSettingsFormProps = {
   initialConfig: PromptAuditConfig
   categories: PromptAuditCategory[]
   availableGroups: string[]
+  layout?: 'page' | 'dialog'
 }
 
 function PromptAuditSettingsForm({
   initialConfig,
   categories,
   availableGroups,
+  layout = 'page',
 }: PromptAuditSettingsFormProps) {
   const { t } = useTranslation()
+  const { onSaveSuccess } = useSettingsPageDialog()
   const queryClient = useQueryClient()
   const librariesQuery = useQuery({
     queryKey: ['prompt-audit', 'wordlists'],
@@ -129,13 +141,17 @@ function PromptAuditSettingsForm({
   const [endpoints, setEndpoints] = useState<PromptAuditEndpointDraft[]>(() =>
     promptAuditEndpointDrafts(initialConfig.endpoints)
   )
+  const previousModesRef = useRef<{
+    mode: PromptAuditMode
+    output_mode: PromptAuditMode
+  } | null>(null)
   const persistedEndpointIDs = new Set(
     initialConfig.endpoints.map((model) => model.id)
   )
 
   const saveMutation = useMutation({
     mutationFn: async () => {
-      const payload = {
+      const payload: PromptAuditConfigUpdate = {
         ...config,
         probe_phrases: [
           ...new Set(
@@ -150,6 +166,9 @@ function PromptAuditSettingsForm({
           ),
         ],
         endpoints: endpoints.map(promptAuditEndpointUpdate),
+      }
+      if (layout === 'dialog') {
+        delete payload.word_filter_enabled
       }
       const validationError = validatePromptAuditConfig(payload)
       if (validationError) throw new Error(t(validationError))
@@ -169,6 +188,9 @@ function PromptAuditSettingsForm({
         setEndpoints(promptAuditEndpointDrafts(result.data.endpoints))
       }
       toast.success(t('Prompt log settings saved'))
+      if (layout === 'dialog') {
+        onSaveSuccess?.()
+      }
     },
     onError: (error) => toast.error(error.message),
   })
@@ -273,16 +295,160 @@ function PromptAuditSettingsForm({
     ? (testMutation.variables ?? null)
     : null
 
+  const saveButtonDisabled =
+    saveMutation.isPending || librariesQuery.isPending || librariesQuery.isError
+
+  const modelAuditEnabled =
+    config.mode !== 'off' || (config.output_mode ?? 'off') !== 'off'
+
+  const handleToggleModelAudit = (checked: boolean) => {
+    if (!checked) {
+      const outputMode = config.output_mode ?? 'off'
+      if (config.mode !== 'off' || outputMode !== 'off') {
+        previousModesRef.current = {
+          mode: config.mode,
+          output_mode: outputMode,
+        }
+      }
+      updateConfig({ mode: 'off', output_mode: 'off' })
+      return
+    }
+    const prev = previousModesRef.current
+    if (prev && (prev.mode !== 'off' || prev.output_mode !== 'off')) {
+      updateConfig({ mode: prev.mode, output_mode: prev.output_mode })
+      return
+    }
+    const hasInputNode = endpoints.some(
+      (endpoint) =>
+        endpoint.enabled &&
+        endpoint.purpose === 'classify' &&
+        (endpoint.directions.length === 0 ||
+          endpoint.directions.includes('input'))
+    )
+    const hasOutputNode = endpoints.some(
+      (endpoint) =>
+        endpoint.enabled &&
+        endpoint.purpose === 'classify' &&
+        (endpoint.directions.length === 0 ||
+          endpoint.directions.includes('output'))
+    )
+    if (!hasInputNode && hasOutputNode) {
+      updateConfig({ mode: 'off', output_mode: 'async_audit' })
+      return
+    }
+    updateConfig({ mode: 'async_audit', output_mode: 'off' })
+  }
+
+  if (layout === 'dialog') {
+    return (
+      <>
+        <SettingsPageFooterStartPortal>
+          <label className='flex items-center gap-2.5 text-sm'>
+            <Switch
+              aria-label={t('Enable {{name}}', { name: t('Prompt audit') })}
+              checked={modelAuditEnabled}
+              disabled={saveMutation.isPending}
+              onCheckedChange={handleToggleModelAudit}
+            />
+            {t('Enabled')}
+          </label>
+        </SettingsPageFooterStartPortal>
+        <SettingsPageFormActions
+          onSave={() => saveMutation.mutate()}
+          isSaving={saveMutation.isPending}
+          isSaveDisabled={saveButtonDisabled}
+        />
+        <Tabs defaultValue='enforcement' className='w-full gap-4'>
+          <TabsList className='flex-wrap'>
+            <TabsTrigger value='enforcement' className='px-3'>
+              {t('Enforcement policy')}
+            </TabsTrigger>
+            <TabsTrigger value='models' className='px-3'>
+              <span>{t('Audit models')}</span>
+              {endpoints.length > 0 && (
+                <Badge variant='secondary' className='h-4 px-1.5 text-[11px]'>
+                  {endpoints.length}
+                </Badge>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value='scopes' className='px-3'>
+              {t('Inspection rules by source')}
+            </TabsTrigger>
+            <TabsTrigger value='advanced' className='px-3'>
+              {t('Advanced parameters')}
+            </TabsTrigger>
+          </TabsList>
+          <TabsContent value='enforcement'>
+            <EnforcementSection
+              config={config}
+              categories={categories}
+              groups={groups}
+              onChange={updateConfig}
+            />
+          </TabsContent>
+          <TabsContent value='models'>
+            <AuditModelsSection
+              endpoints={endpoints}
+              persistedEndpointIDs={persistedEndpointIDs}
+              pendingTestID={pendingTestID}
+              hideTitle
+              onAdd={addEndpoint}
+              onChange={updateEndpoint}
+              onMove={moveEndpoint}
+              onRemove={removeEndpoint}
+              onTest={(endpoint) => testMutation.mutate(endpoint.id)}
+            />
+          </TabsContent>
+          <TabsContent value='scopes'>
+            <div className='flex w-full flex-col gap-4'>
+              {librariesQuery.isPending && <LoadingState />}
+              {librariesQuery.isError && (
+                <ErrorState
+                  description={librariesQuery.error.message}
+                  onRetry={() => void librariesQuery.refetch()}
+                />
+              )}
+              {librariesQuery.isSuccess && (
+                <ScopePoliciesSection
+                  policies={
+                    config.scope_policies ?? defaultPromptScopePolicies()
+                  }
+                  libraries={librariesQuery.data}
+                  wordFilterEnabled={initialConfig.word_filter_enabled ?? true}
+                  hideWordFilterToggle
+                  onChange={(scope_policies) =>
+                    updateConfig({ scope_policies })
+                  }
+                  onWordFilterChange={(word_filter_enabled) =>
+                    updateConfig({ word_filter_enabled })
+                  }
+                />
+              )}
+            </div>
+          </TabsContent>
+          <TabsContent value='advanced'>
+            <AdvancedLimitsSection
+              config={config}
+              onChange={updateConfig}
+              collapsible={false}
+            />
+          </TabsContent>
+        </Tabs>
+      </>
+    )
+  }
+
   return (
     <SectionPageLayout>
-      <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
+      <SectionPageLayout.Breadcrumb>
+        <RequestProcessingBreadcrumb current={t('Prompt audit settings')} />
+      </SectionPageLayout.Breadcrumb>
+      <SectionPageLayout.Title>
+        {t('Prompt audit settings')}
+      </SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         <Button
-          disabled={
-            saveMutation.isPending ||
-            librariesQuery.isPending ||
-            librariesQuery.isError
-          }
+          disabled={saveButtonDisabled}
           onClick={() => saveMutation.mutate()}
         >
           <Save className='size-4' />
@@ -290,12 +456,7 @@ function PromptAuditSettingsForm({
         </Button>
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
-        {/* No width cap: the sibling records and wordlists tabs fill the
-            viewport, so capping only this tab left a 168px dead strip and made
-            the content column resize while switching between them. */}
         <div className='flex w-full flex-col gap-6'>
-          <PromptAuditNavigation />
-
           {librariesQuery.isPending && <LoadingState />}
           {librariesQuery.isError && (
             <ErrorState
@@ -341,7 +502,7 @@ function PromptAuditSettingsForm({
   )
 }
 
-export function PromptAuditSettings() {
+function usePromptAuditSettingsData() {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const configQuery = useQuery({
@@ -376,6 +537,55 @@ export function PromptAuditSettings() {
     staleTime: 5 * 60 * 1000,
   })
 
+  return {
+    t,
+    queryClient,
+    configQuery,
+    categoriesQuery,
+    groupsQuery,
+  }
+}
+
+export function PromptAuditSettingsDialogContent() {
+  const { t, queryClient, configQuery, categoriesQuery, groupsQuery } =
+    usePromptAuditSettingsData()
+
+  if (
+    configQuery.isLoading ||
+    categoriesQuery.isLoading ||
+    groupsQuery.isLoading
+  ) {
+    return <LoadingState />
+  }
+
+  const error = configQuery.error || categoriesQuery.error || groupsQuery.error
+  if (error || !configQuery.data?.data) {
+    return (
+      <ErrorState
+        description={error?.message || t('Prompt log settings are unavailable')}
+        onRetry={() =>
+          void queryClient.invalidateQueries({ queryKey: ['prompt-audit'] })
+        }
+      />
+    )
+  }
+
+  const config = configQuery.data.data
+  return (
+    <PromptAuditSettingsForm
+      key={config.config_version}
+      initialConfig={config}
+      categories={categoriesQuery.data ?? []}
+      availableGroups={groupsQuery.data ?? []}
+      layout='dialog'
+    />
+  )
+}
+
+export function PromptAuditSettings() {
+  const { t, queryClient, configQuery, categoriesQuery, groupsQuery } =
+    usePromptAuditSettingsData()
+
   if (
     configQuery.isLoading ||
     categoriesQuery.isLoading ||
@@ -383,7 +593,12 @@ export function PromptAuditSettings() {
   ) {
     return (
       <SectionPageLayout>
-        <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
+        <SectionPageLayout.Breadcrumb>
+          <RequestProcessingBreadcrumb current={t('Prompt audit settings')} />
+        </SectionPageLayout.Breadcrumb>
+        <SectionPageLayout.Title>
+          {t('Prompt audit settings')}
+        </SectionPageLayout.Title>
         <SectionPageLayout.Content>
           <LoadingState />
         </SectionPageLayout.Content>
@@ -395,7 +610,12 @@ export function PromptAuditSettings() {
   if (error || !configQuery.data?.data) {
     return (
       <SectionPageLayout>
-        <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
+        <SectionPageLayout.Breadcrumb>
+          <RequestProcessingBreadcrumb current={t('Prompt audit settings')} />
+        </SectionPageLayout.Breadcrumb>
+        <SectionPageLayout.Title>
+          {t('Prompt audit settings')}
+        </SectionPageLayout.Title>
         <SectionPageLayout.Content>
           <ErrorState
             description={

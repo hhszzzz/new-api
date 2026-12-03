@@ -124,32 +124,12 @@ test('admins find admin pages in search but not super admin pages', async () => 
   }
 })
 
-test('super admins find Request processing pages right after Plugins', async () => {
+test('super admins find Request processing right after Plugins', async () => {
   const entries = await searchEntriesFor(ROLE.SUPER_ADMIN)
 
-  expect(entries).toEqual(
-    expect.arrayContaining([
-      'System Info',
-      'Plugins',
-      expect.stringContaining('Request processing'),
-      'System Settings',
-    ])
-  )
-  const requestProcessingStart = entries.findIndex((entry) =>
-    entry.includes('Request processing')
-  )
-  expect(requestProcessingStart).toBe(entries.indexOf('Plugins') + 1)
-  expect(
-    entries.slice(requestProcessingStart, requestProcessingStart + 6)
-  ).toEqual(
-    expect.arrayContaining([
-      expect.stringContaining('Request plugins'),
-      expect.stringContaining('Request policies'),
-      expect.stringContaining('Client policies'),
-      expect.stringContaining('Prompt logs'),
-      expect.stringContaining('Risk logs'),
-      expect.stringContaining('Risk detection settings'),
-    ])
+  expect(entries).toEqual(expect.arrayContaining(superAdminEntries))
+  expect(entries.indexOf('Request processing')).toBe(
+    entries.indexOf('Plugins') + 1
   )
 })
 

@@ -10010,6 +10010,21 @@
     "Select either an existing aggregate or a new aggregate": "Sélectionnez un groupe existant ou créez-en un nouveau",
     "One or more target channels no longer exist": "Un ou plusieurs canaux cibles n’existent plus",
     "Channel aggregate membership changed; retry the operation": "L’appartenance au groupe de canaux a changé ; réessayez l’opération",
-    "Invalid channel aggregate filter": "Le filtre du groupe de canaux est invalide"
+    "Invalid channel aggregate filter": "Le filtre du groupe de canaux est invalide",
+    "Pick a plugin or built-in policy to start. You can change its settings at any time.": "Choisissez un plugin ou une politique intégrée pour commencer. Vous pourrez modifier ses paramètres à tout moment.",
+    "Manage global protocol conversion, upstream selection, and conversation continuity.": "Gérez la conversion globale de protocole, la sélection amont et la continuité des conversations.",
+    "Identify clients from request headers and allow or deny them per user group.": "Identifiez les clients à partir des en-têtes de requête et autorisez-les ou bloquez-les par groupe d'utilisateurs.",
+    "Inspect prompts and replies with guard models, risk categories, and blocking modes.": "Inspectez les invites et les réponses avec des modèles de garde, des catégories de risque et des modes de blocage.",
+    "Manage keyword libraries and remote wordlist sources used by prompt auditing.": "Gérez les bibliothèques de mots-clés et les sources distantes de listes utilisées par l'audit des invites.",
+    "Detect abnormal multi-IP, multi-client, or high-concurrency token sharing.": "Détectez le partage anormal de jetons multi-IP, multi-clients ou à forte concurrence.",
+    "Manage request plugins, protocol, client, audit, and risk rules.": "Gérez les plugins de requête et les règles de protocole, client, audit et risque.",
+    "Enable client policies": "Activer les politiques client",
+    "Pause group client restrictions and custom identification rules without losing saved settings.": "Suspend les restrictions client par groupe et les règles d'identification personnalisées sans perdre les paramètres enregistrés.",
+    "Configure and enable an audit model first": "Configurez et activez d'abord au moins un modèle d'audit",
+    "Probe blocking": "Blocage des sondes",
+    "Recording": "Enregistrement seul",
+    "Client policies are currently disabled. Saved rules and group policies are kept until you re-enable them.": "Les politiques client sont actuellement désactivées. Les règles et politiques de groupe enregistrées sont conservées jusqu'à leur réactivation.",
+    "Wordlist filtering is currently disabled in Wordlists. Saved assignments below are preserved.": "Le filtrage par liste de mots est actuellement désactivé dans Listes de mots. Les affectations enregistrées ci-dessous sont conservées.",
+    "Wordlist filtering is currently disabled. Saved wordlists and scope assignments are preserved.": "Le filtrage par liste de mots est actuellement désactivé. Les listes de mots et affectations de sources enregistrées sont conservées."
   }
 }

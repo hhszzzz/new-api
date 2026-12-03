@@ -28,17 +28,19 @@ export const Route = createFileRoute(
   '/_authenticated/system-settings/models/$section'
 )({
   beforeLoad: ({ params }) => {
-    if (params.section === 'channel-affinity') {
+    if (
+      params.section === 'channel-affinity' ||
+      params.section === 'routing-reliability'
+    ) {
       throw redirect({
         to: '/system-settings/request-policies/$section',
         params: { section: 'routing' },
         replace: true,
       })
     }
-    if (params.section === 'routing-reliability') {
+    if (params.section === 'protocols') {
       throw redirect({
-        to: '/system-settings/request-policies/$section',
-        params: { section: 'routing' },
+        to: '/request-processing/protocols',
         replace: true,
       })
     }

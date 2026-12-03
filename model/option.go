@@ -647,6 +647,13 @@ func normalizeGroupRatioOptionKeys(values map[string]string) {
 }
 
 func UpdateClientPolicySetting(setting operation_setting.ClientPolicySetting) error {
+	optionUpdateMu.Lock()
+	defer optionUpdateMu.Unlock()
+
+	if setting.Enabled == nil {
+		enabled := operation_setting.GetClientPolicySettingSnapshot().IsEnabled()
+		setting.Enabled = &enabled
+	}
 	prepared, err := operation_setting.PrepareClientPolicySetting(setting)
 	if err != nil {
 		return err
@@ -660,12 +667,10 @@ func UpdateClientPolicySetting(setting operation_setting.ClientPolicySetting) er
 		return err
 	}
 	values := map[string]string{
-		operation_setting.ClientPolicyRulesOptionKey:  string(rulesJSON),
-		operation_setting.ClientPolicyGroupsOptionKey: string(policiesJSON),
+		operation_setting.ClientPolicyEnabledOptionKey: strconv.FormatBool(prepared.IsEnabled()),
+		operation_setting.ClientPolicyRulesOptionKey:   string(rulesJSON),
+		operation_setting.ClientPolicyGroupsOptionKey:  string(policiesJSON),
 	}
-
-	optionUpdateMu.Lock()
-	defer optionUpdateMu.Unlock()
 
 	if err := DB.Transaction(func(tx *gorm.DB) error {
 		groups := make([]string, 0, len(prepared.GroupPolicies))

@@ -17,8 +17,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Plus } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
@@ -28,19 +30,32 @@ import {
 import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { LoadingState } from '@/components/loading-state'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { RequestProcessingBreadcrumb } from '@/features/request-processing/builtin-items'
+import {
+  SettingsControlGroup,
+  SettingsSwitchField,
+} from '@/features/system-settings/components/settings-form-layout'
+import { SettingsPageFooterStartPortal } from '@/features/system-settings/components/settings-page-context'
+import {
+  createServerError,
+  getServerErrorMessage,
+} from '@/lib/server-error-message'
 
 import {
   deletePromptWordlist,
+  getPromptAuditConfig,
   listPromptWordlists,
   syncPromptWordlist,
+  updatePromptAuditConfig,
   updatePromptWordlist,
 } from './api'
 import { ManualWordlistDialog } from './components/manual-wordlist-dialog'
-import { PromptAuditNavigation } from './components/prompt-audit-navigation'
 import { WordlistImportDialog } from './components/wordlist-import-dialog'
 import { WordlistTestCard } from './components/wordlist-test-card'
 import {
@@ -50,17 +65,45 @@ import {
 } from './scopes'
 import type { PromptWordlist } from './types'
 
-export function PromptWordlists() {
+function PromptWordlistsView(props: { layout: 'page' | 'dialog' }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const [importOpen, setImportOpen] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
   const [editing, setEditing] = useState<PromptWordlist | null>(null)
   const [deleting, setDeleting] = useState<PromptWordlist | null>(null)
+  const [activeTab, setActiveTab] = useState<'sources' | 'test'>('sources')
   const query = useQuery({
     queryKey: ['prompt-audit', 'wordlists'],
     queryFn: listPromptWordlists,
     refetchInterval: 2000,
+  })
+  const configQuery = useQuery({
+    queryKey: ['prompt-audit', 'config'],
+    queryFn: async () => {
+      const result = await getPromptAuditConfig()
+      if (!result.success || !result.data) {
+        throw createServerError(result)
+      }
+      return result
+    },
+    meta: { errorToast: false },
+  })
+  const toggleWordFilter = useMutation({
+    mutationFn: async (word_filter_enabled: boolean) => {
+      const result = await updatePromptAuditConfig({ word_filter_enabled })
+      if (!result.success || !result.data) {
+        throw createServerError(result)
+      }
+      return result
+    },
+    meta: { errorToast: false },
+    onSuccess: (result) => {
+      queryClient.setQueryData(['prompt-audit', 'config'], result)
+    },
+    onError: (err) => {
+      toast.error(getServerErrorMessage(err))
+    },
   })
   const update = useMutation({
     mutationFn: (input: {
@@ -160,6 +203,7 @@ export function PromptWordlists() {
       header: t('Match action'),
       cell: (row) => (
         <NativeSelect
+          className='min-w-max'
           aria-label={`${t('Match action')}: ${row.name}`}
           value={row.action}
           disabled={update.isPending}
@@ -251,9 +295,149 @@ export function PromptWordlists() {
         ),
     },
   ]
+  const dialogs = (
+    <>
+      {importOpen && (
+        <WordlistImportDialog open onOpenChange={setImportOpen} />
+      )}
+      {manualOpen && (
+        <ManualWordlistDialog open onOpenChange={setManualOpen} />
+      )}
+      {editing && (
+        <WordlistImportDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setEditing(null)
+          }}
+          wordlist={editing}
+        />
+      )}
+      <ConfirmDialog
+        open={deleting !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleting(null)
+        }}
+        title={t('Delete wordlist')}
+        desc={t(
+          'The wordlist and its rule assignments will be removed. Audit records are kept.'
+        )}
+        confirmText={t('Delete')}
+        destructive
+        isLoading={remove.isPending}
+        handleConfirm={() => {
+          if (deleting) remove.mutate(deleting.id)
+        }}
+      />
+    </>
+  )
+
+  const wordFilterEnabled = configQuery.data?.data?.word_filter_enabled ?? true
+
+  const sourcesContent = (
+    <div className='w-full space-y-4'>
+      {props.layout === 'page' && configQuery.data?.data && (
+        <SettingsControlGroup>
+          <SettingsSwitchField
+            controlId='wordlists-word-filter-enabled'
+            label={t('Enable wordlist filtering')}
+            description={t(
+              'Sensitive words are now managed with prompt inspection rules and wordlists.'
+            )}
+            checked={wordFilterEnabled}
+            disabled={toggleWordFilter.isPending}
+            onCheckedChange={(checked) => toggleWordFilter.mutate(checked)}
+          />
+        </SettingsControlGroup>
+      )}
+      {props.layout === 'dialog' && configQuery.data?.data && !wordFilterEnabled && (
+        <Alert>
+          <AlertDescription>
+            {t(
+              'Wordlist filtering is currently disabled. Saved wordlists and scope assignments are preserved.'
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
+      <p className='text-muted-foreground text-sm'>
+        {t(
+          'Manage sources without loading their entries. Disable a wordlist to stop all of its assignments; automatic updates pause while disabled.'
+        )}
+      </p>
+      {query.isPending && <LoadingState />}
+      {query.isError && (
+        <ErrorState
+          description={query.error.message}
+          onRetry={() => void query.refetch()}
+        />
+      )}
+      {query.isSuccess && (
+        <StaticDataTable
+          columns={columns}
+          data={query.data}
+          getRowKey={(row) => row.id}
+        />
+      )}
+    </div>
+  )
+
+  if (props.layout === 'dialog') {
+    return (
+      <>
+        {configQuery.data?.data && (
+          <SettingsPageFooterStartPortal>
+            <label className='flex items-center gap-2.5 text-sm'>
+              <Switch
+                aria-label={t('Enable wordlist filtering')}
+                checked={wordFilterEnabled}
+                disabled={toggleWordFilter.isPending}
+                onCheckedChange={(checked) => toggleWordFilter.mutate(checked)}
+              />
+              {t('Enabled')}
+            </label>
+          </SettingsPageFooterStartPortal>
+        )}
+        <Tabs
+          value={activeTab}
+          onValueChange={(value) => setActiveTab(value as 'sources' | 'test')}
+          className='w-full gap-4'
+        >
+          <div className='flex flex-wrap items-center justify-between gap-3'>
+            <TabsList>
+              <TabsTrigger value='sources' className='px-3'>
+                <span>{t('Wordlists')}</span>
+                {query.data && query.data.length > 0 && (
+                  <Badge variant='secondary' className='h-4 px-1.5 text-[11px]'>
+                    {query.data.length}
+                  </Badge>
+                )}
+              </TabsTrigger>
+              <TabsTrigger value='test' className='px-3'>
+                {t('Test inspection rules')}
+              </TabsTrigger>
+            </TabsList>
+            {activeTab === 'sources' && (
+              <Button size='sm' onClick={() => setImportOpen(true)}>
+                <Plus aria-hidden='true' />
+                {t('Import wordlist')}
+              </Button>
+            )}
+          </div>
+          <TabsContent value='sources'>{sourcesContent}</TabsContent>
+          <TabsContent value='test'>
+            <WordlistTestCard embedded />
+          </TabsContent>
+        </Tabs>
+        {dialogs}
+      </>
+    )
+  }
+
   return (
     <SectionPageLayout>
-      <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
+      <SectionPageLayout.Breadcrumb>
+        <RequestProcessingBreadcrumb current={t('Wordlists')} />
+      </SectionPageLayout.Breadcrumb>
+      <SectionPageLayout.Title>{t('Wordlists')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         <Button onClick={() => setImportOpen(true)}>
           {t('Import wordlist')}
@@ -261,60 +445,19 @@ export function PromptWordlists() {
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <div className='w-full space-y-4'>
-          <PromptAuditNavigation />
-          <p className='text-muted-foreground text-sm'>
-            {t(
-              'Manage sources without loading their entries. Disable a wordlist to stop all of its assignments; automatic updates pause while disabled.'
-            )}
-          </p>
-          {query.isPending && <LoadingState />}
-          {query.isError && (
-            <ErrorState
-              description={query.error.message}
-              onRetry={() => void query.refetch()}
-            />
-          )}
-          {query.isSuccess && (
-            <StaticDataTable
-              columns={columns}
-              data={query.data}
-              getRowKey={(row) => row.id}
-            />
-          )}
+          {sourcesContent}
           <WordlistTestCard />
         </div>
-        {importOpen && (
-          <WordlistImportDialog open onOpenChange={setImportOpen} />
-        )}
-        {manualOpen && (
-          <ManualWordlistDialog open onOpenChange={setManualOpen} />
-        )}
-        {editing && (
-          <WordlistImportDialog
-            open
-            onOpenChange={(open) => {
-              if (!open) setEditing(null)
-            }}
-            wordlist={editing}
-          />
-        )}
-        <ConfirmDialog
-          open={deleting !== null}
-          onOpenChange={(open) => {
-            if (!open) setDeleting(null)
-          }}
-          title={t('Delete wordlist')}
-          desc={t(
-            'The wordlist and its rule assignments will be removed. Audit records are kept.'
-          )}
-          confirmText={t('Delete')}
-          destructive
-          isLoading={remove.isPending}
-          handleConfirm={() => {
-            if (deleting) remove.mutate(deleting.id)
-          }}
-        />
+        {dialogs}
       </SectionPageLayout.Content>
     </SectionPageLayout>
   )
+}
+
+export function PromptWordlists() {
+  return <PromptWordlistsView layout='page' />
+}
+
+export function PromptWordlistsDialogContent() {
+  return <PromptWordlistsView layout='dialog' />
 }

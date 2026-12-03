@@ -20,6 +20,7 @@ import { RotateCcw, Save } from 'lucide-react'
 import {
   createContext,
   useContext,
+  useEffect,
   type ComponentProps,
   type ReactNode,
   type RefObject,
@@ -28,24 +29,35 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
+import { Spinner } from '@/components/ui/spinner'
 
 type SettingsPageContextValue = {
   actionsContainer: HTMLDivElement | null
+  footerStartContainer: HTMLDivElement | null
   titleStatusContainer: HTMLSpanElement | null
   suppressSectionHeader: boolean
+  isDialog: boolean
+  onSaveSuccess?: () => void
+  onSavingChange?: (saving: boolean) => void
 }
 
 const SettingsPageContext = createContext<SettingsPageContextValue>({
   actionsContainer: null,
+  footerStartContainer: null,
   titleStatusContainer: null,
   suppressSectionHeader: false,
+  isDialog: false,
 })
 
 type SettingsPageProviderProps = {
   actionsContainer: HTMLDivElement | null
+  footerStartContainer?: HTMLDivElement | null
   titleStatusContainer?: HTMLSpanElement | null
   children: ReactNode
   suppressSectionHeader?: boolean
+  isDialog?: boolean
+  onSaveSuccess?: () => void
+  onSavingChange?: (saving: boolean) => void
 }
 
 export function SettingsPageProvider(props: SettingsPageProviderProps) {
@@ -53,8 +65,12 @@ export function SettingsPageProvider(props: SettingsPageProviderProps) {
     <SettingsPageContext.Provider
       value={{
         actionsContainer: props.actionsContainer,
+        footerStartContainer: props.footerStartContainer ?? null,
         titleStatusContainer: props.titleStatusContainer ?? null,
         suppressSectionHeader: props.suppressSectionHeader ?? true,
+        isDialog: props.isDialog ?? false,
+        onSaveSuccess: props.onSaveSuccess,
+        onSavingChange: props.onSavingChange,
       }}
     >
       {props.children}
@@ -64,6 +80,25 @@ export function SettingsPageProvider(props: SettingsPageProviderProps) {
 
 export function useSuppressSettingsSectionHeader() {
   return useContext(SettingsPageContext).suppressSectionHeader
+}
+
+export function useSettingsPageDialog() {
+  const { isDialog, onSaveSuccess } = useContext(SettingsPageContext)
+  return { isDialog, onSaveSuccess }
+}
+
+type SettingsPageFooterStartPortalProps = {
+  children: ReactNode
+}
+
+export function SettingsPageFooterStartPortal(
+  props: SettingsPageFooterStartPortalProps
+) {
+  const { footerStartContainer } = useContext(SettingsPageContext)
+
+  if (!footerStartContainer) return null
+
+  return createPortal(props.children, footerStartContainer)
 }
 
 type SettingsPageTitleStatusPortalProps = {
@@ -125,16 +160,26 @@ export function SettingsPageFormActions({
   saveButtonRef,
 }: SettingsPageFormActionsProps) {
   const { t } = useTranslation()
+  const { isDialog, onSavingChange } = useContext(SettingsPageContext)
+
+  useEffect(() => {
+    onSavingChange?.(Boolean(isSaving))
+    return () => {
+      onSavingChange?.(false)
+    }
+  }, [isSaving, onSavingChange])
+
+  const defaultSaveLabel = isDialog ? 'Save' : 'Save Changes'
   const saveLabel = isSaving
     ? (savingLabel ?? 'Saving...')
-    : (saveLabelProp ?? 'Save Changes')
+    : (saveLabelProp ?? defaultSaveLabel)
 
   return (
     <SettingsPageActionsPortal>
       {onReset && (
         <Button
           type='button'
-          size='sm'
+          size={isDialog ? 'default' : 'sm'}
           variant={resetVariant ?? 'outline'}
           onClick={onReset}
           disabled={isResetDisabled || isSaving}
@@ -146,11 +191,15 @@ export function SettingsPageFormActions({
       <Button
         ref={saveButtonRef}
         type='button'
-        size='sm'
+        size={isDialog ? 'default' : 'sm'}
         onClick={onSave}
         disabled={isSaving || isSaveDisabled}
       >
-        <Save data-icon='inline-start' />
+        {isDialog ? (
+          isSaving && <Spinner aria-hidden='true' />
+        ) : (
+          <Save data-icon='inline-start' />
+        )}
         <span>{t(saveLabel)}</span>
       </Button>
     </SettingsPageActionsPortal>

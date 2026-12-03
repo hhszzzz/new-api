@@ -10010,6 +10010,21 @@
     "Select either an existing aggregate or a new aggregate": "Chọn nhóm hiện có hoặc tạo nhóm mới",
     "One or more target channels no longer exist": "Một hoặc nhiều kênh đích không còn tồn tại",
     "Channel aggregate membership changed; retry the operation": "Thành viên nhóm kênh đã thay đổi; hãy thử lại thao tác",
-    "Invalid channel aggregate filter": "Bộ lọc nhóm kênh không hợp lệ"
+    "Invalid channel aggregate filter": "Bộ lọc nhóm kênh không hợp lệ",
+    "Pick a plugin or built-in policy to start. You can change its settings at any time.": "Chọn một plugin hoặc chính sách tích hợp để bắt đầu. Bạn có thể thay đổi cài đặt bất cứ lúc nào.",
+    "Manage global protocol conversion, upstream selection, and conversation continuity.": "Quản lý chuyển đổi giao thức toàn cục, lựa chọn upstream và tính liên tục của hội thoại.",
+    "Identify clients from request headers and allow or deny them per user group.": "Nhận diện máy khách từ tiêu đề yêu cầu và cho phép hoặc từ chối theo từng nhóm người dùng.",
+    "Inspect prompts and replies with guard models, risk categories, and blocking modes.": "Kiểm tra prompt và phản hồi bằng mô hình bảo vệ, danh mục rủi ro và chế độ chặn.",
+    "Manage keyword libraries and remote wordlist sources used by prompt auditing.": "Quản lý thư viện từ khóa và nguồn danh sách từ xa dùng cho kiểm tra prompt.",
+    "Detect abnormal multi-IP, multi-client, or high-concurrency token sharing.": "Phát hiện hành vi chia sẻ token bất thường qua nhiều IP, nhiều máy khách hoặc độ đồng thời cao.",
+    "Manage request plugins, protocol, client, audit, and risk rules.": "Quản lý plugin yêu cầu cùng các quy tắc giao thức, máy khách, kiểm tra và rủi ro.",
+    "Enable client policies": "Bật chính sách máy khách",
+    "Pause group client restrictions and custom identification rules without losing saved settings.": "Tạm dừng giới hạn máy khách theo nhóm và quy tắc nhận diện tùy chỉnh mà không làm mất cấu hình đã lưu.",
+    "Configure and enable an audit model first": "Vui lòng cấu hình và bật ít nhất một mô hình kiểm duyệt trước",
+    "Probe blocking": "Chặn kiểm tra",
+    "Recording": "Chỉ ghi nhật ký",
+    "Client policies are currently disabled. Saved rules and group policies are kept until you re-enable them.": "Chính sách máy khách hiện đang tắt. Các quy tắc và chính sách nhóm đã lưu sẽ được giữ nguyên cho đến khi bật lại.",
+    "Wordlist filtering is currently disabled in Wordlists. Saved assignments below are preserved.": "Lọc danh sách từ hiện đang tắt trong Danh sách từ. Các phân bổ đã lưu bên dưới vẫn được giữ nguyên.",
+    "Wordlist filtering is currently disabled. Saved wordlists and scope assignments are preserved.": "Lọc danh sách từ hiện đang tắt. Các danh sách từ và phân bổ nguồn đã lưu vẫn được giữ nguyên."
   }
 }

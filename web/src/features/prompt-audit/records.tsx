@@ -23,13 +23,14 @@ import {
   useQueryClient,
   type UseQueryResult,
 } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import type {
   ExpandedState,
   OnChangeFn,
   PaginationState,
   RowSelectionState,
 } from '@tanstack/react-table'
-import { Trash2 } from 'lucide-react'
+import { BookText, Settings2, Trash2 } from 'lucide-react'
 import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -405,6 +406,26 @@ export function PromptAuditRecords() {
               <Trash2 />
               {t('Delete selected')} ({selectedIDs.length})
             </Button>
+          )}
+          {canManage && (
+            <>
+              <Button
+                size='sm'
+                variant='outline'
+                render={<Link to='/request-processing/wordlists' />}
+              >
+                <BookText data-icon='inline-start' />
+                {t('Wordlists')}
+              </Button>
+              <Button
+                size='sm'
+                variant='outline'
+                render={<Link to='/request-processing/prompt-audit' />}
+              >
+                <Settings2 data-icon='inline-start' />
+                {t('Prompt audit settings')}
+              </Button>
+            </>
           )}
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>

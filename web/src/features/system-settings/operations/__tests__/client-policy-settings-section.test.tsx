@@ -497,6 +497,7 @@ describe('client policy settings selected labels', () => {
       expect(updateClientPolicyOptionsMock).toHaveBeenCalledOnce()
     )
     expect(updateClientPolicyOptionsMock.mock.calls[0]?.[0]).toEqual({
+      enabled: true,
       rules: [
         {
           name: 'codex',
@@ -511,6 +512,67 @@ describe('client policy settings selected labels', () => {
         },
       ],
       group_policies: {},
+    })
+  })
+
+  test('toggles the global client policy switch without losing rules or group policies', async () => {
+    const user = userEvent.setup()
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <ClientPolicySettingsSection
+          defaultValues={{
+            'client_policy_setting.enabled': 'true',
+            'client_policy_setting.rules': JSON.stringify([
+              {
+                name: 'codex',
+                matches: [
+                  { source: 'user_agent', mode: 'prefix', value: 'codex/' },
+                ],
+              },
+            ]),
+            'client_policy_setting.group_policies': JSON.stringify({
+              vip: { mode: 'allow', clients: ['codex'] },
+            }),
+          }}
+        />
+      </QueryClientProvider>
+    )
+
+    const masterSwitch = screen.getByRole('switch', {
+      name: 'translated:Enable client policies',
+    })
+    expect(masterSwitch).toHaveAttribute('aria-checked', 'true')
+    await user.click(masterSwitch)
+    expect(masterSwitch).toHaveAttribute('aria-checked', 'false')
+
+    const form = container.querySelector('form')
+    if (!form) throw new Error('settings form was not rendered')
+    fireEvent.submit(form)
+
+    await waitFor(() =>
+      expect(updateClientPolicyOptionsMock).toHaveBeenCalledOnce()
+    )
+    expect(updateClientPolicyOptionsMock.mock.calls[0]?.[0]).toEqual({
+      enabled: false,
+      rules: [
+        {
+          name: 'codex',
+          matches: [
+            {
+              source: 'user_agent',
+              header: undefined,
+              mode: 'prefix',
+              value: 'codex/',
+            },
+          ],
+        },
+      ],
+      group_policies: {
+        vip: { mode: 'allow', clients: ['codex'] },
+      },
     })
   })
 })

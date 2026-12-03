@@ -18,6 +18,14 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from '@tanstack/react-router'
+import {
   cleanup,
   fireEvent,
   render,
@@ -27,12 +35,19 @@ import {
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
+import type { ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import type { TaskPluginOption } from '@/features/channels/api'
 import type { RequestPluginInstance } from '@/features/task-plugins/types'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+} from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { RequestProcessing } from '..'
 
@@ -47,6 +62,7 @@ const filterPlugin: TaskPluginOption = {
   task: false,
   provider: false,
   transform: true,
+  transform_hooks: ['ingress'],
   configSchema: {
     type: 'object',
     required: ['message'],
@@ -108,6 +124,153 @@ const taskPlugin: TaskPluginOption = {
 let instances: RequestPluginInstance[]
 let client: QueryClient
 
+const defaultSystemOptions = [
+  {
+    key: 'global.protocol_policy',
+    value:
+      '{"version":1,"conversion":"safe","selection":"declared","request_mode":"structured","state_scope":"bridge"}',
+  },
+  {
+    key: 'client_policy_setting.rules',
+    value: '[]',
+  },
+  {
+    key: 'client_policy_setting.group_policies',
+    value: '{}',
+  },
+]
+
+const defaultPromptAuditConfig = {
+  config_version: 'v-test',
+  scope_policies: {},
+  word_filter_enabled: false,
+  mode: 'blocking',
+  output_mode: 'off',
+  blocking_latest_turn_only: true,
+  probe_block_enabled: false,
+  probe_phrases: [],
+  probe_semantic_enabled: false,
+  probe_semantic_threshold: 0.8,
+  probe_include_admins: false,
+  include_admins: true,
+  record_all: true,
+  expand_base64: true,
+  manual_wordlist_action: 'block',
+  enabled_categories: [],
+  controversial_block_categories: [],
+  review_enabled: false,
+  review_prompt: '',
+  all_groups: true,
+  groups: [],
+  total_timeout_ms: 5000,
+  chunk_overlap: 200,
+  chunk_concurrency: 4,
+  cache_ttl_seconds: 600,
+  worker_count: 2,
+  max_attempts: 4,
+  retention_days: 30,
+  shared_content_enabled: false,
+  global_concurrency: 8,
+  endpoint_concurrency: 4,
+  output_max_bytes: 8 * 1024 * 1024,
+  output_memory_bytes: 1024 * 1024,
+  full_prompt_max_runes: 65536,
+  endpoints: [],
+}
+
+const defaultRiskConfig = {
+  enabled: true,
+  mode: 'shadow',
+  started_at: 1_700_000_000,
+  ip_floor: 5,
+  user_agent_floor: 4,
+  session_floor: 6,
+  requests_per_minute_floor: 120,
+  concurrency_floor: 10,
+  min_requests: 100,
+  min_active_days: 3,
+}
+
+function mockCommonGet(url: string) {
+  if (url === '/api/request_plugin/instances') {
+    return { data: { success: true, data: { instances } } }
+  }
+  if (url === '/api/task_plugin_options') {
+    return { data: { success: true, data: [filterPlugin, taskPlugin] } }
+  }
+  if (url === '/api/group/') {
+    return { data: { success: true, data: ['default', 'vip', 'svip'] } }
+  }
+  if (url === '/api/channel/models_enabled') {
+    return {
+      data: {
+        success: true,
+        data: ['gpt-4o', 'claude-sonnet-4-5', 'gemini-2.5-flash'],
+      },
+    }
+  }
+  if (url === '/api/option/') {
+    return { data: { success: true, data: defaultSystemOptions } }
+  }
+  if (url === '/api/channel/protocol/catalog') {
+    return {
+      data: {
+        success: true,
+        data: {
+          catalog: { protocols: [{ id: 'openai', name: 'OpenAI' }] },
+          defaults: {
+            version: 1,
+            conversion: 'safe',
+            selection: 'declared',
+            request_mode: 'structured',
+            state_scope: 'bridge',
+          },
+          global_policy: {
+            version: 1,
+            conversion: 'safe',
+            selection: 'declared',
+            request_mode: 'structured',
+            state_scope: 'bridge',
+          },
+        },
+      },
+    }
+  }
+  if (url === '/api/prompt-audit/config') {
+    return { data: { success: true, data: defaultPromptAuditConfig } }
+  }
+  if (url === '/api/prompt-audit/categories') {
+    return { data: { success: true, data: [] } }
+  }
+  if (url === '/api/prompt-audit/wordlists') {
+    return {
+      data: {
+        success: true,
+        data: [
+          {
+            id: 'manual',
+            name: 'Custom wordlist',
+            enabled: true,
+            auto_update: false,
+            action: 'block',
+            status: 'ready',
+            word_count: 12,
+            last_success_at: 0,
+            last_error: '',
+            scopes: ['user'],
+            source_url: '',
+            content_hash: '',
+          },
+        ],
+      },
+    }
+  }
+  if (url === '/api/distribution-risk/config') {
+    return { data: { success: true, data: defaultRiskConfig } }
+  }
+  return null
+}
+
 beforeEach(() => {
   instances = [
     {
@@ -143,27 +306,17 @@ beforeEach(() => {
   ]
   // jsdom cannot draw the sample image of the editor's try panel.
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  useAuthStore.getState().auth.setUser({
+    id: 1,
+    username: 'root',
+    role: ROLE.SUPER_ADMIN,
+  })
   client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
-    if (url === '/api/request_plugin/instances') {
-      return { data: { success: true, data: { instances } } }
-    }
-    if (url === '/api/task_plugin_options') {
-      return { data: { success: true, data: [filterPlugin, taskPlugin] } }
-    }
-    if (url === '/api/group/') {
-      return { data: { success: true, data: ['default', 'vip', 'svip'] } }
-    }
-    if (url === '/api/channel/models_enabled') {
-      return {
-        data: {
-          success: true,
-          data: ['gpt-4o', 'claude-sonnet-4-5', 'gemini-2.5-flash'],
-        },
-      }
-    }
+    const matched = mockCommonGet(url)
+    if (matched) return matched
     throw new Error(`Unexpected GET ${url}`)
   })
 })
@@ -171,6 +324,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   client.clear()
+  useAuthStore.getState().auth.reset()
   vi.restoreAllMocks()
 })
 
@@ -191,15 +345,43 @@ function mockSave() {
   })
 }
 
-function renderInstances(language?: ReturnType<typeof createInstance>) {
-  const view = (
+function renderInstances(
+  language?: ReturnType<typeof createInstance>,
+  initialEntry = '/request-processing'
+) {
+  const root = createRootRoute({ component: () => <Outlet /> })
+  const wrapPage = (page: ReactNode) =>
+    language ? <I18nextProvider i18n={language}>{page}</I18nextProvider> : page
+  const indexRoute = createRoute({
+    getParentRoute: () => root,
+    path: '/request-processing',
+    component: () => wrapPage(<RequestProcessing />),
+  })
+  const subRoutes = (
+    [
+      ['/request-processing/protocols', 'protocols'],
+      ['/request-processing/client-policy', 'client-policy'],
+      ['/request-processing/prompt-audit', 'prompt-audit'],
+      ['/request-processing/wordlists', 'wordlists'],
+      ['/request-processing/risk-detection', 'risk-detection'],
+    ] as const
+  ).map(([path, id]) =>
+    createRoute({
+      getParentRoute: () => root,
+      path,
+      component: () => wrapPage(<RequestProcessing initialBuiltin={id} />),
+    })
+  )
+  const router = createRouter({
+    routeTree: root.addChildren([indexRoute, ...subRoutes]),
+    history: createMemoryHistory({ initialEntries: [initialEntry] }),
+  })
+  const rendered = render(
     <QueryClientProvider client={client}>
-      <RequestProcessing />
+      <RouterProvider router={router} />
     </QueryClientProvider>
   )
-  return render(
-    language ? <I18nextProvider i18n={language}>{view}</I18nextProvider> : view
-  )
+  return { ...rendered, router }
 }
 
 async function openNewInstance() {
@@ -227,9 +409,23 @@ test('the page shows its title and each instance in order with its scope and plu
   const rows = screen.getAllByRole('row').slice(1)
   expect(
     rows.map((row) => within(row).getAllByRole('cell')[1].textContent)
-  ).toEqual(['Block secrets', 'VIP filter', 'Channel filter'])
+  ).toEqual([
+    'Block secrets',
+    'VIP filter',
+    'Channel filter',
+    'Protocol conversion',
+    'Client Policies',
+    'Prompt audit',
+    'Wordlists',
+    'Distribution risk',
+  ])
+  expect(within(rows[0]).getAllByRole('cell')[2]).toHaveTextContent(
+    'Request filter'
+  )
+  expect(within(rows[0]).getAllByRole('cell')[3]).toHaveTextContent(
+    'Before the request is read'
+  )
   expect(rows[0]).toHaveTextContent('All requests')
-  expect(rows[0]).toHaveTextContent('Request filter')
   expect(rows[1]).toHaveTextContent('vip, svip')
   expect(rows[1]).toHaveTextContent('Models: gpt-4o, claude-sonnet-4-5')
   expect(rows[0]).not.toHaveTextContent('Models:')
@@ -241,18 +437,11 @@ test('the page shows its title and each instance in order with its scope and plu
 
 test('keeps plugin-dependent editing disabled when plugin options fail to load', async () => {
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
-    if (url === '/api/request_plugin/instances') {
-      return { data: { success: true, data: { instances } } }
-    }
     if (url === '/api/task_plugin_options') {
       throw new Error('plugin options unavailable')
     }
-    if (url === '/api/group/') {
-      return { data: { success: true, data: ['default', 'vip', 'svip'] } }
-    }
-    if (url === '/api/channel/models_enabled') {
-      return { data: { success: true, data: [] } }
-    }
+    const matched = mockCommonGet(url)
+    if (matched) return matched
     throw new Error(`Unexpected GET ${url}`)
   })
   renderInstances()
@@ -589,4 +778,496 @@ test('an instance whose plugin is disabled or removed is marked in the list', as
   const rows = screen.getAllByRole('row').slice(1)
   expect(await within(rows[2]).findByText('Plugin disabled')).toBeVisible()
   expect(within(rows[0]).queryByText('Plugin disabled')).toBeNull()
+})
+
+test('built-in policies appear in the unified table and picker without routing or channel health', async () => {
+  const user = userEvent.setup()
+  const { router } = renderInstances()
+  await screen.findByText('Block secrets')
+
+  for (const title of [
+    'Protocol conversion',
+    'Client Policies',
+    'Prompt audit',
+    'Wordlists',
+    'Distribution risk',
+  ]) {
+    expect(screen.getByRole('button', { name: title })).toBeVisible()
+  }
+  expect(screen.queryByText('Sessions and retries')).toBeNull()
+  expect(screen.queryByText('Channel health')).toBeNull()
+
+  await user.click(screen.getByRole('button', { name: 'Add' }))
+  const picker = await screen.findByRole('dialog', {
+    name: 'Add request processing',
+  })
+  expect(within(picker).queryByText('Built-in policies')).toBeNull()
+  expect(within(picker).queryByText('Sessions and retries')).toBeNull()
+  expect(within(picker).queryByText('Channel health')).toBeNull()
+
+  const protocolCard = within(picker).getByRole('button', {
+    name: /Protocol conversion/,
+  })
+  expect(protocolCard).toHaveTextContent('Built-in')
+  expect(
+    within(picker).getByRole('button', { name: /Prompt audit/ })
+  ).toBeVisible()
+  expect(
+    within(picker).getByRole('button', { name: /Distribution risk/ })
+  ).toBeVisible()
+
+  await user.click(protocolCard)
+  const dialog = await screen.findByRole('dialog', {
+    name: /Protocol conversion/,
+  })
+  expect(within(dialog).getByText('Built-in')).toBeVisible()
+  expect(router.state.location.pathname).toBe('/request-processing')
+
+  await user.click(within(dialog).getByRole('button', { name: 'Other plugins' }))
+  expect(
+    await screen.findByRole('dialog', { name: 'Add request processing' })
+  ).toBeVisible()
+})
+
+test('scoped admin only sees permitted built-in policies and skips plugin API requests', async () => {
+  const getSpy = vi.spyOn(api, 'get')
+  getSpy.mockClear()
+  useAuthStore.getState().auth.setUser({
+    id: 9,
+    username: 'prompt-manager',
+    role: ROLE.ADMIN,
+    permissions: {
+      admin_permissions: {
+        [ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT]: {
+          [ADMIN_PERMISSION_ACTIONS.MANAGE]: true,
+        },
+      },
+    },
+  })
+  const user = userEvent.setup()
+  const { router } = renderInstances()
+
+  expect(
+    await screen.findByRole('button', { name: 'Prompt audit' })
+  ).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Wordlists' })).toBeVisible()
+  expect(
+    screen.queryByRole('button', { name: 'Protocol conversion' })
+  ).toBeNull()
+  expect(
+    screen.queryByRole('button', { name: 'Distribution risk' })
+  ).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Dry run' })).toBeNull()
+  const requestedUrls = getSpy.mock.calls.map(([url]) => url)
+  expect(requestedUrls).toEqual(
+    expect.arrayContaining([
+      '/api/prompt-audit/config',
+      '/api/prompt-audit/wordlists',
+    ])
+  )
+  expect(requestedUrls).not.toContain('/api/request_plugin/instances')
+  expect(requestedUrls).not.toContain('/api/task_plugin_options')
+  expect(requestedUrls).not.toContain('/api/option/')
+  expect(requestedUrls).not.toContain('/api/distribution-risk/config')
+
+  await user.click(screen.getByRole('button', { name: 'Add' }))
+  const picker = await screen.findByRole('dialog', {
+    name: 'Add request processing',
+  })
+  expect(
+    within(picker).queryByRole('button', { name: /Request filter/ })
+  ).toBeNull()
+  await user.click(
+    within(picker).getByRole('button', { name: /Prompt audit/ })
+  )
+  await screen.findByRole('dialog', { name: /Prompt audit/ })
+  expect(router.state.location.pathname).toBe('/request-processing')
+})
+
+test('built-in policy opens in modal from table row without back button and closes on save', async () => {
+  const user = userEvent.setup()
+  const putSpy = vi.spyOn(api, 'put').mockImplementation(async (url, body) => {
+    if (url === '/api/distribution-risk/config') {
+      return {
+        data: {
+          success: true,
+          data: {
+            ...defaultRiskConfig,
+            ...(body as Partial<typeof defaultRiskConfig>),
+          },
+        },
+      }
+    }
+    throw new Error(`Unexpected PUT ${url}`)
+  })
+  renderInstances()
+  await screen.findByText('Block secrets')
+
+  await user.click(screen.getByRole('button', { name: 'Distribution risk' }))
+  const dialog = await screen.findByRole('dialog', {
+    name: /Distribution risk/,
+  })
+  expect(
+    within(dialog).queryByRole('button', { name: 'Other plugins' })
+  ).toBeNull()
+  const footerSwitch = await within(dialog).findByRole('switch', {
+    name: 'Enable distribution risk detection',
+  })
+  expect(footerSwitch).toBeChecked()
+  await user.click(footerSwitch)
+  expect(footerSwitch).not.toBeChecked()
+
+  expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeVisible()
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+  await waitFor(() =>
+    expect(putSpy).toHaveBeenCalledWith(
+      '/api/distribution-risk/config',
+      expect.objectContaining({ enabled: false })
+    )
+  )
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: /Distribution risk/ })).toBeNull()
+  )
+})
+
+test('direct built-in policy route opens modal and returns to index on cancel', async () => {
+  const user = userEvent.setup()
+  const { router } = renderInstances(undefined, '/request-processing/protocols')
+
+  const dialog = await screen.findByRole('dialog', {
+    name: /Protocol conversion/,
+  })
+  expect(
+    within(dialog).queryByRole('button', { name: 'Other plugins' })
+  ).toBeNull()
+  expect(
+    await within(dialog).findByRole('switch', {
+      name: 'Cross-protocol conversion',
+    })
+  ).toBeChecked()
+
+  await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+  await waitFor(() =>
+    expect(router.state.location.pathname).toBe('/request-processing')
+  )
+  expect(
+    screen.queryByRole('dialog', { name: /Protocol conversion/ })
+  ).toBeNull()
+})
+
+test('built-in rows render switches, stage labels, accurate scopes, and toggle inline', async () => {
+  const user = userEvent.setup()
+  let currentPromptAuditConfig = {
+    ...defaultPromptAuditConfig,
+    all_groups: false,
+    groups: [] as string[],
+    endpoints: [
+      {
+        id: 'primary',
+        name: 'Guard',
+        base_url: 'https://guard.example.com',
+        model: 'qwen3guard',
+        timeout_ms: 5000,
+        input_limit: 8192,
+        concurrency: 2,
+        enabled: true,
+        has_token: true,
+        purpose: 'classify',
+        directions: ['input'],
+      },
+    ],
+  }
+  let currentRiskConfig = { ...defaultRiskConfig }
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/prompt-audit/config') {
+      return { data: { success: true, data: currentPromptAuditConfig } }
+    }
+    if (url === '/api/distribution-risk/config') {
+      return { data: { success: true, data: currentRiskConfig } }
+    }
+    const matched = mockCommonGet(url)
+    if (matched) return matched
+    throw new Error(`Unexpected GET ${url}`)
+  })
+  const putSpy = vi.spyOn(api, 'put').mockImplementation(async (url, body) => {
+    if (url === '/api/option/') {
+      return { data: { success: true, message: '' } }
+    }
+    if (url === '/api/prompt-audit/config') {
+      currentPromptAuditConfig = {
+        ...currentPromptAuditConfig,
+        ...(body as Partial<typeof currentPromptAuditConfig>),
+      }
+      return { data: { success: true, data: currentPromptAuditConfig } }
+    }
+    if (url === '/api/distribution-risk/config') {
+      currentRiskConfig = {
+        ...currentRiskConfig,
+        ...(body as Partial<typeof currentRiskConfig>),
+      }
+      return { data: { success: true, data: currentRiskConfig } }
+    }
+    throw new Error(`Unexpected PUT ${url}`)
+  })
+
+  renderInstances()
+  await screen.findByText('Block secrets')
+
+  const rows = screen.getAllByRole('row').slice(1)
+  const protocolsRow = rows[3]
+  const clientPolicyRow = rows[4]
+  const promptAuditRow = rows[5]
+  const wordlistsRow = rows[6]
+  const riskRow = rows[7]
+
+  // Source column separates Built-in from execution stage in Stage column.
+  expect(within(protocolsRow).getAllByRole('cell')[0]).toHaveTextContent('—')
+  expect(within(protocolsRow).getAllByRole('cell')[2]).toHaveTextContent(
+    'Built-in'
+  )
+  expect(within(protocolsRow).getAllByRole('cell')[3]).toHaveTextContent(
+    'Before format conversion'
+  )
+  expect(within(promptAuditRow).getAllByRole('cell')[3]).toHaveTextContent(
+    'Before the request is read · Reply check'
+  )
+  // Accurate scopes for unrestricted client policies and empty prompt audit groups.
+  expect(within(clientPolicyRow).getAllByRole('cell')[4]).toHaveTextContent(
+    'Unrestricted'
+  )
+  expect(within(promptAuditRow).getAllByRole('cell')[4]).toHaveTextContent(
+    'None'
+  )
+
+  const protocolSwitch = within(protocolsRow).getByRole('switch', {
+    name: 'Enable Protocol conversion',
+  })
+  const clientSwitch = within(clientPolicyRow).getByRole('switch', {
+    name: 'Enable Client Policies',
+  })
+  const auditSwitch = within(promptAuditRow).getByRole('switch', {
+    name: 'Enable Prompt audit',
+  })
+  const wordlistsSwitch = within(wordlistsRow).getByRole('switch', {
+    name: 'Enable Wordlists',
+  })
+  const riskSwitch = within(riskRow).getByRole('switch', {
+    name: 'Enable Distribution risk',
+  })
+
+  expect(protocolSwitch).toBeChecked()
+  expect(clientSwitch).toBeChecked()
+  expect(auditSwitch).toBeChecked()
+  expect(wordlistsSwitch).not.toBeChecked()
+  expect(riskSwitch).toBeChecked()
+
+  await user.click(protocolSwitch)
+  await waitFor(() =>
+    expect(putSpy).toHaveBeenCalledWith('/api/option/', {
+      key: 'global.protocol_policy',
+      value:
+        '{"version":1,"conversion":"native_only","selection":"declared","request_mode":"structured","state_scope":"bridge"}',
+    })
+  )
+
+  await user.click(clientSwitch)
+  await waitFor(() =>
+    expect(putSpy).toHaveBeenCalledWith('/api/option/', {
+      key: 'client_policy_setting.enabled',
+      value: 'false',
+    })
+  )
+
+  await user.click(auditSwitch)
+  await waitFor(() =>
+    expect(putSpy).toHaveBeenCalledWith('/api/prompt-audit/config', {
+      mode: 'off',
+      output_mode: 'off',
+    })
+  )
+
+  await user.click(wordlistsSwitch)
+  await waitFor(() =>
+    expect(putSpy).toHaveBeenCalledWith('/api/prompt-audit/config', {
+      word_filter_enabled: true,
+    })
+  )
+
+  await user.click(riskSwitch)
+  await waitFor(() =>
+    expect(putSpy).toHaveBeenCalledWith('/api/distribution-risk/config', {
+      enabled: false,
+    })
+  )
+})
+
+test('enabling prompt audit without an enabled audit model opens the configuration modal instead of failing', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/prompt-audit/config') {
+      return {
+        data: {
+          success: true,
+          data: {
+            ...defaultPromptAuditConfig,
+            mode: 'off',
+            output_mode: 'off',
+            endpoints: [],
+          },
+        },
+      }
+    }
+    const matched = mockCommonGet(url)
+    if (matched) return matched
+    throw new Error(`Unexpected GET ${url}`)
+  })
+  const putSpy = vi.spyOn(api, 'put')
+
+  renderInstances()
+  await screen.findByText('Block secrets')
+
+  const auditSwitch = screen.getByRole('switch', {
+    name: 'Enable Prompt audit',
+  })
+  expect(auditSwitch).not.toBeChecked()
+  expect(
+    within(auditSwitch.closest('tr') as HTMLElement).getByText('Recording')
+  ).toBeVisible()
+  await user.click(auditSwitch)
+
+  expect(
+    await screen.findByRole('dialog', { name: /Prompt audit/ })
+  ).toBeVisible()
+  expect(putSpy).not.toHaveBeenCalled()
+})
+
+test('prompt audit dialog keeps wordlist toggle out of scopes, opens advanced directly, and omits word_filter_enabled on save', async () => {
+  const user = userEvent.setup()
+  const putSpy = vi.spyOn(api, 'put').mockImplementation(async (url) => {
+    if (url === '/api/prompt-audit/config') {
+      return {
+        data: {
+          success: true,
+          data: {
+            ...defaultPromptAuditConfig,
+            mode: 'off',
+            output_mode: 'off',
+          },
+        },
+      }
+    }
+    throw new Error(`Unexpected PUT ${url}`)
+  })
+
+  renderInstances()
+  await screen.findByText('Block secrets')
+  await user.click(screen.getByRole('button', { name: 'Prompt audit' }))
+
+  const dialog = await screen.findByRole('dialog', { name: /Prompt audit/ })
+  const footerSwitch = await within(dialog).findByRole('switch', {
+    name: 'Enable Prompt audit',
+  })
+  expect(footerSwitch).toBeChecked()
+  await user.click(footerSwitch)
+  expect(footerSwitch).not.toBeChecked()
+
+  await user.click(
+    within(dialog).getByRole('tab', { name: 'Inspection rules by source' })
+  )
+  expect(
+    within(dialog).queryByRole('switch', { name: 'Enable wordlist filtering' })
+  ).toBeNull()
+  expect(
+    await within(dialog).findByText(
+      /Wordlist filtering is currently disabled in Wordlists/
+    )
+  ).toBeVisible()
+
+  await user.click(
+    within(dialog).getByRole('tab', { name: 'Advanced parameters' })
+  )
+  expect(
+    await within(dialog).findByText('Request timeouts and cache')
+  ).toBeVisible()
+
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+  await waitFor(() => expect(putSpy).toHaveBeenCalled())
+  const putBody = putSpy.mock.calls[0]?.[1] as Record<string, unknown>
+  expect(putBody.mode).toBe('off')
+  expect(putBody.output_mode).toBe('off')
+  expect(putBody).not.toHaveProperty('word_filter_enabled')
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: /Prompt audit/ })).toBeNull()
+  )
+})
+
+test('wordlists dialog places enabled switch in footer and import button beside tabs', async () => {
+  const user = userEvent.setup()
+  const putSpy = vi.spyOn(api, 'put').mockImplementation(async (url, body) => {
+    if (url === '/api/prompt-audit/config') {
+      return {
+        data: {
+          success: true,
+          data: {
+            ...defaultPromptAuditConfig,
+            ...(body as Partial<typeof defaultPromptAuditConfig>),
+          },
+        },
+      }
+    }
+    throw new Error(`Unexpected PUT ${url}`)
+  })
+
+  renderInstances()
+  await screen.findByText('Block secrets')
+  await user.click(screen.getByRole('button', { name: 'Wordlists' }))
+
+  const dialog = await screen.findByRole('dialog', { name: /Wordlists/ })
+  const footerSwitch = await within(dialog).findByRole('switch', {
+    name: 'Enable wordlist filtering',
+  })
+  expect(footerSwitch).not.toBeChecked()
+  expect(
+    within(dialog).getByRole('button', { name: 'Import wordlist' })
+  ).toBeVisible()
+  expect(within(dialog).getAllByRole('button', { name: 'Close' }).length).toBeGreaterThanOrEqual(
+    1
+  )
+
+  await user.click(footerSwitch)
+  await waitFor(() =>
+    expect(putSpy).toHaveBeenCalledWith('/api/prompt-audit/config', {
+      word_filter_enabled: true,
+    })
+  )
+})
+
+test('clicking a plugin instance name opens its editor modal', async () => {
+  const user = userEvent.setup()
+  renderInstances()
+  await screen.findByText('Block secrets')
+
+  await user.click(screen.getByRole('button', { name: 'VIP filter' }))
+  expect(await screen.findByRole('dialog')).toBeVisible()
+})
+
+test('hides plugin ordering copy for scoped admins without plugin management access', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 9,
+    username: 'prompt-manager',
+    role: ROLE.ADMIN,
+    permissions: {
+      admin_permissions: {
+        [ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT]: {
+          [ADMIN_PERMISSION_ACTIONS.MANAGE]: true,
+        },
+      },
+    },
+  })
+  renderInstances()
+  await screen.findByRole('button', { name: 'Prompt audit' })
+
+  expect(screen.queryByText(/Instances run from top to bottom/)).toBeNull()
 })
