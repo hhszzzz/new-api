@@ -51,14 +51,38 @@ type SanitizedSVG struct {
 	TagCounts       map[string]int `json:"tag_counts,omitempty"`
 }
 
-// ExtractAndSanitizeSVG locates the first <svg>...</svg> block in raw model output,
+// ExtractAndSanitizeSVG locates the richest valid <svg>...</svg> block in raw model output,
 // parses and re-serializes it using encoding/xml while removing scripts, event handlers,
 // foreignObject, and external URLs.
 func ExtractAndSanitizeSVG(raw string) (*SanitizedSVG, error) {
-	match := svgBlockRegex.FindString(raw)
-	if match == "" {
+	matches := svgBlockRegex.FindAllString(raw, 8)
+	if len(matches) == 0 {
 		return nil, errors.New("no <svg> block found in model output")
 	}
+	var (
+		best    *SanitizedSVG
+		lastErr error
+	)
+	for _, candidate := range matches {
+		res, err := sanitizeSVGBlock(candidate)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if best == nil || res.StructuralScore > best.StructuralScore || (res.StructuralScore == best.StructuralScore && res.PrimitiveCount > best.PrimitiveCount) {
+			best = res
+		}
+	}
+	if best != nil {
+		return best, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("invalid svg xml syntax")
+}
+
+func sanitizeSVGBlock(match string) (*SanitizedSVG, error) {
 	if len(match) > model.ModelLabMaxArtifactBytes {
 		return nil, errors.New("svg exceeds maximum allowed size")
 	}

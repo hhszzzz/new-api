@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -113,7 +114,7 @@ func BuiltinCases() []model.ModelLabCase {
 			MaxTokens:       1024,
 			Weight:          1.0,
 			Enabled:         true,
-			IncludeInBoard:  true,
+			IncludeInBoard:  false,
 			AllowSelfTest:   true,
 			SortOrder:       30,
 		},
@@ -131,11 +132,24 @@ func BuiltinCases() []model.ModelLabCase {
 			MaxTokens:       1024,
 			Weight:          1.0,
 			Enabled:         true,
-			IncludeInBoard:  true,
+			IncludeInBoard:  false,
 			AllowSelfTest:   true,
 			SortOrder:       40,
 		},
 	}
+}
+
+// ExtractCaseExpectedAnswer returns the deterministic expected answer string for
+// rule_match cases when configured, or an empty string otherwise.
+func ExtractCaseExpectedAnswer(item model.ModelLabCase) string {
+	if item.EvaluatorType != model.ModelLabEvalRuleMatch || strings.TrimSpace(string(item.EvaluatorConfig)) == "" {
+		return ""
+	}
+	var cfg RuleMatchConfig
+	if err := common.Unmarshal([]byte(item.EvaluatorConfig), &cfg); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(cfg.Expected)
 }
 
 // EnsureBuiltinCases idempotently seeds default degradation cases into the database.
@@ -512,8 +526,15 @@ func artifactTypeForRenderer(renderer string) string {
 }
 
 func truncateText(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes]
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

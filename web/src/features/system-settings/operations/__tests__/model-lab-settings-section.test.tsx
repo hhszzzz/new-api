@@ -36,12 +36,22 @@ import { ModelLabSettingsSection } from '../model-lab-settings-section'
 vi.mock('@/features/model-lab/api', () => ({
   createModelLabAdminCase: vi.fn(),
   deleteModelLabAdminCase: vi.fn(),
+  deleteModelLabSelfTestHistory: vi.fn(),
   getModelLabAdminSettings: vi.fn(),
+  getModelLabCases: vi.fn().mockResolvedValue([]),
+  getModelLabSelfTestHistory: vi.fn().mockResolvedValue([]),
+  getModelLabSelfTestHistoryDetail: vi.fn(),
   listModelLabAdminCases: vi.fn(),
   refreshModelLabLMFPBank: vi.fn(),
+  streamModelLabSelfTest: vi.fn(),
   triggerModelLabInspect: vi.fn(),
   updateModelLabAdminCase: vi.fn(),
   updateModelLabAdminSettings: vi.fn(),
+}))
+
+vi.mock('@/features/playground/api', () => ({
+  getUserGroups: vi.fn().mockResolvedValue([]),
+  getUserModels: vi.fn().mockResolvedValue([]),
 }))
 
 vi.mock('react-i18next', () => ({
@@ -260,7 +270,10 @@ describe('ModelLabSettingsSection', () => {
     await user.click(
       await screen.findByRole('option', { name: 'Claude Messages' })
     )
-    await user.type(screen.getByLabelText('Reasoning Effort'), 'high')
+    await user.type(
+      screen.getByRole('textbox', { name: 'Reasoning Effort' }),
+      'high'
+    )
     await user.type(
       screen.getByLabelText('Target Visible Groups (comma-separated)'),
       'vip, standard'

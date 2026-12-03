@@ -19,8 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import {
+  modelLabCaseDescription,
+  modelLabCaseTitle,
   modelLabCategoryLabel,
   modelLabEvaluatorLabel,
+  modelLabProbeLabel,
+  modelLabRendererLabel,
+  modelLabResultStatusLabel,
   modelLabRunStatusLabel,
   modelLabSampleStateLabel,
 } from '../lib/display'
@@ -46,10 +51,48 @@ describe('Model Lab display labels', () => {
     )
   })
 
-  test('translates standard case categories and evaluator types', () => {
+  test('translates result statuses and falls back to unscored', () => {
+    expect(modelLabResultStatusLabel('passed', translate)).toBe(
+      'translated:Test Passed'
+    )
+    expect(modelLabResultStatusLabel('failed', translate)).toBe(
+      'translated:Failed'
+    )
+    expect(modelLabResultStatusLabel('unknown', translate)).toBe(
+      'translated:Unscored'
+    )
+  })
+
+  test('translates standard case categories, evaluators, and renderers', () => {
+    expect(modelLabCategoryLabel('math', translate)).toBe('translated:Math')
     expect(modelLabCategoryLabel('coding', translate)).toBe('translated:Coding')
     expect(modelLabEvaluatorLabel('svg_structure', translate)).toBe(
       'translated:SVG Structure'
+    )
+    expect(modelLabRendererLabel('svg_sandbox', translate)).toBe(
+      'translated:SVG Sandbox'
+    )
+    expect(modelLabRendererLabel('code', translate)).toBe(
+      'translated:Code Block'
+    )
+  })
+
+  test('translates builtin probe labels, case titles, and optional descriptions', () => {
+    expect(
+      modelLabProbeLabel('builtin:pelican_svg', undefined, translate)
+    ).toBe('translated:Pelican Riding a Bicycle (SVG)')
+    expect(
+      modelLabProbeLabel('lmfp:number_distribution', undefined, translate)
+    ).toBe('translated:Number Distribution Probe')
+    expect(
+      modelLabProbeLabel('custom:key', 'Custom Probe Label', translate)
+    ).toBe('translated:Custom Probe Label')
+    expect(modelLabCaseTitle('Candy Distribution Trap', translate)).toBe(
+      'translated:Candy Distribution Trap'
+    )
+    expect(modelLabCaseDescription(undefined, translate)).toBe('')
+    expect(modelLabCaseDescription('Desc text', translate)).toBe(
+      'translated:Desc text'
     )
   })
 })

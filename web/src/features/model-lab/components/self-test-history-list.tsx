@@ -31,8 +31,11 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 
-import { deleteModelLabSelfTestHistory } from '../api'
-import { modelLabRunStatusLabel } from '../lib/display'
+import {
+  deleteModelLabSelfTestHistory,
+  getModelLabSelfTestHistoryDetail,
+} from '../api'
+import { modelLabProbeLabel, modelLabRunStatusLabel } from '../lib/display'
 import type {
   BoardResultDTO,
   ModelLabSuite,
@@ -54,6 +57,29 @@ export function SelfTestHistoryList(props: SelfTestHistoryListProps) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  const [loadingKey, setLoadingKey] = useState<string | null>(null)
+
+  const handleOpenResult = async (res: BoardResultDTO) => {
+    if (!props.onSelectResult) return
+    if (res.artifact_content || res.details) {
+      props.onSelectResult(res)
+      return
+    }
+    const key = `${res.run_id}:${res.probe_key}`
+    setLoadingKey(key)
+    try {
+      const detail = await getModelLabSelfTestHistoryDetail(res.run_id)
+      const matched =
+        detail.results.find(
+          (item) => item.id === res.id || item.probe_key === res.probe_key
+        ) ?? res
+      props.onSelectResult(matched)
+    } catch (err) {
+      handleServerError(err, t('Failed to load test details'))
+    } finally {
+      setLoadingKey((prev) => (prev === key ? null : prev))
+    }
+  }
 
   const deleteMutation = useMutation({
     mutationFn: (runId: string) => deleteModelLabSelfTestHistory(runId),
@@ -92,30 +118,36 @@ export function SelfTestHistoryList(props: SelfTestHistoryListProps) {
             : '-'
 
           return (
-            <Card key={item.run.run_id} className='overflow-hidden'>
-              <CardContent className='space-y-3 p-4'>
+            <Card key={item.run.run_id} size='sm' className='overflow-hidden'>
+              <CardContent className='space-y-3'>
                 <div className='flex flex-wrap items-center justify-between gap-2'>
                   <div className='flex flex-wrap items-center gap-2'>
-                    <span className='font-medium'>
+                    <span className='font-semibold tracking-tight'>
                       {first?.model_name ?? item.run.run_id}
                     </span>
                     {first?.group_name ? (
                       <Badge variant='outline'>{first.group_name}</Badge>
                     ) : null}
+                    {first?.reasoning_effort ? (
+                      <Badge variant='outline' className='font-mono'>
+                        {first.reasoning_effort}
+                      </Badge>
+                    ) : null}
                     <Badge variant='secondary'>
                       {modelLabRunStatusLabel(item.run.status, t)}
                     </Badge>
-                    <span className='text-muted-foreground text-xs'>
+                    <span className='text-muted-foreground text-xs tabular-nums'>
                       {startedText}
                     </span>
                   </div>
                   <Button
                     variant='ghost'
                     size='icon'
+                    className='size-7'
                     aria-label={t('Delete')}
                     onClick={() => setDeleteTarget(item.run.run_id)}
                   >
-                    <Trash2 className='size-4' />
+                    <Trash2 className='size-3.5' />
                   </Button>
                 </div>
 
@@ -124,12 +156,17 @@ export function SelfTestHistoryList(props: SelfTestHistoryListProps) {
                     <button
                       key={res.id || `${res.run_id}-${res.probe_key}`}
                       type='button'
-                      onClick={() => props.onSelectResult?.(res)}
-                      className='hover:bg-accent/50 flex flex-col gap-1.5 rounded-lg border p-2.5 text-left transition-colors'
+                      disabled={loadingKey === `${res.run_id}:${res.probe_key}`}
+                      onClick={() => void handleOpenResult(res)}
+                      className='bg-muted/20 hover:border-primary/30 hover:bg-accent/40 flex flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors disabled:opacity-60'
                     >
                       <div className='flex items-center justify-between gap-2'>
                         <span className='truncate text-xs font-medium'>
-                          {res.probe_key}
+                          {modelLabProbeLabel(
+                            res.probe_key,
+                            res.probe_label,
+                            t
+                          )}
                         </span>
                         {props.suite === 'fingerprint' ? (
                           <FingerprintVerdictBadge verdict={res.verdict} />
@@ -137,14 +174,14 @@ export function SelfTestHistoryList(props: SelfTestHistoryListProps) {
                           <ResultStatusBadge status={res.status} />
                         )}
                       </div>
-                      <p className='text-muted-foreground line-clamp-2 text-xs'>
+                      <p className='text-muted-foreground line-clamp-2 text-xs leading-relaxed'>
                         {res.detected_model
                           ? `${res.detected_model} · ${res.summary}`
                           : res.summary}
                       </p>
-                      <div className='text-muted-foreground flex items-center gap-3 text-[11px]'>
+                      <div className='text-muted-foreground mt-auto flex items-center gap-3 pt-0.5 text-[11px] tabular-nums'>
                         {res.score != null ? (
-                          <span>
+                          <span className='text-foreground/80 font-medium'>
                             {t('Score')}: {formatNumber(res.score, locale)}
                           </span>
                         ) : null}

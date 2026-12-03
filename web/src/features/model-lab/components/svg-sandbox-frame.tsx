@@ -16,16 +16,39 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMemo } from 'react'
+import { useMemo, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { cn } from '@/lib/utils'
+
+function subscribeDarkTheme(callback: () => void): () => void {
+  if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
+    return () => {}
+  }
+  const observer = new MutationObserver(callback)
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['class'],
+  })
+  return () => observer.disconnect()
+}
+
+function getIsDarkTheme(): boolean {
+  if (typeof document === 'undefined') return false
+  return document.documentElement.classList.contains('dark')
+}
+
+function useIsDarkTheme(): boolean {
+  return useSyncExternalStore(subscribeDarkTheme, getIsDarkTheme, () => false)
+}
 
 export type SvgSandboxFrameProps = {
   svg: string
   title?: string
   className?: string
   heightClassName?: string
+  compact?: boolean
+  interactive?: boolean
 }
 
 /**
@@ -33,17 +56,25 @@ export type SvgSandboxFrameProps = {
  * Content-Security-Policy and renders it in an iframe with empty sandbox="" attribute
  * (no scripts, no same-origin access, no forms, no popups, no network requests).
  */
-function buildSandboxedSvgSrcDoc(svg: string): string {
+function buildSandboxedSvgSrcDoc(
+  svg: string,
+  compact: boolean,
+  isDark: boolean
+): string {
   const safeSvg = svg.trim()
+  const padding = compact ? '0' : '10px'
+  const colorScheme = isDark ? 'dark' : 'light'
+  const background = isDark ? '#14171f' : '#f8fafc'
   return [
     '<!DOCTYPE html>',
     '<html>',
     '<head>',
     '<meta charset="utf-8" />',
+    `<meta name="color-scheme" content="${colorScheme}" />`,
     `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;" />`,
     '<style>',
-    'html,body{margin:0;padding:8px;width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:#ffffff;overflow:hidden;}',
-    'svg{max-width:100%;max-height:100%;width:auto;height:auto;display:block;}',
+    `html,body{margin:0;padding:${padding};width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:${background};color-scheme:${colorScheme};overflow:hidden;}`,
+    'svg{width:100%;height:100%;max-width:100%;max-height:100%;display:block;}',
     '</style>',
     '</head>',
     '<body>',
@@ -55,7 +86,13 @@ function buildSandboxedSvgSrcDoc(svg: string): string {
 
 export function SvgSandboxFrame(props: SvgSandboxFrameProps) {
   const { t } = useTranslation()
-  const srcDoc = useMemo(() => buildSandboxedSvgSrcDoc(props.svg), [props.svg])
+  const compact = Boolean(props.compact)
+  const interactive = props.interactive !== false
+  const isDark = useIsDarkTheme()
+  const srcDoc = useMemo(
+    () => buildSandboxedSvgSrcDoc(props.svg, compact, isDark),
+    [props.svg, compact, isDark]
+  )
 
   if (!props.svg.trim()) {
     return (
@@ -74,7 +111,7 @@ export function SvgSandboxFrame(props: SvgSandboxFrameProps) {
   return (
     <div
       className={cn(
-        'overflow-hidden rounded-lg border bg-white',
+        'overflow-hidden rounded-lg border bg-slate-50 dark:bg-[#14171f]',
         props.heightClassName ?? 'h-52',
         props.className
       )}
@@ -85,7 +122,10 @@ export function SvgSandboxFrame(props: SvgSandboxFrameProps) {
         referrerPolicy='no-referrer'
         loading='lazy'
         srcDoc={srcDoc}
-        className='h-full w-full border-0'
+        className={cn(
+          'h-full w-full border-0 bg-transparent',
+          !interactive && 'pointer-events-none'
+        )}
       />
     </div>
   )

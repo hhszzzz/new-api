@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -261,12 +262,26 @@ func UpdateModelLabRun(ctx context.Context, run *ModelLabRun) error {
 	return DB.WithContext(ctx).Save(run).Error
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func CreateModelLabResult(ctx context.Context, result *ModelLabResult) error {
 	if result.CreatedAt == 0 {
 		result.CreatedAt = common.GetTimestamp()
 	}
 	if len(result.ArtifactContent) > ModelLabMaxArtifactBytes {
-		result.ArtifactContent = result.ArtifactContent[:ModelLabMaxArtifactBytes]
+		result.ArtifactContent = ModelLabLongText(truncateUTF8Bytes(string(result.ArtifactContent), ModelLabMaxArtifactBytes))
 	}
 	return DB.WithContext(ctx).Create(result).Error
 }
@@ -303,6 +318,22 @@ func ListBoardRuns(ctx context.Context, suite string, limit int) ([]ModelLabRun,
 	return runs, nil
 }
 
+func ListCompletedBoardRuns(ctx context.Context, suite string, limit int) ([]ModelLabRun, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 48
+	}
+	query := DB.WithContext(ctx).
+		Where("mode = ? AND status IN ?", ModelLabModeBoard, []string{ModelLabRunSucceeded, ModelLabRunPartial})
+	if suite != "" {
+		query = query.Where("suite IN ?", []string{suite, "all"})
+	}
+	var runs []ModelLabRun
+	if err := query.Order("started_at DESC, id DESC").Limit(limit).Find(&runs).Error; err != nil {
+		return nil, err
+	}
+	return runs, nil
+}
+
 func GetModelLabRunByRunID(ctx context.Context, runID string) (*ModelLabRun, error) {
 	var run ModelLabRun
 	err := DB.WithContext(ctx).Where("run_id = ?", strings.TrimSpace(runID)).First(&run).Error
@@ -325,6 +356,38 @@ func ListModelLabResultsByRun(ctx context.Context, runID string, suite string) (
 		return nil, err
 	}
 	return results, nil
+}
+
+func ListModelLabResultsByRunIDs(ctx context.Context, runIDs []string, suite string, omitPayloads bool) ([]ModelLabResult, error) {
+	if len(runIDs) == 0 {
+		return []ModelLabResult{}, nil
+	}
+	query := DB.WithContext(ctx).Where("run_id IN ?", runIDs)
+	if suite != "" {
+		query = query.Where("suite = ?", suite)
+	}
+	if omitPayloads {
+		query = query.Omit("artifact_content", "details_json")
+	}
+	var results []ModelLabResult
+	if err := query.Order("id ASC").Find(&results).Error; err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func GetUserSelfTestRunByRunID(ctx context.Context, userID int, runID string) (*ModelLabRun, error) {
+	var run ModelLabRun
+	err := DB.WithContext(ctx).
+		Where("run_id = ? AND mode = ? AND user_id = ?", strings.TrimSpace(runID), ModelLabModeSelfTest, userID).
+		First(&run).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrModelLabRunNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &run, nil
 }
 
 func ListUserSelfTestRuns(ctx context.Context, userID int, suite string, limit int) ([]ModelLabRun, error) {

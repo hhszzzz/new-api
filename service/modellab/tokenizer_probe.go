@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // TokenizerProbePrompt is a short probe string whose token count varies across major BPE/SentencePiece families.
@@ -22,14 +23,18 @@ type TokenizerCandidate struct {
 
 // TokenizerProbeResult summarizes the optional tokenizer calibration check.
 type TokenizerProbeResult struct {
-	Enabled         bool                 `json:"enabled"`
-	CompletedProbes int                  `json:"completed_probes"`
-	TotalProbes     int                  `json:"total_probes"`
-	TopFamily       string               `json:"top_family,omitempty"`
-	Candidates      []TokenizerCandidate `json:"candidates,omitempty"`
-	ObservedDeltas  []int                `json:"observed_deltas,omitempty"`
-	PromptTokens    []int                `json:"prompt_tokens,omitempty"`
-	Note            string               `json:"note,omitempty"`
+	Enabled          bool                 `json:"enabled"`
+	CompletedProbes  int                  `json:"completed_probes"`
+	TotalProbes      int                  `json:"total_probes"`
+	TopFamily        string               `json:"top_family,omitempty"`
+	Candidates       []TokenizerCandidate `json:"candidates,omitempty"`
+	ObservedDeltas   []int                `json:"observed_deltas,omitempty"`
+	PromptTokens     []int                `json:"prompt_tokens,omitempty"`
+	PromptTokensUsed int                  `json:"prompt_tokens_used,omitempty"`
+	OutputTokensUsed int                  `json:"completion_tokens_used,omitempty"`
+	QuotaUsed        int                  `json:"quota_used,omitempty"`
+	LatencyMs        int64                `json:"latency_ms,omitempty"`
+	Note             string               `json:"note,omitempty"`
 }
 
 // Standard short calibration prompts. We subtract a minimal baseline prompt's token count
@@ -75,7 +80,7 @@ func RunTokenizerProbe(ctx context.Context, caller ModelCaller, baseReq CallRequ
 	}
 
 	temp := 0.0
-	invokeOne := func(text string) (int, error) {
+	invokeOne := func(text string) (*CallResponse, error) {
 		req := CallRequest{
 			Model:           baseReq.Model,
 			Group:           baseReq.Group,
@@ -86,35 +91,62 @@ func RunTokenizerProbe(ctx context.Context, caller ModelCaller, baseReq CallRequ
 			Temperature:     &temp,
 			Messages:        []CallMessage{{Role: "user", Content: text}},
 		}
-		resp, err := caller.Invoke(ctx, req)
-		if err != nil {
-			return 0, err
-		}
-		return resp.PromptTokens, nil
+		return caller.Invoke(ctx, req)
 	}
 
-	baseTokens, err := invokeOne(tokenizerBaselinePrompt)
-	if err != nil || baseTokens <= 0 {
+	accumulate := func(resp *CallResponse) {
+		if resp == nil {
+			return
+		}
+		res.PromptTokensUsed += resp.PromptTokens
+		res.OutputTokensUsed += resp.CompletionTokens
+		res.QuotaUsed += resp.QuotaUsed
+		if resp.LatencyMs > res.LatencyMs {
+			res.LatencyMs = resp.LatencyMs
+		}
+	}
+
+	baseResp, err := invokeOne(tokenizerBaselinePrompt)
+	accumulate(baseResp)
+	if err != nil || baseResp == nil || baseResp.PromptTokens <= 0 {
 		res.Note = "Upstream did not report usable prompt_tokens for tokenizer probe."
 		return res
 	}
+	baseTokens := baseResp.PromptTokens
 
-	rawTokens := make([]int, 0, len(tokenizerProbePrompts))
-	deltas := make([]int, 0, len(tokenizerProbePrompts))
-	for _, probe := range tokenizerProbePrompts {
-		if ctx.Err() != nil {
-			break
-		}
-		tok, callErr := invokeOne(probe.Text)
-		if callErr != nil || tok <= 0 {
-			rawTokens = append(rawTokens, 0)
-			deltas = append(deltas, -1)
-			continue
-		}
-		rawTokens = append(rawTokens, tok)
-		deltas = append(deltas, max(0, tok-baseTokens))
-		res.CompletedProbes++
+	rawTokens := make([]int, len(tokenizerProbePrompts))
+	deltas := make([]int, len(tokenizerProbePrompts))
+	for i := range deltas {
+		deltas[i] = -1
 	}
+
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, 3)
+	)
+	for i, probe := range tokenizerProbePrompts {
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			resp, callErr := invokeOne(probe.Text)
+			mu.Lock()
+			defer mu.Unlock()
+			accumulate(resp)
+			if callErr != nil || resp == nil || resp.PromptTokens <= 0 {
+				return
+			}
+			rawTokens[i] = resp.PromptTokens
+			deltas[i] = max(0, resp.PromptTokens-baseTokens)
+			res.CompletedProbes++
+		})
+	}
+	wg.Wait()
+
 	res.PromptTokens = rawTokens
 	res.ObservedDeltas = deltas
 	if res.CompletedProbes < 3 {

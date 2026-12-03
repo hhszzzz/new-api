@@ -75,8 +75,10 @@ import {
   updateModelLabAdminCase,
   updateModelLabAdminSettings,
 } from '@/features/model-lab/api'
+import { AdminSelfTestPanel } from '@/features/model-lab/components/admin-self-test-panel'
 import { CaseEditorDialog } from '@/features/model-lab/components/case-editor-dialog'
 import {
+  modelLabCaseTitle,
   modelLabCategoryLabel,
   modelLabEvaluatorLabel,
   modelLabRunStatusLabel,
@@ -582,8 +584,13 @@ export function ModelLabSettingsSection() {
                     }))
                   }
                 >
-                  <SelectTrigger id='model-lab-board-visibility'>
-                    <SelectValue />
+                  <SelectTrigger
+                    id='model-lab-board-visibility'
+                    className='w-full'
+                  >
+                    <SelectValue>
+                      {t(VISIBILITY_LABELS[draft.board_visibility])}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     {VISIBILITY_OPTIONS.map((opt) => (
@@ -624,8 +631,13 @@ export function ModelLabSettingsSection() {
                     }))
                   }
                 >
-                  <SelectTrigger id='model-lab-self-test-visibility'>
-                    <SelectValue />
+                  <SelectTrigger
+                    id='model-lab-self-test-visibility'
+                    className='w-full'
+                  >
+                    <SelectValue>
+                      {t(VISIBILITY_LABELS[draft.self_test_visibility])}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     {VISIBILITY_OPTIONS.map((opt) => (
@@ -805,8 +817,13 @@ export function ModelLabSettingsSection() {
                     }))
                   }}
                 >
-                  <SelectTrigger id='model-lab-fingerprint-samples'>
-                    <SelectValue />
+                  <SelectTrigger
+                    id='model-lab-fingerprint-samples'
+                    className='w-full'
+                  >
+                    <SelectValue>
+                      {t('{{count}} samples', { count: draft.lmfp_samples })}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     {[1, 2, 3].map((count) => (
@@ -1016,8 +1033,15 @@ export function ModelLabSettingsSection() {
                           })
                         }
                       >
-                        <SelectTrigger id={`model-lab-target-${idx}-mode`}>
-                          <SelectValue />
+                        <SelectTrigger
+                          id={`model-lab-target-${idx}-mode`}
+                          className='w-full'
+                        >
+                          <SelectValue>
+                            {target.mode === 'channel'
+                              ? t('Channel')
+                              : t('Group')}
+                          </SelectValue>
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value='group'>{t('Group')}</SelectItem>
@@ -1096,7 +1120,15 @@ export function ModelLabSettingsSection() {
                           id={`model-lab-target-${idx}-endpoint-type`}
                           className='w-full'
                         >
-                          <SelectValue />
+                          <SelectValue>
+                            {t(
+                              ENDPOINT_TYPE_OPTIONS.find(
+                                (opt) =>
+                                  opt.value ===
+                                  (target.endpoint_type || 'openai')
+                              )?.label ?? 'OpenAI Chat Completions'
+                            )}
+                          </SelectValue>
                         </SelectTrigger>
                         <SelectContent>
                           <SelectGroup>
@@ -1347,7 +1379,9 @@ export function ModelLabSettingsSection() {
                     {cases.map((item) => (
                       <TableRow key={item.id}>
                         <TableCell>
-                          <div className='font-medium'>{item.title}</div>
+                          <div className='font-medium'>
+                            {modelLabCaseTitle(item.title, t)}
+                          </div>
                           <div className='text-muted-foreground font-mono text-xs'>
                             {item.case_key}
                           </div>
@@ -1409,6 +1443,8 @@ export function ModelLabSettingsSection() {
               )}
           </CardContent>
         </Card>
+
+        <AdminSelfTestPanel settings={settingsQuery.data?.settings ?? null} />
       </div>
 
       <CaseEditorDialog

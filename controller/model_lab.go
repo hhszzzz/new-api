@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -152,7 +153,32 @@ func hasGroupIntersection(a, b []string) bool {
 	return false
 }
 
-// GetModelLabBoard returns the latest completed site inspection run and sanitized results.
+const boardTimelineWindowLimit = 48
+
+type modelLabTimelineRunDTO struct {
+	RunID      string `json:"run_id"`
+	Status     string `json:"status"`
+	StartedAt  int64  `json:"started_at"`
+	FinishedAt int64  `json:"finished_at"`
+}
+
+type modelLabTimelinePointDTO struct {
+	RunID          string   `json:"run_id"`
+	TargetPublicID string   `json:"target_public_id"`
+	DisplayName    string   `json:"display_name"`
+	ModelName      string   `json:"model_name"`
+	GroupName      string   `json:"group_name,omitempty"`
+	ProbeKey       string   `json:"probe_key"`
+	Status         string   `json:"status"`
+	Score          *float64 `json:"score,omitempty"`
+	Verdict        string   `json:"verdict,omitempty"`
+	DetectedModel  string   `json:"detected_model,omitempty"`
+	Confidence     *float64 `json:"confidence,omitempty"`
+	LatencyMs      int64    `json:"latency_ms"`
+	CreatedAt      int64    `json:"created_at"`
+}
+
+// GetModelLabBoard returns the latest completed site inspection run, recent 48-window timeline, and sanitized results.
 func GetModelLabBoard(c *gin.Context) {
 	suite := strings.TrimSpace(c.Query("suite"))
 	if suite == "" {
@@ -174,22 +200,71 @@ func GetModelLabBoard(c *gin.Context) {
 
 	var latestRunDTO *modelLabRunDTO
 	resultsDTO := []modellab.BoardResultDTO{}
+	timelineRunsDTO := []modelLabTimelineRunDTO{}
+	timelinePointsDTO := []modelLabTimelinePointDTO{}
+	referencedProbes := make(map[string]struct{})
 
 	if canBoard {
-		latestRun, err := model.GetLatestBoardRun(c.Request.Context(), suite)
+		recentRuns, err := model.ListCompletedBoardRuns(c.Request.Context(), suite, boardTimelineWindowLimit)
 		if err != nil {
 			respondModelLabError(c, http.StatusInternalServerError, "board_load_failed", "Failed to load inspection board")
 			return
 		}
-		if latestRun != nil {
-			rDTO := toModelLabRunDTO(*latestRun, canManage)
+		if len(recentRuns) > 0 {
+			latestRun := recentRuns[0]
+			rDTO := toModelLabRunDTO(latestRun, canManage)
 			latestRunDTO = &rDTO
+
 			rawResults, err := model.ListModelLabResultsByRun(c.Request.Context(), latestRun.RunID, suite)
 			if err != nil {
 				respondModelLabError(c, http.StatusInternalServerError, "board_results_load_failed", "Failed to load inspection results")
 				return
 			}
 			resultsDTO = filterBoardResultsForUser(rawResults, cfg, role, groups)
+			attachModelLabProbeLabels(c, resultsDTO)
+			for i := range resultsDTO {
+				referencedProbes[resultsDTO[i].ProbeKey] = struct{}{}
+			}
+
+			// Build oldest -> newest timeline across up to 48 recent inspection windows.
+			timelineRunsDTO = make([]modelLabTimelineRunDTO, 0, len(recentRuns))
+			runIDs := make([]string, 0, len(recentRuns))
+			for i := len(recentRuns) - 1; i >= 0; i-- {
+				r := recentRuns[i]
+				runIDs = append(runIDs, r.RunID)
+				timelineRunsDTO = append(timelineRunsDTO, modelLabTimelineRunDTO{
+					RunID:      r.RunID,
+					Status:     r.Status,
+					StartedAt:  r.StartedAt,
+					FinishedAt: r.FinishedAt,
+				})
+			}
+			rawTimeline, err := model.ListModelLabResultsByRunIDs(c.Request.Context(), runIDs, suite, true)
+			if err != nil {
+				respondModelLabError(c, http.StatusInternalServerError, "board_timeline_load_failed", "Failed to load inspection timeline")
+				return
+			}
+			filteredTimeline := filterBoardResultsForUser(rawTimeline, cfg, role, groups)
+			timelinePointsDTO = make([]modelLabTimelinePointDTO, 0, len(filteredTimeline))
+			for i := range filteredTimeline {
+				item := filteredTimeline[i]
+				referencedProbes[item.ProbeKey] = struct{}{}
+				timelinePointsDTO = append(timelinePointsDTO, modelLabTimelinePointDTO{
+					RunID:          item.RunID,
+					TargetPublicID: item.TargetPublicID,
+					DisplayName:    item.DisplayName,
+					ModelName:      item.ModelName,
+					GroupName:      item.GroupName,
+					ProbeKey:       item.ProbeKey,
+					Status:         item.Status,
+					Score:          item.Score,
+					Verdict:        item.Verdict,
+					DetectedModel:  item.DetectedModel,
+					Confidence:     item.Confidence,
+					LatencyMs:      item.LatencyMs,
+					CreatedAt:      item.CreatedAt,
+				})
+			}
 		}
 	}
 
@@ -199,27 +274,64 @@ func GetModelLabBoard(c *gin.Context) {
 			respondModelLabError(c, http.StatusInternalServerError, "cases_load_failed", "Failed to load test cases")
 			return
 		}
-		storedCases, err := model.ListModelLabCases(c.Request.Context(), true)
+		storedCases, err := model.ListModelLabCases(c.Request.Context(), false)
 		if err != nil {
 			respondModelLabError(c, http.StatusInternalServerError, "cases_load_failed", "Failed to load test cases")
 			return
 		}
 		for _, item := range storedCases {
-			if item.IncludeInBoard || canSelfTest && item.AllowSelfTest {
+			_, referenced := referencedProbes[item.CaseKey]
+			if (item.Enabled && (item.IncludeInBoard || (canSelfTest && item.AllowSelfTest))) || referenced {
 				cases = append(cases, toModelLabSelfTestCaseDTO(item))
 			}
 		}
 	}
 
+	var nextRunAt int64
+	if cfg.ScheduleEnabled && cfg.ScheduleIntervalMinutes > 0 {
+		intervalSec := int64(cfg.ScheduleIntervalMinutes) * 60
+		now := time.Now().Unix()
+		var base int64
+		if latestRunDTO != nil {
+			base = latestRunDTO.StartedAt
+			if base <= 0 {
+				base = latestRunDTO.FinishedAt
+			}
+		}
+		if base > 0 {
+			nextRunAt = base + intervalSec
+			if nextRunAt <= now {
+				missed := (now - nextRunAt) / intervalSec
+				nextRunAt += (missed + 1) * intervalSec
+			}
+		} else {
+			nextRunAt = now + intervalSec
+		}
+	}
+
+	var activeTask *model.SystemTaskResponse
+	if canManage {
+		if t, err := model.GetActiveSystemTask(model.SystemTaskTypeModelLabInspect); err == nil && t != nil {
+			resp := t.ToResponse()
+			activeTask = &resp
+		}
+	}
 	bankStatus := modellab.GetFingerprintBankStatus()
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"suite":   suite,
-			"run":     latestRunDTO,
-			"results": resultsDTO,
-			"cases":   cases,
+			"suite":           suite,
+			"run":             latestRunDTO,
+			"results":         resultsDTO,
+			"timeline_runs":   timelineRunsDTO,
+			"timeline_points": timelinePointsDTO,
+			"schedule": gin.H{
+				"enabled":          cfg.ScheduleEnabled,
+				"interval_minutes": cfg.ScheduleIntervalMinutes,
+				"next_run_at":      nextRunAt,
+			},
+			"cases": cases,
 			"capabilities": gin.H{
 				"board":     canBoard,
 				"self_test": canSelfTest,
@@ -235,6 +347,7 @@ func GetModelLabBoard(c *gin.Context) {
 				"max_self_test_cases":     modellab.MaxSelfTestCasesPerRun,
 			},
 			"bank_built_at": bankStatus.BuiltAt,
+			"active_task":   activeTask,
 		},
 	})
 }
@@ -295,31 +408,80 @@ func GetModelLabBoardRunDetail(c *gin.Context) {
 		return
 	}
 	includeAdmin := role >= common.RoleRootUser
+	filtered := filterBoardResultsForUser(rawResults, cfg, role, groups)
+	attachModelLabProbeLabels(c, filtered)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
 			"run":     toModelLabRunDTO(*run, includeAdmin),
-			"results": filterBoardResultsForUser(rawResults, cfg, role, groups),
+			"results": filtered,
 		},
 	})
 }
 
 type modelLabSelfTestCaseDTO struct {
-	CaseKey        string `json:"case_key"`
-	Category       string `json:"category"`
-	Title          string `json:"title"`
-	Description    string `json:"description"`
-	Enabled        bool   `json:"enabled"`
-	IncludeInBoard bool   `json:"include_in_board"`
-	AllowSelfTest  bool   `json:"allow_self_test"`
-	SortOrder      int    `json:"sort_order"`
+	CaseKey        string  `json:"case_key"`
+	Category       string  `json:"category"`
+	Title          string  `json:"title"`
+	Description    string  `json:"description"`
+	Prompt         string  `json:"prompt,omitempty"`
+	Renderer       string  `json:"renderer,omitempty"`
+	ExpectedAnswer string  `json:"expected_answer,omitempty"`
+	Weight         float64 `json:"weight"`
+	Enabled        bool    `json:"enabled"`
+	IncludeInBoard bool    `json:"include_in_board"`
+	AllowSelfTest  bool    `json:"allow_self_test"`
+	SortOrder      int     `json:"sort_order"`
 }
 
 func toModelLabSelfTestCaseDTO(item model.ModelLabCase) modelLabSelfTestCaseDTO {
+	w := item.Weight
+	if w <= 0 {
+		w = 1.0
+	}
 	return modelLabSelfTestCaseDTO{
-		CaseKey: item.CaseKey, Category: item.Category, Title: item.Title, Description: item.Description,
-		Enabled: item.Enabled, IncludeInBoard: item.IncludeInBoard, AllowSelfTest: item.AllowSelfTest, SortOrder: item.SortOrder,
+		CaseKey:        item.CaseKey,
+		Category:       item.Category,
+		Title:          item.Title,
+		Description:    item.Description,
+		Prompt:         string(item.Prompt),
+		Renderer:       item.Renderer,
+		ExpectedAnswer: modellab.ExtractCaseExpectedAnswer(item),
+		Weight:         w,
+		Enabled:        item.Enabled,
+		IncludeInBoard: item.IncludeInBoard,
+		AllowSelfTest:  item.AllowSelfTest,
+		SortOrder:      item.SortOrder,
+	}
+}
+
+func attachModelLabProbeLabels(ctx *gin.Context, dtos []modellab.BoardResultDTO) {
+	if len(dtos) == 0 {
+		return
+	}
+	needsLabels := false
+	for i := range dtos {
+		if dtos[i].ProbeLabel == "" && dtos[i].Suite == model_lab_setting.SuiteDegradation {
+			needsLabels = true
+			break
+		}
+	}
+	if !needsLabels {
+		return
+	}
+	cases, err := model.ListModelLabCases(ctx.Request.Context(), false)
+	if err != nil || len(cases) == 0 {
+		return
+	}
+	labels := make(map[string]string, len(cases))
+	for _, c := range cases {
+		labels[c.CaseKey] = c.Title
+	}
+	for i := range dtos {
+		if dtos[i].ProbeLabel == "" {
+			dtos[i].ProbeLabel = labels[dtos[i].ProbeKey]
+		}
 	}
 }
 
@@ -523,11 +685,39 @@ func GetModelLabSelfTestHistory(c *gin.Context) {
 		}
 	}
 	limit, _ := strconv.Atoi(c.Query("limit"))
+	omitPayloads := strings.TrimSpace(c.Query("light")) == "1"
 	userID := c.GetInt("id")
 	runs, err := model.ListUserSelfTestRuns(c.Request.Context(), userID, suite, limit)
 	if err != nil {
 		respondModelLabError(c, http.StatusInternalServerError, "history_load_failed", "Failed to load self-test history")
 		return
+	}
+
+	runIDs := make([]string, 0, len(runs))
+	for _, r := range runs {
+		runIDs = append(runIDs, r.RunID)
+	}
+	allRawResults, err := model.ListModelLabResultsByRunIDs(c.Request.Context(), runIDs, "", omitPayloads)
+	if err != nil {
+		respondModelLabError(c, http.StatusInternalServerError, "history_load_failed", "Failed to load self-test history")
+		return
+	}
+
+	var caseLabels map[string]string
+	if cases, caseErr := model.ListModelLabCases(c.Request.Context(), false); caseErr == nil && len(cases) > 0 {
+		caseLabels = make(map[string]string, len(cases))
+		for _, item := range cases {
+			caseLabels[item.CaseKey] = item.Title
+		}
+	}
+
+	resultsByRun := make(map[string][]modellab.BoardResultDTO, len(runs))
+	for _, res := range allRawResults {
+		dto := modellab.ToBoardResultDTO(res, false)
+		if dto.ProbeLabel == "" && caseLabels != nil {
+			dto.ProbeLabel = caseLabels[dto.ProbeKey]
+		}
+		resultsByRun[res.RunID] = append(resultsByRun[res.RunID], dto)
 	}
 
 	type historyItem struct {
@@ -536,14 +726,9 @@ func GetModelLabSelfTestHistory(c *gin.Context) {
 	}
 	items := make([]historyItem, 0, len(runs))
 	for _, r := range runs {
-		rawResults, err := model.ListModelLabResultsByRun(c.Request.Context(), r.RunID, "")
-		if err != nil {
-			respondModelLabError(c, http.StatusInternalServerError, "history_load_failed", "Failed to load self-test history")
-			return
-		}
-		dtos := make([]modellab.BoardResultDTO, 0, len(rawResults))
-		for _, res := range rawResults {
-			dtos = append(dtos, modellab.ToBoardResultDTO(res, false))
+		dtos := resultsByRun[r.RunID]
+		if dtos == nil {
+			dtos = []modellab.BoardResultDTO{}
 		}
 		items = append(items, historyItem{
 			Run:     toModelLabRunDTO(r, false),
@@ -551,6 +736,42 @@ func GetModelLabSelfTestHistory(c *gin.Context) {
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": items})
+}
+
+// GetModelLabSelfTestHistoryDetail returns full details (including SVG/markdown artifacts) for one self-test run.
+func GetModelLabSelfTestHistoryDetail(c *gin.Context) {
+	runID := strings.TrimSpace(c.Param("runId"))
+	userID := c.GetInt("id")
+	run, err := model.GetUserSelfTestRunByRunID(c.Request.Context(), userID, runID)
+	if err != nil {
+		if errors.Is(err, model.ErrModelLabRunNotFound) {
+			respondModelLabError(c, http.StatusNotFound, "run_not_found", "Self-test run not found")
+			return
+		}
+		respondModelLabError(c, http.StatusInternalServerError, "history_load_failed", "Failed to load self-test run")
+		return
+	}
+	if _, _, _, ok := authorizeModelLabSuite(c, run.Suite, false, false); !ok {
+		return
+	}
+	rawResults, err := model.ListModelLabResultsByRun(c.Request.Context(), run.RunID, "")
+	if err != nil {
+		respondModelLabError(c, http.StatusInternalServerError, "history_load_failed", "Failed to load self-test run")
+		return
+	}
+	dtos := make([]modellab.BoardResultDTO, 0, len(rawResults))
+	for _, res := range rawResults {
+		dtos = append(dtos, modellab.ToBoardResultDTO(res, false))
+	}
+	attachModelLabProbeLabels(c, dtos)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"run":     toModelLabRunDTO(*run, false),
+			"results": dtos,
+		},
+	})
 }
 
 // DeleteModelLabSelfTestHistory deletes one self-test run owned by the authenticated user.

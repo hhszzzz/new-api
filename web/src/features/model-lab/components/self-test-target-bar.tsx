@@ -48,14 +48,7 @@ const EMPTY_MODELS: Awaited<ReturnType<typeof getUserModels>> = []
 
 export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
   const { t } = useTranslation()
-  const {
-    group,
-    onGroupChange,
-    model,
-    onModelChange,
-    reasoningEffort,
-    onReasoningEffortChange,
-  } = props
+  const { onGroupChange, onModelChange } = props
 
   const groupsQuery = useQuery({
     queryKey: ['model-lab', 'user-groups'],
@@ -67,14 +60,14 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
 
   useEffect(() => {
     if (groups.length === 0) return
-    if (groups.some((item) => item.value === group)) return
+    if (groups.some((item) => item.value === props.group)) return
     onGroupChange(groups[0].value)
-  }, [group, groups, onGroupChange])
+  }, [props.group, groups, onGroupChange])
 
   const modelsQuery = useQuery({
-    queryKey: ['model-lab', 'user-models', group],
-    queryFn: () => getUserModels(group),
-    enabled: Boolean(group),
+    queryKey: ['model-lab', 'user-models', props.group],
+    queryFn: () => getUserModels(props.group),
+    enabled: Boolean(props.group),
     staleTime: 60_000,
   })
 
@@ -82,18 +75,28 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
 
   useEffect(() => {
     if (models.length === 0) return
-    const exists = models.some((item) => item.value === model)
+    const exists = models.some((item) => item.value === props.model)
     if (!exists) {
       onModelChange(models[0].value)
     }
-  }, [model, models, onModelChange])
+  }, [props.model, models, onModelChange])
+
+  const selectedGroup = groups.find((item) => item.value === props.group)
+  let selectedGroupText = props.group
+  if (selectedGroup) {
+    selectedGroupText = selectedGroup.desc
+      ? `${selectedGroup.label} (${selectedGroup.desc})`
+      : selectedGroup.label
+  }
+  const selectedModel = models.find((item) => item.value === props.model)
+  const selectedModelText = selectedModel ? selectedModel.label : props.model
 
   return (
     <div className='grid gap-4 md:grid-cols-3'>
       <div className='space-y-1.5'>
         <Label htmlFor='model-lab-group-select'>{t('Group')}</Label>
         <Select
-          value={group}
+          value={props.group}
           onValueChange={(value) => {
             onGroupChange(value ?? '')
             onModelChange('')
@@ -103,7 +106,9 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
           }
         >
           <SelectTrigger id='model-lab-group-select' className='w-full'>
-            <SelectValue placeholder={t('Select Group')} />
+            <SelectValue placeholder={t('Select Group')}>
+              {selectedGroupText || undefined}
+            </SelectValue>
           </SelectTrigger>
           <SelectContent>
             {groups.map((item) => (
@@ -154,7 +159,7 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
         ) : null}
         {!modelsQuery.isError && models.length > 0 ? (
           <Select
-            value={model}
+            value={props.model}
             onValueChange={(value) => onModelChange(value ?? '')}
             disabled={
               props.disabled ||
@@ -164,7 +169,9 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
             }
           >
             <SelectTrigger id='model-lab-model-select' className='w-full'>
-              <SelectValue placeholder={t('Select Model')} />
+              <SelectValue placeholder={t('Select Model')}>
+                {selectedModelText || undefined}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent className='max-h-72'>
               {models.map((item) => (
@@ -178,7 +185,7 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
         {!modelsQuery.isError && models.length === 0 ? (
           <Input
             id='model-lab-model-select'
-            value={model}
+            value={props.model}
             onChange={(e) => onModelChange(e.target.value)}
             placeholder={t('Enter model ID')}
             disabled={
@@ -194,16 +201,16 @@ export function SelfTestTargetBar(props: SelfTestTargetBarProps) {
       <div className='space-y-1.5'>
         <Label htmlFor='model-lab-effort-select'>{t('Reasoning Effort')}</Label>
         <Select
-          value={reasoningEffort || '__default__'}
+          value={props.reasoningEffort || '__default__'}
           onValueChange={(value) =>
-            onReasoningEffortChange(
+            props.onReasoningEffortChange(
               value === '__default__' || !value ? '' : value
             )
           }
           disabled={props.disabled}
         >
           <SelectTrigger id='model-lab-effort-select' className='w-full'>
-            <SelectValue placeholder={t('Default')} />
+            <SelectValue>{props.reasoningEffort || t('Default')}</SelectValue>
           </SelectTrigger>
           <SelectContent>
             {EFFORT_OPTIONS.map((effort) => (

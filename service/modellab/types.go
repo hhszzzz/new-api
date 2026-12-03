@@ -86,6 +86,7 @@ type BoardResultDTO struct {
 	GroupName        string   `json:"group_name,omitempty"`
 	ChannelID        int      `json:"channel_id,omitempty"`
 	ProbeKey         string   `json:"probe_key"`
+	ProbeLabel       string   `json:"probe_label,omitempty"`
 	Status           string   `json:"status"`
 	Score            *float64 `json:"score,omitempty"`
 	Verdict          string   `json:"verdict,omitempty"`

@@ -85,7 +85,7 @@ func (modelLabInspectHandler) Enabled() bool {
 
 func (modelLabInspectHandler) Interval() time.Duration {
 	cfg := model_lab_setting.GetSettingSnapshot()
-	minutes := 360
+	minutes := 30
 	if cfg != nil && cfg.ScheduleIntervalMinutes >= 30 {
 		minutes = cfg.ScheduleIntervalMinutes
 	}

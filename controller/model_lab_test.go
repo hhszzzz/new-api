@@ -586,7 +586,7 @@ func TestModelLabBuiltinSeedAndExpiredCleanup(t *testing.T) {
 	assert.EqualValues(t, 1, remainingResults)
 }
 
-func TestModelLabUserEndpointsOmitBenchmarkPromptsAndRubrics(t *testing.T) {
+func TestModelLabUserEndpointsOmitSystemPromptsAndRubrics(t *testing.T) {
 	setupModelLabTestDB(t)
 	gin.SetMode(gin.TestMode)
 	cfg := model_lab_setting.Setting{
@@ -601,8 +601,9 @@ func TestModelLabUserEndpointsOmitBenchmarkPromptsAndRubrics(t *testing.T) {
 	})
 	require.NoError(t, model.CreateModelLabCase(context.Background(), &model.ModelLabCase{
 		CaseKey: "custom:public", Source: model.ModelLabCaseSourceCustom, Category: "math", Title: "Public case",
-		Description: "Visible case summary", SystemPrompt: "secret system prompt", Prompt: "secret test prompt",
-		EvaluatorConfig: `{"expected":"42","rubric":"secret rubric"}`, Enabled: true, IncludeInBoard: true, AllowSelfTest: true,
+		Description: "Visible case summary", SystemPrompt: "secret system prompt", Prompt: "visible board prompt",
+		EvaluatorType:   model.ModelLabEvalRuleMatch,
+		EvaluatorConfig: `{"mode":"numeric","expected":"42","rubric":"secret rubric"}`, Enabled: true, IncludeInBoard: true, AllowSelfTest: true,
 	}))
 	require.NoError(t, model.CreateModelLabCase(context.Background(), &model.ModelLabCase{
 		CaseKey: "custom:hidden", Source: model.ModelLabCaseSourceCustom, Title: "Private case",
@@ -618,12 +619,97 @@ func TestModelLabUserEndpointsOmitBenchmarkPromptsAndRubrics(t *testing.T) {
 		handler(c)
 		require.Equal(t, http.StatusOK, w.Code)
 		assert.Contains(t, w.Body.String(), "Public case")
+		assert.Contains(t, w.Body.String(), "visible board prompt")
+		assert.Contains(t, w.Body.String(), `"expected_answer":"42"`)
 		assert.NotContains(t, w.Body.String(), "secret system prompt")
-		assert.NotContains(t, w.Body.String(), "secret test prompt")
 		assert.NotContains(t, w.Body.String(), "secret rubric")
 		assert.NotContains(t, w.Body.String(), `"evaluator_config"`)
 		assert.NotContains(t, w.Body.String(), "Private case")
 	}
+}
+
+func TestModelLabBoardTimelineAndScheduleContract(t *testing.T) {
+	setupModelLabTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	previous := *model_lab_setting.GetSettingSnapshot()
+	defer previous.PublishConfig()
+
+	// Verify admin-only default when self_test_visibility is empty.
+	normalized, err := model_lab_setting.PrepareSetting(model_lab_setting.Setting{
+		DegradationEnabled:      true,
+		FingerprintEnabled:      true,
+		BoardVisibility:         model_lab_setting.VisibilityAllAuthenticated,
+		ScheduleEnabled:         true,
+		ScheduleIntervalMinutes: 30,
+		InspectionTargets: []model_lab_setting.InspectionTarget{
+			{PublicID: "t_public", Model: "claude-opus-4-6", Mode: "group", Group: "default", Suites: []string{"degradation"}, Enabled: true},
+			{PublicID: "t_vip", Model: "gpt-5.2", Mode: "group", Group: "vip", VisibleGroups: []string{"vip-only-group"}, Suites: []string{"degradation"}, Enabled: true},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, model_lab_setting.VisibilityAdminOnly, normalized.SelfTestVisibility)
+	normalized.PublishConfig()
+
+	ctx := context.Background()
+	now := time.Now().Unix()
+	baseStart := now - 2*1800 - 300
+	for i := range 3 {
+		runID := fmt.Sprintf("ml_tl_%d", i+1)
+		startedAt := baseStart + int64(i)*1800
+		require.NoError(t, model.CreateModelLabRun(ctx, &model.ModelLabRun{
+			RunID: runID, Mode: model.ModelLabModeBoard, Suite: model_lab_setting.SuiteDegradation,
+			Status: model.ModelLabRunSucceeded, StartedAt: startedAt, FinishedAt: startedAt + 12,
+		}))
+		require.NoError(t, model.CreateModelLabResult(ctx, &model.ModelLabResult{
+			RunID: runID, Mode: model.ModelLabModeBoard, Suite: model_lab_setting.SuiteDegradation,
+			TargetPublicID: "t_public", DisplayName: "Claude Opus 4.6", ModelName: "claude-opus-4-6", GroupName: "default",
+			ProbeKey: "builtin:candy_reasoning", Status: model.ModelLabResultPassed, LatencyMs: 1200, CreatedAt: startedAt + 5,
+		}))
+		require.NoError(t, model.CreateModelLabResult(ctx, &model.ModelLabResult{
+			RunID: runID, Mode: model.ModelLabModeBoard, Suite: model_lab_setting.SuiteDegradation,
+			TargetPublicID: "t_vip", DisplayName: "VIP GPT", ModelName: "gpt-5.2", GroupName: "vip",
+			ProbeKey: "builtin:candy_reasoning", Status: model.ModelLabResultPassed, LatencyMs: 1500, CreatedAt: startedAt + 6,
+		}))
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/model-lab/board?suite=degradation", nil)
+	c.Set("id", 99)
+	c.Set("role", common.RoleCommonUser)
+	common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	GetModelLabBoard(c)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp struct {
+		Data struct {
+			TimelineRuns   []modelLabTimelineRunDTO   `json:"timeline_runs"`
+			TimelinePoints []modelLabTimelinePointDTO `json:"timeline_points"`
+			Schedule       struct {
+				Enabled         bool  `json:"enabled"`
+				IntervalMinutes int   `json:"interval_minutes"`
+				NextRunAt       int64 `json:"next_run_at"`
+			} `json:"schedule"`
+			Capabilities struct {
+				SelfTest bool `json:"self_test"`
+			} `json:"capabilities"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &resp))
+	assert.False(t, resp.Data.Capabilities.SelfTest)
+	require.Len(t, resp.Data.TimelineRuns, 3)
+	assert.Equal(t, "ml_tl_1", resp.Data.TimelineRuns[0].RunID)
+	assert.Equal(t, "ml_tl_3", resp.Data.TimelineRuns[2].RunID)
+	require.Len(t, resp.Data.TimelinePoints, 3)
+	for _, pt := range resp.Data.TimelinePoints {
+		assert.Equal(t, "t_public", pt.TargetPublicID)
+		assert.Equal(t, "default", pt.GroupName)
+	}
+	assert.True(t, resp.Data.Schedule.Enabled)
+	assert.Equal(t, 30, resp.Data.Schedule.IntervalMinutes)
+	assert.Equal(t, baseStart+3*1800, resp.Data.Schedule.NextRunAt)
+	assert.Greater(t, resp.Data.Schedule.NextRunAt, now)
 }
 
 func TestModelLabSelfTestRejectsAccessTokenAndAdminPreviewGrade(t *testing.T) {

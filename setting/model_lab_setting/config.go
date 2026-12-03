@@ -93,13 +93,13 @@ var modelLabSetting = Setting{
 	FingerprintEnabled:          true,
 	BoardVisibility:             VisibilityAllAuthenticated,
 	BoardAllowedGroups:          []string{},
-	SelfTestVisibility:          VisibilityAllAuthenticated,
+	SelfTestVisibility:          VisibilityAdminOnly,
 	SelfTestAllowedGroups:       []string{},
 	SelfTestCooldownSeconds:     15,
 	SelfTestMaxConcurrentPerUsr: 1,
 	SelfTestDailyLimitPerUser:   30,
 	ScheduleEnabled:             false,
-	ScheduleIntervalMinutes:     360,
+	ScheduleIntervalMinutes:     30,
 	InspectionTargets:           []InspectionTarget{},
 	RetentionDays:               30,
 	JudgeModel:                  "",
@@ -321,13 +321,13 @@ func normalizeSetting(s Setting) Setting {
 		s.BoardVisibility = VisibilityAllAuthenticated
 	}
 	if s.SelfTestVisibility == "" {
-		s.SelfTestVisibility = VisibilityAllAuthenticated
+		s.SelfTestVisibility = VisibilityAdminOnly
 	}
 	if s.SelfTestMaxConcurrentPerUsr <= 0 {
 		s.SelfTestMaxConcurrentPerUsr = 1
 	}
 	if s.ScheduleIntervalMinutes <= 0 {
-		s.ScheduleIntervalMinutes = 360
+		s.ScheduleIntervalMinutes = 30
 	}
 	if s.RetentionDays <= 0 {
 		s.RetentionDays = 30

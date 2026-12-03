@@ -78,13 +78,24 @@ export async function getModelLabCases(): Promise<ModelLabSelfTestCase[]> {
 
 export async function getModelLabSelfTestHistory(
   suite: ModelLabSuite,
-  limit = 20
+  limit = 20,
+  light = true
 ): Promise<SelfTestHistoryItem[]> {
   const res = await api.get('/api/model-lab/self-test/history', {
-    params: { suite, limit },
+    params: { suite, limit, ...(light ? { light: 1 } : {}) },
   })
   requireServerSuccess(res.data)
   return (res.data.data as SelfTestHistoryItem[]) ?? []
+}
+
+export async function getModelLabSelfTestHistoryDetail(
+  runId: string
+): Promise<SelfTestHistoryItem> {
+  const res = await api.get(
+    `/api/model-lab/self-test/history/${encodeURIComponent(runId)}`
+  )
+  requireServerSuccess(res.data)
+  return res.data.data as SelfTestHistoryItem
 }
 
 export async function deleteModelLabSelfTestHistory(

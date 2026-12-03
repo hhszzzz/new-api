@@ -47,7 +47,11 @@ import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { previewGradeModelLabCase } from '../api'
-import { modelLabCategoryLabel, modelLabEvaluatorLabel } from '../lib/display'
+import {
+  modelLabCategoryLabel,
+  modelLabEvaluatorLabel,
+  modelLabRendererLabel,
+} from '../lib/display'
 import type {
   AdminCasePayload,
   EvalOutcomePreview,
@@ -314,12 +318,17 @@ function CaseEditorDialogForm(props: CaseEditorDialogProps) {
                   updateForm({ category: val || 'reasoning' })
                 }
               >
-                <SelectTrigger id='model-lab-case-category'>
-                  <SelectValue />
+                <SelectTrigger id='model-lab-case-category' className='w-full'>
+                  <SelectValue>
+                    {modelLabCategoryLabel(form.category, t)}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value='svg'>
                     {modelLabCategoryLabel('svg', t)}
+                  </SelectItem>
+                  <SelectItem value='math'>
+                    {modelLabCategoryLabel('math', t)}
                   </SelectItem>
                   <SelectItem value='reasoning'>
                     {modelLabCategoryLabel('reasoning', t)}
@@ -344,13 +353,21 @@ function CaseEditorDialogForm(props: CaseEditorDialogProps) {
                   updateForm({ renderer: val || 'markdown' })
                 }
               >
-                <SelectTrigger id='model-lab-case-renderer'>
-                  <SelectValue />
+                <SelectTrigger id='model-lab-case-renderer' className='w-full'>
+                  <SelectValue>
+                    {modelLabRendererLabel(form.renderer, t)}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='markdown'>markdown</SelectItem>
-                  <SelectItem value='svg_sandbox'>svg_sandbox</SelectItem>
-                  <SelectItem value='code'>code</SelectItem>
+                  <SelectItem value='markdown'>
+                    {modelLabRendererLabel('markdown', t)}
+                  </SelectItem>
+                  <SelectItem value='svg_sandbox'>
+                    {modelLabRendererLabel('svg_sandbox', t)}
+                  </SelectItem>
+                  <SelectItem value='code'>
+                    {modelLabRendererLabel('code', t)}
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -364,8 +381,10 @@ function CaseEditorDialogForm(props: CaseEditorDialogProps) {
                   updateForm({ evaluator_type: val || 'rule_match' })
                 }
               >
-                <SelectTrigger id='model-lab-case-evaluator'>
-                  <SelectValue />
+                <SelectTrigger id='model-lab-case-evaluator' className='w-full'>
+                  <SelectValue>
+                    {modelLabEvaluatorLabel(form.evaluator_type, t)}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value='rule_match'>

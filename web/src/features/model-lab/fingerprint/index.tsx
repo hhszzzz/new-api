@@ -19,81 +19,45 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
-  Activity,
+  ChevronDown,
   Fingerprint,
   Info,
   Loader2,
-  Play,
   RefreshCw,
   Settings2,
-  Square,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { CopyButton } from '@/components/copy-button'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { LoadingState } from '@/components/loading-state'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import { Label } from '@/components/ui/label'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
-import { Switch } from '@/components/ui/switch'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
+import { cn } from '@/lib/utils'
 
+import { getModelLabBoard, triggerModelLabInspect } from '../api'
 import {
-  getModelLabBoard,
-  getModelLabSelfTestHistory,
-  streamModelLabSelfTest,
-  triggerModelLabInspect,
-} from '../api'
+  BoardOverviewBanner,
+  type BoardOverviewTone,
+} from '../components/board-overview-banner'
+import { CandidateBars } from '../components/candidate-bars'
+import { ModelIdentityCell } from '../components/model-identity-cell'
 import { FingerprintVerdictBadge } from '../components/result-status-badge'
-import { SelfTestHistoryList } from '../components/self-test-history-list'
-import { SelfTestTargetBar } from '../components/self-test-target-bar'
-import { modelLabSampleStateLabel } from '../lib/display'
-import { settleFingerprintSamples } from '../lib/live-progress'
-import type {
-  BoardResultDTO,
-  FingerprintCandidate,
-  FingerprintDetails,
-  FingerprintSampleRecord,
-  ModelLabProgressEvent,
-} from '../types'
+import {
+  buildFingerprintTargetRows,
+  formatCompactLatency,
+  formatShortDateTime,
+  formatShortTime,
+  type FingerprintSlotStatus,
+  type FingerprintTargetRow,
+} from '../lib/timeline'
+import type { BoardResultDTO, FingerprintDetails } from '../types'
+import { FingerprintRowDetail } from './fingerprint-row-detail'
 
 function asFingerprintDetails(
   details: BoardResultDTO['details']
@@ -102,238 +66,32 @@ function asFingerprintDetails(
   return details as FingerprintDetails
 }
 
-const EMPTY_BOARD_RESULTS: BoardResultDTO[] = []
-
-function CandidateBars(props: {
-  candidates: FingerprintCandidate[]
-  maxItems?: number
-  locale?: string
-}) {
-  const list = props.candidates.slice(0, props.maxItems ?? 6)
-  if (list.length === 0) return null
-
-  return (
-    <div className='space-y-2'>
-      {list.map((cand) => {
-        const pct =
-          cand.probability != null
-            ? Math.max(0, Math.min(100, cand.probability * 100))
-            : Math.max(0, Math.min(100, cand.score * 100))
-        return (
-          <div key={cand.model} className='space-y-1'>
-            <div className='flex items-center justify-between gap-2 text-xs'>
-              <span className='truncate font-medium'>
-                {cand.display_name || cand.model}
-                {cand.family_name ? (
-                  <span className='text-muted-foreground ml-1 font-normal'>
-                    ({cand.family_name})
-                  </span>
-                ) : null}
-              </span>
-              <span className='shrink-0 tabular-nums'>
-                {formatNumber(Math.round(pct * 10) / 10, props.locale)}%
-              </span>
-            </div>
-            <div className='bg-muted h-1.5 w-full overflow-hidden rounded-full'>
-              <div
-                className='bg-primary h-full rounded-full transition-all'
-                style={{ width: `${Math.max(2, pct)}%` }}
-              />
-            </div>
-          </div>
-        )
-      })}
-    </div>
-  )
+function fingerprintSlotBarClass(status: FingerprintSlotStatus): string {
+  if (status === 'match') {
+    return 'bg-emerald-500 hover:bg-emerald-400'
+  }
+  if (status === 'family_match') {
+    return 'bg-sky-500 hover:bg-sky-400'
+  }
+  if (status === 'tier_downgrade') {
+    return 'bg-orange-500 hover:bg-orange-400'
+  }
+  if (status === 'mismatch') {
+    return 'bg-rose-500 hover:bg-rose-400'
+  }
+  if (status === 'inconclusive') {
+    return 'bg-amber-500 hover:bg-amber-400'
+  }
+  return 'bg-muted/60'
 }
 
-function FingerprintDetailDialog(props: {
-  result: BoardResultDTO | null
-  onClose: () => void
-}) {
-  const { t, i18n } = useTranslation()
-  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const res = props.result
-  const details = res ? asFingerprintDetails(res.details) : null
-  const jsonReport = useMemo(
-    () => (res ? JSON.stringify(res, null, 2) : ''),
-    [res]
-  )
-
-  return (
-    <Dialog
-      open={res !== null}
-      onOpenChange={(open) => !open && props.onClose()}
-    >
-      <DialogContent className='max-h-[85vh] overflow-y-auto sm:max-w-3xl'>
-        {res ? (
-          <>
-            <DialogHeader>
-              <div className='flex flex-wrap items-center justify-between gap-2 pr-6'>
-                <DialogTitle>{res.display_name || res.model_name}</DialogTitle>
-                <div className='flex items-center gap-2'>
-                  <FingerprintVerdictBadge verdict={res.verdict} />
-                  <CopyButton
-                    value={jsonReport}
-                    size='sm'
-                    variant='outline'
-                    tooltip={t('Copy JSON report')}
-                  >
-                    <span className='ml-1 text-xs'>{t('Copy JSON')}</span>
-                  </CopyButton>
-                </div>
-              </div>
-              <DialogDescription>
-                {res.summary || t('Fingerprint analysis report')}
-              </DialogDescription>
-            </DialogHeader>
-
-            <div className='space-y-4'>
-              <div className='grid grid-cols-2 gap-3 sm:grid-cols-4'>
-                <div className='rounded-lg border p-2.5'>
-                  <div className='text-muted-foreground text-xs'>
-                    {t('Claimed Model')}
-                  </div>
-                  <div className='mt-0.5 truncate text-sm font-semibold'>
-                    {res.model_name}
-                  </div>
-                </div>
-                <div className='rounded-lg border p-2.5'>
-                  <div className='text-muted-foreground text-xs'>
-                    {t('Predicted Identity')}
-                  </div>
-                  <div className='mt-0.5 truncate text-sm font-semibold'>
-                    {details?.prediction_name || res.detected_model || '-'}
-                  </div>
-                </div>
-                <div className='rounded-lg border p-2.5'>
-                  <div className='text-muted-foreground text-xs'>
-                    {t('Confidence')}
-                  </div>
-                  <div className='mt-0.5 text-sm font-semibold'>
-                    {res.confidence != null
-                      ? `${formatNumber(
-                          Math.round(res.confidence * 1000) / 10,
-                          locale
-                        )}%`
-                      : '-'}
-                  </div>
-                </div>
-                <div className='rounded-lg border p-2.5'>
-                  <div className='text-muted-foreground text-xs'>
-                    {t('Latency')}
-                  </div>
-                  <div className='mt-0.5 text-sm font-semibold'>
-                    {formatNumber(res.latency_ms, locale)} ms
-                  </div>
-                </div>
-              </div>
-
-              {details?.candidates && details.candidates.length > 0 ? (
-                <div className='space-y-2 rounded-lg border p-3'>
-                  <div className='text-sm font-medium'>
-                    {t('Candidate Probability Distribution')}
-                  </div>
-                  <CandidateBars
-                    candidates={details.candidates}
-                    maxItems={8}
-                    locale={locale}
-                  />
-                </div>
-              ) : null}
-
-              {details?.tokenizer_probe ? (
-                <div className='space-y-2 rounded-lg border p-3'>
-                  <div className='flex items-center justify-between'>
-                    <span className='text-sm font-medium'>
-                      {t('Tokenizer Auxiliary Probe')}
-                    </span>
-                    {details.tokenizer_probe.top_family ? (
-                      <Badge variant='secondary'>
-                        {details.tokenizer_probe.top_family}
-                      </Badge>
-                    ) : null}
-                  </div>
-                  {details.tokenizer_probe.note ? (
-                    <p className='text-muted-foreground text-xs'>
-                      {details.tokenizer_probe.note}
-                    </p>
-                  ) : null}
-                  {details.tokenizer_probe.candidates &&
-                  details.tokenizer_probe.candidates.length > 0 ? (
-                    <div className='grid gap-2 sm:grid-cols-3'>
-                      {details.tokenizer_probe.candidates
-                        .slice(0, 6)
-                        .map((item) => (
-                          <div
-                            key={item.family}
-                            className='flex items-center justify-between rounded-md border px-2.5 py-1.5 text-xs'
-                          >
-                            <span className='font-medium'>{item.family}</span>
-                            <span className='text-muted-foreground tabular-nums'>
-                              {formatNumber(
-                                Math.round(item.score * 1000) / 10,
-                                locale
-                              )}
-                              %
-                            </span>
-                          </div>
-                        ))}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {details?.samples && details.samples.length > 0 ? (
-                <div className='space-y-2'>
-                  <div className='text-sm font-medium'>
-                    {t('Sampling Details')}
-                  </div>
-                  <div className='grid gap-2 sm:grid-cols-3'>
-                    {details.samples.map((s) => (
-                      <div
-                        key={s.index}
-                        className='rounded-lg border p-2.5 text-xs'
-                      >
-                        <div className='flex items-center justify-between'>
-                          <span className='font-medium'>
-                            {t('Sample #{{num}}', { num: s.index })}
-                          </span>
-                          <Badge variant='outline'>
-                            {modelLabSampleStateLabel(s.state, t)}
-                          </Badge>
-                        </div>
-                        <div className='text-muted-foreground mt-1.5 space-y-0.5'>
-                          <div>
-                            {t('Parsed numbers')}: {s.parsed_count}/
-                            {s.expected_count}
-                          </div>
-                          <div>
-                            {t('Latency')}: {formatNumber(s.latency_ms, locale)}{' '}
-                            ms
-                          </div>
-                          {s.upstream_model ? (
-                            <div className='truncate'>
-                              {t('Upstream model')}: {s.upstream_model}
-                            </div>
-                          ) : null}
-                          {s.error_message ? (
-                            <div className='text-destructive truncate'>
-                              {s.error_message}
-                            </div>
-                          ) : null}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          </>
-        ) : null}
-      </DialogContent>
-    </Dialog>
-  )
+function fingerprintVerdictLabelKey(verdict?: string): string {
+  if (verdict === 'match') return 'Match'
+  if (verdict === 'family_match') return 'Same Family'
+  if (verdict === 'tier_downgrade') return 'Tier Downgrade'
+  if (verdict === 'mismatch') return 'Suspected Mismatch'
+  if (verdict === 'insufficient_data') return 'Insufficient Data'
+  return 'Inconclusive'
 }
 
 export function FingerprintTestPage() {
@@ -344,27 +102,17 @@ export function FingerprintTestPage() {
   const boardQuery = useQuery({
     queryKey: ['model-lab', 'board', 'fingerprint'],
     queryFn: () => getModelLabBoard('fingerprint'),
+    refetchInterval: (query) => {
+      const status = query.state.data?.active_task?.status
+      return status === 'running' || status === 'pending' ? 3000 : false
+    },
   })
 
   const boardData = boardQuery.data
-  const canBoard = boardData?.capabilities.board ?? true
-  const canSelfTest = boardData?.capabilities.self_test ?? false
   const canManage = boardData?.capabilities.manage ?? false
-
-  const [activeTab, setActiveTab] = useState<'board' | 'self_test'>('board')
-
-  let effectiveTab = activeTab
-  if (!canBoard && canSelfTest) {
-    effectiveTab = 'self_test'
-  } else if (!canSelfTest && canBoard) {
-    effectiveTab = 'board'
-  }
-
-  const historyQuery = useQuery({
-    queryKey: ['model-lab', 'history', 'fingerprint'],
-    queryFn: () => getModelLabSelfTestHistory('fingerprint', 20),
-    enabled: canSelfTest && effectiveTab === 'self_test',
-  })
+  const activeTask = boardData?.active_task ?? null
+  const isInspecting =
+    activeTask?.status === 'running' || activeTask?.status === 'pending'
 
   const inspectMutation = useMutation({
     mutationFn: () => triggerModelLabInspect('fingerprint'),
@@ -381,645 +129,452 @@ export function FingerprintTestPage() {
     },
   })
 
-  // Self-test state
-  const [group, setGroup] = useState('')
-  const [model, setModel] = useState('')
-  const [reasoningEffort, setReasoningEffort] = useState('')
-  const [samplesOverride, setSamplesOverride] = useState<number | null>(null)
-  const [strictOverride, setStrictOverride] = useState<boolean | null>(null)
-  const [includeTokenizerProbeOverride, setIncludeTokenizerProbeOverride] =
-    useState<boolean | null>(null)
-  const samples = samplesOverride ?? boardData?.limits?.lmfp_samples ?? 3
-  const strict = strictOverride ?? Boolean(boardData?.limits?.lmfp_strict)
-  const includeTokenizerProbe =
-    includeTokenizerProbeOverride ??
-    Boolean(boardData?.limits?.tokenizer_probe_default)
-  const [isRunning, setIsRunning] = useState(false)
-  const [liveSamples, setLiveSamples] = useState<
-    Record<number, FingerprintSampleRecord>
-  >({})
-  const [liveResult, setLiveResult] = useState<BoardResultDTO | null>(null)
-  const [selectedResult, setSelectedResult] = useState<BoardResultDTO | null>(
-    null
-  )
-  const abortRef = useRef<AbortController | null>(null)
+  const targetRows = useMemo<FingerprintTargetRow[]>(() => {
+    if (!boardData) return []
+    return buildFingerprintTargetRows(boardData)
+  }, [boardData])
 
-  useEffect(
-    () => () => {
-      abortRef.current?.abort()
-      abortRef.current = null
-    },
-    []
-  )
+  const [expanded, setExpanded] = useState<{
+    targetKey: string
+    runId: string
+  } | null>(null)
 
-  const handleStopSelfTest = useCallback(() => {
-    abortRef.current?.abort()
-  }, [])
-
-  const handleRunSelfTest = useCallback(async () => {
-    if (!model.trim()) {
-      toast.error(t('Please select or enter a model'))
-      return
+  const summaryStats = useMemo(() => {
+    let matched = 0
+    let mismatched = 0
+    let consistentChecks = 0
+    let totalChecks = 0
+    for (const row of targetRows) {
+      const v = row.latestResult.verdict
+      if (v === 'match' || v === 'family_match') matched++
+      if (v === 'tier_downgrade' || v === 'mismatch') mismatched++
+      consistentChecks += row.consistentWindows
+      totalChecks += row.totalWindows
     }
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-    setIsRunning(true)
-    setLiveResult(null)
-
-    const initialSamples: Record<number, FingerprintSampleRecord> = {}
-    for (let idx = 1; idx <= samples; idx++) {
-      initialSamples[idx] = {
-        index: idx,
-        challenge_id: '',
-        expected_count: 0,
-        parsed_count: 0,
-        state: 'queued',
-        latency_ms: 0,
-        first_byte_ms: 0,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        quota_used: 0,
-      }
-    }
-    setLiveSamples(initialSamples)
-
-    const onEvent = (event: ModelLabProgressEvent) => {
-      if (event.type === 'sample_update' && event.data) {
-        const rec = event.data as FingerprintSampleRecord
-        if (rec && typeof rec.index === 'number') {
-          setLiveSamples((prev) => ({
-            ...prev,
-            [rec.index]: rec,
-          }))
-        }
-      } else if (event.type === 'probe_done' && event.data) {
-        setLiveResult(event.data as BoardResultDTO)
-      } else if (event.type === 'error') {
-        toast.error(t(event.message || 'Fingerprint test encountered an error'))
-      }
-    }
-
-    try {
-      await streamModelLabSelfTest({
-        suite: 'fingerprint',
-        body: {
-          group,
-          model: model.trim(),
-          reasoning_effort: reasoningEffort,
-          samples,
-          strict,
-          tokenizer_probe_enabled: includeTokenizerProbe,
-        },
-        signal: controller.signal,
-        onEvent,
-      })
-    } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
-        handleServerError(err, t('Failed to run fingerprint self-test'))
-      }
-    } finally {
-      if (abortRef.current === controller) {
-        setLiveSamples((prev) =>
-          settleFingerprintSamples(
-            prev,
-            controller.signal.aborted ? 'canceled' : 'failed'
-          )
-        )
-        void queryClient.invalidateQueries({
-          queryKey: ['model-lab', 'history', 'fingerprint'],
-        })
-        setIsRunning(false)
-        abortRef.current = null
-      }
+    const lastUpdated =
+      boardData?.run?.finished_at || boardData?.run?.started_at || 0
+    const consistencyRate =
+      totalChecks > 0 ? (consistentChecks / totalChecks) * 100 : null
+    const windowCount = Math.max(
+      boardData?.timeline_runs?.length ?? 0,
+      boardData?.run ? 1 : 0
+    )
+    return {
+      total: targetRows.length,
+      matched,
+      mismatched,
+      consistentChecks,
+      totalChecks,
+      consistencyRate,
+      windowCount,
+      lastUpdated,
+      bankBuiltAt:
+        boardData?.bank_built_at || boardData?.run?.bank_built_at || '',
     }
   }, [
-    group,
-    includeTokenizerProbe,
-    model,
-    queryClient,
-    reasoningEffort,
-    samples,
-    strict,
+    boardData?.bank_built_at,
+    boardData?.run,
+    boardData?.timeline_runs?.length,
+    targetRows,
+  ])
+
+  const scheduleSummary = useMemo(() => {
+    const enabled = boardData?.schedule?.enabled
+    const minutes = boardData?.schedule?.interval_minutes
+    if (!enabled || !minutes || minutes <= 0) return null
+    if (minutes >= 60 && minutes % 60 === 0) {
+      return t('Auto-tested every {{hours}}h', { hours: minutes / 60 })
+    }
+    return t('Auto-tested every {{minutes}} min', { minutes })
+  }, [
+    boardData?.schedule?.enabled,
+    boardData?.schedule?.interval_minutes,
     t,
   ])
 
-  const boardResults = boardData?.results ?? EMPTY_BOARD_RESULTS
-  const boardStats = useMemo(() => {
-    let matched = 0
-    let mismatched = 0
-    for (const res of boardResults) {
-      if (res.verdict === 'match' || res.verdict === 'family_match') matched++
-      if (res.verdict === 'mismatch') mismatched++
-    }
-    return {
-      total: boardResults.length,
-      matched,
-      mismatched,
-      bankBuiltAt: boardData?.bank_built_at || boardData?.run?.bank_built_at,
-    }
-  }, [boardData?.bank_built_at, boardData?.run?.bank_built_at, boardResults])
+  const nextRunAt =
+    boardData?.schedule?.enabled && (boardData.schedule.next_run_at ?? 0) > 0
+      ? boardData.schedule.next_run_at
+      : 0
+  let topTimeText: string | null = null
+  if (nextRunAt > 0) {
+    topTimeText = t('Next test {{time}}', {
+      time: formatShortTime(nextRunAt, locale),
+    })
+  } else if (summaryStats.lastUpdated > 0) {
+    topTimeText = t('Last test {{time}}', {
+      time: formatShortDateTime(summaryStats.lastUpdated, locale),
+    })
+  }
+  const overviewSubtitle = [scheduleSummary, topTimeText]
+    .filter(Boolean)
+    .join(' · ')
+  const overviewTone: BoardOverviewTone =
+    summaryStats.mismatched > 0 ? 'warning' : 'healthy'
+  const overviewTitle =
+    summaryStats.mismatched > 0
+      ? t('{{count}} models suspected mismatch', {
+          count: summaryStats.mismatched,
+        })
+      : t('All model fingerprints verified')
 
-  const liveDetails = liveResult
-    ? asFingerprintDetails(liveResult.details)
-    : null
-  const liveReportJSON = useMemo(
-    () => (liveResult ? JSON.stringify(liveResult, null, 2) : ''),
-    [liveResult]
-  )
+  const handleToggleRow = (row: FingerprintTargetRow) => {
+    setExpanded((prev) =>
+      prev?.targetKey === row.targetKey
+        ? null
+        : { targetKey: row.targetKey, runId: row.latestResult.run_id }
+    )
+  }
 
   return (
-    <SectionPageLayout>
+    <SectionPageLayout stackActionsOnMobile>
       <SectionPageLayout.Title>
-        <div className='flex flex-wrap items-center justify-between gap-2'>
-          <span>{t('Fingerprint Detection')}</span>
-          <div className='flex items-center gap-2'>
-            {canManage ? (
-              <>
-                <Button
-                  size='sm'
-                  variant='outline'
-                  disabled={inspectMutation.isPending}
-                  onClick={() => inspectMutation.mutate()}
-                >
-                  {inspectMutation.isPending ? (
-                    <Loader2 className='mr-1.5 size-4 animate-spin' />
-                  ) : (
-                    <RefreshCw className='mr-1.5 size-4' />
-                  )}
-                  {t('Run Inspection Now')}
-                </Button>
-                <Button
-                  size='sm'
-                  variant='outline'
-                  render={
-                    <Link
-                      to='/system-settings/operations/$section'
-                      params={{ section: 'model-lab' }}
-                    />
-                  }
-                >
-                  <Settings2 className='mr-1.5 size-4' />
-                  {t('Manage Model Lab')}
-                </Button>
-              </>
-            ) : null}
-          </div>
-        </div>
+        {t('Fingerprint Detection')}
       </SectionPageLayout.Title>
+      <SectionPageLayout.Actions>
+        {canManage ? (
+          <>
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={inspectMutation.isPending || isInspecting}
+              onClick={() => inspectMutation.mutate()}
+            >
+              {inspectMutation.isPending || isInspecting ? (
+                <Loader2 className='mr-1.5 size-4 animate-spin' />
+              ) : (
+                <RefreshCw className='mr-1.5 size-4' />
+              )}
+              {isInspecting
+                ? t('Inspecting ({{done}}/{{total}})', {
+                    done: activeTask?.processed ?? 0,
+                    total: activeTask?.total ?? 0,
+                  })
+                : t('Run Inspection Now')}
+            </Button>
+            <Button
+              size='sm'
+              variant='outline'
+              render={
+                <Link
+                  to='/system-settings/operations/$section'
+                  params={{ section: 'model-lab' }}
+                />
+              }
+            >
+              <Settings2 className='mr-1.5 size-4' />
+              {t('Manage Model Lab')}
+            </Button>
+          </>
+        ) : null}
+      </SectionPageLayout.Actions>
 
       <SectionPageLayout.Content>
-        <div className='space-y-4'>
-          <Alert>
-            <Info className='size-4' aria-hidden='true' />
-            <AlertTitle>{t('Closed-set probabilistic reference')}</AlertTitle>
-            <AlertDescription>
-              {t(
-                'Fingerprint detection compares first-instinct integer distributions against the lm-detector reference bank (plus optional tokenizer signals). New releases, quantized checkpoints, or reasoning modes not yet in the bank may yield inconclusive or family-level verdicts.'
-              )}
-            </AlertDescription>
-          </Alert>
+        {boardQuery.isLoading ? <LoadingState /> : null}
+        {boardQuery.isError ? (
+          <ErrorState
+            description={
+              boardQuery.error instanceof Error
+                ? boardQuery.error.message
+                : undefined
+            }
+            onRetry={() => void boardQuery.refetch()}
+          />
+        ) : null}
 
-          {boardQuery.isLoading ? <LoadingState /> : null}
-          {boardQuery.isError ? (
-            <ErrorState
-              description={
-                boardQuery.error instanceof Error
-                  ? boardQuery.error.message
-                  : undefined
-              }
-              onRetry={() => void boardQuery.refetch()}
-            />
-          ) : null}
-          {!boardQuery.isLoading && !boardQuery.isError ? (
-            <Tabs
-              value={effectiveTab}
-              onValueChange={(val) =>
-                setActiveTab(val === 'self_test' ? 'self_test' : 'board')
-              }
-              className='space-y-4'
-            >
-              <TabsList>
-                {canBoard ? (
-                  <TabsTrigger value='board'>
-                    <Activity className='mr-1.5 size-4' />
-                    {t('Site Inspection Board')}
-                  </TabsTrigger>
-                ) : null}
-                {canSelfTest ? (
-                  <TabsTrigger value='self_test'>
-                    <Fingerprint className='mr-1.5 size-4' />
-                    {t('Online Self-Test')}
-                  </TabsTrigger>
-                ) : null}
-              </TabsList>
-
-              {canBoard ? (
-                <TabsContent value='board' className='space-y-4'>
-                  <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
-                    <Card>
-                      <CardHeader className='pb-2'>
-                        <CardDescription>
-                          {t('Inspected Models')}
-                        </CardDescription>
-                        <CardTitle className='text-2xl'>
-                          {formatNumber(boardStats.total, locale)}
-                        </CardTitle>
-                      </CardHeader>
-                    </Card>
-                    <Card>
-                      <CardHeader className='pb-2'>
-                        <CardDescription>
-                          {t('Matched / Same Family')}
-                        </CardDescription>
-                        <CardTitle className='text-2xl'>
-                          {formatNumber(boardStats.matched, locale)}
-                        </CardTitle>
-                      </CardHeader>
-                    </Card>
-                    <Card>
-                      <CardHeader className='pb-2'>
-                        <CardDescription>
-                          {t('Suspected Mismatch')}
-                        </CardDescription>
-                        <CardTitle className='text-2xl'>
-                          {formatNumber(boardStats.mismatched, locale)}
-                        </CardTitle>
-                      </CardHeader>
-                    </Card>
-                    <Card>
-                      <CardHeader className='pb-2'>
-                        <CardDescription>
-                          {t('Reference Bank Version')}
-                        </CardDescription>
-                        <CardTitle className='text-sm font-medium'>
-                          {boardStats.bankBuiltAt || t('Not loaded')}
-                        </CardTitle>
-                      </CardHeader>
-                    </Card>
-                  </div>
-
-                  {boardResults.length === 0 ? (
-                    <EmptyState
-                      bordered
-                      icon={Fingerprint}
-                      title={t('No fingerprint inspection data yet')}
-                      description={t(
-                        'Configure inspection targets with the fingerprint suite enabled and run an inspection.'
-                      )}
-                    />
-                  ) : (
-                    <Card>
-                      <CardHeader>
-                        <CardTitle>
-                          {t('Model Identity Verification')}
-                        </CardTitle>
-                        <CardDescription>
-                          {t(
-                            'Compare claimed model IDs against the most probable fingerprint identity in the reference bank.'
+        {!boardQuery.isLoading && !boardQuery.isError ? (
+          <div className='space-y-4'>
+            {targetRows.length > 0 ? (
+              <BoardOverviewBanner
+                tone={overviewTone}
+                title={overviewTitle}
+                subtitle={overviewSubtitle}
+                metrics={[
+                  {
+                    key: 'models',
+                    label: t('Inspected Models'),
+                    value: formatNumber(summaryStats.total, locale),
+                    caption: t('{{count}} windows', {
+                      count: summaryStats.windowCount,
+                    }),
+                  },
+                  {
+                    key: 'verdict',
+                    label: t('Matched / Alerts'),
+                    value: (
+                      <span>
+                        <span className='text-emerald-600 dark:text-emerald-400'>
+                          {formatNumber(summaryStats.matched, locale)}
+                        </span>
+                        <span className='text-muted-foreground mx-1 font-normal'>
+                          /
+                        </span>
+                        <span
+                          className={cn(
+                            summaryStats.mismatched > 0
+                              ? 'text-orange-600 dark:text-orange-400'
+                              : 'text-muted-foreground'
                           )}
-                        </CardDescription>
-                      </CardHeader>
-                      <CardContent className='overflow-x-auto'>
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead>{t('Claimed Model')}</TableHead>
-                              <TableHead>{t('Predicted Identity')}</TableHead>
-                              <TableHead>{t('Verdict')}</TableHead>
-                              <TableHead>{t('Confidence')}</TableHead>
-                              <TableHead>{t('Top Candidates')}</TableHead>
-                              <TableHead>{t('Tokenizer')}</TableHead>
-                              <TableHead className='text-right'>
-                                {t('Actions')}
-                              </TableHead>
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {boardResults.map((res) => {
-                              const details = asFingerprintDetails(res.details)
-                              const topCands = (
-                                details?.candidates ?? []
-                              ).slice(0, 3)
-                              return (
-                                <TableRow
-                                  key={
-                                    res.id || `${res.run_id}-${res.model_name}`
-                                  }
-                                >
-                                  <TableCell className='font-medium'>
-                                    <div>
-                                      {res.display_name || res.model_name}
-                                    </div>
-                                    <div className='text-muted-foreground text-xs'>
-                                      {res.model_name}
-                                    </div>
-                                  </TableCell>
-                                  <TableCell>
-                                    {details?.prediction_name ||
-                                      res.detected_model ||
-                                      '-'}
-                                  </TableCell>
-                                  <TableCell>
-                                    <FingerprintVerdictBadge
-                                      verdict={res.verdict}
-                                    />
-                                  </TableCell>
-                                  <TableCell className='tabular-nums'>
-                                    {res.confidence != null
-                                      ? `${formatNumber(
-                                          Math.round(res.confidence * 1000) /
-                                            10,
-                                          locale
-                                        )}%`
-                                      : '-'}
-                                  </TableCell>
-                                  <TableCell className='min-w-52'>
-                                    {topCands.length > 0 ? (
-                                      <CandidateBars
-                                        candidates={topCands}
-                                        maxItems={3}
-                                        locale={locale}
-                                      />
-                                    ) : (
-                                      <span className='text-muted-foreground text-xs'>
-                                        -
-                                      </span>
-                                    )}
-                                  </TableCell>
-                                  <TableCell>
-                                    {details?.tokenizer_probe?.top_family ? (
-                                      <Badge variant='outline'>
-                                        {details.tokenizer_probe.top_family}
-                                      </Badge>
-                                    ) : (
-                                      <span className='text-muted-foreground text-xs'>
-                                        -
-                                      </span>
-                                    )}
-                                  </TableCell>
-                                  <TableCell className='text-right'>
-                                    <Button
-                                      size='sm'
-                                      variant='ghost'
-                                      onClick={() => setSelectedResult(res)}
-                                    >
-                                      {t('Details')}
-                                    </Button>
-                                  </TableCell>
-                                </TableRow>
-                              )
-                            })}
-                          </TableBody>
-                        </Table>
-                      </CardContent>
-                    </Card>
-                  )}
-                </TabsContent>
-              ) : null}
-
-              {canSelfTest ? (
-                <TabsContent value='self_test' className='space-y-4'>
-                  <Card>
-                    <CardHeader>
-                      <CardTitle>{t('Run Fingerprint Self-Test')}</CardTitle>
-                      <CardDescription>
-                        {t(
-                          'Samples are executed via your own account and billed according to normal site pricing.'
-                        )}
-                      </CardDescription>
-                    </CardHeader>
-                    <CardContent className='space-y-5'>
-                      <SelfTestTargetBar
-                        group={group}
-                        onGroupChange={setGroup}
-                        model={model}
-                        onModelChange={setModel}
-                        reasoningEffort={reasoningEffort}
-                        onReasoningEffortChange={setReasoningEffort}
-                        disabled={isRunning}
-                      />
-
-                      <div className='grid gap-4 md:grid-cols-3'>
-                        <div className='space-y-1.5'>
-                          <Label htmlFor='fp-samples-select'>
-                            {t('Samples')}
-                          </Label>
-                          <Select
-                            value={String(samples)}
-                            onValueChange={(val) => {
-                              const nextSamples = Number(val) || 3
-                              setSamplesOverride(nextSamples)
-                              if (nextSamples < 3) setStrictOverride(false)
-                            }}
-                            disabled={isRunning}
-                          >
-                            <SelectTrigger id='fp-samples-select'>
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {[1, 2, 3].map((n) => (
-                                <SelectItem key={n} value={String(n)}>
-                                  {t('{{count}} samples', { count: n })}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </div>
-
-                        <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
-                          <div className='space-y-0.5'>
-                            <Label htmlFor='fp-strict-switch'>
-                              {t('Strict Mode')}
-                            </Label>
-                            <p className='text-muted-foreground text-xs'>
-                              {t('Require higher confidence before deciding')}
-                            </p>
-                          </div>
-                          <Switch
-                            id='fp-strict-switch'
-                            checked={strict}
-                            disabled={isRunning || samples < 3}
-                            onCheckedChange={setStrictOverride}
-                          />
-                        </div>
-
-                        <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
-                          <div className='space-y-0.5'>
-                            <Label htmlFor='fp-tokenizer-switch'>
-                              {t('Tokenizer Auxiliary Probe')}
-                            </Label>
-                            <p className='text-muted-foreground text-xs'>
-                              {t(
-                                'Sends 7 minimal prompts (max_tokens=1) to fingerprint tokenizer family'
-                              )}
-                            </p>
-                          </div>
-                          <Switch
-                            id='fp-tokenizer-switch'
-                            checked={includeTokenizerProbe}
-                            disabled={isRunning}
-                            onCheckedChange={setIncludeTokenizerProbeOverride}
-                          />
-                        </div>
-                      </div>
-
-                      <div className='flex flex-wrap items-center gap-3'>
-                        <Button
-                          type='button'
-                          disabled={isRunning || !model.trim()}
-                          onClick={() => void handleRunSelfTest()}
                         >
-                          {isRunning ? (
-                            <Loader2 className='mr-1.5 size-4 animate-spin' />
-                          ) : (
-                            <Play className='mr-1.5 size-4' />
-                          )}
-                          {isRunning
-                            ? t('Detecting Fingerprint...')
-                            : t('Start Fingerprint Detection')}
-                        </Button>
-                        {isRunning ? (
+                          {formatNumber(summaryStats.mismatched, locale)}
+                        </span>
+                      </span>
+                    ),
+                    caption: t('Top-probability match'),
+                  },
+                  {
+                    key: 'consistency',
+                    label: t('Consistency Rate'),
+                    value:
+                      summaryStats.consistencyRate != null
+                        ? `${formatNumber(
+                            Math.round(summaryStats.consistencyRate * 10) / 10,
+                            locale
+                          )}%`
+                        : '—',
+                    caption: t('{{count}} checks', {
+                      count: summaryStats.totalChecks,
+                    }),
+                  },
+                  {
+                    key: 'bank',
+                    label: t('Reference Bank'),
+                    value: summaryStats.bankBuiltAt || '—',
+                    caption: 'lm-detector',
+                  },
+                ]}
+              />
+            ) : null}
+
+            {targetRows.length === 0 ? (
+              <EmptyState
+                bordered
+                icon={Fingerprint}
+                title={t('No fingerprint inspection data yet')}
+                description={t(
+                  'Configure inspection targets with the fingerprint suite enabled and run an inspection.'
+                )}
+              />
+            ) : (
+              <div className='bg-card divide-y overflow-hidden rounded-xl border'>
+                {/* Subtle desktop column headers */}
+                <div className='bg-muted/25 text-muted-foreground hidden items-center gap-4 px-5 py-2.5 text-xs font-medium lg:grid lg:grid-cols-[224px_180px_minmax(0,1fr)_228px_104px_32px]'>
+                  <span>{t('Group & Model')}</span>
+                  <span>{t('Predicted Identity')}</span>
+                  <span>{t('Confidence & Top Candidates')}</span>
+                  <span>{t('48-Window Consistency')}</span>
+                  <span>{t('Tokenizer')}</span>
+                  <span aria-hidden='true' />
+                </div>
+
+                {targetRows.map((row) => {
+                  const res = row.latestResult
+                  const details = asFingerprintDetails(res.details)
+                  const topCands = (details?.candidates ?? []).slice(0, 3)
+                  const isExpanded = expanded?.targetKey === row.targetKey
+                  const selectedRunId = isExpanded ? expanded.runId : null
+
+                  return (
+                    <article key={row.targetKey}>
+                      <div className='hover:bg-muted/20 grid items-center gap-4 px-5 py-4 transition-colors lg:grid-cols-[224px_180px_minmax(0,1fr)_228px_104px_32px]'>
+                        {/* Col 1: Group & Model ID */}
+                        <div className='flex items-center justify-between gap-2 lg:block'>
+                          <button
+                            type='button'
+                            onClick={() => handleToggleRow(row)}
+                            className='focus-visible:ring-ring min-w-0 cursor-pointer rounded-md text-left focus-visible:ring-2 focus-visible:outline-none'
+                          >
+                            <ModelIdentityCell
+                              modelName={row.modelName}
+                              groupName={row.groupName}
+                              displayName={row.displayName}
+                              iconFramed
+                            />
+                          </button>
                           <Button
                             type='button'
-                            variant='destructive'
-                            onClick={handleStopSelfTest}
+                            size='icon'
+                            variant='ghost'
+                            className='text-muted-foreground size-7 shrink-0 lg:hidden'
+                            aria-label={t(
+                              isExpanded
+                                ? 'Collapse details for {{model}}'
+                                : 'Expand details for {{model}}',
+                              { model: row.groupLabel }
+                            )}
+                            aria-expanded={isExpanded}
+                            onClick={() => handleToggleRow(row)}
                           >
-                            <Square className='mr-1.5 size-4' />
-                            {t('Stop')}
-                          </Button>
-                        ) : null}
-                      </div>
-                    </CardContent>
-                  </Card>
-
-                  {Object.keys(liveSamples).length > 0 ? (
-                    <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-3'>
-                      {Object.values(liveSamples)
-                        .sort((a, b) => a.index - b.index)
-                        .map((s) => (
-                          <Card key={s.index}>
-                            <CardContent className='space-y-2 p-4'>
-                              <div className='flex items-center justify-between'>
-                                <span className='text-sm font-medium'>
-                                  {t('Sample #{{num}}', { num: s.index })}
-                                </span>
-                                <Badge variant='outline'>
-                                  {s.state === 'waiting' ? (
-                                    <Loader2 className='mr-1 size-3 animate-spin' />
-                                  ) : null}
-                                  {modelLabSampleStateLabel(s.state, t)}
-                                </Badge>
-                              </div>
-                              <div className='text-muted-foreground space-y-1 text-xs'>
-                                <div>
-                                  {t('Parsed numbers')}: {s.parsed_count}/
-                                  {s.expected_count || '-'}
-                                </div>
-                                <div>
-                                  {t('Latency')}:{' '}
-                                  {formatNumber(s.latency_ms, locale)} ms
-                                </div>
-                                {s.error_message ? (
-                                  <div className='text-destructive'>
-                                    {s.error_message}
-                                  </div>
-                                ) : null}
-                              </div>
-                            </CardContent>
-                          </Card>
-                        ))}
-                    </div>
-                  ) : null}
-
-                  {liveResult ? (
-                    <Card>
-                      <CardHeader>
-                        <div className='flex flex-wrap items-center justify-between gap-2'>
-                          <div className='flex items-center gap-2'>
-                            <CardTitle>{t('Detection Result')}</CardTitle>
-                            <FingerprintVerdictBadge
-                              verdict={liveResult.verdict}
+                            <ChevronDown
+                              className={cn(
+                                'size-4 transition-transform',
+                                isExpanded && 'rotate-180'
+                              )}
                             />
-                          </div>
-                          <CopyButton
-                            value={liveReportJSON}
-                            size='sm'
-                            variant='outline'
-                            tooltip={t('Copy JSON report')}
-                          >
-                            <span className='ml-1 text-xs'>
-                              {t('Copy JSON')}
-                            </span>
-                          </CopyButton>
+                          </Button>
                         </div>
-                        <CardDescription>{liveResult.summary}</CardDescription>
-                      </CardHeader>
-                      <CardContent className='space-y-4'>
-                        {liveDetails?.candidates &&
-                        liveDetails.candidates.length > 0 ? (
-                          <CandidateBars
-                            candidates={liveDetails.candidates}
-                            maxItems={8}
-                            locale={locale}
-                          />
-                        ) : null}
-                        {liveDetails?.tokenizer_probe ? (
-                          <div className='rounded-lg border p-3 text-xs'>
-                            <div className='flex items-center justify-between'>
-                              <span className='font-medium'>
-                                {t('Tokenizer Auxiliary Probe')}
+
+                        {/* Col 2: Predicted identity + verdict */}
+                        <div className='flex flex-wrap items-center gap-2 lg:flex-col lg:items-start lg:gap-1.5'>
+                          <span className='truncate text-sm font-medium'>
+                            {details?.prediction_name ||
+                              res.detected_model ||
+                              '—'}
+                          </span>
+                          <FingerprintVerdictBadge verdict={res.verdict} />
+                        </div>
+
+                        {/* Col 3: Confidence + Top-3 candidate bars */}
+                        <div className='min-w-0 space-y-1.5'>
+                          {topCands.length > 0 ? (
+                            <CandidateBars
+                              candidates={topCands}
+                              maxItems={3}
+                              locale={locale}
+                              verdict={res.verdict}
+                              compact
+                            />
+                          ) : (
+                            <div className='flex items-center justify-between text-xs'>
+                              <span className='text-muted-foreground lg:hidden'>
+                                {t('Confidence')}
                               </span>
-                              <Badge variant='secondary'>
-                                {liveDetails.tokenizer_probe.top_family || '-'}
-                              </Badge>
+                              <span className='font-mono font-semibold tabular-nums'>
+                                {res.confidence != null
+                                  ? `${formatNumber(
+                                      Math.round(res.confidence * 1000) / 10,
+                                      locale
+                                    )}%`
+                                  : '—'}
+                              </span>
                             </div>
-                            {liveDetails.tokenizer_probe.note ? (
-                              <p className='text-muted-foreground mt-1'>
-                                {liveDetails.tokenizer_probe.note}
-                              </p>
-                            ) : null}
+                          )}
+                        </div>
+
+                        {/* Col 4: 48-window consistency mini bar strip */}
+                        <div className='min-w-0 space-y-1.5'>
+                          <div className='grid grid-cols-[repeat(48,minmax(0,1fr))] gap-[1.5px]'>
+                            {row.slots.map((slot) => {
+                              if (slot.status === 'empty' || !slot.runId) {
+                                return (
+                                  <span
+                                    key={slot.index}
+                                    className='bg-muted/60 h-5 rounded-[1.5px]'
+                                    aria-hidden='true'
+                                  />
+                                )
+                              }
+                              const runId = slot.runId
+                              const isSelected = selectedRunId === runId
+                              const timeText = formatShortDateTime(
+                                slot.startedAt,
+                                locale
+                              )
+                              const verdictText = t(
+                                fingerprintVerdictLabelKey(slot.verdict)
+                              )
+                              return (
+                                <button
+                                  key={slot.index}
+                                  type='button'
+                                  title={`${timeText} · ${verdictText}`}
+                                  aria-label={`${row.groupLabel} ${timeText} ${verdictText}`}
+                                  aria-pressed={isSelected}
+                                  onClick={() =>
+                                    setExpanded({
+                                      targetKey: row.targetKey,
+                                      runId,
+                                    })
+                                  }
+                                  className={cn(
+                                    'focus-visible:ring-ring h-5 cursor-pointer rounded-[1.5px] transition-all focus-visible:ring-2 focus-visible:outline-none',
+                                    fingerprintSlotBarClass(slot.status),
+                                    isSelected &&
+                                      'ring-primary ring-offset-card scale-y-110 ring-2 ring-offset-1'
+                                  )}
+                                />
+                              )
+                            })}
                           </div>
-                        ) : null}
-                      </CardContent>
-                    </Card>
-                  ) : null}
+                          <div className='text-muted-foreground flex items-center justify-between font-mono text-[11px] tabular-nums'>
+                            <span>
+                              <span className='text-foreground font-medium'>
+                                {row.consistentWindows}
+                              </span>
+                              /{row.totalWindows}
+                            </span>
+                            <span>
+                              {formatCompactLatency(row.avgLatencyMs, locale)}
+                            </span>
+                          </div>
+                        </div>
 
-                  <div className='space-y-3'>
-                    <h3 className='text-base font-semibold'>
-                      {t('My Self-Test History')}
-                    </h3>
-                    {historyQuery.isError ? (
-                      <ErrorState
-                        description={
-                          historyQuery.error instanceof Error
-                            ? historyQuery.error.message
-                            : undefined
-                        }
-                        onRetry={() => void historyQuery.refetch()}
-                      />
-                    ) : null}
-                    {!historyQuery.isError && historyQuery.isLoading ? (
-                      <LoadingState />
-                    ) : null}
-                    {!historyQuery.isError && !historyQuery.isLoading ? (
-                      <SelfTestHistoryList
-                        suite='fingerprint'
-                        items={historyQuery.data ?? []}
-                        onSelectResult={setSelectedResult}
-                      />
-                    ) : null}
-                  </div>
-                </TabsContent>
-              ) : null}
-            </Tabs>
-          ) : null}
-        </div>
+                        {/* Col 5: Tokenizer */}
+                        <div className='min-w-0'>
+                          {details?.tokenizer_probe?.top_family ? (
+                            <span
+                              className='text-muted-foreground block truncate font-mono text-xs'
+                              title={details.tokenizer_probe.top_family}
+                            >
+                              {details.tokenizer_probe.top_family}
+                            </span>
+                          ) : (
+                            <span className='text-muted-foreground text-xs'>
+                              —
+                            </span>
+                          )}
+                        </div>
 
-        <FingerprintDetailDialog
-          result={selectedResult}
-          onClose={() => setSelectedResult(null)}
-        />
+                        {/* Col 6: Desktop expand chevron */}
+                        <div className='hidden justify-end lg:flex'>
+                          <Button
+                            type='button'
+                            size='icon'
+                            variant='ghost'
+                            className='text-muted-foreground size-7'
+                            aria-label={t(
+                              isExpanded
+                                ? 'Collapse details for {{model}}'
+                                : 'Expand details for {{model}}',
+                              { model: row.groupLabel }
+                            )}
+                            aria-expanded={isExpanded}
+                            onClick={() => handleToggleRow(row)}
+                          >
+                            <ChevronDown
+                              className={cn(
+                                'size-4 transition-transform',
+                                isExpanded && 'rotate-180'
+                              )}
+                            />
+                          </Button>
+                        </div>
+                      </div>
+
+                      {isExpanded && selectedRunId ? (
+                        <FingerprintRowDetail
+                          key={`${row.targetKey}-${selectedRunId}`}
+                          row={row}
+                          runId={selectedRunId}
+                          onClose={() => setExpanded(null)}
+                        />
+                      ) : null}
+                    </article>
+                  )
+                })}
+              </div>
+            )}
+
+            <p className='text-muted-foreground flex items-start gap-2 px-1 text-xs leading-relaxed'>
+              <Info className='mt-0.5 size-3.5 shrink-0' aria-hidden='true' />
+              <span>
+                {t(
+                  'Fingerprint detection compares first-instinct integer distributions against the lm-detector reference bank (plus optional tokenizer signals). New releases, quantized checkpoints, or reasoning modes not yet in the bank may yield inconclusive or family-level verdicts.'
+                )}
+              </span>
+            </p>
+          </div>
+        ) : null}
       </SectionPageLayout.Content>
     </SectionPageLayout>
   )

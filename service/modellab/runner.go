@@ -149,6 +149,7 @@ func ExecuteDegradationSelfTest(
 		run.CompletedTargets = idx + 1
 
 		dto := ToBoardResultDTO(res, false)
+		dto.ProbeLabel = caseDef.Title
 		emitProgress(emit, ProgressEvent{
 			Type:  "probe_done",
 			RunID: run.RunID,
@@ -162,14 +163,20 @@ func ExecuteDegradationSelfTest(
 		}
 	}
 
-	summary := summarizeResults(results)
+	summary := summarizeResults(results, buildCaseWeightMap(selected))
 	if err := finalizeRun(ctx, run, summary, ctx.Err() != nil, shortCircuited, ""); err != nil {
 		return nil, err
 	}
 
+	titleMap := make(map[string]string, len(selected))
+	for _, c := range selected {
+		titleMap[c.CaseKey] = c.Title
+	}
 	dtos := make([]BoardResultDTO, 0, len(results))
 	for _, r := range results {
-		dtos = append(dtos, ToBoardResultDTO(r, false))
+		dto := ToBoardResultDTO(r, false)
+		dto.ProbeLabel = titleMap[r.ProbeKey]
+		dtos = append(dtos, dto)
 	}
 	out := &SelfTestRunResult{Run: run, Summary: summary, Results: dtos}
 	emitProgress(emit, ProgressEvent{
@@ -333,7 +340,7 @@ func ExecuteFingerprintSelfTest(
 		})
 	}
 
-	summary := summarizeResults(results)
+	summary := summarizeResults(results, nil)
 	errText := ""
 	if runErr != nil {
 		errText = common.MaskSensitiveInfo(runErr.Error())
@@ -425,13 +432,15 @@ func ExecuteBoardInspection(
 		}
 	}
 
+	caseWeights := buildCaseWeightMap(boardCases)
 	var results []model.ModelLabResult
-	shortCircuited := false
+	anyTargetIncomplete := false
 	for idx, target := range targets {
 		if ctx.Err() != nil {
 			break
 		}
 		targetComplete := true
+		targetShortCircuited := false
 		if reportProgress != nil {
 			reportProgress(idx, len(targets), fmt.Sprintf("Inspecting %s", target.DisplayName))
 		}
@@ -471,17 +480,17 @@ func ExecuteBoardInspection(
 					cfg,
 				)
 				if err := persistModelLabResult(ctx, run, &results, res); err != nil {
-					return run, summarizeResults(results), err
+					return run, summarizeResults(results, caseWeights), err
 				}
 				if fatal {
-					shortCircuited = true
+					targetShortCircuited = true
 					targetComplete = false
 					break
 				}
 			}
 		}
 
-		if wantFP && ctx.Err() == nil && !shortCircuited {
+		if wantFP && ctx.Err() == nil && !targetShortCircuited {
 			execOut, fpErr := RunFingerprintProbe(ctx, caller, CallRequest{
 				Model:           target.Model,
 				Group:           groupName,
@@ -519,10 +528,9 @@ func ExecuteBoardInspection(
 					execOut.ErrorMessage,
 				)
 				if err := persistModelLabResult(ctx, run, &results, res); err != nil {
-					return run, summarizeResults(results), err
+					return run, summarizeResults(results, caseWeights), err
 				}
 				if fpErr != nil {
-					shortCircuited = true
 					targetComplete = false
 				}
 			} else if fpErr != nil {
@@ -547,17 +555,16 @@ func ExecuteBoardInspection(
 					CreatedAt:       common.GetTimestamp(),
 				}
 				if err := persistModelLabResult(ctx, run, &results, res); err != nil {
-					return run, summarizeResults(results), err
+					return run, summarizeResults(results, caseWeights), err
 				}
-				shortCircuited = true
 				targetComplete = false
 			}
 		}
 
 		if targetComplete {
-			run.CompletedTargets = idx + 1
+			run.CompletedTargets++
 		} else {
-			break
+			anyTargetIncomplete = true
 		}
 	}
 
@@ -565,8 +572,8 @@ func ExecuteBoardInspection(
 		reportProgress(run.CompletedTargets, len(targets), "Finalizing inspection run")
 	}
 
-	summary := summarizeResults(results)
-	if err := finalizeRun(ctx, run, summary, ctx.Err() != nil, shortCircuited, ""); err != nil {
+	summary := summarizeResults(results, caseWeights)
+	if err := finalizeRun(ctx, run, summary, ctx.Err() != nil, anyTargetIncomplete, ""); err != nil {
 		return run, summary, err
 	}
 	return run, summary, nil
@@ -575,7 +582,7 @@ func ExecuteBoardInspection(
 func persistModelLabResult(ctx context.Context, run *model.ModelLabRun, results *[]model.ModelLabResult, result model.ModelLabResult) error {
 	if err := model.CreateModelLabResult(ctx, &result); err != nil {
 		common.SysError(fmt.Sprintf("failed to persist Model Lab result run=%s probe=%s: %v", run.RunID, result.ProbeKey, err))
-		if finalizeErr := finalizeRun(ctx, run, summarizeResults(*results), false, true, errModelLabResultPersistence.Error()); finalizeErr != nil {
+		if finalizeErr := finalizeRun(ctx, run, summarizeResults(*results, nil), false, true, errModelLabResultPersistence.Error()); finalizeErr != nil {
 			common.SysError(fmt.Sprintf("failed to finalize Model Lab run after result persistence failure run=%s: %v", run.RunID, finalizeErr))
 		}
 		return errModelLabResultPersistence
@@ -763,10 +770,28 @@ func selectSelfTestCases(all []model.ModelLabCase, requestedKeys []string) []mod
 	return out
 }
 
-func summarizeResults(results []model.ModelLabResult) RunSummary {
+func buildCaseWeightMap(cases []model.ModelLabCase) map[string]float64 {
+	if len(cases) == 0 {
+		return nil
+	}
+	weights := make(map[string]float64, len(cases))
+	for _, c := range cases {
+		if c.CaseKey == "" {
+			continue
+		}
+		w := c.Weight
+		if w <= 0 {
+			w = 1.0
+		}
+		weights[c.CaseKey] = w
+	}
+	return weights
+}
+
+func summarizeResults(results []model.ModelLabResult, caseWeights map[string]float64) RunSummary {
 	summary := RunSummary{TotalProbes: len(results)}
-	var scoreSum float64
-	var scoreCount int
+	var weightedScoreSum float64
+	var weightSum float64
 	for _, r := range results {
 		summary.TotalQuota += r.QuotaUsed
 		summary.TotalLatencyMs += r.LatencyMs
@@ -783,12 +808,18 @@ func summarizeResults(results []model.ModelLabResult) RunSummary {
 			summary.Unscored++
 		}
 		if r.Score != nil {
-			scoreSum += *r.Score
-			scoreCount++
+			w := 1.0
+			if caseWeights != nil {
+				if cw, ok := caseWeights[r.ProbeKey]; ok && cw > 0 {
+					w = cw
+				}
+			}
+			weightedScoreSum += *r.Score * w
+			weightSum += w
 		}
 	}
-	if scoreCount > 0 {
-		avg := float64(int((scoreSum/float64(scoreCount))*10+0.5)) / 10.0
+	if weightSum > 0 {
+		avg := float64(int((weightedScoreSum/weightSum)*10+0.5)) / 10.0
 		summary.AverageScore = &avg
 	}
 	return summary

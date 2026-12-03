@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	lmfpd "github.com/Ikaleio/lm-detector/sdk/go"
@@ -87,6 +88,12 @@ func TestEvaluateDegradationCase_RuleMatchAndBuiltins(t *testing.T) {
 	for _, c := range builtins {
 		byKey[c.CaseKey] = c
 	}
+	assert.True(t, byKey["builtin:pelican_svg"].IncludeInBoard)
+	assert.True(t, byKey["builtin:candy_reasoning"].IncludeInBoard)
+	assert.False(t, byKey["builtin:logic_letter_count"].IncludeInBoard)
+	assert.False(t, byKey["builtin:logic_constraint"].IncludeInBoard)
+	assert.Equal(t, "11", ExtractCaseExpectedAnswer(byKey["builtin:candy_reasoning"]))
+	assert.Empty(t, ExtractCaseExpectedAnswer(byKey["builtin:pelican_svg"]))
 
 	tests := []struct {
 		name       string
@@ -158,11 +165,14 @@ func TestSelectSelfTestCasesRejectsBlankRequestedKeys(t *testing.T) {
 }
 
 type scriptedModelCaller struct {
+	mu        sync.Mutex
 	responses []*CallResponse
 	calls     []CallRequest
 }
 
 func (c *scriptedModelCaller) Invoke(_ context.Context, request CallRequest) (*CallResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.calls = append(c.calls, request)
 	return c.responses[len(c.calls)-1], nil
 }
@@ -201,7 +211,7 @@ func (c *fatalInspectionCaller) Invoke(_ context.Context, _ CallRequest) (*CallR
 	return &CallResponse{ErrorCode: "rate_limit_exceeded"}, fmt.Errorf("429 rate limit")
 }
 
-func TestBoardInspectionStopsAfterFatalRelayError(t *testing.T) {
+func TestBoardInspectionContinuesAcrossTargetsAfterFatalError(t *testing.T) {
 	previousDB := model.DB
 	db, err := gorm.Open(sqlite.Open("file:model_lab_board_fatal?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
@@ -224,12 +234,12 @@ func TestBoardInspectionStopsAfterFatalRelayError(t *testing.T) {
 	run, summary, err := ExecuteBoardInspection(context.Background(), "degradation", model.ModelLabTriggerManual, "task-id", caller, nil)
 	require.NoError(t, err)
 	require.NotNil(t, run)
-	assert.Equal(t, 1, caller.calls)
+	assert.Equal(t, 2, caller.calls)
 	assert.Equal(t, 2, run.TotalTargets)
 	assert.Zero(t, run.CompletedTargets)
 	assert.Equal(t, model.ModelLabRunPartial, run.Status)
-	assert.Equal(t, 1, summary.TotalProbes)
-	assert.Equal(t, 1, summary.Error)
+	assert.Equal(t, 2, summary.TotalProbes)
+	assert.Equal(t, 2, summary.Error)
 }
 
 func TestBoardInspectionReturnsPersistenceFailures(t *testing.T) {
@@ -375,24 +385,72 @@ func TestFingerprintVerdictAndTokenizerScoring(t *testing.T) {
 			wantStatus:  model.ModelLabResultInconclusive,
 		},
 		{
-			name:    "partial exact identity is insufficient data without calibration",
+			name:    "low-probability highest candidate still passes as match",
+			claimed: "claude-opus-4-6",
+			analysis: &lmfpd.Analysis{
+				Decision:          "scored",
+				ProbabilityStatus: "reference_calibrated",
+				Prediction:        "claude-opus-4-6",
+				PredictionName:    "Claude Opus 4.6",
+				Probability:       &pLow,
+				Results: []lmfpd.AnalysisResult{
+					{Model: "claude-opus-4-6", DisplayName: "Claude Opus 4.6", Family: "claude", FamilyName: "Claude", Probability: &pLow},
+					{Model: "claude-sonnet-4-6", DisplayName: "Claude Sonnet 4.6", Family: "claude", FamilyName: "Claude", Probability: func() *float64 { v := 0.21; return &v }()},
+				},
+			},
+			wantVerdict: FingerprintVerdictMatch,
+			wantStatus:  model.ModelLabResultPassed,
+		},
+		{
+			name:    "tied highest probability candidate passes as match",
+			claimed: "gpt-5.2",
+			analysis: &lmfpd.Analysis{
+				Decision:          "scored",
+				ProbabilityStatus: "reference_calibrated",
+				Prediction:        "gpt-5.1",
+				PredictionName:    "GPT-5.1",
+				Probability:       &pLow,
+				Results: []lmfpd.AnalysisResult{
+					{Model: "gpt-5.1", DisplayName: "GPT-5.1", Family: "openai", FamilyName: "OpenAI", Probability: &pLow},
+					{Model: "gpt-5.2", DisplayName: "GPT-5.2", Family: "openai", FamilyName: "OpenAI", Probability: &pLow},
+				},
+			},
+			wantVerdict: FingerprintVerdictMatch,
+			wantStatus:  model.ModelLabResultPassed,
+		},
+		{
+			name:    "partial top-ranked exact identity passes as match",
 			claimed: "gpt-5",
 			analysis: &lmfpd.Analysis{
 				Decision: "partial",
 				Results: []lmfpd.AnalysisResult{
-					{Model: "gpt-5", DisplayName: "GPT-5", Family: "openai", FamilyName: "OpenAI"},
+					{Model: "gpt-5", DisplayName: "GPT-5", Family: "openai", FamilyName: "OpenAI", Score: 0.8},
+					{Model: "gpt-4.1", DisplayName: "GPT-4.1", Family: "openai", FamilyName: "OpenAI", Score: 0.4},
 				},
 			},
-			wantVerdict: FingerprintVerdictInsufficientData,
-			wantStatus:  model.ModelLabResultInconclusive,
+			wantVerdict: FingerprintVerdictMatch,
+			wantStatus:  model.ModelLabResultPassed,
 		},
 		{
-			name:    "uncalibrated exact identity remains inconclusive",
+			name:    "uncalibrated top-ranked exact identity passes as match",
 			claimed: "gpt-5",
 			analysis: &lmfpd.Analysis{
 				Decision: "scored",
 				Results: []lmfpd.AnalysisResult{
-					{Model: "gpt-5", DisplayName: "GPT-5", Family: "openai", FamilyName: "OpenAI"},
+					{Model: "gpt-5", DisplayName: "GPT-5", Family: "openai", FamilyName: "OpenAI", Score: 0.9},
+					{Model: "gpt-4.1", DisplayName: "GPT-4.1", Family: "openai", FamilyName: "OpenAI", Score: 0.5},
+				},
+			},
+			wantVerdict: FingerprintVerdictMatch,
+			wantStatus:  model.ModelLabResultPassed,
+		},
+		{
+			name:    "uncalibrated non-matching top candidate remains inconclusive",
+			claimed: "gpt-5",
+			analysis: &lmfpd.Analysis{
+				Decision: "scored",
+				Results: []lmfpd.AnalysisResult{
+					{Model: "deepseek-v3", DisplayName: "DeepSeek V3", Family: "deepseek", FamilyName: "DeepSeek", Score: 0.9},
 				},
 			},
 			wantVerdict: FingerprintVerdictInconclusive,
@@ -445,6 +503,38 @@ func TestFingerprintVerdictAndTokenizerScoring(t *testing.T) {
 			wantVerdict: FingerprintVerdictInconclusive,
 			wantStatus:  model.ModelLabResultInconclusive,
 		},
+		{
+			name:    "intra-family tier downgrade opus to haiku fails",
+			claimed: "claude-opus-4-6",
+			analysis: &lmfpd.Analysis{
+				Decision:          "scored",
+				ProbabilityStatus: "reference_calibrated",
+				Prediction:        "claude-haiku-4-5",
+				PredictionName:    "Claude Haiku 4.5",
+				Probability:       &pHigh,
+				Results: []lmfpd.AnalysisResult{
+					{Model: "claude-haiku-4-5", DisplayName: "Claude Haiku 4.5", Family: "claude", FamilyName: "Claude", Probability: &pHigh},
+				},
+			},
+			wantVerdict: FingerprintVerdictTierDowngrade,
+			wantStatus:  model.ModelLabResultFailed,
+		},
+		{
+			name:    "intra-family tier downgrade gemini pro to flash fails",
+			claimed: "gemini-2.5-pro",
+			analysis: &lmfpd.Analysis{
+				Decision:          "scored",
+				ProbabilityStatus: "reference_calibrated",
+				Prediction:        "gemini-2.5-flash",
+				PredictionName:    "Gemini 2.5 Flash",
+				Probability:       &pMid,
+				Results: []lmfpd.AnalysisResult{
+					{Model: "gemini-2.5-flash", DisplayName: "Gemini 2.5 Flash", Family: "gemini", FamilyName: "Gemini", Probability: &pMid},
+				},
+			},
+			wantVerdict: FingerprintVerdictTierDowngrade,
+			wantStatus:  model.ModelLabResultFailed,
+		},
 	}
 
 	for _, tc := range tests {
@@ -484,4 +574,49 @@ func TestValidateBankURL_SSRFProtection(t *testing.T) {
 	require.Error(t, ValidateBankURL("http://10.0.0.1/data/"))
 	require.Error(t, ValidateBankURL("file:///etc/passwd"))
 	require.Error(t, ValidateBankURL(""))
+}
+
+func TestExtractAndSanitizeSVG_SelectsRichestValidBlock(t *testing.T) {
+	raw := "Thinking:\n<svg viewBox=\"0 0 10 10\"><rect x=\"0\" y=\"0\" width=\"5\" height=\"5\"/></svg>\n\nFinal:\n```svg\n<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"20\"/><path d=\"M10 10 L90 90\"/><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/><line x1=\"0\" y1=\"10\" x2=\"10\" y2=\"0\"/></svg>\n```"
+	res, err := ExtractAndSanitizeSVG(raw)
+	require.NoError(t, err)
+	assert.Equal(t, 4, res.PrimitiveCount)
+	assert.Contains(t, res.SVG, `viewBox="0 0 100 100"`)
+}
+
+func TestSummarizeResultsWeightedAverageAndTruncateUTF8(t *testing.T) {
+	s1 := 100.0
+	s2 := 40.0
+	summary := summarizeResults([]model.ModelLabResult{
+		{ProbeKey: "heavy", Status: model.ModelLabResultPassed, Score: &s1},
+		{ProbeKey: "light", Status: model.ModelLabResultFailed, Score: &s2},
+	}, map[string]float64{"heavy": 2.0, "light": 1.0})
+	require.NotNil(t, summary.AverageScore)
+	assert.Equal(t, 80.0, *summary.AverageScore)
+
+	// Multi-byte UTF-8 truncation never splits a rune
+	raw := "你好世界abc"
+	cut := truncateText(raw, 5) // "你"(3) + "好"(3) -> should keep only "你"(3)
+	assert.Equal(t, "你", cut)
+}
+
+func TestTokenizerProbeAccumulatesCostAndRunsConcurrently(t *testing.T) {
+	caller := &scriptedModelCaller{
+		responses: []*CallResponse{
+			{PromptTokens: 4, CompletionTokens: 1, QuotaUsed: 2, LatencyMs: 10},
+			{PromptTokens: 17, CompletionTokens: 1, QuotaUsed: 3, LatencyMs: 15},
+			{PromptTokens: 22, CompletionTokens: 1, QuotaUsed: 3, LatencyMs: 12},
+			{PromptTokens: 26, CompletionTokens: 1, QuotaUsed: 3, LatencyMs: 14},
+			{PromptTokens: 21, CompletionTokens: 1, QuotaUsed: 3, LatencyMs: 11},
+			{PromptTokens: 20, CompletionTokens: 1, QuotaUsed: 3, LatencyMs: 13},
+			{PromptTokens: 21, CompletionTokens: 1, QuotaUsed: 3, LatencyMs: 16},
+		},
+	}
+	res := RunTokenizerProbe(context.Background(), caller, CallRequest{Model: "gpt-5"})
+	assert.Equal(t, 6, res.CompletedProbes)
+	assert.Equal(t, 131, res.PromptTokensUsed)
+	assert.Equal(t, 7, res.OutputTokensUsed)
+	assert.Equal(t, 20, res.QuotaUsed)
+	assert.Equal(t, int64(16), res.LatencyMs)
+	assert.NotEmpty(t, res.TopFamily)
 }

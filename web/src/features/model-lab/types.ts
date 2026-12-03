@@ -53,11 +53,45 @@ export type ModelLabSelfTestCase = Pick<
   | 'category'
   | 'title'
   | 'description'
+  | 'weight'
   | 'enabled'
   | 'include_in_board'
   | 'allow_self_test'
   | 'sort_order'
->
+> & {
+  prompt?: string
+  renderer?: string
+  expected_answer?: string
+}
+
+export type ModelLabTimelineRun = {
+  run_id: string
+  status: string
+  started_at: number
+  finished_at: number
+}
+
+export type ModelLabTimelinePoint = {
+  run_id: string
+  target_public_id: string
+  display_name: string
+  model_name: string
+  group_name?: string
+  probe_key: string
+  status: 'passed' | 'failed' | 'inconclusive' | 'error' | 'unscored' | string
+  score?: number | null
+  verdict?: string
+  detected_model?: string
+  confidence?: number | null
+  latency_ms: number
+  created_at: number
+}
+
+export type ModelLabScheduleInfo = {
+  enabled: boolean
+  interval_minutes: number
+  next_run_at: number
+}
 
 export type ModelLabRunSummary = {
   total_probes: number
@@ -125,6 +159,10 @@ export type TokenizerProbeResult = {
   candidates?: TokenizerCandidate[]
   observed_deltas?: number[]
   prompt_tokens?: number[]
+  prompt_tokens_used?: number
+  completion_tokens_used?: number
+  quota_used?: number
+  latency_ms?: number
   note?: string
 }
 
@@ -158,6 +196,7 @@ export type BoardResultDTO = {
   group_name?: string
   channel_id?: number
   probe_key: string
+  probe_label?: string
   status: 'passed' | 'failed' | 'inconclusive' | 'error' | 'unscored' | string
   score?: number | null
   verdict?: string
@@ -193,14 +232,26 @@ export type ModelLabLimits = {
   max_self_test_cases: number
 }
 
+export type ModelLabActiveTask = {
+  task_id: string
+  type: string
+  status: string
+  processed: number
+  total: number
+}
+
 export type ModelLabBoardData = {
   suite: ModelLabSuite
   run: ModelLabRun | null
   results: BoardResultDTO[]
+  timeline_runs?: ModelLabTimelineRun[]
+  timeline_points?: ModelLabTimelinePoint[]
+  schedule?: ModelLabScheduleInfo
   cases?: ModelLabSelfTestCase[]
   capabilities: ModelLabCapabilities
   limits: ModelLabLimits
   bank_built_at?: string
+  active_task?: ModelLabActiveTask | null
 }
 
 export type SelfTestHistoryItem = {

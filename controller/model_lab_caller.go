@@ -95,6 +95,109 @@ func (a *adminInspectionModelCaller) Invoke(ctx context.Context, req modellab.Ca
 	return invokeViaSyntheticRelay(ctx, a.rootUserID, common.RoleRootUser, "root", groups, "new-api-model-lab", "127.0.0.1:0", "model-lab-inspect", req)
 }
 
+func buildSyntheticRelayEndpointPayload(req modellab.CallRequest, maxTokens int) (requestPath string, relayFormat types.RelayFormat, payload any) {
+	endpoint := constant.EndpointType(strings.TrimSpace(req.EndpointType))
+	switch endpoint {
+	case constant.EndpointTypeOpenAIResponse:
+		inputMsgs := make([]map[string]any, 0, len(req.Messages))
+		for _, m := range req.Messages {
+			inputMsgs = append(inputMsgs, map[string]any{"role": m.Role, "content": m.Content})
+		}
+		body := map[string]any{
+			"model":             req.Model,
+			"input":             inputMsgs,
+			"max_output_tokens": maxTokens,
+			"stream":            false,
+		}
+		if req.Temperature != nil {
+			body["temperature"] = *req.Temperature
+		}
+		if req.ReasoningEffort != "" {
+			body["reasoning"] = map[string]any{"effort": req.ReasoningEffort}
+		}
+		return "/v1/responses", types.RelayFormatOpenAIResponses, body
+
+	case constant.EndpointTypeAnthropic:
+		var systemText string
+		msgs := make([]map[string]any, 0, len(req.Messages))
+		for _, m := range req.Messages {
+			if m.Role == "system" {
+				systemText = m.Content
+				continue
+			}
+			msgs = append(msgs, map[string]any{"role": m.Role, "content": m.Content})
+		}
+		body := map[string]any{
+			"model":      req.Model,
+			"messages":   msgs,
+			"max_tokens": maxTokens,
+			"stream":     false,
+		}
+		if systemText != "" {
+			body["system"] = systemText
+		}
+		if req.Temperature != nil {
+			body["temperature"] = *req.Temperature
+		}
+		if req.ReasoningEffort != "" {
+			body["output_config"] = map[string]any{"effort": req.ReasoningEffort}
+		}
+		return "/v1/messages", types.RelayFormatClaude, body
+
+	case constant.EndpointTypeGemini:
+		contents := make([]map[string]any, 0, len(req.Messages))
+		var systemParts []map[string]any
+		for _, m := range req.Messages {
+			role := m.Role
+			if role == "system" {
+				systemParts = append(systemParts, map[string]any{"text": m.Content})
+				continue
+			} else if role == "assistant" {
+				role = "model"
+			}
+			contents = append(contents, map[string]any{
+				"role":  role,
+				"parts": []map[string]any{{"text": m.Content}},
+			})
+		}
+		genCfg := map[string]any{
+			"maxOutputTokens": maxTokens,
+		}
+		if req.Temperature != nil {
+			genCfg["temperature"] = *req.Temperature
+		}
+		if req.ReasoningEffort != "" {
+			genCfg["thinkingConfig"] = map[string]any{
+				"thinkingLevel":   req.ReasoningEffort,
+				"includeThoughts": true,
+			}
+		}
+		body := map[string]any{
+			"contents":         contents,
+			"generationConfig": genCfg,
+		}
+		if len(systemParts) > 0 {
+			body["systemInstruction"] = map[string]any{"parts": systemParts}
+		}
+		return fmt.Sprintf("/v1beta/models/%s:generateContent", req.Model), types.RelayFormatGemini, body
+
+	default:
+		body := map[string]any{
+			"model":      req.Model,
+			"messages":   req.Messages,
+			"max_tokens": maxTokens,
+			"stream":     false,
+		}
+		if req.Temperature != nil {
+			body["temperature"] = *req.Temperature
+		}
+		if req.ReasoningEffort != "" {
+			body["reasoning_effort"] = req.ReasoningEffort
+		}
+		return "/v1/chat/completions", types.RelayFormatOpenAI, body
+	}
+}
+
 func invokeViaSyntheticRelay(
 	ctx context.Context,
 	userID int,
@@ -119,21 +222,7 @@ func invokeViaSyntheticRelay(
 		maxTokens = modellab.MaxProbeMaxTokens
 	}
 
-	payload := map[string]any{
-		"model":      req.Model,
-		"messages":   req.Messages,
-		"max_tokens": maxTokens,
-		"stream":     false,
-	}
-	if req.Group != "" {
-		payload["group"] = req.Group
-	}
-	if req.Temperature != nil {
-		payload["temperature"] = *req.Temperature
-	}
-	if req.ReasoningEffort != "" {
-		payload["reasoning_effort"] = req.ReasoningEffort
-	}
+	requestPath, relayFormat, payload := buildSyntheticRelayEndpointPayload(req, maxTokens)
 
 	bodyBytes, err := common.Marshal(payload)
 	if err != nil {
@@ -142,7 +231,7 @@ func invokeViaSyntheticRelay(
 
 	w := httptest.NewRecorder()
 	subCtx, _ := gin.CreateTestContext(w)
-	httpReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/pg/chat/completions", bytes.NewReader(bodyBytes))
+	httpReq := httptest.NewRequestWithContext(ctx, http.MethodPost, requestPath, bytes.NewReader(bodyBytes))
 	httpReq.Header.Set("Content-Type", "application/json")
 	if userAgent != "" {
 		httpReq.Header.Set("User-Agent", userAgent)
@@ -171,6 +260,7 @@ func invokeViaSyntheticRelay(
 	}
 	if usingGroup != "" {
 		common.SetContextKey(subCtx, constant.ContextKeyUsingGroup, usingGroup)
+		common.SetContextKey(subCtx, constant.ContextKeyTokenGroup, usingGroup)
 	}
 
 	quotaBefore := userCache.Quota
@@ -192,7 +282,7 @@ func invokeViaSyntheticRelay(
 		}, errors.New(errMsg)
 	}
 
-	Relay(subCtx, types.RelayFormatOpenAI)
+	Relay(subCtx, relayFormat)
 	latency := time.Since(start).Milliseconds()
 
 	respBytes := w.Body.Bytes()
@@ -499,6 +589,11 @@ func buildModelLabChannelDTO(req modellab.CallRequest, modelName string, endpoin
 		if req.Temperature != nil {
 			r.Temperature = req.Temperature
 		}
+		if req.ReasoningEffort != "" {
+			if rawCfg, err := common.Marshal(dto.OutputConfigForEffort{Effort: req.ReasoningEffort}); err == nil {
+				r.OutputConfig = rawCfg
+			}
+		}
 		return r
 
 	case constant.EndpointTypeGemini:
@@ -525,6 +620,12 @@ func buildModelLabChannelDTO(req modellab.CallRequest, modelName string, endpoin
 		}
 		if req.Temperature != nil {
 			r.GenerationConfig.Temperature = req.Temperature
+		}
+		if req.ReasoningEffort != "" {
+			r.GenerationConfig.ThinkingConfig = &dto.GeminiThinkingConfig{
+				ThinkingLevel:   req.ReasoningEffort,
+				IncludeThoughts: lo.ToPtr(true),
+			}
 		}
 		if len(systemParts) > 0 {
 			r.SystemInstructions = &dto.GeminiChatContent{Parts: systemParts}

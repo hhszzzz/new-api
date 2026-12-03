@@ -36,7 +36,7 @@ export function ResultStatusBadge(props: {
           props.className
         )}
       >
-        {t('Passed')}
+        {t('Test Passed')}
       </Badge>
     )
   }
@@ -116,6 +116,19 @@ export function FingerprintVerdictBadge(props: {
         )}
       >
         {t('Same Family')}
+      </Badge>
+    )
+  }
+  if (props.verdict === 'tier_downgrade') {
+    return (
+      <Badge
+        variant='outline'
+        className={cn(
+          'border-orange-500/40 bg-orange-500/10 text-orange-700 dark:text-orange-300',
+          props.className
+        )}
+      >
+        {t('Tier Downgrade')}
       </Badge>
     )
   }

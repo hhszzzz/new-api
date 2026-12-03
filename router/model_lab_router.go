@@ -18,6 +18,7 @@ func registerModelLabRoutes(apiRouter *gin.RouterGroup) {
 		modelLabRoute.POST("/self-test/degradation", middleware.SiteClosureAPI(), controller.RunDegradationSelfTest)
 		modelLabRoute.POST("/self-test/fingerprint", middleware.SiteClosureAPI(), controller.RunFingerprintSelfTest)
 		modelLabRoute.GET("/self-test/history", controller.GetModelLabSelfTestHistory)
+		modelLabRoute.GET("/self-test/history/:runId", controller.GetModelLabSelfTestHistoryDetail)
 		modelLabRoute.DELETE("/self-test/history/:runId", controller.DeleteModelLabSelfTestHistory)
 	}
 

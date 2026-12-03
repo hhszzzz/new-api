@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ const (
 
 	FingerprintVerdictMatch            = "match"
 	FingerprintVerdictFamilyMatch      = "family_match"
+	FingerprintVerdictTierDowngrade    = "tier_downgrade"
 	FingerprintVerdictMismatch         = "mismatch"
 	FingerprintVerdictInconclusive     = "inconclusive"
 	FingerprintVerdictInsufficientData = "insufficient_data"
@@ -284,6 +286,12 @@ func RunFingerprintProbe(
 	if opts.TokenizerProbeEnabled && abortErr == nil && ctx.Err() == nil && succeededSamples > 0 {
 		tr := RunTokenizerProbe(ctx, caller, baseReq)
 		tokResult = &tr
+		totalPrompt += tr.PromptTokensUsed
+		totalCompletion += tr.OutputTokensUsed
+		totalQuota += tr.QuotaUsed
+		if tr.LatencyMs > 0 {
+			totalLatency += tr.LatencyMs
+		}
 	}
 
 	outcome := BuildFingerprintOutcome(detector, baseReq.Model, outputs, records, opts.Strict, tokResult)
@@ -401,9 +409,27 @@ func BuildFingerprintOutcome(
 	if detected == "" {
 		detected = analysis.Prediction
 	}
+	confidence := analysis.Probability
+	if verdict == FingerprintVerdictMatch {
+		if matched, matchedProb, ok := matchTopCandidate(NormalizeModelIdentity(claimedModel), analysis); ok {
+			if matched.DisplayName != "" {
+				detected = matched.DisplayName
+				details.PredictionName = matched.DisplayName
+			} else if matched.Model != "" {
+				detected = matched.Model
+			}
+			if matched.Model != "" {
+				details.Prediction = matched.Model
+			}
+			if matchedProb != nil {
+				confidence = matchedProb
+				details.Probability = matchedProb
+			}
+		}
+	}
 	var score *float64
-	if analysis.Probability != nil {
-		pct := float64(int((*analysis.Probability)*1000+0.5)) / 10.0
+	if confidence != nil {
+		pct := float64(int((*confidence)*1000+0.5)) / 10.0
 		score = &pct
 	}
 	return EvalOutcome{
@@ -411,16 +437,97 @@ func BuildFingerprintOutcome(
 		Score:         score,
 		Verdict:       verdict,
 		DetectedModel: detected,
-		Confidence:    analysis.Probability,
+		Confidence:    confidence,
 		Summary:       summary,
 		ArtifactType:  "json",
 		Details:       details,
 	}
 }
 
+func matchesClaimedIdentity(claimedNorm string, result lmfpd.AnalysisResult) bool {
+	if claimedNorm == "" {
+		return false
+	}
+	predNorm := NormalizeModelIdentity(result.Model)
+	predNameNorm := NormalizeModelIdentity(result.DisplayName)
+	return claimedNorm == predNorm || claimedNorm == predNameNorm
+}
+
+// matchTopCandidate reports whether the claimed model uniquely holds or ties for the
+// highest probability (or highest ranking score when probabilities are absent).
+func matchTopCandidate(claimedNorm string, analysis *lmfpd.Analysis) (lmfpd.AnalysisResult, *float64, bool) {
+	if claimedNorm == "" || analysis == nil || len(analysis.Results) == 0 {
+		return lmfpd.AnalysisResult{}, nil, false
+	}
+
+	hasCandidateProb := false
+	maxProb := -1.0
+	for _, r := range analysis.Results {
+		if r.Probability != nil {
+			hasCandidateProb = true
+			if *r.Probability > maxProb {
+				maxProb = *r.Probability
+			}
+		}
+	}
+	if hasCandidateProb {
+		if maxProb <= 0 {
+			return lmfpd.AnalysisResult{}, nil, false
+		}
+		for _, r := range analysis.Results {
+			if r.Probability != nil && math.Abs(*r.Probability-maxProb) <= 1e-9 && matchesClaimedIdentity(claimedNorm, r) {
+				return r, r.Probability, true
+			}
+		}
+		return lmfpd.AnalysisResult{}, nil, false
+	}
+
+	if analysis.Probability != nil {
+		if *analysis.Probability <= 0 {
+			return lmfpd.AnalysisResult{}, nil, false
+		}
+		top := analysis.Results[0]
+		if matchesClaimedIdentity(claimedNorm, top) {
+			return top, analysis.Probability, true
+		}
+		return lmfpd.AnalysisResult{}, nil, false
+	}
+
+	// No calibrated probabilities attached (e.g. partial sample count or uncalibrated bank):
+	// accept the top-ranked candidate (or tied top-ranked candidates) by ranking score.
+	topScore := analysis.Results[0].Score
+	for _, r := range analysis.Results {
+		if math.Abs(r.Score-topScore) <= 1e-9 && matchesClaimedIdentity(claimedNorm, r) {
+			return r, nil, true
+		}
+	}
+	return lmfpd.AnalysisResult{}, nil, false
+}
+
 // ClassifyFingerprintVerdict compares the claimed model name against an lmfpd Analysis.
+// Whenever the claimed model holds (or ties for) the highest candidate probability / ranking,
+// it passes as a match without requiring a high absolute probability threshold.
 func ClassifyFingerprintVerdict(claimedModel string, analysis *lmfpd.Analysis) (verdict string, status string, summary string) {
-	if analysis == nil || analysis.Decision != "scored" || len(analysis.Results) == 0 {
+	if analysis == nil || len(analysis.Results) == 0 || (analysis.Decision != "scored" && analysis.Decision != "partial") {
+		return FingerprintVerdictInsufficientData, model.ModelLabResultInconclusive,
+			fmt.Sprintf("Insufficient valid number sequences (%s)", safeDecision(analysis))
+	}
+
+	claimedNorm := NormalizeModelIdentity(claimedModel)
+	if matched, matchedProb, ok := matchTopCandidate(claimedNorm, analysis); ok {
+		topLabel := matched.DisplayName
+		if topLabel == "" {
+			topLabel = matched.Model
+		}
+		if matchedProb != nil {
+			return FingerprintVerdictMatch, model.ModelLabResultPassed,
+				fmt.Sprintf("Consistent with %s (%.1f%%)", topLabel, (*matchedProb)*100)
+		}
+		return FingerprintVerdictMatch, model.ModelLabResultPassed,
+			fmt.Sprintf("Top-ranked fingerprint match: %s", topLabel)
+	}
+
+	if analysis.Decision != "scored" {
 		return FingerprintVerdictInsufficientData, model.ModelLabResultInconclusive,
 			fmt.Sprintf("Insufficient valid number sequences (%s)", safeDecision(analysis))
 	}
@@ -441,23 +548,25 @@ func ClassifyFingerprintVerdict(claimedModel string, analysis *lmfpd.Analysis) (
 			fmt.Sprintf("Low-confidence fingerprint match: %s (%.1f%%)", topLabel, prob*100)
 	}
 
-	claimedNorm := NormalizeModelIdentity(claimedModel)
-	predNorm := NormalizeModelIdentity(top.Model)
-	predNameNorm := NormalizeModelIdentity(top.DisplayName)
-
-	exactMatch := claimedNorm != "" && (claimedNorm == predNorm || claimedNorm == predNameNorm)
-	if exactMatch {
-		return FingerprintVerdictMatch, model.ModelLabResultPassed,
-			fmt.Sprintf("Consistent with %s (%.1f%%)", topLabel, prob*100)
-	}
-
 	claimedFamily := InferModelFamily(claimedModel)
 	predFamily := InferModelFamily(top.Family)
 	if predFamily == "" {
 		predFamily = InferModelFamily(top.Model)
 	}
 	if claimedFamily != "" && predFamily != "" && claimedFamily == predFamily {
-		// Check if claimed model appears in top-3 within same family
+		claimedTier := InferModelTierRank(claimedFamily, claimedModel)
+		predTier := InferModelTierRank(predFamily, top.Model)
+		if predTier == 0 && top.DisplayName != "" {
+			predTier = InferModelTierRank(predFamily, top.DisplayName)
+		}
+		if claimedTier > 0 && predTier > 0 && predTier < claimedTier {
+			if prob < 0.55 {
+				return FingerprintVerdictInconclusive, model.ModelLabResultInconclusive,
+					fmt.Sprintf("Uncertain lower-tier signature within %s: %s (%.1f%%)", top.FamilyName, topLabel, prob*100)
+			}
+			return FingerprintVerdictTierDowngrade, model.ModelLabResultFailed,
+				fmt.Sprintf("Claimed %s, but signature matches lower-tier %s (%.1f%%)", claimedModel, topLabel, prob*100)
+		}
 		return FingerprintVerdictFamilyMatch, model.ModelLabResultPassed,
 			fmt.Sprintf("Same model family (%s); closest signature is %s (%.1f%%)", top.FamilyName, topLabel, prob*100)
 	}
@@ -524,6 +633,82 @@ func InferModelFamily(raw string) string {
 	default:
 		return ""
 	}
+}
+
+// InferModelTierRank maps intra-family model capability tiers to an ordered rank
+// (higher = stronger flagship tier, 0 = unknown/unspecified tier) so obvious
+// intra-family substitutions (e.g. Opus -> Haiku, Pro -> Flash, GPT-5 -> Nano)
+// are flagged as tier downgrades rather than passed as family matches.
+func InferModelTierRank(family string, raw string) int {
+	norm := "-" + NormalizeModelIdentity(raw) + "-"
+	switch family {
+	case "claude":
+		switch {
+		case strings.Contains(norm, "-opus-"):
+			return 3
+		case strings.Contains(norm, "-sonnet-"):
+			return 2
+		case strings.Contains(norm, "-haiku-"):
+			return 1
+		}
+	case "gemini":
+		switch {
+		case strings.Contains(norm, "-ultra-"):
+			return 4
+		case strings.Contains(norm, "-pro-"):
+			return 3
+		case strings.Contains(norm, "-flash-lite-") || strings.Contains(norm, "-lite-"):
+			return 1
+		case strings.Contains(norm, "-flash-"):
+			return 2
+		}
+	case "openai":
+		switch {
+		case strings.Contains(norm, "-nano-"):
+			return 1
+		case strings.Contains(norm, "-mini-") || strings.Contains(norm, "-gpt-3-5-"):
+			return 2
+		case strings.Contains(norm, "-pro-"):
+			return 4
+		case strings.Contains(norm, "-gpt-5-") || strings.Contains(norm, "-gpt-4-1-") || strings.Contains(norm, "-gpt-4o-") || strings.Contains(norm, "-o3-") || strings.Contains(norm, "-o1-"):
+			return 3
+		}
+	case "qwen":
+		switch {
+		case strings.Contains(norm, "-max-"):
+			return 3
+		case strings.Contains(norm, "-plus-"):
+			return 2
+		case strings.Contains(norm, "-turbo-") || strings.Contains(norm, "-flash-"):
+			return 1
+		}
+	case "grok":
+		if strings.Contains(norm, "-mini-") {
+			return 1
+		}
+		if strings.Contains(norm, "-grok-3-") || strings.Contains(norm, "-grok-4-") {
+			return 3
+		}
+	case "glm":
+		switch {
+		case strings.Contains(norm, "-plus-"):
+			return 3
+		case strings.Contains(norm, "-air-"):
+			return 2
+		case strings.Contains(norm, "-flash-"):
+			return 1
+		}
+	case "mistral":
+		switch {
+		case strings.Contains(norm, "-large-"):
+			return 3
+		case strings.Contains(norm, "-medium-"):
+			return 2
+		case strings.Contains(norm, "-small-") || strings.Contains(norm, "-ministral-"):
+			return 1
+		}
+	}
+	return 0
 }
 
 func formatNumbersList(nums []int) string {

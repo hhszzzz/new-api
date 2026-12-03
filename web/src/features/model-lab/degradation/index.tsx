@@ -19,210 +19,221 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
-  Activity,
-  AlertCircle,
-  CheckCircle2,
-  FlaskConical,
+  ChevronDown,
   Loader2,
-  Play,
+  Maximize2,
   RefreshCw,
   Settings2,
-  Square,
   Sparkles,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { CopyButton } from '@/components/copy-button'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { LoadingState } from '@/components/loading-state'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
-import { Checkbox } from '@/components/ui/checkbox'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
+import { cn } from '@/lib/utils'
 
+import { getModelLabBoard, triggerModelLabInspect } from '../api'
 import {
-  getModelLabBoard,
-  getModelLabCases,
-  getModelLabSelfTestHistory,
-  streamModelLabSelfTest,
-  triggerModelLabInspect,
-} from '../api'
-import { ResultStatusBadge } from '../components/result-status-badge'
-import { SelfTestHistoryList } from '../components/self-test-history-list'
-import { SelfTestTargetBar } from '../components/self-test-target-bar'
+  BoardOverviewBanner,
+  type BoardOverviewTone,
+} from '../components/board-overview-banner'
+import { ModelIdentityCell } from '../components/model-identity-cell'
 import { SvgSandboxFrame } from '../components/svg-sandbox-frame'
-import { modelLabCategoryLabel } from '../lib/display'
 import {
-  settleLiveCaseProgress,
-  type LiveCaseProgress,
-} from '../lib/live-progress'
-import type {
-  BoardResultDTO,
-  ModelLabSelfTestCase,
-  ModelLabProgressEvent,
-} from '../types'
+  modelLabCaseTitle,
+  modelLabProbeLabel,
+  modelLabResultStatusLabel,
+} from '../lib/display'
+import {
+  buildDegradationTargetRows,
+  buildTimelineAxisLabels,
+  formatCompactLatency,
+  formatShortDateTime,
+  formatShortTime,
+  type DegradationHealthStatus,
+  type DegradationProbeTrack,
+  type DegradationSlotStatus,
+  type DegradationTargetRow,
+} from '../lib/timeline'
+import type { ModelLabSelfTestCase } from '../types'
+import { DegradationRowDetail } from './degradation-row-detail'
 
-const EMPTY_BOARD_RESULTS: BoardResultDTO[] = []
+function healthBadgeStyle(status: DegradationHealthStatus): {
+  box: string
+  dot: string
+  labelKey: string
+} {
+  if (status === 'healthy') {
+    return {
+      box: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+      dot: 'bg-emerald-500',
+      labelKey: 'No Degradation',
+    }
+  }
+  if (status === 'fluctuating') {
+    return {
+      box: 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
+      dot: 'bg-amber-500',
+      labelKey: 'Fluctuating',
+    }
+  }
+  if (status === 'degraded') {
+    return {
+      box: 'bg-rose-500/10 text-rose-700 dark:text-rose-400',
+      dot: 'bg-rose-500',
+      labelKey: 'Suspected Degradation',
+    }
+  }
+  return {
+    box: 'bg-muted/60 text-muted-foreground',
+    dot: 'bg-muted-foreground/60',
+    labelKey: 'Pending',
+  }
+}
 
-function DegradationResultDetailDialog(props: {
-  result: BoardResultDTO | null
+function slotBarClass(status: DegradationSlotStatus): string {
+  if (status === 'passed') {
+    return 'bg-emerald-500 hover:bg-emerald-400 dark:bg-emerald-500/90 dark:hover:bg-emerald-400'
+  }
+  if (status === 'failed') {
+    return 'bg-rose-500 hover:bg-rose-400'
+  }
+  if (status === 'inconclusive') {
+    return 'bg-amber-500 hover:bg-amber-400'
+  }
+  return 'bg-muted/70'
+}
+
+function formatScheduleCadencePill(
+  enabled: boolean | undefined,
+  minutes: number | undefined,
+  t: (key: string, params?: Record<string, unknown>) => string
+): string | null {
+  if (!enabled || !minutes || minutes <= 0) {
+    return null
+  }
+  if (minutes >= 60 && minutes % 60 === 0) {
+    return t('Every {{count}} h', { count: minutes / 60 })
+  }
+  return t('Every {{count}} min', { count: minutes })
+}
+
+function formatScheduleSummaryText(
+  enabled: boolean | undefined,
+  minutes: number | undefined,
+  t: (key: string, params?: Record<string, unknown>) => string
+): string | null {
+  if (!enabled || !minutes || minutes <= 0) {
+    return null
+  }
+  if (minutes >= 60 && minutes % 60 === 0) {
+    return t('Auto-tested every {{hours}}h', { hours: minutes / 60 })
+  }
+  return t('Auto-tested every {{minutes}} min', { minutes })
+}
+
+function DegradationTrackStrip(props: {
+  track: DegradationProbeTrack
+  rowLabel: string
   caseMap: Map<string, ModelLabSelfTestCase>
-  onClose: () => void
+  locale?: string
+  selectedRunId: string | null
+  onSelectRun: (runId: string) => void
 }) {
-  const { t, i18n } = useTranslation()
-  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const res = props.result
-  const caseItem = res ? props.caseMap.get(res.probe_key) : undefined
-  const reportText = useMemo(
-    () => (res ? JSON.stringify(res, null, 2) : ''),
-    [res]
-  )
+  const { t } = useTranslation()
+  const singleCase = props.track.singleCaseKey
+    ? props.caseMap.get(props.track.singleCaseKey)
+    : undefined
+
+  let title: string
+  let subtitle: string
+  if (props.track.kind === 'svg') {
+    title = t('SVG Artwork')
+    subtitle = 'ARTWORK'
+  } else if (singleCase) {
+    title = modelLabCaseTitle(singleCase.title, t)
+    subtitle = singleCase.expected_answer
+      ? `${singleCase.category.toUpperCase()} · =${singleCase.expected_answer}`
+      : singleCase.category.toUpperCase()
+  } else {
+    title = t('Logic Reasoning')
+    subtitle = t('{{count}} probes', { count: props.track.probeKeys.length })
+  }
 
   return (
-    <Dialog
-      open={res !== null}
-      onOpenChange={(open) => !open && props.onClose()}
-    >
-      <DialogContent className='max-h-[85vh] overflow-y-auto sm:max-w-3xl'>
-        {res ? (
-          <>
-            <DialogHeader>
-              <div className='flex flex-wrap items-center justify-between gap-2 pr-6'>
-                <DialogTitle>
-                  {res.display_name || res.model_name} ·{' '}
-                  {caseItem?.title ?? res.probe_key}
-                </DialogTitle>
-                <div className='flex items-center gap-2'>
-                  <ResultStatusBadge status={res.status} />
-                  <CopyButton
-                    value={reportText}
-                    size='sm'
-                    variant='outline'
-                    tooltip={t('Copy JSON report')}
-                  >
-                    <span className='ml-1 text-xs'>{t('Copy JSON')}</span>
-                  </CopyButton>
-                </div>
-              </div>
-              <DialogDescription>
-                {res.summary || t('Evaluation details')}
-              </DialogDescription>
-            </DialogHeader>
+    <div className='flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3'>
+      <div className='flex items-baseline justify-between gap-2 sm:block sm:w-28 sm:shrink-0'>
+        <div className='min-w-0'>
+          <div className='truncate text-xs font-medium' title={title}>
+            {title}
+          </div>
+          <div className='text-muted-foreground truncate font-mono text-[10px] tracking-tight'>
+            {subtitle}
+          </div>
+        </div>
+        <div className='shrink-0 font-mono text-xs tabular-nums sm:hidden'>
+          <span className='text-foreground font-semibold'>
+            {props.track.passedWindows}
+          </span>
+          <span className='text-muted-foreground'>
+            /{props.track.totalWindows}
+          </span>
+        </div>
+      </div>
 
-            <div className='space-y-4'>
-              <div className='grid grid-cols-2 gap-3 sm:grid-cols-4'>
-                <div className='rounded-lg border p-2.5'>
-                  <div className='text-muted-foreground text-xs'>
-                    {t('Score')}
-                  </div>
-                  <div className='mt-0.5 text-lg font-semibold'>
-                    {res.score != null ? formatNumber(res.score, locale) : '-'}
-                  </div>
-                </div>
-                <div className='rounded-lg border p-2.5'>
-                  <div className='text-muted-foreground text-xs'>
-                    {t('Latency')}
-                  </div>
-                  <div className='mt-0.5 text-lg font-semibold'>
-                    {formatNumber(res.latency_ms, locale)} ms
-                  </div>
-                </div>
-                <div className='rounded-lg border p-2.5'>
-                  <div className='text-muted-foreground text-xs'>
-                    {t('Prompt Tokens')}
-                  </div>
-                  <div className='mt-0.5 text-lg font-semibold'>
-                    {formatNumber(res.prompt_tokens, locale)}
-                  </div>
-                </div>
-                <div className='rounded-lg border p-2.5'>
-                  <div className='text-muted-foreground text-xs'>
-                    {t('Completion Tokens')}
-                  </div>
-                  <div className='mt-0.5 text-lg font-semibold'>
-                    {formatNumber(res.completion_tokens, locale)}
-                  </div>
-                </div>
-              </div>
+      <div className='grid min-w-0 flex-1 grid-cols-[repeat(48,minmax(0,1fr))] gap-[1.5px] sm:gap-[2px]'>
+        {props.track.slots.map((slot) => {
+          if (slot.status === 'empty' || !slot.runId) {
+            return (
+              <span
+                key={slot.index}
+                className='bg-muted/60 h-6 rounded-[2px]'
+                aria-hidden='true'
+              />
+            )
+          }
+          const runId = slot.runId
+          const isSelected = props.selectedRunId === runId
+          const timeText = formatShortDateTime(slot.startedAt, props.locale)
+          const statusText = modelLabResultStatusLabel(slot.status, t)
+          const latencyText = formatCompactLatency(slot.latencyMs, props.locale)
+          const tooltip = `${timeText} · ${statusText} (${latencyText})`
+          return (
+            <button
+              key={slot.index}
+              type='button'
+              title={tooltip}
+              aria-label={`${props.rowLabel} ${title} ${timeText} ${statusText}`}
+              aria-pressed={isSelected}
+              onClick={() => props.onSelectRun(runId)}
+              className={cn(
+                'focus-visible:ring-ring h-6 cursor-pointer rounded-[2px] transition-all focus-visible:ring-2 focus-visible:outline-none',
+                slotBarClass(slot.status),
+                isSelected &&
+                  'ring-primary ring-offset-card scale-y-110 ring-2 ring-offset-1'
+              )}
+            />
+          )
+        })}
+      </div>
 
-              {res.artifact_type === 'svg' && res.artifact_content ? (
-                <div className='space-y-2'>
-                  <div className='text-sm font-medium'>
-                    {t('Sandboxed SVG Preview')}
-                  </div>
-                  <SvgSandboxFrame
-                    svg={res.artifact_content}
-                    title={`${res.model_name} - ${res.probe_key}`}
-                    heightClassName='h-80'
-                  />
-                </div>
-              ) : null}
-
-              {res.artifact_content ? (
-                <div className='space-y-2'>
-                  <div className='flex items-center justify-between'>
-                    <span className='text-sm font-medium'>
-                      {res.artifact_type === 'svg'
-                        ? t('Sanitized SVG Source')
-                        : t('Model Output')}
-                    </span>
-                    <CopyButton
-                      value={res.artifact_content}
-                      size='sm'
-                      variant='ghost'
-                      tooltip={t('Copy output')}
-                    />
-                  </div>
-                  <pre className='bg-muted/50 max-h-64 overflow-auto rounded-lg border p-3 text-xs break-words whitespace-pre-wrap'>
-                    {res.artifact_content}
-                  </pre>
-                </div>
-              ) : null}
-
-              {res.details && Object.keys(res.details).length > 0 ? (
-                <div className='space-y-2'>
-                  <div className='text-sm font-medium'>
-                    {t('Evaluation Breakdown')}
-                  </div>
-                  <pre className='bg-muted/50 max-h-56 overflow-auto rounded-lg border p-3 text-xs'>
-                    {JSON.stringify(res.details, null, 2)}
-                  </pre>
-                </div>
-              ) : null}
-            </div>
-          </>
-        ) : null}
-      </DialogContent>
-    </Dialog>
+      <div className='hidden w-11 shrink-0 text-right font-mono text-xs tabular-nums sm:block'>
+        <span className='text-foreground font-semibold'>
+          {props.track.passedWindows}
+        </span>
+        <span className='text-muted-foreground'>
+          /{props.track.totalWindows}
+        </span>
+      </div>
+    </div>
   )
 }
 
@@ -234,33 +245,17 @@ export function DegradationTestPage() {
   const boardQuery = useQuery({
     queryKey: ['model-lab', 'board', 'degradation'],
     queryFn: () => getModelLabBoard('degradation'),
-  })
-
-  const casesQuery = useQuery({
-    queryKey: ['model-lab', 'cases'],
-    queryFn: getModelLabCases,
-    enabled: boardQuery.data?.capabilities.self_test === true,
+    refetchInterval: (query) => {
+      const status = query.state.data?.active_task?.status
+      return status === 'running' || status === 'pending' ? 3000 : false
+    },
   })
 
   const boardData = boardQuery.data
-  const canBoard = boardData?.capabilities.board ?? true
-  const canSelfTest = boardData?.capabilities.self_test ?? false
   const canManage = boardData?.capabilities.manage ?? false
-
-  const [activeTab, setActiveTab] = useState<'board' | 'self_test'>('board')
-
-  let effectiveTab = activeTab
-  if (!canBoard && canSelfTest) {
-    effectiveTab = 'self_test'
-  } else if (!canSelfTest && canBoard) {
-    effectiveTab = 'board'
-  }
-
-  const historyQuery = useQuery({
-    queryKey: ['model-lab', 'history', 'degradation'],
-    queryFn: () => getModelLabSelfTestHistory('degradation', 20),
-    enabled: canSelfTest && effectiveTab === 'self_test',
-  })
+  const activeTask = boardData?.active_task ?? null
+  const isInspecting =
+    activeTask?.status === 'running' || activeTask?.status === 'pending'
 
   const inspectMutation = useMutation({
     mutationFn: () => triggerModelLabInspect('degradation'),
@@ -277,264 +272,173 @@ export function DegradationTestPage() {
     },
   })
 
-  // Self-test state
-  const [group, setGroup] = useState('')
-  const [model, setModel] = useState('')
-  const [reasoningEffort, setReasoningEffort] = useState('')
-  const [selectedCaseKeysState, setSelectedCaseKeys] = useState<
-    string[] | null
-  >(null)
-  const [isRunning, setIsRunning] = useState(false)
-  const [liveProgress, setLiveProgress] = useState<
-    Record<string, LiveCaseProgress>
-  >({})
-  const [selectedResult, setSelectedResult] = useState<BoardResultDTO | null>(
-    null
-  )
-  const abortRef = useRef<AbortController | null>(null)
-
-  useEffect(
-    () => () => {
-      abortRef.current?.abort()
-      abortRef.current = null
-    },
-    []
-  )
-
-  const allCases = useMemo(() => {
-    const fromCases = casesQuery.data ?? []
-    if (fromCases.length > 0) return fromCases
-    return boardData?.cases ?? []
-  }, [casesQuery.data, boardData?.cases])
-
-  const selfTestCases = useMemo(
-    () => allCases.filter((item) => item.enabled && item.allow_self_test),
-    [allCases]
-  )
-  const maxSelectedCaseCount = boardData?.limits.max_self_test_cases ?? 10
-  const selfTestCaseKeys = useMemo(
-    () => new Set(selfTestCases.map((item) => item.case_key)),
-    [selfTestCases]
-  )
-  const selectedCaseKeys =
-    selectedCaseKeysState === null
-      ? selfTestCases
-          .slice(0, maxSelectedCaseCount)
-          .map((item) => item.case_key)
-      : selectedCaseKeysState
-          .filter((key) => selfTestCaseKeys.has(key))
-          .slice(0, maxSelectedCaseCount)
-
   const caseMap = useMemo(() => {
     const map = new Map<string, ModelLabSelfTestCase>()
-    for (const item of allCases) {
+    for (const item of boardData?.cases ?? []) {
       map.set(item.case_key, item)
     }
     return map
-  }, [allCases])
+  }, [boardData?.cases])
 
-  const toggleCaseKey = useCallback(
-    (caseKey: string, checked: boolean) => {
-      setSelectedCaseKeys((prev) => {
-        const current = (prev ?? selfTestCases.map((item) => item.case_key))
-          .filter((key) => selfTestCaseKeys.has(key))
-          .slice(0, maxSelectedCaseCount)
-        if (checked) {
-          if (current.length >= maxSelectedCaseCount) return current
-          return current.includes(caseKey) ? current : [...current, caseKey]
-        }
-        return current.filter((k) => k !== caseKey)
-      })
-    },
-    [maxSelectedCaseCount, selfTestCaseKeys, selfTestCases]
-  )
+  const targetRows = useMemo<DegradationTargetRow[]>(() => {
+    if (!boardData) return []
+    return buildDegradationTargetRows(boardData, caseMap)
+  }, [boardData, caseMap])
 
-  const handleStopSelfTest = useCallback(() => {
-    abortRef.current?.abort()
-  }, [])
+  const [expanded, setExpanded] = useState<{
+    targetKey: string
+    runId: string
+  } | null>(null)
 
-  const handleRunSelfTest = useCallback(async () => {
-    if (!model.trim()) {
-      toast.error(t('Please select or enter a model'))
-      return
-    }
-    if (selectedCaseKeys.length === 0) {
-      toast.error(t('Please select at least one test case'))
-      return
-    }
-
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-    setIsRunning(true)
-
-    const initial: Record<string, LiveCaseProgress> = {}
-    for (const key of selectedCaseKeys) {
-      initial[key] = { caseKey: key, status: 'pending' }
-    }
-    setLiveProgress(initial)
-
-    const onEvent = (event: ModelLabProgressEvent) => {
-      const key = event.key
-      if (event.type === 'probe_started' && key) {
-        setLiveProgress((prev) => ({
-          ...prev,
-          [key]: {
-            ...(prev[key] ?? { caseKey: key }),
-            status: 'running',
-          },
-        }))
-      } else if (event.type === 'probe_done' && key) {
-        const result = event.data as BoardResultDTO | undefined
-        setLiveProgress((prev) => ({
-          ...prev,
-          [key]: {
-            caseKey: key,
-            status: result?.status === 'error' ? 'error' : 'done',
-            result,
-            error: result?.error_message || undefined,
-          },
-        }))
-      } else if (event.type === 'error') {
-        toast.error(t(event.message || 'Self-test encountered an error'))
+  const summaryMeta = useMemo(() => {
+    let healthyCount = 0
+    let fluctuatingCount = 0
+    let degradedCount = 0
+    let passedChecks = 0
+    let totalChecks = 0
+    let latencySum = 0
+    let latencyCount = 0
+    for (const row of targetRows) {
+      if (row.healthStatus === 'healthy') healthyCount++
+      if (row.healthStatus === 'fluctuating') fluctuatingCount++
+      if (row.healthStatus === 'degraded') degradedCount++
+      passedChecks += row.passedChecks
+      totalChecks += row.totalChecks
+      if (row.avgLatencyMs > 0) {
+        latencySum += row.avgLatencyMs
+        latencyCount++
       }
     }
-
-    try {
-      await streamModelLabSelfTest({
-        suite: 'degradation',
-        body: {
-          group,
-          model: model.trim(),
-          reasoning_effort: reasoningEffort,
-          case_keys: selectedCaseKeys,
-        },
-        signal: controller.signal,
-        onEvent,
-      })
-      void queryClient.invalidateQueries({
-        queryKey: ['model-lab', 'history', 'degradation'],
-      })
-    } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
-        handleServerError(err, t('Failed to run degradation self-test'))
-      }
-    } finally {
-      if (abortRef.current === controller) {
-        setLiveProgress((prev) =>
-          settleLiveCaseProgress(
-            prev,
-            controller.signal.aborted ? 'canceled' : 'error'
-          )
-        )
-        void queryClient.invalidateQueries({
-          queryKey: ['model-lab', 'history', 'degradation'],
-        })
-        setIsRunning(false)
-        abortRef.current = null
-      }
-    }
-  }, [group, model, queryClient, reasoningEffort, selectedCaseKeys, t])
-
-  // Board derived metrics & matrix
-  const boardResults = boardData?.results ?? EMPTY_BOARD_RESULTS
-  const boardMatrix = useMemo(() => {
-    const targetOrder: string[] = []
-    const targetMeta = new Map<
-      string,
-      { displayName: string; modelName: string; reasoningEffort?: string }
-    >()
-    const probeOrder: string[] = []
-    const cellMap = new Map<string, BoardResultDTO>()
-
-    for (const res of boardResults) {
-      const targetKey = res.target_public_id || res.model_name
-      if (!targetMeta.has(targetKey)) {
-        targetOrder.push(targetKey)
-        targetMeta.set(targetKey, {
-          displayName: res.display_name || res.model_name,
-          modelName: res.model_name,
-          reasoningEffort: res.reasoning_effort,
-        })
-      }
-      if (!probeOrder.includes(res.probe_key)) {
-        probeOrder.push(res.probe_key)
-      }
-      cellMap.set(`${targetKey}::${res.probe_key}`, res)
-    }
-
-    return { targetOrder, targetMeta, probeOrder, cellMap }
-  }, [boardResults])
-
-  const svgGalleryResults = useMemo(
-    () =>
-      boardResults.filter(
-        (res) => res.artifact_type === 'svg' && Boolean(res.artifact_content)
-      ),
-    [boardResults]
-  )
-
-  const boardStats = useMemo(() => {
-    let scoredCount = 0
-    let scoreSum = 0
-    let passedCount = 0
-    for (const res of boardResults) {
-      if (res.status === 'passed') passedCount++
-      if (res.score != null) {
-        scoredCount++
-        scoreSum += res.score
-      }
-    }
-    const avgScore = scoredCount > 0 ? scoreSum / scoredCount : null
-    const passRate =
-      boardResults.length > 0 ? (passedCount / boardResults.length) * 100 : null
+    const lastUpdated =
+      boardData?.run?.finished_at || boardData?.run?.started_at || 0
+    const overallPassRate =
+      totalChecks > 0 ? (passedChecks / totalChecks) * 100 : null
+    const avgLatencyMs =
+      latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0
+    const windowCount = Math.max(
+      boardData?.timeline_runs?.length ?? 0,
+      boardData?.run ? 1 : 0
+    )
     return {
-      modelCount: boardMatrix.targetOrder.length,
-      avgScore,
-      passRate,
-      lastRunAt: boardData?.run?.finished_at || boardData?.run?.started_at || 0,
+      healthyCount,
+      fluctuatingCount,
+      degradedCount,
+      passedChecks,
+      totalChecks,
+      overallPassRate,
+      avgLatencyMs,
+      windowCount,
+      lastUpdated,
     }
-  }, [boardData?.run, boardMatrix.targetOrder.length, boardResults])
+  }, [
+    boardData?.run,
+    boardData?.timeline_runs?.length,
+    targetRows,
+  ])
+
+  const cadencePill = formatScheduleCadencePill(
+    boardData?.schedule?.enabled,
+    boardData?.schedule?.interval_minutes,
+    t
+  )
+  const scheduleSummary = formatScheduleSummaryText(
+    boardData?.schedule?.enabled,
+    boardData?.schedule?.interval_minutes,
+    t
+  )
+  const nextRunAt =
+    boardData?.schedule?.enabled && (boardData.schedule.next_run_at ?? 0) > 0
+      ? boardData.schedule.next_run_at
+      : 0
+  let topTimeText: string | null = null
+  if (nextRunAt > 0) {
+    topTimeText = t('Next test {{time}}', {
+      time: formatShortTime(nextRunAt, locale),
+    })
+  } else if (summaryMeta.lastUpdated > 0) {
+    topTimeText = t('Last test {{time}}', {
+      time: formatShortDateTime(summaryMeta.lastUpdated, locale),
+    })
+  }
+  const overviewSubtitle = [scheduleSummary, topTimeText]
+    .filter(Boolean)
+    .join(' · ')
+
+  let overviewTone: BoardOverviewTone = 'healthy'
+  let overviewTitle = t('All models stable')
+  if (summaryMeta.degradedCount > 0) {
+    overviewTone = 'danger'
+    overviewTitle = t('{{count}} models suspected degraded', {
+      count: summaryMeta.degradedCount,
+    })
+  } else if (summaryMeta.fluctuatingCount > 0) {
+    overviewTone = 'warning'
+    overviewTitle = t('{{count}} models fluctuating', {
+      count: summaryMeta.fluctuatingCount,
+    })
+  }
+  const normalCount = targetRows.length - summaryMeta.degradedCount
+  const alertCount =
+    summaryMeta.degradedCount > 0
+      ? summaryMeta.degradedCount
+      : summaryMeta.fluctuatingCount
+  const healthyDisplayCount =
+    summaryMeta.degradedCount > 0 ? normalCount : summaryMeta.healthyCount
+
+  const handleToggleRow = (row: DegradationTargetRow) => {
+    const runId = row.latestRunId
+    if (!runId) return
+    setExpanded((prev) =>
+      prev?.targetKey === row.targetKey
+        ? null
+        : { targetKey: row.targetKey, runId }
+    )
+  }
+
+  const handleSelectWindow = (targetKey: string, runId: string) => {
+    setExpanded({ targetKey, runId })
+  }
 
   return (
-    <SectionPageLayout>
-      <SectionPageLayout.Title>
-        <div className='flex flex-wrap items-center justify-between gap-2'>
-          <span>{t('Degradation Test')}</span>
-          <div className='flex items-center gap-2'>
-            {canManage ? (
-              <>
-                <Button
-                  size='sm'
-                  variant='outline'
-                  disabled={inspectMutation.isPending}
-                  onClick={() => inspectMutation.mutate()}
-                >
-                  {inspectMutation.isPending ? (
-                    <Loader2 className='mr-1.5 size-4 animate-spin' />
-                  ) : (
-                    <RefreshCw className='mr-1.5 size-4' />
-                  )}
-                  {t('Run Inspection Now')}
-                </Button>
-                <Button
-                  size='sm'
-                  variant='outline'
-                  render={
-                    <Link
-                      to='/system-settings/operations/$section'
-                      params={{ section: 'model-lab' }}
-                    />
-                  }
-                >
-                  <Settings2 className='mr-1.5 size-4' />
-                  {t('Manage Model Lab')}
-                </Button>
-              </>
-            ) : null}
-          </div>
-        </div>
-      </SectionPageLayout.Title>
+    <SectionPageLayout stackActionsOnMobile>
+      <SectionPageLayout.Title>{t('Degradation Test')}</SectionPageLayout.Title>
+      <SectionPageLayout.Actions>
+        {canManage ? (
+          <>
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={inspectMutation.isPending || isInspecting}
+              onClick={() => inspectMutation.mutate()}
+            >
+              {inspectMutation.isPending || isInspecting ? (
+                <Loader2 className='mr-1.5 size-4 animate-spin' />
+              ) : (
+                <RefreshCw className='mr-1.5 size-4' />
+              )}
+              {isInspecting
+                ? t('Inspecting ({{done}}/{{total}})', {
+                    done: activeTask?.processed ?? 0,
+                    total: activeTask?.total ?? 0,
+                  })
+                : t('Run Inspection Now')}
+            </Button>
+            <Button
+              size='sm'
+              variant='outline'
+              render={
+                <Link
+                  to='/system-settings/operations/$section'
+                  params={{ section: 'model-lab' }}
+                />
+              }
+            >
+              <Settings2 className='mr-1.5 size-4' />
+              {t('Manage Model Lab')}
+            </Button>
+          </>
+        ) : null}
+      </SectionPageLayout.Actions>
 
       <SectionPageLayout.Content>
         {boardQuery.isLoading ? <LoadingState /> : null}
@@ -548,511 +452,372 @@ export function DegradationTestPage() {
             onRetry={() => void boardQuery.refetch()}
           />
         ) : null}
+
         {!boardQuery.isLoading && !boardQuery.isError ? (
-          <Tabs
-            value={effectiveTab}
-            onValueChange={(val) =>
-              setActiveTab(val === 'self_test' ? 'self_test' : 'board')
-            }
-            className='space-y-4'
-          >
-            <TabsList>
-              {canBoard ? (
-                <TabsTrigger value='board'>
-                  <Activity className='mr-1.5 size-4' />
-                  {t('Site Inspection Board')}
-                </TabsTrigger>
-              ) : null}
-              {canSelfTest ? (
-                <TabsTrigger value='self_test'>
-                  <FlaskConical className='mr-1.5 size-4' />
-                  {t('Online Self-Test')}
-                </TabsTrigger>
-              ) : null}
-            </TabsList>
-
-            {canBoard ? (
-              <TabsContent value='board' className='space-y-4'>
-                <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
-                  <Card>
-                    <CardHeader className='pb-2'>
-                      <CardDescription>{t('Inspected Models')}</CardDescription>
-                      <CardTitle className='text-2xl'>
-                        {formatNumber(boardStats.modelCount, locale)}
-                      </CardTitle>
-                    </CardHeader>
-                  </Card>
-                  <Card>
-                    <CardHeader className='pb-2'>
-                      <CardDescription>{t('Average Score')}</CardDescription>
-                      <CardTitle className='text-2xl'>
-                        {boardStats.avgScore != null
-                          ? formatNumber(
-                              Math.round(boardStats.avgScore * 10) / 10,
-                              locale
-                            )
-                          : '-'}
-                      </CardTitle>
-                    </CardHeader>
-                  </Card>
-                  <Card>
-                    <CardHeader className='pb-2'>
-                      <CardDescription>{t('Pass Rate')}</CardDescription>
-                      <CardTitle className='text-2xl'>
-                        {boardStats.passRate != null
-                          ? `${formatNumber(
-                              Math.round(boardStats.passRate * 10) / 10,
-                              locale
-                            )}%`
-                          : '-'}
-                      </CardTitle>
-                    </CardHeader>
-                  </Card>
-                  <Card>
-                    <CardHeader className='pb-2'>
-                      <CardDescription>{t('Last Inspection')}</CardDescription>
-                      <CardTitle className='text-sm font-medium'>
-                        {boardStats.lastRunAt
-                          ? new Date(
-                              boardStats.lastRunAt * 1000
-                            ).toLocaleString(locale)
-                          : t('Never inspected')}
-                      </CardTitle>
-                    </CardHeader>
-                  </Card>
-                </div>
-
-                {boardResults.length === 0 ? (
-                  <EmptyState
-                    bordered
-                    icon={Sparkles}
-                    title={t('No inspection data yet')}
-                    description={t(
-                      'Configure inspection targets in Model Lab settings and trigger an inspection to populate the board.'
-                    )}
-                  />
-                ) : (
-                  <>
-                    <Card>
-                      <CardHeader>
-                        <CardTitle>{t('Degradation Score Matrix')}</CardTitle>
-                        <CardDescription>
-                          {t(
-                            'Click any cell to inspect the full output, SVG render, and grading breakdown.'
+          <div className='space-y-4'>
+            {targetRows.length > 0 ? (
+              <BoardOverviewBanner
+                tone={overviewTone}
+                title={overviewTitle}
+                subtitle={overviewSubtitle}
+                metrics={[
+                  {
+                    key: 'models',
+                    label: t('Inspected Models'),
+                    value: formatNumber(targetRows.length, locale),
+                    caption: t('{{count}} windows', {
+                      count: summaryMeta.windowCount,
+                    }),
+                  },
+                  {
+                    key: 'health',
+                    label: t('Healthy / Alerts'),
+                    value: (
+                      <span>
+                        <span className='text-emerald-600 dark:text-emerald-400'>
+                          {formatNumber(healthyDisplayCount, locale)}
+                        </span>
+                        <span className='text-muted-foreground mx-1 font-normal'>
+                          /
+                        </span>
+                        <span
+                          className={cn(
+                            summaryMeta.degradedCount > 0 &&
+                              'text-rose-600 dark:text-rose-400',
+                            summaryMeta.degradedCount === 0 &&
+                              summaryMeta.fluctuatingCount > 0 &&
+                              'text-amber-600 dark:text-amber-400',
+                            alertCount === 0 && 'text-muted-foreground'
                           )}
-                        </CardDescription>
-                      </CardHeader>
-                      <CardContent className='overflow-x-auto'>
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead>{t('Model')}</TableHead>
-                              {boardMatrix.probeOrder.map((probeKey) => (
-                                <TableHead key={probeKey}>
-                                  {caseMap.get(probeKey)?.title ?? probeKey}
-                                </TableHead>
-                              ))}
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {boardMatrix.targetOrder.map((targetKey) => {
-                              const meta = boardMatrix.targetMeta.get(targetKey)
-                              return (
-                                <TableRow key={targetKey}>
-                                  <TableCell className='font-medium'>
-                                    <div>{meta?.displayName ?? targetKey}</div>
-                                    <div className='text-muted-foreground text-xs'>
-                                      {meta?.modelName}
-                                      {meta?.reasoningEffort
-                                        ? ` · ${meta.reasoningEffort}`
-                                        : ''}
-                                    </div>
-                                  </TableCell>
-                                  {boardMatrix.probeOrder.map((probeKey) => {
-                                    const cell = boardMatrix.cellMap.get(
-                                      `${targetKey}::${probeKey}`
-                                    )
-                                    if (!cell) {
-                                      return (
-                                        <TableCell
-                                          key={probeKey}
-                                          className='text-muted-foreground'
-                                        >
-                                          -
-                                        </TableCell>
-                                      )
-                                    }
-                                    return (
-                                      <TableCell key={probeKey}>
-                                        <button
-                                          type='button'
-                                          onClick={() =>
-                                            setSelectedResult(cell)
-                                          }
-                                          className='hover:bg-accent/50 flex flex-col items-start gap-1 rounded-md p-1.5 text-left transition-colors'
-                                        >
-                                          <div className='flex items-center gap-1.5'>
-                                            <ResultStatusBadge
-                                              status={cell.status}
-                                            />
-                                            {cell.score != null ? (
-                                              <span className='text-xs font-semibold'>
-                                                {formatNumber(
-                                                  cell.score,
-                                                  locale
-                                                )}
-                                              </span>
-                                            ) : null}
-                                          </div>
-                                          <span className='text-muted-foreground text-[11px]'>
-                                            {formatNumber(
-                                              cell.latency_ms,
-                                              locale
-                                            )}{' '}
-                                            ms
-                                          </span>
-                                        </button>
-                                      </TableCell>
-                                    )
-                                  })}
-                                </TableRow>
-                              )
-                            })}
-                          </TableBody>
-                        </Table>
-                      </CardContent>
-                    </Card>
-
-                    {svgGalleryResults.length > 0 ? (
-                      <Card>
-                        <CardHeader>
-                          <CardTitle>{t('Pelican SVG Gallery')}</CardTitle>
-                          <CardDescription>
-                            {t(
-                              'Rendered inside an isolated sandboxed iframe with strict CSP and server-side XML sanitization.'
-                            )}
-                          </CardDescription>
-                        </CardHeader>
-                        <CardContent>
-                          <div className='grid gap-4 md:grid-cols-2 xl:grid-cols-3'>
-                            {svgGalleryResults.map((item) => (
-                              <div
-                                key={
-                                  item.id ||
-                                  `${item.target_public_id}-${item.probe_key}`
-                                }
-                                className='flex flex-col gap-2 rounded-xl border p-3'
-                              >
-                                <div className='flex items-center justify-between gap-2'>
-                                  <div className='min-w-0'>
-                                    <div className='truncate text-sm font-medium'>
-                                      {item.display_name || item.model_name}
-                                    </div>
-                                    <div className='text-muted-foreground truncate text-xs'>
-                                      {caseMap.get(item.probe_key)?.title ??
-                                        item.probe_key}
-                                    </div>
-                                  </div>
-                                  <div className='flex shrink-0 items-center gap-1.5'>
-                                    <ResultStatusBadge status={item.status} />
-                                    {item.score != null ? (
-                                      <Badge variant='secondary'>
-                                        {formatNumber(item.score, locale)}
-                                      </Badge>
-                                    ) : null}
-                                  </div>
-                                </div>
-                                <SvgSandboxFrame
-                                  svg={item.artifact_content ?? ''}
-                                  title={`${item.model_name} - ${item.probe_key}`}
-                                  heightClassName='h-56'
-                                />
-                                <div className='flex items-center justify-between gap-2'>
-                                  <span className='text-muted-foreground truncate text-xs'>
-                                    {item.summary}
-                                  </span>
-                                  <Button
-                                    size='sm'
-                                    variant='ghost'
-                                    onClick={() => setSelectedResult(item)}
-                                  >
-                                    {t('Details')}
-                                  </Button>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </CardContent>
-                      </Card>
-                    ) : null}
-                  </>
-                )}
-              </TabsContent>
+                        >
+                          {formatNumber(alertCount, locale)}
+                        </span>
+                      </span>
+                    ),
+                    caption: t('Live status'),
+                  },
+                  {
+                    key: 'pass-rate',
+                    label: t('Overall Pass Rate'),
+                    value:
+                      summaryMeta.overallPassRate != null
+                        ? `${formatNumber(
+                            Math.round(summaryMeta.overallPassRate * 10) / 10,
+                            locale
+                          )}%`
+                        : '—',
+                    caption: t('{{count}} checks', {
+                      count: summaryMeta.totalChecks,
+                    }),
+                  },
+                  {
+                    key: 'latency',
+                    label: t('Avg Latency'),
+                    value: formatCompactLatency(
+                      summaryMeta.avgLatencyMs,
+                      locale
+                    ),
+                    caption:
+                      summaryMeta.lastUpdated > 0
+                        ? t('Last test {{time}}', {
+                            time: formatShortTime(
+                              summaryMeta.lastUpdated,
+                              locale
+                            ),
+                          })
+                        : undefined,
+                  },
+                ]}
+              />
             ) : null}
 
-            {canSelfTest ? (
-              <TabsContent value='self_test' className='space-y-4'>
-                <Card>
-                  <CardHeader>
-                    <CardTitle>{t('Run Degradation Self-Test')}</CardTitle>
-                    <CardDescription>
-                      {t(
-                        'Self-tests call models through your own account and consume your normal quota according to site billing rules.'
-                      )}
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className='space-y-5'>
-                    <SelfTestTargetBar
-                      group={group}
-                      onGroupChange={setGroup}
-                      model={model}
-                      onModelChange={setModel}
-                      reasoningEffort={reasoningEffort}
-                      onReasoningEffortChange={setReasoningEffort}
-                      disabled={isRunning}
-                    />
+            {targetRows.length === 0 ? (
+              <EmptyState
+                bordered
+                icon={Sparkles}
+                title={t('No inspection data yet')}
+                description={t(
+                  'Configure inspection targets in Model Lab settings and trigger an inspection to populate the board.'
+                )}
+              />
+            ) : (
+              <div className='bg-card divide-y overflow-hidden rounded-xl border'>
+                {targetRows.map((row) => {
+                  const isExpanded = expanded?.targetKey === row.targetKey
+                  const selectedRunId = isExpanded ? expanded.runId : null
+                  const health = healthBadgeStyle(row.healthStatus)
+                  const axis = buildTimelineAxisLabels(
+                    row.axisSlots,
+                    locale,
+                    t('Now')
+                  )
+                  const svgResult = row.latestSvgResult
+                  const svgCase = svgResult
+                    ? caseMap.get(svgResult.probe_key)
+                    : undefined
+                  let svgTitle = ''
+                  if (svgResult) {
+                    svgTitle = svgCase
+                      ? modelLabCaseTitle(svgCase.title, t)
+                      : modelLabProbeLabel(
+                          svgResult.probe_key,
+                          svgResult.probe_label,
+                          t
+                        )
+                  }
 
-                    <div className='space-y-2.5'>
-                      <div className='flex flex-wrap items-center justify-between gap-2'>
-                        <span className='text-sm font-medium'>
-                          {t('Test Cases')} ({selectedCaseKeys.length}/
-                          {selfTestCases.length})
-                        </span>
-                        <span className='text-muted-foreground text-xs'>
-                          {t('Maximum {{count}} test cases per run', {
-                            count: maxSelectedCaseCount,
-                          })}
-                        </span>
-                        <div className='flex items-center gap-2'>
-                          <Button
-                            type='button'
-                            variant='ghost'
-                            size='sm'
-                            disabled={isRunning}
-                            onClick={() =>
-                              setSelectedCaseKeys(
-                                selfTestCases
-                                  .slice(0, maxSelectedCaseCount)
-                                  .map((c) => c.case_key)
-                              )
-                            }
-                          >
-                            {t('Select All')}
-                          </Button>
-                          <Button
-                            type='button'
-                            variant='ghost'
-                            size='sm'
-                            disabled={isRunning}
-                            onClick={() => setSelectedCaseKeys([])}
-                          >
-                            {t('Clear')}
-                          </Button>
+                  const rowTimeLabel =
+                    nextRunAt > 0
+                      ? t('Next test {{time}}', {
+                          time: formatShortTime(nextRunAt, locale),
+                        })
+                      : t('Last test {{time}}', {
+                          time: formatShortTime(row.latestTimestamp, locale),
+                        })
+
+                  return (
+                    <article key={row.targetKey} className='transition-colors'>
+                      <div className='grid gap-5 px-5 py-5 lg:grid-cols-[276px_minmax(0,1fr)_224px] lg:items-center'>
+                        {/* Left column: group & model ID, status & schedule pill, 3-cell compact stats */}
+                        <div className='min-w-0 space-y-2.5'>
+                          <div className='flex items-start justify-between gap-2'>
+                            <button
+                              type='button'
+                              onClick={() => handleToggleRow(row)}
+                              className='focus-visible:ring-ring min-w-0 cursor-pointer rounded-md text-left focus-visible:ring-2 focus-visible:outline-none'
+                            >
+                              <ModelIdentityCell
+                                modelName={row.modelName}
+                                groupName={row.groupName}
+                                displayName={row.displayName}
+                                iconFramed
+                              />
+                            </button>
+                            <Button
+                              type='button'
+                              size='icon'
+                              variant='ghost'
+                              className='text-muted-foreground size-7 shrink-0'
+                              aria-label={t(
+                                isExpanded
+                                  ? 'Collapse details for {{model}}'
+                                  : 'Expand details for {{model}}',
+                                { model: row.groupLabel }
+                              )}
+                              aria-expanded={isExpanded}
+                              onClick={() => handleToggleRow(row)}
+                            >
+                              <ChevronDown
+                                className={cn(
+                                  'size-4 transition-transform',
+                                  isExpanded && 'rotate-180'
+                                )}
+                              />
+                            </Button>
+                          </div>
+
+                          <div className='inline-flex max-w-full flex-wrap items-center divide-x overflow-hidden rounded-md border text-[11px]'>
+                            <span
+                              className={cn(
+                                'inline-flex items-center gap-1.5 px-2 py-0.5 font-medium',
+                                health.box
+                              )}
+                            >
+                              <span
+                                className={cn(
+                                  'size-1.5 rounded-[2px]',
+                                  health.dot
+                                )}
+                                aria-hidden='true'
+                              />
+                              {t(health.labelKey)}
+                            </span>
+                            {cadencePill ? (
+                              <span className='text-muted-foreground px-2 py-0.5'>
+                                {cadencePill}
+                              </span>
+                            ) : null}
+                            <span className='text-muted-foreground px-2 py-0.5 tabular-nums'>
+                              {rowTimeLabel}
+                            </span>
+                          </div>
+
+                          <div className='bg-background/60 grid grid-cols-3 divide-x overflow-hidden rounded-lg border'>
+                            <div className='px-2.5 py-2'>
+                              <div className='text-muted-foreground truncate text-[11px]'>
+                                {t('Success Rate')}
+                              </div>
+                              <div className='mt-0.5 font-mono text-sm font-semibold tabular-nums'>
+                                {row.successRate != null
+                                  ? `${formatNumber(Math.round(row.successRate), locale)}%`
+                                  : '—'}
+                              </div>
+                            </div>
+                            <div className='px-2.5 py-2'>
+                              <div className='text-muted-foreground truncate text-[11px]'>
+                                {t('Anomalies')}
+                              </div>
+                              <div
+                                className={cn(
+                                  'mt-0.5 font-mono text-sm font-semibold tabular-nums',
+                                  row.anomalyCount > 0 &&
+                                    'text-rose-600 dark:text-rose-400'
+                                )}
+                              >
+                                {formatNumber(row.anomalyCount, locale)}
+                              </div>
+                            </div>
+                            <div className='px-2.5 py-2'>
+                              <div className='text-muted-foreground truncate text-[11px]'>
+                                {t('Avg Latency')}
+                              </div>
+                              <div className='mt-0.5 font-mono text-sm font-semibold tabular-nums'>
+                                {formatCompactLatency(row.avgLatencyMs, locale)}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Middle column: 48-window historical uptime bars */}
+                        <div className='min-w-0 space-y-2.5'>
+                          {row.logicTrack ? (
+                            <DegradationTrackStrip
+                              track={row.logicTrack}
+                              rowLabel={row.groupLabel}
+                              caseMap={caseMap}
+                              locale={locale}
+                              selectedRunId={selectedRunId}
+                              onSelectRun={(runId) =>
+                                handleSelectWindow(row.targetKey, runId)
+                              }
+                            />
+                          ) : null}
+
+                          {row.svgTrack ? (
+                            <DegradationTrackStrip
+                              track={row.svgTrack}
+                              rowLabel={row.groupLabel}
+                              caseMap={caseMap}
+                              locale={locale}
+                              selectedRunId={selectedRunId}
+                              onSelectRun={(runId) =>
+                                handleSelectWindow(row.targetKey, runId)
+                              }
+                            />
+                          ) : null}
+
+                          {axis.startLabel ? (
+                            <div className='text-muted-foreground pt-0.5 font-mono text-[11px] tabular-nums sm:pl-[7.75rem] sm:pr-14'>
+                              <div className='relative flex items-center justify-between'>
+                                <span>{axis.startLabel}</span>
+                                {axis.midLabels[0] ? (
+                                  <span className='hidden sm:absolute sm:left-1/2 sm:inline sm:-translate-x-1/2'>
+                                    {axis.midLabels[0]}
+                                  </span>
+                                ) : null}
+                                {axis.midLabels[1] ? (
+                                  <span className='hidden sm:absolute sm:left-3/4 sm:inline sm:-translate-x-1/2'>
+                                    {axis.midLabels[1]}
+                                  </span>
+                                ) : null}
+                                <span>{axis.endLabel}</span>
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+
+                        {/* Right column: latest SVG artwork thumbnail */}
+                        <div className='min-w-0'>
+                          {svgResult?.artifact_content ? (
+                            <div className='space-y-2'>
+                              <button
+                                type='button'
+                                onClick={() => handleToggleRow(row)}
+                                aria-label={`${row.groupLabel} ${svgTitle}`}
+                                className='group focus-visible:ring-ring relative block w-full cursor-pointer overflow-hidden rounded-lg border text-left focus-visible:ring-2 focus-visible:outline-none'
+                              >
+                                <SvgSandboxFrame
+                                  svg={svgResult.artifact_content}
+                                  title={`${row.groupLabel} ${svgTitle}`}
+                                  heightClassName='aspect-[16/10] w-full'
+                                  compact
+                                  interactive={false}
+                                  className='rounded-none border-0'
+                                />
+                                <span
+                                  className='bg-background/85 text-foreground absolute top-2 right-2 flex size-6 items-center justify-center rounded-md border opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-hover:opacity-100'
+                                  aria-hidden='true'
+                                >
+                                  <Maximize2 className='size-3' />
+                                </span>
+                              </button>
+                              <div className='space-y-0.5 text-xs'>
+                                <div className='flex items-center justify-between gap-2'>
+                                  <span
+                                    className='text-foreground truncate font-medium'
+                                    title={svgTitle}
+                                  >
+                                    {svgTitle}
+                                  </span>
+                                  <span className='text-muted-foreground shrink-0 font-mono tabular-nums'>
+                                    {formatCompactLatency(
+                                      svgResult.latency_ms,
+                                      locale
+                                    )}
+                                  </span>
+                                </div>
+                                <div className='text-muted-foreground flex items-center justify-between gap-2 text-[11px] tabular-nums'>
+                                  <span>
+                                    {formatShortDateTime(
+                                      svgResult.created_at,
+                                      locale
+                                    )}
+                                  </span>
+                                  <span
+                                    className='truncate'
+                                    title={row.groupLabel}
+                                  >
+                                    {row.groupLabel}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
+                            <button
+                              type='button'
+                              onClick={() => handleToggleRow(row)}
+                              className='bg-muted/20 hover:bg-muted/40 flex h-28 w-full flex-col items-center justify-center gap-1 rounded-lg border border-dashed text-center transition-colors'
+                            >
+                              <span className='text-muted-foreground text-xs'>
+                                {t('Inspect latest window')}
+                              </span>
+                              <span className='text-foreground font-mono text-xs font-medium tabular-nums'>
+                                {formatShortDateTime(
+                                  row.latestTimestamp,
+                                  locale
+                                )}
+                              </span>
+                            </button>
+                          )}
                         </div>
                       </div>
 
-                      <div className='grid gap-2.5 md:grid-cols-2'>
-                        {selfTestCases.map((item) => {
-                          const checked = selectedCaseKeys.includes(
-                            item.case_key
-                          )
-                          return (
-                            <label
-                              key={item.case_key}
-                              className='hover:bg-accent/40 flex cursor-pointer items-start gap-3 rounded-lg border p-3 transition-colors'
-                            >
-                              <Checkbox
-                                checked={checked}
-                                disabled={
-                                  isRunning ||
-                                  (!checked &&
-                                    selectedCaseKeys.length >=
-                                      maxSelectedCaseCount)
-                                }
-                                onCheckedChange={(val) =>
-                                  toggleCaseKey(item.case_key, Boolean(val))
-                                }
-                              />
-                              <div className='min-w-0 space-y-1'>
-                                <div className='flex flex-wrap items-center gap-1.5'>
-                                  <span className='text-sm font-medium'>
-                                    {item.title}
-                                  </span>
-                                  <Badge
-                                    variant='outline'
-                                    className='text-[10px]'
-                                  >
-                                    {modelLabCategoryLabel(item.category, t)}
-                                  </Badge>
-                                </div>
-                                {item.description ? (
-                                  <p className='text-muted-foreground text-xs'>
-                                    {item.description}
-                                  </p>
-                                ) : null}
-                              </div>
-                            </label>
-                          )
-                        })}
-                      </div>
-                    </div>
-
-                    <div className='flex flex-wrap items-center gap-3'>
-                      <Button
-                        type='button'
-                        disabled={
-                          isRunning ||
-                          !model.trim() ||
-                          selectedCaseKeys.length === 0
-                        }
-                        onClick={() => void handleRunSelfTest()}
-                      >
-                        {isRunning ? (
-                          <Loader2 className='mr-1.5 size-4 animate-spin' />
-                        ) : (
-                          <Play className='mr-1.5 size-4' />
-                        )}
-                        {isRunning
-                          ? t('Running Self-Test...')
-                          : t('Start Degradation Test')}
-                      </Button>
-                      {isRunning ? (
-                        <Button
-                          type='button'
-                          variant='destructive'
-                          onClick={handleStopSelfTest}
-                        >
-                          <Square className='mr-1.5 size-4' />
-                          {t('Stop')}
-                        </Button>
+                      {isExpanded && selectedRunId ? (
+                        <DegradationRowDetail
+                          key={`${row.targetKey}-${selectedRunId}`}
+                          row={row}
+                          runId={selectedRunId}
+                          caseMap={caseMap}
+                          onClose={() => setExpanded(null)}
+                        />
                       ) : null}
-                    </div>
-                  </CardContent>
-                </Card>
-
-                {Object.keys(liveProgress).length > 0 ? (
-                  <div className='grid gap-4 md:grid-cols-2'>
-                    {Object.values(liveProgress).map((item) => {
-                      const caseMeta = caseMap.get(item.caseKey)
-                      const res = item.result
-                      return (
-                        <Card key={item.caseKey}>
-                          <CardHeader className='pb-3'>
-                            <div className='flex items-center justify-between gap-2'>
-                              <CardTitle className='text-base'>
-                                {caseMeta?.title ?? item.caseKey}
-                              </CardTitle>
-                              {item.status === 'running' ? (
-                                <Badge variant='secondary'>
-                                  <Loader2 className='mr-1 size-3 animate-spin' />
-                                  {t('Running')}
-                                </Badge>
-                              ) : null}
-                              {item.status === 'pending' ? (
-                                <Badge variant='outline'>{t('Queued')}</Badge>
-                              ) : null}
-                              {item.status === 'canceled' ? (
-                                <Badge variant='outline'>{t('Canceled')}</Badge>
-                              ) : null}
-                              {res ? (
-                                <ResultStatusBadge status={res.status} />
-                              ) : null}
-                              {!res && item.status === 'error' ? (
-                                <Badge variant='destructive'>
-                                  <AlertCircle className='mr-1 size-3' />
-                                  {t('Error')}
-                                </Badge>
-                              ) : null}
-                            </div>
-                            {res?.summary ? (
-                              <CardDescription>{res.summary}</CardDescription>
-                            ) : null}
-                            {!res?.summary && item.error ? (
-                              <CardDescription className='text-destructive'>
-                                {item.error}
-                              </CardDescription>
-                            ) : null}
-                          </CardHeader>
-                          {res ? (
-                            <CardContent className='space-y-3'>
-                              {res.artifact_type === 'svg' &&
-                              res.artifact_content ? (
-                                <SvgSandboxFrame
-                                  svg={res.artifact_content}
-                                  title={caseMeta?.title ?? item.caseKey}
-                                  heightClassName='h-56'
-                                />
-                              ) : null}
-                              {res.artifact_type !== 'svg' &&
-                              res.artifact_content ? (
-                                <pre className='bg-muted/50 max-h-40 overflow-auto rounded-lg border p-2.5 text-xs break-words whitespace-pre-wrap'>
-                                  {res.artifact_content}
-                                </pre>
-                              ) : null}
-                              <div className='flex items-center justify-between text-xs'>
-                                <div className='text-muted-foreground flex items-center gap-3'>
-                                  {res.score != null ? (
-                                    <span className='text-foreground flex items-center gap-1 font-medium'>
-                                      <CheckCircle2 className='size-3.5 text-emerald-500' />
-                                      {t('Score')}:{' '}
-                                      {formatNumber(res.score, locale)}
-                                    </span>
-                                  ) : null}
-                                  <span>
-                                    {formatNumber(res.latency_ms, locale)} ms
-                                  </span>
-                                </div>
-                                <Button
-                                  size='sm'
-                                  variant='ghost'
-                                  onClick={() => setSelectedResult(res)}
-                                >
-                                  {t('Details')}
-                                </Button>
-                              </div>
-                            </CardContent>
-                          ) : null}
-                        </Card>
-                      )
-                    })}
-                  </div>
-                ) : null}
-
-                <div className='space-y-3'>
-                  <h3 className='text-base font-semibold'>
-                    {t('My Self-Test History')}
-                  </h3>
-                  {historyQuery.isError ? (
-                    <ErrorState
-                      description={
-                        historyQuery.error instanceof Error
-                          ? historyQuery.error.message
-                          : undefined
-                      }
-                      onRetry={() => void historyQuery.refetch()}
-                    />
-                  ) : null}
-                  {!historyQuery.isError && historyQuery.isLoading ? (
-                    <LoadingState />
-                  ) : null}
-                  {!historyQuery.isError && !historyQuery.isLoading ? (
-                    <SelfTestHistoryList
-                      suite='degradation'
-                      items={historyQuery.data ?? []}
-                      onSelectResult={setSelectedResult}
-                    />
-                  ) : null}
-                </div>
-              </TabsContent>
-            ) : null}
-          </Tabs>
+                    </article>
+                  )
+                })}
+              </div>
+            )}
+          </div>
         ) : null}
-
-        <DegradationResultDetailDialog
-          result={selectedResult}
-          caseMap={caseMap}
-          onClose={() => setSelectedResult(null)}
-        />
       </SectionPageLayout.Content>
     </SectionPageLayout>
   )
