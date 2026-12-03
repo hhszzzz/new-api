@@ -74,6 +74,8 @@ func TestPromptAuditSettingValidation(t *testing.T) {
 		{name: "valid", mutate: func(*PromptAuditSetting) {}},
 		{name: "token optional for private nodes", mutate: func(setting *PromptAuditSetting) { setting.Endpoints[0].Token = "" }},
 		{name: "invalid mode", mutate: func(setting *PromptAuditSetting) { setting.Mode = "audit" }, wantErr: "mode"},
+		{name: "invalid resume input mode", mutate: func(setting *PromptAuditSetting) { setting.ResumeMode = "audit" }, wantErr: "resume input"},
+		{name: "invalid resume output mode", mutate: func(setting *PromptAuditSetting) { setting.ResumeOutputMode = "audit" }, wantErr: "resume output"},
 		{name: "invalid URL", mutate: func(setting *PromptAuditSetting) { setting.Endpoints[0].BaseURL = "file:///tmp/reviewer" }, wantErr: "HTTP(S)"},
 		{name: "URL credentials", mutate: func(setting *PromptAuditSetting) { setting.Endpoints[0].BaseURL = "https://user:pass@example.com" }, wantErr: "credentials"},
 		{name: "URL query", mutate: func(setting *PromptAuditSetting) { setting.Endpoints[0].BaseURL = "https://example.com?q=secret" }, wantErr: "query"},
@@ -325,6 +327,22 @@ func TestAdministratorScopeAndRecordingOptionKeysReachTheFields(t *testing.T) {
 	assert.True(t, changed)
 	assert.False(t, GetSetting().IncludeAdmins)
 	assert.False(t, GetSetting().RecordAll)
+}
+
+func TestLegacyActiveModesPopulateResumeModes(t *testing.T) {
+	configured := validSetting()
+	configured.ResumeMode = ""
+	configured.ResumeOutputMode = ""
+	manager := config.NewConfigManager()
+	manager.Register("prompt_audit", &configured)
+
+	require.NoError(t, manager.LoadFromDB(map[string]string{
+		"prompt_audit.mode":        ModeBlocking,
+		"prompt_audit.output_mode": ModeAsyncAudit,
+	}))
+
+	assert.Equal(t, ModeBlocking, configured.ResumeMode)
+	assert.Equal(t, ModeAsyncAudit, configured.ResumeOutputMode)
 }
 
 func TestGroupSelection(t *testing.T) {

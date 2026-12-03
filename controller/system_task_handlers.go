@@ -69,18 +69,7 @@ func (modelLabInspectHandler) Type() string { return model.SystemTaskTypeModelLa
 
 func (modelLabInspectHandler) Enabled() bool {
 	cfg := model_lab_setting.GetSettingSnapshot()
-	if cfg == nil || !cfg.ScheduleEnabled {
-		return false
-	}
-	if !cfg.DegradationEnabled && !cfg.FingerprintEnabled {
-		return false
-	}
-	for _, t := range cfg.InspectionTargets {
-		if t.Enabled {
-			return true
-		}
-	}
-	return false
+	return cfg != nil && cfg.ScheduleEnabled && cfg.HasScheduledInspectionTarget()
 }
 
 func (modelLabInspectHandler) Interval() time.Duration {

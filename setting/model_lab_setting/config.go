@@ -281,6 +281,24 @@ func (s *Setting) CanSelfTest(role int, userGroups []string) bool {
 	return matchesVisibility(s.SelfTestVisibility, s.SelfTestAllowedGroups, role, userGroups)
 }
 
+func (s *Setting) HasScheduledInspectionTarget() bool {
+	if s == nil || !s.DegradationEnabled && !s.FingerprintEnabled {
+		return false
+	}
+	for _, target := range s.InspectionTargets {
+		if !target.Enabled {
+			continue
+		}
+		if s.DegradationEnabled && slices.Contains(target.Suites, SuiteDegradation) {
+			return true
+		}
+		if s.FingerprintEnabled && slices.Contains(target.Suites, SuiteFingerprint) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchesVisibility(visibility string, allowedGroups []string, role int, userGroups []string) bool {
 	if role >= common.RoleRootUser {
 		return visibility != VisibilityDisabled

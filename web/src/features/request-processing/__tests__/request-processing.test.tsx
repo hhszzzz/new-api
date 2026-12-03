@@ -823,7 +823,9 @@ test('built-in policies appear in the unified table and picker without routing o
   expect(within(dialog).getByText('Built-in')).toBeVisible()
   expect(router.state.location.pathname).toBe('/request-processing')
 
-  await user.click(within(dialog).getByRole('button', { name: 'Other plugins' }))
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Other plugins' })
+  )
   expect(
     await screen.findByRole('dialog', { name: 'Add request processing' })
   ).toBeVisible()
@@ -854,9 +856,7 @@ test('scoped admin only sees permitted built-in policies and skips plugin API re
   expect(
     screen.queryByRole('button', { name: 'Protocol conversion' })
   ).toBeNull()
-  expect(
-    screen.queryByRole('button', { name: 'Distribution risk' })
-  ).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Distribution risk' })).toBeNull()
   expect(screen.queryByRole('button', { name: 'Dry run' })).toBeNull()
   const requestedUrls = getSpy.mock.calls.map(([url]) => url)
   expect(requestedUrls).toEqual(
@@ -877,9 +877,7 @@ test('scoped admin only sees permitted built-in policies and skips plugin API re
   expect(
     within(picker).queryByRole('button', { name: /Request filter/ })
   ).toBeNull()
-  await user.click(
-    within(picker).getByRole('button', { name: /Prompt audit/ })
-  )
+  await user.click(within(picker).getByRole('button', { name: /Prompt audit/ }))
   await screen.findByRole('dialog', { name: /Prompt audit/ })
   expect(router.state.location.pathname).toBe('/request-processing')
 })
@@ -927,7 +925,9 @@ test('built-in policy opens in modal from table row without back button and clos
     )
   )
   await waitFor(() =>
-    expect(screen.queryByRole('dialog', { name: /Distribution risk/ })).toBeNull()
+    expect(
+      screen.queryByRole('dialog', { name: /Distribution risk/ })
+    ).toBeNull()
   )
 })
 
@@ -1102,6 +1102,68 @@ test('built-in rows render switches, stage labels, accurate scopes, and toggle i
   )
 })
 
+test('re-enables prompt audit with its persisted modes after a page reload', async () => {
+  const persistedConfig = {
+    ...defaultPromptAuditConfig,
+    mode: 'off',
+    output_mode: 'off',
+    resume_mode: 'blocking',
+    resume_output_mode: 'blocking',
+    endpoints: [
+      {
+        id: 'primary',
+        name: 'Guard',
+        base_url: 'https://guard.example.com',
+        model: 'qwen3guard',
+        timeout_ms: 5000,
+        input_limit: 8192,
+        concurrency: 2,
+        enabled: true,
+        has_token: true,
+        purpose: 'classify',
+        protocol: 'qwen3guard',
+        directions: ['input', 'output'],
+      },
+    ],
+  }
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/prompt-audit/config') {
+      return { data: { success: true, data: persistedConfig } }
+    }
+    const matched = mockCommonGet(url)
+    if (matched) return matched
+    throw new Error(`Unexpected GET ${url}`)
+  })
+  const putSpy = vi.spyOn(api, 'put').mockImplementation(async (url, body) => {
+    if (url === '/api/prompt-audit/config') {
+      return {
+        data: {
+          success: true,
+          data: { ...persistedConfig, ...(body as object) },
+        },
+      }
+    }
+    throw new Error(`Unexpected PUT ${url}`)
+  })
+
+  const user = userEvent.setup()
+  renderInstances()
+  await screen.findByText('Block secrets')
+
+  const auditSwitch = screen.getByRole('switch', {
+    name: 'Enable Prompt audit',
+  })
+  expect(auditSwitch).not.toBeChecked()
+  await user.click(auditSwitch)
+
+  await waitFor(() =>
+    expect(putSpy).toHaveBeenCalledWith('/api/prompt-audit/config', {
+      mode: 'blocking',
+      output_mode: 'blocking',
+    })
+  )
+})
+
 test('enabling prompt audit without an enabled audit model opens the configuration modal instead of failing', async () => {
   const user = userEvent.setup()
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
@@ -1203,6 +1265,76 @@ test('prompt audit dialog keeps wordlist toggle out of scopes, opens advanced di
   )
 })
 
+test('settings dialog restores persisted blocking modes after loading with audit off', async () => {
+  const persistedConfig = {
+    ...defaultPromptAuditConfig,
+    mode: 'off',
+    output_mode: 'off',
+    resume_mode: 'blocking',
+    resume_output_mode: 'blocking',
+    endpoints: [
+      {
+        id: 'primary',
+        name: 'Guard',
+        base_url: 'https://guard.example.com',
+        model: 'qwen3guard',
+        timeout_ms: 5000,
+        input_limit: 8192,
+        concurrency: 2,
+        enabled: true,
+        has_token: true,
+        purpose: 'classify',
+        protocol: 'qwen3guard',
+        directions: ['input', 'output'],
+      },
+    ],
+  }
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/prompt-audit/config') {
+      return { data: { success: true, data: persistedConfig } }
+    }
+    const matched = mockCommonGet(url)
+    if (matched) return matched
+    throw new Error(`Unexpected GET ${url}`)
+  })
+  const putSpy = vi.spyOn(api, 'put').mockImplementation(async (url, body) => {
+    if (url === '/api/prompt-audit/config') {
+      return {
+        data: {
+          success: true,
+          data: { ...persistedConfig, ...(body as object) },
+        },
+      }
+    }
+    throw new Error(`Unexpected PUT ${url}`)
+  })
+
+  const user = userEvent.setup()
+  renderInstances()
+  await screen.findByText('Block secrets')
+  await user.click(screen.getByRole('button', { name: 'Prompt audit' }))
+
+  const dialog = await screen.findByRole('dialog', { name: /Prompt audit/ })
+  const auditSwitch = await within(dialog).findByRole('switch', {
+    name: 'Enable Prompt audit',
+  })
+  expect(auditSwitch).not.toBeChecked()
+  await user.click(auditSwitch)
+  expect(auditSwitch).toBeChecked()
+  const saveButton = within(dialog).getByRole('button', { name: 'Save' })
+  await waitFor(() => expect(saveButton).toBeEnabled())
+  await user.click(saveButton)
+
+  await waitFor(() => expect(putSpy).toHaveBeenCalledOnce())
+  const putBody = putSpy.mock.calls[0]?.[1] as Record<string, unknown>
+  expect(putBody).toMatchObject({
+    mode: 'blocking',
+    output_mode: 'blocking',
+    resume_mode: 'blocking',
+    resume_output_mode: 'blocking',
+  })
+})
+
 test('wordlists dialog places enabled switch in footer and import button beside tabs', async () => {
   const user = userEvent.setup()
   const putSpy = vi.spyOn(api, 'put').mockImplementation(async (url, body) => {
@@ -1232,9 +1364,9 @@ test('wordlists dialog places enabled switch in footer and import button beside 
   expect(
     within(dialog).getByRole('button', { name: 'Import wordlist' })
   ).toBeVisible()
-  expect(within(dialog).getAllByRole('button', { name: 'Close' }).length).toBeGreaterThanOrEqual(
-    1
-  )
+  expect(
+    within(dialog).getAllByRole('button', { name: 'Close' }).length
+  ).toBeGreaterThanOrEqual(1)
 
   await user.click(footerSwitch)
   await waitFor(() =>

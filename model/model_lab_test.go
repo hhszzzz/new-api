@@ -128,6 +128,26 @@ func runModelLabStorageSuite(t *testing.T, db *gorm.DB, expectMySQLLongText bool
 	require.Len(t, results, 1)
 	assert.Equal(t, largeSVG, string(results[0].ArtifactContent))
 
+	for _, failedRun := range []ModelLabRun{
+		{
+			RunID: "run-crossdb-failed", Mode: ModelLabModeBoard, Suite: "degradation",
+			Status: ModelLabRunFailed, StartedAt: now - 5, FinishedAt: now,
+		},
+		{
+			RunID: "run-crossdb-canceled", Mode: ModelLabModeBoard, Suite: "degradation",
+			Status: ModelLabRunCanceled, StartedAt: now - 3, FinishedAt: now,
+		},
+	} {
+		require.NoError(t, CreateModelLabRun(ctx, &failedRun))
+	}
+
+	completedRuns, err := ListCompletedBoardRuns(ctx, "degradation", 10)
+	require.NoError(t, err)
+	require.Len(t, completedRuns, 3)
+	assert.Equal(t, ModelLabRunCanceled, completedRuns[0].Status)
+	assert.Equal(t, ModelLabRunFailed, completedRuns[1].Status)
+	assert.Equal(t, ModelLabRunSucceeded, completedRuns[2].Status)
+
 	// Expired retention cleanup
 	oldRun := &ModelLabRun{
 		RunID:      "run-expired-1",

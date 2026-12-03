@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Save } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -68,7 +68,6 @@ import type {
   PromptAuditCategory,
   PromptAuditConfig,
   PromptAuditConfigUpdate,
-  PromptAuditMode,
 } from './types'
 
 function promptAuditConfigDraft(
@@ -79,6 +78,9 @@ function promptAuditConfigDraft(
     word_filter_enabled: config.word_filter_enabled ?? true,
     mode: config.mode,
     output_mode: config.output_mode ?? 'off',
+    resume_mode: config.resume_mode ?? config.mode,
+    resume_output_mode:
+      config.resume_output_mode ?? config.output_mode ?? 'off',
     blocking_latest_turn_only: config.blocking_latest_turn_only ?? true,
     probe_block_enabled: config.probe_block_enabled ?? false,
     probe_phrases: config.probe_phrases ?? [],
@@ -141,10 +143,6 @@ function PromptAuditSettingsForm({
   const [endpoints, setEndpoints] = useState<PromptAuditEndpointDraft[]>(() =>
     promptAuditEndpointDrafts(initialConfig.endpoints)
   )
-  const previousModesRef = useRef<{
-    mode: PromptAuditMode
-    output_mode: PromptAuditMode
-  } | null>(null)
   const persistedEndpointIDs = new Set(
     initialConfig.endpoints.map((model) => model.id)
   )
@@ -229,7 +227,17 @@ function PromptAuditSettingsForm({
   })
 
   const updateConfig = (patch: Partial<PromptAuditConfigUpdate>) => {
-    setConfig((current) => ({ ...current, ...patch }))
+    setConfig((current) => {
+      const next = { ...current, ...patch }
+      if (
+        (patch.mode !== undefined || patch.output_mode !== undefined) &&
+        (next.mode !== 'off' || (next.output_mode ?? 'off') !== 'off')
+      ) {
+        next.resume_mode = next.mode
+        next.resume_output_mode = next.output_mode ?? 'off'
+      }
+      return next
+    })
   }
 
   const updateEndpoint = (
@@ -304,18 +312,31 @@ function PromptAuditSettingsForm({
   const handleToggleModelAudit = (checked: boolean) => {
     if (!checked) {
       const outputMode = config.output_mode ?? 'off'
-      if (config.mode !== 'off' || outputMode !== 'off') {
-        previousModesRef.current = {
-          mode: config.mode,
-          output_mode: outputMode,
-        }
-      }
-      updateConfig({ mode: 'off', output_mode: 'off' })
+      updateConfig({
+        mode: 'off',
+        output_mode: 'off',
+        resume_mode:
+          config.mode !== 'off' || outputMode !== 'off'
+            ? config.mode
+            : (config.resume_mode ?? 'off'),
+        resume_output_mode:
+          config.mode !== 'off' || outputMode !== 'off'
+            ? outputMode
+            : (config.resume_output_mode ?? 'off'),
+      })
       return
     }
-    const prev = previousModesRef.current
+    const prev = {
+      mode: config.resume_mode ?? 'off',
+      output_mode: config.resume_output_mode ?? 'off',
+    }
     if (prev && (prev.mode !== 'off' || prev.output_mode !== 'off')) {
-      updateConfig({ mode: prev.mode, output_mode: prev.output_mode })
+      updateConfig({
+        mode: prev.mode,
+        output_mode: prev.output_mode,
+        resume_mode: prev.mode,
+        resume_output_mode: prev.output_mode,
+      })
       return
     }
     const hasInputNode = endpoints.some(
@@ -333,10 +354,20 @@ function PromptAuditSettingsForm({
           endpoint.directions.includes('output'))
     )
     if (!hasInputNode && hasOutputNode) {
-      updateConfig({ mode: 'off', output_mode: 'async_audit' })
+      updateConfig({
+        mode: 'off',
+        output_mode: 'async_audit',
+        resume_mode: 'off',
+        resume_output_mode: 'async_audit',
+      })
       return
     }
-    updateConfig({ mode: 'async_audit', output_mode: 'off' })
+    updateConfig({
+      mode: 'async_audit',
+      output_mode: 'off',
+      resume_mode: 'async_audit',
+      resume_output_mode: 'off',
+    })
   }
 
   if (layout === 'dialog') {

@@ -124,6 +124,8 @@ export interface PromptAuditConfig {
   word_filter_enabled?: boolean
   mode: PromptAuditMode
   output_mode: PromptAuditMode
+  resume_mode?: PromptAuditMode
+  resume_output_mode?: PromptAuditMode
   blocking_latest_turn_only: boolean
   probe_block_enabled?: boolean
   probe_phrases?: string[]

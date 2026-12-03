@@ -155,6 +155,38 @@ func hasGroupIntersection(a, b []string) bool {
 
 const boardTimelineWindowLimit = 48
 
+func modelLabScheduleEnabled(cfg *model_lab_setting.Setting) bool {
+	return cfg != nil && cfg.ScheduleEnabled && cfg.HasScheduledInspectionTarget()
+}
+
+func modelLabNextScheduledRunAt(cfg *model_lab_setting.Setting, latestTask *model.SystemTask, now int64) int64 {
+	if !modelLabScheduleEnabled(cfg) {
+		return 0
+	}
+	if latestTask == nil {
+		// The scheduler creates the first task on its next pass when there is no
+		// previous task row, rather than waiting one full interval.
+		return now
+	}
+	if latestTask.Status == model.SystemTaskStatusPending || latestTask.Status == model.SystemTaskStatusRunning {
+		return 0
+	}
+
+	intervalMinutes := max(cfg.ScheduleIntervalMinutes, 30)
+	base := latestTask.UpdatedAt
+	if base <= 0 {
+		base = latestTask.CreatedAt
+	}
+	if base <= 0 {
+		return now
+	}
+	nextRunAt := base + int64(intervalMinutes)*60
+	if nextRunAt <= now {
+		return now
+	}
+	return nextRunAt
+}
+
 type modelLabTimelineRunDTO struct {
 	RunID      string `json:"run_id"`
 	Status     string `json:"status"`
@@ -288,24 +320,14 @@ func GetModelLabBoard(c *gin.Context) {
 	}
 
 	var nextRunAt int64
-	if cfg.ScheduleEnabled && cfg.ScheduleIntervalMinutes > 0 {
-		intervalSec := int64(cfg.ScheduleIntervalMinutes) * 60
-		now := time.Now().Unix()
-		var base int64
-		if latestRunDTO != nil {
-			base = latestRunDTO.StartedAt
-			if base <= 0 {
-				base = latestRunDTO.FinishedAt
-			}
-		}
-		if base > 0 {
-			nextRunAt = base + intervalSec
-			if nextRunAt <= now {
-				missed := (now - nextRunAt) / intervalSec
-				nextRunAt += (missed + 1) * intervalSec
-			}
-		} else {
-			nextRunAt = now + intervalSec
+	if modelLabScheduleEnabled(cfg) {
+		latestTasks, err := model.GetLatestSystemTasks([]string{model.SystemTaskTypeModelLabInspect})
+		if err == nil {
+			nextRunAt = modelLabNextScheduledRunAt(
+				cfg,
+				latestTasks[model.SystemTaskTypeModelLabInspect],
+				time.Now().Unix(),
+			)
 		}
 	}
 
@@ -327,7 +349,7 @@ func GetModelLabBoard(c *gin.Context) {
 			"timeline_runs":   timelineRunsDTO,
 			"timeline_points": timelinePointsDTO,
 			"schedule": gin.H{
-				"enabled":          cfg.ScheduleEnabled,
+				"enabled":          modelLabScheduleEnabled(cfg),
 				"interval_minutes": cfg.ScheduleIntervalMinutes,
 				"next_run_at":      nextRunAt,
 			},

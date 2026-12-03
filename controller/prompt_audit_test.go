@@ -32,19 +32,54 @@ func TestPromptAuditEndpointTokensAreWriteOnlyAndSurviveIDRename(t *testing.T) {
 	assert.Equal(t, "new-id", merged[0].ID)
 	assert.Equal(t, "top-secret-token", merged[0].Token)
 
-	response := promptAuditConfigResponse(prompt_audit_setting.PromptAuditSetting{Endpoints: merged})
+	response := promptAuditConfigResponse(prompt_audit_setting.PromptAuditSetting{
+		Endpoints: merged, ResumeMode: prompt_audit_setting.ModeBlocking,
+		ResumeOutputMode: prompt_audit_setting.ModeAsyncAudit,
+	})
 	encoded, err := common.Marshal(response)
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "top-secret-token")
 	assert.Contains(t, string(encoded), `"has_token":true`)
 	assert.Contains(t, string(encoded), `"enabled_categories":[]`)
 	assert.Contains(t, string(encoded), `"groups":[]`)
+	assert.Contains(t, string(encoded), `"resume_mode":"blocking"`)
+	assert.Contains(t, string(encoded), `"resume_output_mode":"async_audit"`)
 
 	clear := ""
 	updates[0].Token = &clear
 	cleared := mergePromptAuditEndpointUpdates(current, updates)
 	require.Len(t, cleared, 1)
 	assert.Empty(t, cleared[0].Token)
+}
+
+func TestPromptAuditResumeModesSurviveDisableAndReload(t *testing.T) {
+	current := prompt_audit_setting.PromptAuditSetting{
+		Mode:             prompt_audit_setting.ModeBlocking,
+		OutputMode:       prompt_audit_setting.ModeAsyncAudit,
+		ResumeMode:       prompt_audit_setting.ModeOff,
+		ResumeOutputMode: prompt_audit_setting.ModeOff,
+	}
+	proposed := current
+	proposed.Mode = prompt_audit_setting.ModeOff
+	proposed.OutputMode = prompt_audit_setting.ModeOff
+	off := prompt_audit_setting.ModeOff
+	update := promptAuditConfigUpdate{Mode: &off, OutputMode: &off}
+
+	resumeMode, resumeOutputMode, err := resolvePromptAuditResumeModes(current, proposed, update)
+	require.NoError(t, err)
+	assert.Equal(t, prompt_audit_setting.ModeBlocking, resumeMode)
+	assert.Equal(t, prompt_audit_setting.ModeAsyncAudit, resumeOutputMode)
+
+	// A fresh handler sees the persisted off state and must retain the saved
+	// modes instead of depending on component memory from before the reload.
+	reloaded := prompt_audit_setting.PromptAuditSetting{
+		Mode: prompt_audit_setting.ModeOff, OutputMode: prompt_audit_setting.ModeOff,
+		ResumeMode: resumeMode, ResumeOutputMode: resumeOutputMode,
+	}
+	resumeMode, resumeOutputMode, err = resolvePromptAuditResumeModes(reloaded, reloaded, promptAuditConfigUpdate{})
+	require.NoError(t, err)
+	assert.Equal(t, prompt_audit_setting.ModeBlocking, resumeMode)
+	assert.Equal(t, prompt_audit_setting.ModeAsyncAudit, resumeOutputMode)
 }
 
 func TestUpdatePromptAuditConfigRejectsOversizedBody(t *testing.T) {

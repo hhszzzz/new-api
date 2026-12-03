@@ -185,11 +185,6 @@ export function RequestProcessing(props: RequestProcessingProps = {}) {
   const previousProtocolConversionRef = useRef<'lossless' | 'safe' | 'lossy'>(
     'safe'
   )
-  const previousAuditModesRef = useRef<{
-    mode: PromptAuditMode
-    output_mode: PromptAuditMode
-  } | null>(null)
-
   const activeBuiltinId =
     selectedBuiltin.sourceInitial === props.initialBuiltin
       ? selectedBuiltin.id
@@ -494,11 +489,7 @@ export function RequestProcessing(props: RequestProcessingProps = {}) {
         queryClient.setQueryData<SystemOptionsResponse | undefined>(
           ['system-options'],
           (current) =>
-            patchSystemOptionsData(
-              current,
-              'global.protocol_policy',
-              nextValue
-            )
+            patchSystemOptionsData(current, 'global.protocol_policy', nextValue)
         )
         void queryClient.invalidateQueries({ queryKey: ['system-options'] })
         void queryClient.invalidateQueries({ queryKey: ['protocol-catalog'] })
@@ -547,13 +538,6 @@ export function RequestProcessing(props: RequestProcessingProps = {}) {
         output_mode: PromptAuditMode
       }
       if (!checked) {
-        const outputMode = auditConfig.output_mode ?? 'off'
-        if (auditConfig.mode !== 'off' || outputMode !== 'off') {
-          previousAuditModesRef.current = {
-            mode: auditConfig.mode,
-            output_mode: outputMode,
-          }
-        }
         payload = { mode: 'off', output_mode: 'off' }
       } else {
         const endpoints = auditConfig.endpoints ?? []
@@ -576,21 +560,24 @@ export function RequestProcessing(props: RequestProcessingProps = {}) {
           openBuiltin('prompt-audit')
           return
         }
-        if (!auditConfig.all_groups && (auditConfig.groups ?? []).length === 0) {
+        if (
+          !auditConfig.all_groups &&
+          (auditConfig.groups ?? []).length === 0
+        ) {
           toast.info(t('Select at least one group or enable all groups.'))
           openBuiltin('prompt-audit')
           return
         }
-        const prev = previousAuditModesRef.current
+        const resumeMode = auditConfig.resume_mode ?? 'off'
+        const resumeOutputMode = auditConfig.resume_output_mode ?? 'off'
         let nextMode: PromptAuditMode = 'off'
         if (hasInputNode) {
-          nextMode =
-            prev && prev.mode !== 'off' ? prev.mode : 'async_audit'
+          nextMode = resumeMode !== 'off' ? resumeMode : 'async_audit'
         }
         let nextOutputMode: PromptAuditMode = 'off'
         if (hasOutputNode) {
-          if (prev && prev.output_mode !== 'off') {
-            nextOutputMode = prev.output_mode
+          if (resumeOutputMode !== 'off') {
+            nextOutputMode = resumeOutputMode
           } else if (!hasInputNode) {
             nextOutputMode = 'async_audit'
           }

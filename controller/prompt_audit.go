@@ -47,6 +47,8 @@ type promptAuditConfigUpdate struct {
 	WordFilterEnabled      *bool                                                      `json:"word_filter_enabled"`
 	Mode                   *string                                                    `json:"mode"`
 	OutputMode             *string                                                    `json:"output_mode"`
+	ResumeMode             *string                                                    `json:"resume_mode"`
+	ResumeOutputMode       *string                                                    `json:"resume_output_mode"`
 	BlockingLatestTurnOnly *bool                                                      `json:"blocking_latest_turn_only"`
 	ProbeBlockEnabled      *bool                                                      `json:"probe_block_enabled"`
 	ProbePhrases           *[]string                                                  `json:"probe_phrases"`
@@ -205,6 +207,20 @@ func UpdatePromptAuditConfig(c *gin.Context) {
 	}
 	if update.OutputMode != nil {
 		values["prompt_audit.output_mode"] = *update.OutputMode
+		proposed.OutputMode = *update.OutputMode
+	}
+	resumeMode, resumeOutputMode, err := resolvePromptAuditResumeModes(current, proposed, update)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	proposed.ResumeMode = resumeMode
+	proposed.ResumeOutputMode = resumeOutputMode
+	if update.ResumeMode != nil || resumeMode != current.ResumeMode {
+		values["prompt_audit.resume_mode"] = resumeMode
+	}
+	if update.ResumeOutputMode != nil || resumeOutputMode != current.ResumeOutputMode {
+		values["prompt_audit.resume_output_mode"] = resumeOutputMode
 	}
 	if update.BlockingLatestTurnOnly != nil {
 		values["prompt_audit.blocking_latest_turn_only"] = strconv.FormatBool(*update.BlockingLatestTurnOnly)
@@ -322,6 +338,50 @@ func UpdatePromptAuditConfig(c *gin.Context) {
 	}
 	setting := prompt_audit_setting.GetSetting()
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": promptAuditConfigResponse(setting)})
+}
+
+func resolvePromptAuditResumeModes(
+	current, proposed prompt_audit_setting.PromptAuditSetting,
+	update promptAuditConfigUpdate,
+) (string, string, error) {
+	resumeMode := strings.ToLower(strings.TrimSpace(current.ResumeMode))
+	if resumeMode == "" {
+		resumeMode = strings.ToLower(strings.TrimSpace(current.Mode))
+	}
+	resumeOutputMode := strings.ToLower(strings.TrimSpace(current.ResumeOutputMode))
+	if resumeOutputMode == "" {
+		resumeOutputMode = strings.ToLower(strings.TrimSpace(current.OutputMode))
+	}
+	if update.ResumeMode != nil {
+		resumeMode = strings.ToLower(strings.TrimSpace(*update.ResumeMode))
+		if !validPromptAuditMode(resumeMode) {
+			return "", "", errors.New("invalid prompt audit resume mode")
+		}
+	}
+	if update.ResumeOutputMode != nil {
+		resumeOutputMode = strings.ToLower(strings.TrimSpace(*update.ResumeOutputMode))
+		if !validPromptAuditMode(resumeOutputMode) {
+			return "", "", errors.New("invalid prompt audit resume output mode")
+		}
+	}
+
+	proposedMode := strings.ToLower(strings.TrimSpace(proposed.Mode))
+	proposedOutputMode := strings.ToLower(strings.TrimSpace(proposed.OutputMode))
+	if proposedMode != prompt_audit_setting.ModeOff || proposedOutputMode != prompt_audit_setting.ModeOff {
+		return proposedMode, proposedOutputMode, nil
+	}
+	if update.ResumeMode == nil && update.ResumeOutputMode == nil {
+		currentMode := strings.ToLower(strings.TrimSpace(current.Mode))
+		currentOutputMode := strings.ToLower(strings.TrimSpace(current.OutputMode))
+		if currentMode != prompt_audit_setting.ModeOff || currentOutputMode != prompt_audit_setting.ModeOff {
+			return currentMode, currentOutputMode, nil
+		}
+	}
+	return resumeMode, resumeOutputMode, nil
+}
+
+func validPromptAuditMode(mode string) bool {
+	return mode == prompt_audit_setting.ModeOff || mode == prompt_audit_setting.ModeAsyncAudit || mode == prompt_audit_setting.ModeBlocking
 }
 
 // rejectPromptAuditSelfReference refuses an enabled audit endpoint that points
@@ -893,7 +953,9 @@ func DeletePromptAudits(c *gin.Context) {
 func promptAuditConfigResponse(setting prompt_audit_setting.PromptAuditSetting) gin.H {
 	return gin.H{
 		"scope_policies": setting.EffectiveScopePolicies(), "word_filter_enabled": globalsetting.ShouldCheckPromptSensitive(),
-		"mode": setting.Mode, "output_mode": setting.OutputMode, "manual_wordlist_action": setting.ManualWordlistAction,
+		"mode": setting.Mode, "output_mode": setting.OutputMode,
+		"resume_mode": setting.ResumeMode, "resume_output_mode": setting.ResumeOutputMode,
+		"manual_wordlist_action":         setting.ManualWordlistAction,
 		"blocking_latest_turn_only":      setting.BlockingLatestTurnOnly,
 		"probe_block_enabled":            setting.ProbeBlockEnabled,
 		"probe_phrases":                  append([]string{}, setting.ProbePhrases...),

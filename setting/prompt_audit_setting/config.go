@@ -159,6 +159,8 @@ type PromptAuditSetting struct {
 	ScopePolicies          map[dto.PromptAuditScope]ScopePolicy `json:"scope_policies"`
 	Mode                   string                               `json:"mode"`
 	OutputMode             string                               `json:"output_mode"`
+	ResumeMode             string                               `json:"resume_mode"`
+	ResumeOutputMode       string                               `json:"resume_output_mode"`
 	BlockingLatestTurnOnly bool                                 `json:"blocking_latest_turn_only"`
 	ProbeBlockEnabled      bool                                 `json:"probe_block_enabled"`
 	ProbePhrases           []string                             `json:"probe_phrases"`
@@ -347,6 +349,12 @@ func (setting *PromptAuditSetting) ValidateConfig() error {
 	if strings.TrimSpace(setting.OutputMode) == "" {
 		setting.OutputMode = ModeOff
 	}
+	if strings.TrimSpace(setting.ResumeMode) == "" {
+		setting.ResumeMode = setting.Mode
+	}
+	if strings.TrimSpace(setting.ResumeOutputMode) == "" {
+		setting.ResumeOutputMode = setting.OutputMode
+	}
 	if setting.OutputMaxBytes == 0 {
 		setting.OutputMaxBytes = DefaultOutputMaxBytes
 	}
@@ -372,11 +380,20 @@ func (setting *PromptAuditSetting) ValidateConfig() error {
 	}
 	mode := strings.ToLower(strings.TrimSpace(setting.Mode))
 	outputMode := strings.ToLower(strings.TrimSpace(setting.OutputMode))
-	for label, value := range map[string]string{"input": mode, "output": outputMode} {
+	resumeMode := strings.ToLower(strings.TrimSpace(setting.ResumeMode))
+	resumeOutputMode := strings.ToLower(strings.TrimSpace(setting.ResumeOutputMode))
+	for label, value := range map[string]string{
+		"input":         mode,
+		"output":        outputMode,
+		"resume input":  resumeMode,
+		"resume output": resumeOutputMode,
+	} {
 		if value != ModeOff && value != ModeAsyncAudit && value != ModeBlocking {
 			return fmt.Errorf("prompt audit %s mode must be %q, %q, or %q", label, ModeOff, ModeAsyncAudit, ModeBlocking)
 		}
 	}
+	setting.ResumeMode = resumeMode
+	setting.ResumeOutputMode = resumeOutputMode
 	if action := normalizedWordlistAction(setting.ManualWordlistAction); action != WordlistActionBlock && action != WordlistActionReview {
 		return fmt.Errorf("manual wordlist action must be %q or %q", WordlistActionBlock, WordlistActionReview)
 	}
@@ -612,6 +629,14 @@ func (setting *PromptAuditSetting) PublishConfig() {
 	snapshot.OutputMode = strings.ToLower(strings.TrimSpace(snapshot.OutputMode))
 	if snapshot.OutputMode == "" {
 		snapshot.OutputMode = ModeOff
+	}
+	snapshot.ResumeMode = strings.ToLower(strings.TrimSpace(snapshot.ResumeMode))
+	if snapshot.ResumeMode == "" {
+		snapshot.ResumeMode = snapshot.Mode
+	}
+	snapshot.ResumeOutputMode = strings.ToLower(strings.TrimSpace(snapshot.ResumeOutputMode))
+	if snapshot.ResumeOutputMode == "" {
+		snapshot.ResumeOutputMode = snapshot.OutputMode
 	}
 	snapshot.ManualWordlistAction = normalizedWordlistAction(snapshot.ManualWordlistAction)
 	if snapshot.OutputMaxBytes == 0 {

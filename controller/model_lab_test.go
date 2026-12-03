@@ -30,7 +30,7 @@ func setupModelLabTestDB(t *testing.T) {
 	prevDB := model.DB
 	db, err := gorm.Open(sqlite.Open("file:model_lab_"+common.GetUUID()+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.ModelLabCase{}, &model.ModelLabRun{}, &model.ModelLabResult{}))
+	require.NoError(t, db.AutoMigrate(&model.ModelLabCase{}, &model.ModelLabRun{}, &model.ModelLabResult{}, &model.SystemTask{}))
 	model.DB = db
 	t.Cleanup(func() {
 		model.DB = prevDB
@@ -657,21 +657,33 @@ func TestModelLabBoardTimelineAndScheduleContract(t *testing.T) {
 	for i := range 3 {
 		runID := fmt.Sprintf("ml_tl_%d", i+1)
 		startedAt := baseStart + int64(i)*1800
+		runStatus := model.ModelLabRunSucceeded
+		resultStatus := model.ModelLabResultPassed
+		vipResultStatus := model.ModelLabResultPassed
+		if i == 1 {
+			runStatus = model.ModelLabRunFailed
+			resultStatus = model.ModelLabResultFailed
+			vipResultStatus = model.ModelLabResultFailed
+		}
 		require.NoError(t, model.CreateModelLabRun(ctx, &model.ModelLabRun{
 			RunID: runID, Mode: model.ModelLabModeBoard, Suite: model_lab_setting.SuiteDegradation,
-			Status: model.ModelLabRunSucceeded, StartedAt: startedAt, FinishedAt: startedAt + 12,
+			Status: runStatus, StartedAt: startedAt, FinishedAt: startedAt + 12,
 		}))
 		require.NoError(t, model.CreateModelLabResult(ctx, &model.ModelLabResult{
 			RunID: runID, Mode: model.ModelLabModeBoard, Suite: model_lab_setting.SuiteDegradation,
 			TargetPublicID: "t_public", DisplayName: "Claude Opus 4.6", ModelName: "claude-opus-4-6", GroupName: "default",
-			ProbeKey: "builtin:candy_reasoning", Status: model.ModelLabResultPassed, LatencyMs: 1200, CreatedAt: startedAt + 5,
+			ProbeKey: "builtin:candy_reasoning", Status: resultStatus, LatencyMs: 1200, CreatedAt: startedAt + 5,
 		}))
 		require.NoError(t, model.CreateModelLabResult(ctx, &model.ModelLabResult{
 			RunID: runID, Mode: model.ModelLabModeBoard, Suite: model_lab_setting.SuiteDegradation,
 			TargetPublicID: "t_vip", DisplayName: "VIP GPT", ModelName: "gpt-5.2", GroupName: "vip",
-			ProbeKey: "builtin:candy_reasoning", Status: model.ModelLabResultPassed, LatencyMs: 1500, CreatedAt: startedAt + 6,
+			ProbeKey: "builtin:candy_reasoning", Status: vipResultStatus, LatencyMs: 1500, CreatedAt: startedAt + 6,
 		}))
 	}
+	require.NoError(t, model.DB.Create(&model.SystemTask{
+		TaskID: "ml_timeline_scheduled_task", Type: model.SystemTaskTypeModelLabInspect,
+		Status: model.SystemTaskStatusSucceeded, CreatedAt: baseStart + 3500, UpdatedAt: baseStart + 3600,
+	}).Error)
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -701,6 +713,7 @@ func TestModelLabBoardTimelineAndScheduleContract(t *testing.T) {
 	require.Len(t, resp.Data.TimelineRuns, 3)
 	assert.Equal(t, "ml_tl_1", resp.Data.TimelineRuns[0].RunID)
 	assert.Equal(t, "ml_tl_3", resp.Data.TimelineRuns[2].RunID)
+	assert.Equal(t, model.ModelLabRunFailed, resp.Data.TimelineRuns[1].Status)
 	require.Len(t, resp.Data.TimelinePoints, 3)
 	for _, pt := range resp.Data.TimelinePoints {
 		assert.Equal(t, "t_public", pt.TargetPublicID)
@@ -710,6 +723,61 @@ func TestModelLabBoardTimelineAndScheduleContract(t *testing.T) {
 	assert.Equal(t, 30, resp.Data.Schedule.IntervalMinutes)
 	assert.Equal(t, baseStart+3*1800, resp.Data.Schedule.NextRunAt)
 	assert.Greater(t, resp.Data.Schedule.NextRunAt, now)
+}
+
+func TestModelLabNextScheduledRunAtFollowsSystemTaskScheduler(t *testing.T) {
+	cfg := &model_lab_setting.Setting{
+		DegradationEnabled:      true,
+		ScheduleEnabled:         true,
+		ScheduleIntervalMinutes: 30,
+		InspectionTargets: []model_lab_setting.InspectionTarget{{
+			Enabled: true, Suites: []string{model_lab_setting.SuiteDegradation},
+		}},
+	}
+
+	tests := []struct {
+		name string
+		task *model.SystemTask
+		now  int64
+		want int64
+	}{
+		{name: "first run is due now", now: 1000, want: 1000},
+		{
+			name: "pending run suppresses another scheduled time",
+			task: &model.SystemTask{Status: model.SystemTaskStatusPending, UpdatedAt: 900},
+			now:  1000,
+		},
+		{
+			name: "running run suppresses another scheduled time",
+			task: &model.SystemTask{Status: model.SystemTaskStatusRunning, UpdatedAt: 900},
+			now:  1000,
+		},
+		{
+			name: "finished task schedules from its update time",
+			task: &model.SystemTask{Status: model.SystemTaskStatusSucceeded, CreatedAt: 800, UpdatedAt: 900},
+			now:  1000, want: 2700,
+		},
+		{
+			name: "overdue failed task is due immediately",
+			task: &model.SystemTask{Status: model.SystemTaskStatusFailed, UpdatedAt: 100},
+			now:  5000, want: 5000,
+		},
+		{
+			name: "missing update time falls back to creation time",
+			task: &model.SystemTask{Status: model.SystemTaskStatusSucceeded, CreatedAt: 1000},
+			now:  1100, want: 2800,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, modelLabNextScheduledRunAt(cfg, test.task, test.now))
+		})
+	}
+
+	withoutTargets := *cfg
+	withoutTargets.InspectionTargets = []model_lab_setting.InspectionTarget{{Enabled: false, Suites: []string{model_lab_setting.SuiteDegradation}}}
+	assert.False(t, modelLabScheduleEnabled(&withoutTargets))
+	assert.Zero(t, modelLabNextScheduledRunAt(&withoutTargets, nil, 1000))
 }
 
 func TestModelLabSelfTestRejectsAccessTokenAndAdminPreviewGrade(t *testing.T) {

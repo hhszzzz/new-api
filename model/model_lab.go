@@ -323,7 +323,7 @@ func ListCompletedBoardRuns(ctx context.Context, suite string, limit int) ([]Mod
 		limit = 48
 	}
 	query := DB.WithContext(ctx).
-		Where("mode = ? AND status IN ?", ModelLabModeBoard, []string{ModelLabRunSucceeded, ModelLabRunPartial})
+		Where("mode = ? AND status IN ?", ModelLabModeBoard, []string{ModelLabRunSucceeded, ModelLabRunPartial, ModelLabRunFailed, ModelLabRunCanceled})
 	if suite != "" {
 		query = query.Where("suite IN ?", []string{suite, "all"})
 	}
