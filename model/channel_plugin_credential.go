@@ -232,9 +232,9 @@ func CacheUpdateChannelKey(id int, key string) {
 }
 
 // channelRelayConfig returns the relay routes of a task plugin channel's
-// plugin, nil for any other channel. It reads the setting without GetSetting,
-// which clears the stored setting when it is invalid, so a pricing read never
-// writes the channel.
+// plugin that are on for the channel, nil for any other channel. It reads the
+// settings without GetSetting or GetOtherSettings, which clear a stored
+// setting when it is invalid, so a pricing read never writes the channel.
 func channelRelayConfig(ch *Channel) *hostdto.AdvancedCustomConfig {
 	var setting hostdto.ChannelSettings
 	if ch.Type != constant.ChannelTypeTaskPlugin || ch.Setting == nil || common.UnmarshalJsonStr(*ch.Setting, &setting) != nil {
@@ -244,7 +244,32 @@ func channelRelayConfig(ch *Channel) *hostdto.AdvancedCustomConfig {
 	if !ok {
 		return nil
 	}
-	return plugin.Meta.RelayConfig()
+	var otherSettings hostdto.ChannelOtherSettings
+	if ch.OtherSettings != "" {
+		_ = common.UnmarshalJsonStr(ch.OtherSettings, &otherSettings)
+	}
+	return ChannelRelayConfigFromPlugin(plugin, otherSettings.PluginConfig, otherSettings.PluginRoutes)
+}
+
+// ChannelRelayConfigFromPlugin converts a plugin's independent relay DTO into
+// the host channel settings DTO used by the relay and channel-selection layers.
+func ChannelRelayConfigFromPlugin(plugin *jsplugin.LoadedPlugin, pluginConfig []byte, routeToggles map[string]bool) *hostdto.AdvancedCustomConfig {
+	if plugin == nil {
+		return nil
+	}
+	relayConfig := plugin.Meta.ChannelRelayConfig(plugin.ChannelConfigFor(pluginConfig), routeToggles)
+	if relayConfig == nil {
+		return nil
+	}
+	raw, err := common.Marshal(relayConfig)
+	if err != nil {
+		return nil
+	}
+	var hostConfig hostdto.AdvancedCustomConfig
+	if err := common.Unmarshal(raw, &hostConfig); err != nil {
+		return nil
+	}
+	return &hostConfig
 }
 
 // UpdateScheduledChannelLocked persists a completed scheduled result. update

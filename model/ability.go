@@ -86,6 +86,18 @@ func GetGroupEnabledAbilities(group string) []Ability {
 	return abilities
 }
 
+// IsModelConfiguredForGroups checks enabled and disabled channel abilities for
+// the requested model and its routing name.
+func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error) {
+	names := []string{modelName}
+	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+		names = append(names, normalized)
+	}
+	var ability Ability
+	result := DB.Select("channel_id").Where(map[string]any{"group": groups, "model": names}).Limit(1).Find(&ability)
+	return result.RowsAffected > 0, result.Error
+}
+
 func GetEnabledModels() []string {
 	var models []string
 	// Find distinct models
@@ -335,13 +347,22 @@ func findEligibleChannelAbilities(group, abilityModel, requestModel, requestPath
 			continue
 		}
 		usableCandidates++
-		if requestPath != "" && channel.Type == constant.ChannelTypeAdvancedCustom {
-			config := channel.GetOtherSettings().AdvancedCustom
-			if _, matched := channel.MatchAdvancedCustomRoute(requestPath, requestModel, config); !matched {
+		if requestPath != "" {
+			pathMatches := true
+			switch channel.Type {
+			case constant.ChannelTypeAdvancedCustom:
+				config := channel.GetOtherSettings().AdvancedCustom
+				_, pathMatches = channel.MatchAdvancedCustomRoute(requestPath, requestModel, config)
+			case constant.ChannelTypeTaskPlugin:
+				if candidateFilter == nil {
+					pathMatches = providerChannelServes(channel, requestPath, requestModel)
+				}
+			}
+			if !pathMatches {
 				continue
 			}
+			pathKept++
 		}
-		pathKept++
 		if candidateFilter != nil && !candidateFilter(channel) {
 			continue
 		}

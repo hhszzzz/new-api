@@ -151,6 +151,11 @@ func TestRankingAggregatesConfiguredDatabases(t *testing.T) {
 			require.NoError(t, db.Migrator().DropTable(&ScopedQuotaData{}, &QuotaData{}, &User{}))
 			require.NoError(t, db.AutoMigrate(&User{}, &QuotaData{}, &ScopedQuotaData{}))
 			require.NoError(t, db.Create(&User{Id: 901, Username: "resolved", Password: "password"}).Error)
+			require.NoError(t, db.Create(&[]QuotaData{
+				{ModelName: "usage-window", CreatedAt: 3600, TokenUsed: 100, Count: 3},
+				{ModelName: "usage-window", CreatedAt: 8000, TokenUsed: 50, Count: 4},
+				{ModelName: "", CreatedAt: 3600, TokenUsed: 10, Count: 2},
+			}).Error)
 			require.NoError(t, db.Create(&[]ScopedQuotaData{
 				{UserID: 901, Username: "", ModelName: "visible", ModelScope: QuotaModelScopeRequested, CreatedAt: 3600, UseGroup: "team", TokenUsed: 100, Quota: 250000, Count: 1},
 				{UserID: 902, Username: "hidden", ModelName: "private", ModelScope: QuotaModelScopeAdminOnly, CreatedAt: 3600, UseGroup: "secret", TokenUsed: 0, Quota: 750000, Count: 1},
@@ -171,6 +176,10 @@ func TestRankingAggregatesConfiguredDatabases(t *testing.T) {
 			require.Len(t, users, 2)
 			usernames := []string{users[0].Username, users[1].Username}
 			assert.ElementsMatch(t, []string{"resolved", "hidden"}, usernames)
+
+			modelUsage, err := GetModelUsageTotals(0, 7200)
+			require.NoError(t, err)
+			assert.Equal(t, []ModelUsageTotal{{ModelName: "usage-window", Requests: 3, Tokens: 100}}, modelUsage)
 
 			t.Run("group scope", TestRankingAggregatesScopeGroups)
 		})

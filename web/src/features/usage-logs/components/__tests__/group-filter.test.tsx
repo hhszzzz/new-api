@@ -76,6 +76,9 @@ async function renderFilter(
         },
       }
     }
+    if (url === '/api/channel/aggregates') {
+      return { data: { success: true, data: [] } }
+    }
     if (url === '/api/user/self/groups' || url === '/api/group/') {
       if (groups === null) throw new Error('Group loading failed')
       return {

@@ -53,10 +53,18 @@ import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { Label } from '@/components/ui/label'
+import { DynamicPricingBreakdown } from '@/features/pricing/components/dynamic-pricing-breakdown'
+import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import {
   localizedTierLabel,
   BILLING_PRICING_VARS,
 } from '@/features/pricing/lib/billing-expr'
+import { compileBillingExpression } from '@/features/pricing/lib/billing-expression/parser'
+import {
+  getCachePriceLabels,
+  getCachePricingMode,
+} from '@/features/pricing/lib/cache-pricing'
+import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { formatSubscriptionName } from '@/features/subscriptions/lib'
 import { PolicyDecisionRecord } from '@/features/system-settings/request-policies/decision-record'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
@@ -68,6 +76,7 @@ import { AuditDetailFields } from '../../audit/components/audit-detail-fields'
 import type { UsageLog } from '../../data/schema'
 import {
   parseLogOther,
+  decodeBillingExprB64,
   getParamOverrideActionLabel,
   parseAuditLine,
   getTieredBillingSummary,
@@ -193,7 +202,7 @@ function BillingBreakdown(props: {
   // OpenAI 12-hour cache writes have their own price, listed like Claude's.
   const hasCacheWrite12h = (other.cache_creation_tokens_12h || 0) > 0
   const isTieredExpr = other.billing_mode === 'tiered_expr'
-  const tieredSummary = getTieredBillingSummary(other)
+  const tieredSummary = getTieredBillingSummary(other, log.model_name)
   const clockMultiplier = getTieredClockMultiplier(
     other,
     tieredSummary?.priceEntries.map((entry) => entry.field)
@@ -277,9 +286,7 @@ function BillingBreakdown(props: {
       other.cache_creation_ratio !== 1
     ) {
       rows.push({
-        label: hasCacheWrite12h
-          ? t('Cache Creation (30m)')
-          : t('Cache Creation'),
+        label: hasCacheWrite12h ? t('Cache Write (30m)') : t('Cache Write'),
         value: `${fmtPrice(baseInputUSD * other.cache_creation_ratio)}/M`,
       })
     }
@@ -288,7 +295,7 @@ function BillingBreakdown(props: {
       other.cache_creation_ratio_5m !== 0
     ) {
       rows.push({
-        label: t('Cache Creation (5m)'),
+        label: t('Cache Write (5m)'),
         value: `${fmtPrice(baseInputUSD * other.cache_creation_ratio_5m)}/M`,
       })
     }
@@ -297,7 +304,7 @@ function BillingBreakdown(props: {
       other.cache_creation_ratio_1h !== 0
     ) {
       rows.push({
-        label: t('Cache Creation (1h)'),
+        label: t('Cache Write (1h)'),
         value: `${fmtPrice(baseInputUSD * other.cache_creation_ratio_1h)}/M`,
       })
     }
@@ -306,7 +313,7 @@ function BillingBreakdown(props: {
       other.cache_creation_ratio_12h !== 0
     ) {
       rows.push({
-        label: t('Cache Creation (12h)'),
+        label: t('Cache Write (12h)'),
         value: `${fmtPrice(baseInputUSD * other.cache_creation_ratio_12h)}/M`,
       })
     }
@@ -456,6 +463,14 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
 
   if (!hasTokens) return null
 
+  const compiled = compileBillingExpression(
+    decodeBillingExprB64(other.expr_b64)
+  )
+  const cacheMode = getCachePricingMode(
+    compiled.status === 'ready' ? compiled.variables : [],
+    log.model_name
+  )
+
   const rows: Array<{ label: string; value: string }> = []
 
   rows.push({ label: t('Input Tokens'), value: promptTokens.toLocaleString() })
@@ -545,7 +560,7 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
             return (
               <DetailRow
                 key={variable.key}
-                label={t(variable.shortLabel)}
+                label={t(getCachePriceLabels(variable, cacheMode).shortLabel)}
                 value={count.toLocaleString()}
                 mono
               />
@@ -595,6 +610,18 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const isTopup = props.log.type === 1
   const isManage = props.log.type === 3
   const isSubscription = other?.billing_source === 'subscription'
+  const isTieredBilling =
+    isConsume &&
+    !isViolation &&
+    other?.billing_mode === 'tiered_expr' &&
+    Boolean(other.expr_b64)
+  const pricingData = usePricingData(props.open && isTieredBilling)
+  const billingUsageSchema = pluginUsageSchema(
+    pricingData.models.find(
+      (model) => model.model_name === props.log.model_name
+    ),
+    other?.admin_info?.task_plugin?.key
+  )
   const hasAudioTokens = other?.ws || other?.audio
   const showTiming = isTimingLogType(props.log.type)
   const diagnosticIp = diagnostics?.ip || props.log.ip
@@ -1380,11 +1407,35 @@ export function DetailsDialog(props: DetailsDialogProps) {
           />
         )}
 
-        {isConsume && other?.image_count !== undefined && (
+        {isConsume && !isTieredBilling && other?.image_count !== undefined && (
           <DetailRow
             label={t('Billable image count')}
             value={other.image_count}
           />
+        )}
+
+        {/* Tiered pricing breakdown (when billing_mode is tiered_expr) */}
+        {isTieredBilling && other?.expr_b64 && (
+          <DetailSection label={t('Dynamic Pricing')}>
+            {other.image_count !== undefined && (
+              <DetailRow
+                label={t('Billable image count')}
+                value={other.image_count}
+              />
+            )}
+            <DynamicPricingBreakdown
+              modelName={props.log.model_name}
+              compact
+              billingExpr={decodeBillingExprB64(other.expr_b64)}
+              matchedTierLabel={other.matched_tier}
+              matchedBillingUnit={other.billing_unit}
+              matchedFixedPrice={other.fixed_price}
+              requestRules={other.request_rules}
+              hideCacheColumns={!hasAnyCacheTokens(other)}
+              usageSchema={billingUsageSchema}
+              usageFacts={other.usage_facts}
+            />
+          </DetailSection>
         )}
         {/* Admin billing mode indicator for non-consume */}
         {props.isAdminView &&

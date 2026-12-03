@@ -588,11 +588,17 @@ func (a *Adaptor) bind(c *gin.Context, info *relaycommon.RelayInfo) error {
 	if c.Request != nil && c.Request.URL != nil {
 		path = c.Request.URL.Path
 	}
-	route, ok := a.plugin.Meta.RelayRoute(strings.Split(path, "?")[0], info.OriginModelName)
+	route, ok := a.plugin.Meta.ChannelRelayRoute(info.ChannelOtherSettings.PluginRoutes, strings.Split(path, "?")[0], info.OriginModelName)
 	if !ok {
 		return fmt.Errorf("plugin %s has no relay route for %s and model %s", a.plugin.Meta.Key, path, info.OriginModelName)
 	}
-	a.route = route
+	rawRoute, err := common.Marshal(route)
+	if err != nil {
+		return err
+	}
+	if err := common.Unmarshal(rawRoute, &a.route); err != nil {
+		return err
+	}
 	if a.credential != nil && a.credential.Plugin != a.plugin.Meta.Key {
 		return types.NewError(fmt.Errorf("channel credential belongs to plugin %s", a.credential.Plugin), types.ErrorCodeChannelInvalidKey)
 	}

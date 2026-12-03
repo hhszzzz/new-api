@@ -1,6 +1,6 @@
 module github.com/QuantumNous/new-api/relaykit
 
-go 1.26.10
+go 1.25.1
 
 require (
 	github.com/MoeForge/moego v0.1.0-alpha.5

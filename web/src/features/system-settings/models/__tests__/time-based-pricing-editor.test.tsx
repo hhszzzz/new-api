@@ -220,6 +220,28 @@ describe('time based pricing editor', () => {
     expect(absolute[2]).toHaveValue('3')
   })
 
+  test('keeps every cache category editable without a persisted cache mode', () => {
+    renderEditor(
+      'tier("base", p * 1 + c * 2 + cr * 3 + cc * 4 + cc1h * 5 + cc12h * 6)'
+    )
+
+    expect(
+      screen.queryByRole('group', { name: 'Cache billing method' })
+    ).toBeNull()
+    expect(
+      screen.getByRole('textbox', { name: 'Cache read price' })
+    ).toHaveValue('3')
+    expect(
+      screen.getByRole('textbox', { name: 'Standard cache write price' })
+    ).toHaveValue('4')
+    expect(
+      screen.getByRole('textbox', { name: 'Claude cache write (1h) price' })
+    ).toHaveValue('5')
+    expect(
+      screen.getByRole('textbox', { name: 'GPT cache write (12h) price' })
+    ).toHaveValue('6')
+  })
+
   test('toggling a weekday rewrites the weekday bounds', async () => {
     const user = userEvent.setup()
     const onChange = renderEditor(ENABLED)

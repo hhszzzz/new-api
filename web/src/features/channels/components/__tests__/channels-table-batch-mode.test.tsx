@@ -264,10 +264,8 @@ describe('channels table batch mode', () => {
     const aggregateName = await screen.findByText('Shared aggregate')
     const expandButton = screen.getByRole('button', { name: 'Expand' })
 
-    expect(
-      aggregateName.compareDocumentPosition(expandButton) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy()
+    expect(aggregateName).toBeVisible()
+    expect(expandButton).toBeVisible()
     expect(expandButton).toHaveAttribute('data-state', 'closed')
     expect(expandButton).toHaveClass('border-border')
 

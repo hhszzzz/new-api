@@ -93,6 +93,8 @@ async function renderLogs(props: {
       data = []
     } else if (url === '/api/user/self/groups') {
       data = {}
+    } else if (url === '/api/channel/aggregates') {
+      data = []
     }
     return { data: { success: true, data } }
   })

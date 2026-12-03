@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   BarChart3,
   Database,
   Gauge,
@@ -55,6 +56,7 @@ import type { PricingModel } from '../types'
 import {
   CacheHitRateTrendChart,
   LatencyTrendChart,
+  UptimeTrendChart,
 } from './model-details-charts'
 import { UptimeSparkline } from './model-details-uptime-sparkline'
 
@@ -185,6 +187,21 @@ export function ModelDetailsPerformance(props: {
             ]
       ),
     [props.status]
+  )
+  const availabilitySeries = useMemo<UptimeDayPoint[]>(
+    () =>
+      normalizeStatusTimeline(
+        props.status?.timeline ?? [],
+        props.generatedAt ?? initialTimestamp
+      )
+        .filter((point) => point.success_rate !== null)
+        .map((point) => ({
+          date: new Date(point.ts * 1000).toISOString(),
+          uptime_pct: toUptimePct(point.success_rate ?? 0),
+          incidents: (point.success_rate ?? 0) < 100 ? 1 : 0,
+          outage_minutes: 0,
+        })),
+    [initialTimestamp, props.generatedAt, props.status]
   )
   const uptimeByGroup = useMemo<Record<string, UptimeDayPoint[]>>(() => {
     const map: Record<string, UptimeDayPoint[]> = {}
@@ -408,6 +425,25 @@ export function ModelDetailsPerformance(props: {
           <CacheHitRateTrendChart series={cacheHitRateSeries} />
         </section>
       )}
+
+      <section>
+        <SectionHeader
+          icon={HeartPulse}
+          title={t('Availability (last 24h)')}
+          description={t(
+            'Success rate excludes business rejections and includes the current partial hour.'
+          )}
+          accent={
+            incidentCount > 0 ? (
+              <span className='inline-flex items-center gap-1 text-amber-600 dark:text-amber-400'>
+                <AlertTriangle className='size-3.5' />
+                {t('{{count}} incidents', { count: incidentCount })}
+              </span>
+            ) : null
+          }
+        />
+        <UptimeTrendChart series={availabilitySeries} />
+      </section>
     </div>
   )
 }

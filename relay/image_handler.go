@@ -129,7 +129,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *host
 			if errors.As(err, &apiErr) {
 				return apiErr
 			}
-			return hosttypes.NewError(err, hosttypes.ErrorCodeConvertRequestFailed)
+			return newConvertRequestFailedError(c, info, err)
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 

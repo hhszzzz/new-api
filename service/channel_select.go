@@ -256,6 +256,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 
 	incompatibleCandidateSeen := false
 	pathUnsupportedSeen := false
+	var lookupErr error
+	lookupErrGroup := ""
 	for index := startGroupIndex; index < len(autoGroups); index++ {
 		autoGroup := autoGroups[index]
 		if !clientpolicy.IsGroupAllowed(autoGroup, client) {
@@ -292,7 +294,11 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				param.SetRetry(0)
 				continue
 			}
-			return nil, autoGroup, err
+			if lookupErr == nil {
+				lookupErr = err
+				lookupErrGroup = autoGroup
+			}
+			continue
 		}
 		if channel == nil {
 			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, index+1)
@@ -315,6 +321,9 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		return channel, selectGroup, nil
 	}
 
+	if lookupErr != nil {
+		return nil, lookupErrGroup, lookupErr
+	}
 	if incompatibleCandidateSeen {
 		return nil, selectGroup, model.ErrNoCompatibleChannel
 	}
@@ -361,16 +370,11 @@ func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []strin
 			}
 			pluginKeys = append(pluginKeys, candidate.Meta.Key)
 			for _, channelType := range candidate.Meta.ChannelTypes {
-				if channelType == 0 || channelType == constant.ChannelTypeTaskPlugin {
-					continue
-				}
 				if _, duplicate := seen[channelType]; duplicate {
 					continue
 				}
-				if plugin, indexed := generation.GetByChannelType(channelType); indexed && plugin == candidate {
-					seen[channelType] = struct{}{}
-					channelTypes = append(channelTypes, channelType)
-				}
+				seen[channelType] = struct{}{}
+				channelTypes = append(channelTypes, channelType)
 			}
 		}
 		if expectedFound {
@@ -406,8 +410,7 @@ type ChannelSelectError struct {
 	// FilterKind and Channel identify a candidate rejected by request filters.
 	FilterKind dto.ChannelFilterKind
 	Channel    *model.Channel
-	// NoAvailableChannel marks the "no channel for this group and model"
-	// outcome so the distributor can name the claiming task plugin.
+	// NoAvailableChannel lets the distributor log any plugins claiming the model.
 	NoAvailableChannel bool
 }
 
@@ -496,7 +499,23 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 
 	if channel == nil {
 		var err error
+		var configured bool
 		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)
+		if channel == nil && err == nil {
+			groups := retry.AllowedGroups
+			if len(groups) == 0 {
+				if usingGroup == "auto" {
+					userGroups := common.GetContextKeyStringSlice(c, constant.ContextKeyUserGroups)
+					if len(userGroups) == 0 {
+						userGroups = []string{common.GetContextKeyString(c, constant.ContextKeyUserGroup)}
+					}
+					groups = GetRequestAutoGroupsForGroups(c, userGroups)
+				} else {
+					groups = []string{usingGroup}
+				}
+			}
+			configured, err = model.IsModelConfiguredForGroups(groups, modelName)
+		}
 		if err != nil {
 			if errors.Is(err, model.ErrNoCompatibleChannel) {
 				if c.GetString("expected_task_plugin_key") != "" {
@@ -551,8 +570,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 					MessageID: messageID, Params: params,
 				}
 			}
+			status, messageID := http.StatusNotFound, i18n.MsgDistributorModelNotFound
+			if configured {
+				status, messageID = http.StatusServiceUnavailable, i18n.MsgDistributorNoAvailableChannel
+			}
 			return nil, selectGroup, &ChannelSelectError{
-				StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
+				StatusCode: status, Code: types.ErrorCodeModelNotFound, MessageID: messageID,
 				Params: map[string]any{"Group": usingGroup, "Model": modelName}, NoAvailableChannel: true,
 			}
 		}

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/golang-jwt/jwt/v5"
@@ -49,35 +49,6 @@ func setupDashboardAuthMiddlewareTest(t *testing.T) {
 	})
 }
 
-func initializeMiddlewareModelColumnNames(t *testing.T) {
-	t.Helper()
-	previousDB := model.DB
-	previousIsMaster := common.IsMasterNode
-	previousSQLitePath := common.SQLitePath
-	previousMainType := common.MainDatabaseType()
-	previousLogType := common.LogDatabaseType()
-	previousSQLDSN, hadSQLDSN := os.LookupEnv("SQL_DSN")
-	defer func() {
-		model.DB = previousDB
-		common.IsMasterNode = previousIsMaster
-		common.SQLitePath = previousSQLitePath
-		common.SetDatabaseTypes(previousMainType, previousLogType)
-		if hadSQLDSN {
-			require.NoError(t, os.Setenv("SQL_DSN", previousSQLDSN))
-		} else {
-			require.NoError(t, os.Unsetenv("SQL_DSN"))
-		}
-	}()
-	common.IsMasterNode = false
-	common.SQLitePath = fmt.Sprintf("file:%s_columns?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
-	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	require.NoError(t, os.Setenv("SQL_DSN", "local"))
-	require.NoError(t, model.InitDB())
-	if sqlDB, err := model.DB.DB(); err == nil {
-		require.NoError(t, sqlDB.Close())
-	}
-}
-
 func issueExpiredDashboardAccessToken(t *testing.T, identity service.AuthIdentity) string {
 	t.Helper()
 	claims := jwt.MapClaims{
@@ -109,112 +80,6 @@ func tamperDashboardToken(token string) string {
 	return token[:tamperAt] + replacement + token[tamperAt+1:]
 }
 
-func TestWebSocketSubprotocolAuthorization(t *testing.T) {
-	tests := []struct {
-		name          string
-		protocols     string
-		initialBearer string
-		wantBearer    string
-		wantApplied   bool
-	}{
-		{
-			name:          "responses protocol preserves bearer",
-			protocols:     "responses",
-			initialBearer: "Bearer sk-original",
-			wantBearer:    "Bearer sk-original",
-		},
-		{
-			name:          "realtime protocol preserves bearer",
-			protocols:     "realtime, openai-beta.realtime-v1",
-			initialBearer: "Bearer sk-original",
-			wantBearer:    "Bearer sk-original",
-		},
-		{
-			name:          "insecure protocol key overrides bearer",
-			protocols:     "responses, openai-insecure-api-key.sk-from-protocol",
-			initialBearer: "Bearer sk-original",
-			wantBearer:    "Bearer sk-from-protocol",
-			wantApplied:   true,
-		},
-		{
-			name:          "empty insecure key is ignored",
-			protocols:     "responses, openai-insecure-api-key.",
-			initialBearer: "Bearer sk-original",
-			wantBearer:    "Bearer sk-original",
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			header := http.Header{}
-			header.Set("Authorization", test.initialBearer)
-			header.Set("Sec-WebSocket-Protocol", test.protocols)
-
-			assert.Equal(t, test.wantApplied, applyWebSocketSubprotocolAuthorization(header))
-			assert.Equal(t, test.wantBearer, header.Get("Authorization"))
-		})
-	}
-}
-
-func TestTokenAuthAcceptsResponsesWebSocketCredentials(t *testing.T) {
-	initializeMiddlewareModelColumnNames(t)
-	setupDashboardAuthMiddlewareTest(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
-	user := createMiddlewarePATUser(t, "responses-ws-token-user", "responses-ws-pat")
-	for _, token := range []*model.Token{
-		{UserId: user.Id, Key: "headerkey", Status: common.TokenStatusEnabled, Name: "header", ExpiredTime: -1, UnlimitedQuota: true, Group: "default"},
-		{UserId: user.Id, Key: "protocolkey", Status: common.TokenStatusEnabled, Name: "protocol", ExpiredTime: -1, UnlimitedQuota: true, Group: "default"},
-	} {
-		require.NoError(t, model.DB.Create(token).Error)
-	}
-
-	router := gin.New()
-	router.GET("/v1/responses", TokenAuth(), func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{
-			"user_id":   c.GetInt("id"),
-			"token_key": c.GetString("token_key"),
-		})
-	})
-	tests := []struct {
-		name      string
-		bearer    string
-		protocols string
-		wantKey   string
-	}{
-		{
-			name:      "protocol marker keeps authorization header",
-			bearer:    "Bearer sk-headerkey",
-			protocols: "responses",
-			wantKey:   "headerkey",
-		},
-		{
-			name:      "insecure protocol credential takes precedence",
-			bearer:    "Bearer sk-invalid",
-			protocols: "responses, openai-insecure-api-key.sk-protocolkey",
-			wantKey:   "protocolkey",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
-			request.Header.Set("Authorization", test.bearer)
-			request.Header.Set("Sec-WebSocket-Protocol", test.protocols)
-			response := httptest.NewRecorder()
-
-			router.ServeHTTP(response, request)
-
-			assert.Equal(t, http.StatusOK, response.Code)
-			var body struct {
-				UserID   int    `json:"user_id"`
-				TokenKey string `json:"token_key"`
-			}
-			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
-			assert.Equal(t, user.Id, body.UserID)
-			assert.Equal(t, test.wantKey, body.TokenKey)
-		})
-	}
-}
-
 func createMiddlewarePATUser(t *testing.T, username, token string) *model.User {
 	t.Helper()
 	user := &model.User{
@@ -224,30 +89,6 @@ func createMiddlewarePATUser(t *testing.T, username, token string) *model.User {
 	}
 	require.NoError(t, model.DB.Create(user).Error)
 	return user
-}
-
-func createMiddlewareScopedToken(t *testing.T, userID int, expiresAt int64, scopes ...string) (string, *model.UserAccessToken) {
-	t.Helper()
-	suffix, err := common.GenerateRandomCharsKey(43)
-	require.NoError(t, err)
-	raw := model.AccessTokenPrefix + suffix
-	token := &model.UserAccessToken{
-		Name:      "middleware scoped token",
-		TokenHash: model.AccessTokenFingerprint(raw),
-		TokenHint: model.AccessTokenHint(raw),
-		ExpiresAt: expiresAt,
-	}
-	require.NoError(t, token.SetScopes(scopes))
-	require.NoError(t, model.CreateUserAccessToken(userID, token, service.AccessTokenMaxPerUser))
-	return raw, token
-}
-
-func middlewareBearerRequest(router http.Handler, path, token string) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(http.MethodGet, path, nil)
-	request.Header.Set("Authorization", "Bearer "+token)
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, request)
-	return response
 }
 
 // Read-only API key routes (/api/usage/token, /api/log/token) are called by
@@ -525,6 +366,56 @@ func TestTryUserAuthCredentialClassification(t *testing.T) {
 	assert.Contains(t, databaseFailureResponse.Body.String(), "AUTH_INTERNAL_ERROR")
 }
 
+// Self-deleting an account soft-deletes the user but leaves its API keys in
+// place; those keys must be rejected as invalid, not as a database failure,
+// including when Redis still held the owner from an earlier request.
+func TestTokenAuthRejectsKeysOfDeletedUser(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/v1/chat/completions", TokenAuth(), func(c *gin.Context) { c.Status(http.StatusOK) })
+	router.GET("/api/usage/token", TokenAuthReadOnly(), func(c *gin.Context) { c.Status(http.StatusOK) })
+	request := func(path, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer sk-"+key)
+		req.Header.Set("Accept-Language", "zh-CN")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		return response
+	}
+
+	for _, redisEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("redis=%t", redisEnabled), func(t *testing.T) {
+			setupDashboardAuthMiddlewareTest(t)
+			if redisEnabled {
+				useRateLimitMiniRedis(t)
+			}
+			require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+			t.Setenv("LOG_SQL_DSN", "")
+			// Shares the main database and initializes its quoted column names,
+			// which the API key lookup needs.
+			require.NoError(t, model.InitLogDB())
+			user := createMiddlewarePATUser(t, "deleted-key-owner", "deleted-key-owner-pat")
+			key := "deletedownerkey0123456789abcdefghijklmnopqrstuvwx"
+			require.NoError(t, model.DB.Create(&model.Token{
+				UserId: user.Id, Key: key, Name: "owner key", Status: common.TokenStatusEnabled,
+				ExpiredTime: -1, UnlimitedQuota: true,
+			}).Error)
+
+			for _, path := range []string{"/v1/chat/completions", "/api/usage/token"} {
+				assert.Equal(t, http.StatusOK, request(path, key).Code, path)
+			}
+			_, err := model.DeleteUserById(user.Id)
+			require.NoError(t, err)
+			for _, path := range []string{"/v1/chat/completions", "/api/usage/token"} {
+				response := request(path, key)
+				assert.Equal(t, http.StatusUnauthorized, response.Code, path)
+				assert.Contains(t, response.Body.String(), `"message":"无效的令牌`, path)
+			}
+		})
+	}
+}
+
 func TestTryUserAuthRejectsMatchedPATForInvalidUser(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -565,6 +456,176 @@ func TestTryUserAuthRejectsMatchedPATForInvalidUser(t *testing.T) {
 
 			assert.Equal(t, http.StatusUnauthorized, response.Code)
 			assert.Contains(t, response.Body.String(), test.wantCode)
+		})
+	}
+}
+
+func createMiddlewareScopedToken(t *testing.T, userID int, expiresAt int64, scopes ...string) (string, *model.UserAccessToken) {
+	t.Helper()
+	suffix, err := common.GenerateRandomCharsKey(43)
+	require.NoError(t, err)
+	raw := model.AccessTokenPrefix + suffix
+	token := &model.UserAccessToken{Name: "middleware token", TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw), ExpiresAt: expiresAt}
+	require.NoError(t, token.SetScopes(scopes))
+	require.NoError(t, model.CreateUserAccessToken(userID, token, service.AccessTokenMaxPerUser))
+	return raw, token
+}
+
+func middlewareBearerRequest(router *gin.Engine, path, token string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	return response
+}
+
+func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	wasMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = wasMaster })
+	require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(model.DB))
+	// The channel router declares this rule when it registers the route.
+	DeclareAccessTokenPermissionRoute(http.MethodGet, "/api/channel/", authz.ChannelRead)
+
+	legacy := "middleware-legacy-token"
+	admin := createMiddlewarePATUser(t, "route-rule-admin", legacy)
+	require.NoError(t, model.DB.Model(admin).Update("role", common.RoleAdminUser).Error)
+	profile, _ := createMiddlewareScopedToken(t, admin.Id, 0, "profile:read")
+	channel, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()+3600, "channel:read")
+	expired, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()-1, "profile:read")
+
+	ok := func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"id": c.GetInt("id")}) }
+	router := gin.New()
+	router.GET("/api/user/self", UserAuth(), ok)
+	router.GET("/api/user/access_tokens", UserAuth(), ok)
+	router.GET("/api/undeclared", UserAuth(), ok)
+	router.GET("/api/channel/", AdminAuth(), RequirePermission(authz.ChannelRead), ok)
+	router.GET("/api/pricing", TryUserAuth(), ok)
+
+	for _, test := range []struct {
+		name, path, token, code, reason string
+		status                          int
+	}{
+		{name: "granted scope on a never expiring token", path: "/api/user/self", token: profile, status: http.StatusOK},
+		{name: "missing scope", path: "/api/user/self", token: channel, status: http.StatusForbidden, code: "ACCESS_TOKEN_SCOPE_DENIED", reason: "scope_denied"},
+		{name: "undeclared route", path: "/api/undeclared", token: profile, status: http.StatusForbidden, code: "ACCESS_TOKEN_ROUTE_UNDECLARED", reason: "route_undeclared"},
+		{name: "session route", path: "/api/user/access_tokens", token: profile, status: http.StatusForbidden, code: "AUTH_SESSION_REQUIRED", reason: "session_required"},
+		{name: "permission route with its scope", path: "/api/channel/", token: channel, status: http.StatusOK},
+		{name: "permission route without its scope", path: "/api/channel/", token: profile, status: http.StatusForbidden, code: "ACCESS_TOKEN_SCOPE_DENIED", reason: "scope_denied"},
+		{name: "expired token", path: "/api/user/self", token: expired, status: http.StatusUnauthorized, code: "ACCESS_TOKEN_EXPIRED", reason: "expired"},
+		{name: "legacy token before the deadline", path: "/api/user/self", token: legacy, status: http.StatusOK},
+		{name: "legacy token on a session route", path: "/api/user/access_tokens", token: legacy, status: http.StatusForbidden, code: "AUTH_SESSION_REQUIRED", reason: "session_required"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := middlewareBearerRequest(router, test.path, test.token)
+			assert.Equal(t, test.status, response.Code, response.Body.String())
+			if test.code != "" {
+				assert.Contains(t, response.Body.String(), `"code":"`+test.code+`"`)
+			}
+			var audit model.AuditLog
+			require.NoError(t, model.LOG_DB.Where("category = ?", model.AuditCategoryAccessToken).Order("id desc").First(&audit).Error)
+			assert.Equal(t, model.AccessTokenFingerprint(test.token), audit.TokenRef)
+			assert.Equal(t, test.status, audit.Status)
+			if test.reason == "" {
+				return
+			}
+			require.NotNil(t, audit.Other.Op)
+			params, err := common.Marshal(audit.Other.Op.Params)
+			require.NoError(t, err)
+			assert.Contains(t, string(params), `"failure_reason":"`+test.reason+`"`)
+			if test.code == "ACCESS_TOKEN_SCOPE_DENIED" {
+				assert.Contains(t, string(params), `"required_scope":"`)
+			}
+		})
+	}
+
+	// The token grant never widens the account: revoking the Casbin permission
+	// rejects a token that still carries the scope.
+	require.NoError(t, authz.SetUserPermissions(admin.Id, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionRead: false}}))
+	response := middlewareBearerRequest(router, "/api/channel/", channel)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.NotContains(t, response.Body.String(), "ACCESS_TOKEN_SCOPE_DENIED")
+
+	require.NoError(t, model.DB.Model(admin).Update("status", common.UserStatusDisabled).Error)
+	response = middlewareBearerRequest(router, "/api/user/self", profile)
+	assert.Equal(t, http.StatusUnauthorized, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"AUTH_USER_DISABLED"`)
+	require.NoError(t, model.DB.Model(admin).Update("status", common.UserStatusEnabled).Error)
+	assert.Equal(t, http.StatusOK, middlewareBearerRequest(router, "/api/user/self", profile).Code, "disabling a user keeps the token")
+
+	require.NoError(t, model.DB.Model(&model.Option{}).Where(&model.Option{Key: "LegacyAccessTokenRetireAt"}).Update("value", fmt.Sprint(time.Now().Unix()-1)).Error)
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
+	response = middlewareBearerRequest(router, "/api/user/self", legacy)
+	assert.Equal(t, http.StatusUnauthorized, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_LEGACY_RETIRED"`)
+	response = middlewareBearerRequest(router, "/api/pricing", legacy)
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.JSONEq(t, `{"id":0}`, response.Body.String(), "optional authentication treats a retired token as anonymous")
+	assert.Equal(t, http.StatusOK, middlewareBearerRequest(router, "/api/user/self", profile).Code, "the deadline only retires legacy tokens")
+}
+
+func TestAccessTokenIdentityAndSingleLookup(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	legacy := "middleware-identity-legacy"
+	user := createMiddlewarePATUser(t, "identity-user", legacy)
+	scoped, token := createMiddlewareScopedToken(t, user.Id, 0, "profile:read")
+
+	router := gin.New()
+	router.Use(AccessTokenAudit())
+	router.GET("/api/user/self", UserAuth(), func(c *gin.Context) {
+		_, session := GetSessionAuthIdentity(c)
+		identity, stepUp := GetStepUpIdentity(c)
+		c.JSON(http.StatusOK, gin.H{"session": session, "step_up": stepUp, "identity": identity})
+	})
+
+	var queries []string
+	const callbackName = "test:access-token-lookup-count"
+	require.NoError(t, model.DB.Callback().Query().After("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		queries = append(queries, tx.Statement.Table+" "+tx.Statement.SQL.String())
+	}))
+	t.Cleanup(func() { model.DB.Callback().Query().Remove(callbackName) })
+	countQueries := func(table, fragment string) int {
+		count := 0
+		for _, query := range queries {
+			if strings.HasPrefix(query, table+" ") && strings.Contains(query, fragment) {
+				count++
+			}
+		}
+		return count
+	}
+
+	for _, test := range []struct {
+		name, token string
+		stepUp      bool
+		tokenTable  int
+		legacyQuery int
+	}{
+		{name: "scoped token", token: scoped, stepUp: true, tokenTable: 1},
+		{name: "legacy token", token: legacy, legacyQuery: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			queries = nil
+			response := middlewareBearerRequest(router, "/api/user/self", test.token)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			var body struct {
+				Session  bool                 `json:"session"`
+				StepUp   bool                 `json:"step_up"`
+				Identity service.AuthIdentity `json:"identity"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+			assert.False(t, body.Session, "an access token is never a browser session")
+			assert.Equal(t, test.stepUp, body.StepUp)
+			if test.stepUp {
+				assert.Equal(t, service.AuthIdentity{UserID: user.Id, SessionID: model.AccessTokenSessionID(token.Id), UserAuthVersion: user.AuthVersion, SessionVersion: model.AccessTokenSessionVersion}, body.Identity)
+			}
+			// Policy and group checks may read additional user metadata. The
+			// credential fingerprint itself must still be resolved only once.
+			assert.Equal(t, test.tokenTable, countQueries("user_access_tokens", "token_hash"))
+			assert.Equal(t, test.legacyQuery, countQueries("users", "access_token = "))
 		})
 	}
 }

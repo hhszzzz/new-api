@@ -54,6 +54,7 @@ export function Pricing() {
     usableGroup,
     endpointMap,
     autoGroups,
+    modelOrder,
     isLoading,
     priceRate,
     usdExchangeRate,
@@ -88,7 +89,7 @@ export function Pricing() {
     availableTags,
     clearFilters,
     clearSearch,
-  } = useFilters(models || [])
+  } = useFilters(models || [], modelOrder)
 
   const selectedGroup = groupFilter === FILTER_ALL ? undefined : groupFilter
   const statusQuery = useModelStatus({ group: selectedGroup })

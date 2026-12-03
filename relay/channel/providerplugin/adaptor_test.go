@@ -3,7 +3,8 @@ package providerplugin
 import (
 	"testing"
 
-	"github.com/QuantumNous/new-api/dto"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/stretchr/testify/assert"
@@ -20,7 +21,7 @@ func TestGetRequestURLRestrictsCredentialRecipients(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelBaseUrl:       base,
-			ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+			ChannelOtherSettings: hostdto.ChannelOtherSettings{AdvancedCustom: model.ChannelRelayConfigFromPlugin(plugin, nil, nil)},
 		},
 	}
 	adaptor := &Adaptor{plugin: plugin}
@@ -69,7 +70,7 @@ func TestGetRequestURLAllowsConfiguredChannelOrigin(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelBaseUrl:       "https://api.example.test/v1",
-			ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(channelConfig), PluginConfig: config},
+			ChannelOtherSettings: hostdto.ChannelOtherSettings{AdvancedCustom: model.ChannelRelayConfigFromPlugin(plugin, config, nil), PluginConfig: config},
 		},
 	}
 	adaptor := &Adaptor{plugin: plugin, config: channelConfig}

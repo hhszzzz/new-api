@@ -2,6 +2,7 @@ package controller
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -93,7 +94,26 @@ func buildPerfMetricsStatusView(result perfmetrics.StatusResult, includeCounts b
 	return view
 }
 
+func usablePerfMetricGroups(c *gin.Context) []string {
+	_, usableGroups, _, _ := getVisiblePricing(c)
+	groups := make([]string, 0, len(usableGroups))
+	for group := range usableGroups {
+		if group == "auto" || ratio_setting.ContainsGroupRatio(group) {
+			groups = append(groups, group)
+		}
+	}
+	return groups
+}
+
 func GetPerfMetricsSummary(c *gin.Context) {
+	getPerfMetricsSummary(c, usablePerfMetricGroups(c))
+}
+
+func GetDashboardPerfMetricsSummary(c *gin.Context) {
+	getPerfMetricsSummary(c, append(lo.Keys(ratio_setting.GetGroupRatioCopy()), "auto"))
+}
+
+func getPerfMetricsSummary(c *gin.Context, groups []string) {
 	hours := 24
 	if rawHours := c.Query("hours"); rawHours != "" {
 		if parsed, err := strconv.Atoi(rawHours); err == nil {
@@ -105,11 +125,16 @@ func GetPerfMetricsSummary(c *gin.Context) {
 	activeGroupRatios := ratio_setting.GetGroupRatioCopy()
 	activeGroups := make([]string, 0, len(usableGroups))
 	for group := range usableGroups {
-		if _, ok := activeGroupRatios[group]; ok {
+		if _, ok := activeGroupRatios[group]; ok && slices.Contains(groups, group) {
 			activeGroups = append(activeGroups, group)
 		}
 	}
-	result, err := perfmetrics.QuerySummaryAll(hours, activeGroups)
+	recentModels := c.QueryArray("recent_model")
+	if len(recentModels) > perfmetrics.MaxRecentModels {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	result, err := perfmetrics.QuerySummaryAll(hours, activeGroups, recentModels...)
 	if err != nil {
 		logger.LogError(c, "failed to query performance metrics summary: "+err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{

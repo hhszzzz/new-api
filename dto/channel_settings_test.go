@@ -166,33 +166,43 @@ func TestAdvancedCustomValidateResponsesToChatConverterPath(t *testing.T) {
 	}
 	require.NoError(t, validGemini.Validate())
 
+	validClaude := &AdvancedCustomConfig{
+		Routes: []AdvancedCustomRoute{
+			{
+				IncomingPath: "/v1/responses",
+				UpstreamPath: "/v1/messages",
+				Converter:    advancedCustomConverterOpenAIResponsesToClaudeMessages,
+			},
+		},
+	}
+	require.NoError(t, validClaude.Validate())
+	assert.Equal(t, []types.EndpointType{types.EndpointTypeOpenAIResponse}, validClaude.SupportedEndpointTypesForModel("claude-test"))
+
 	tests := []struct {
 		name         string
 		incomingPath string
-		wantError    bool
 	}{
-		{name: "chat completions", incomingPath: "/v1/chat/completions", wantError: true},
+		{name: "chat completions", incomingPath: "/v1/chat/completions"},
 		{name: "responses compact", incomingPath: "/v1/responses/compact"},
+		{name: "messages", incomingPath: "/v1/messages"},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			config := &AdvancedCustomConfig{
-				Routes: []AdvancedCustomRoute{
-					{
-						IncomingPath: tt.incomingPath,
-						UpstreamPath: "/v1/chat/completions",
-						Converter:    advancedCustomConverterOpenAIResponsesToOpenAIChat,
+	for _, converter := range []string{advancedCustomConverterOpenAIResponsesToOpenAIChat, advancedCustomConverterOpenAIResponsesToClaudeMessages} {
+		for _, tt := range tests {
+			t.Run(converter+"/"+tt.name, func(t *testing.T) {
+				config := &AdvancedCustomConfig{
+					Routes: []AdvancedCustomRoute{
+						{
+							IncomingPath: tt.incomingPath,
+							UpstreamPath: "/v1/chat/completions",
+							Converter:    converter,
+						},
 					},
-				},
-			}
-			err := config.Validate()
-			if tt.wantError {
+				}
+				err := config.Validate()
 				require.ErrorContains(t, err, "converter does not match incoming_path")
-			} else {
-				require.NoError(t, err)
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -736,6 +746,7 @@ func TestAdvancedCustomValidateAlphaSearchConverterPath(t *testing.T) {
 		advancedCustomConverterOpenAIResponsesToOpenAIChat,
 		advancedCustomConverterOpenAIResponsesToClaude,
 		advancedCustomConverterOpenAIResponsesToGemini,
+		advancedCustomConverterOpenAIResponsesToClaudeMessages,
 		advancedCustomConverterGeminiContentToOpenAIChat,
 		advancedCustomConverterOpenAIChatToGeminiContent,
 	}

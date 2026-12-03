@@ -539,7 +539,7 @@ func fetchProviderPluginUpstreamModelIDs(channel *model.Channel, plugin *jsplugi
 		return nil, err
 	}
 	settings := channel.GetOtherSettings()
-	settings.AdvancedCustom = plugin.Meta.ChannelRelayConfig(plugin.ChannelConfigFor(settings.PluginConfig))
+	settings.AdvancedCustom = model.ChannelRelayConfigFromPlugin(plugin, settings.PluginConfig, settings.PluginRoutes)
 	info := &relaycommon.RelayInfo{
 		RelayFormat:    types.RelayFormatOpenAI,
 		RelayMode:      relayconstant.RelayModeUnknown,

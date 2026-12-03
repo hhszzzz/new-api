@@ -10,8 +10,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	hostdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -19,6 +21,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func pluginChannelOtherSettings(t *testing.T, plugin *jsplugin.LoadedPlugin) hostdto.ChannelOtherSettings {
+	t.Helper()
+	config := plugin.Meta.ChannelRelayConfig(nil, nil)
+	raw, err := common.Marshal(config)
+	require.NoError(t, err)
+	var advanced hostdto.AdvancedCustomConfig
+	require.NoError(t, common.Unmarshal(raw, &advanced))
+	return hostdto.ChannelOtherSettings{AdvancedCustom: &advanced}
+}
 
 // pagedModelsPlugin exchanges its key for a numbered token, signs every
 // request with it and reads the vendor's model list page by page.
@@ -76,7 +88,7 @@ func TestFetchModelListPagesAndExchangesAgainOn401(t *testing.T) {
 			ChannelId:            910_001,
 			ChannelBaseUrl:       upstream.URL,
 			ApiKey:               "sk-paged",
-			ChannelOtherSettings: hostdto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+			ChannelOtherSettings: pluginChannelOtherSettings(t, plugin),
 		},
 	}
 
@@ -118,7 +130,7 @@ export function convertResponse() { return {next: {path: "/models"}}; }
 			ChannelId:            910_002,
 			ChannelBaseUrl:       upstream.URL,
 			ApiKey:               "sk-endless",
-			ChannelOtherSettings: hostdto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+			ChannelOtherSettings: pluginChannelOtherSettings(t, plugin),
 		},
 	}
 
@@ -154,7 +166,7 @@ export function convertResponse() { return {next: {url: "https://attacker.exampl
 			ChannelId:            910_004,
 			ChannelBaseUrl:       upstream.URL,
 			ApiKey:               "sk-model-list-boundary",
-			ChannelOtherSettings: hostdto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+			ChannelOtherSettings: hostdto.ChannelOtherSettings{AdvancedCustom: model.ChannelRelayConfigFromPlugin(plugin, nil, nil)},
 		},
 	}
 
@@ -197,7 +209,7 @@ export function parseBalance(ctx, res) { return {amount: JSON.parse(res.body).us
 				ChannelId:            910_003,
 				ChannelBaseUrl:       base.URL,
 				ApiKey:               "sk-balance",
-				ChannelOtherSettings: hostdto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: pluginChannelOtherSettings(t, plugin),
 			},
 		}
 		return QueryBalance(context.Background(), plugin, info, ManagementClient{

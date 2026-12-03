@@ -18,6 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { describe, expect, test } from 'vitest'
 
+import type { ProtocolCatalog } from '@/features/protocols/types'
+
 import {
   ADVANCED_CUSTOM_INCOMING_PATH_OPTIONS,
   getAdvancedCustomTarget,
@@ -80,5 +82,63 @@ describe('advanced custom incoming path options', () => {
     expect(getAdvancedCustomIncomingPathLabel('/v1/tools/fetch')).toBe(
       'DeepSeek Fetch'
     )
+  })
+})
+
+describe('advanced custom targets from protocol catalog', () => {
+  const catalog: ProtocolCatalog = {
+    version: 1,
+    protocols: [
+      { id: 'openai', format: 'openai', name: 'OpenAI' },
+      { id: 'anthropic', format: 'anthropic', name: 'Anthropic' },
+    ],
+    operations: [
+      {
+        id: 'generate',
+        protocol: 'openai',
+        path: '/v1/responses',
+        transports: ['http'],
+        convertible: true,
+      },
+      {
+        id: 'generate',
+        protocol: 'anthropic',
+        path: '/v1/messages',
+        transports: ['http'],
+        convertible: true,
+      },
+    ],
+    conversions: [
+      {
+        id: 'openai_responses_to_anthropic_messages',
+        from: 'openai',
+        to: 'anthropic',
+        request_steps: [],
+        response_steps: [],
+      },
+    ],
+  }
+
+  test('offers compatible target protocols for the incoming operation', () => {
+    expect(getAdvancedCustomTargetOptions('/v1/responses', catalog)).toEqual([
+      { value: 'native', label: 'Native forwarding' },
+      { value: 'openai', label: 'OpenAI' },
+      { value: 'anthropic', label: 'Anthropic' },
+    ])
+  })
+
+  test('defaults the upstream path and authentication for the selected protocol', () => {
+    const route = {
+      incoming_path: '/v1/responses',
+      upstream_path: '/v1/messages',
+      target_protocol: 'anthropic',
+    }
+    expect(getAdvancedCustomTarget(route, catalog)).toBe('anthropic')
+    expect(
+      getAdvancedCustomTargetDefaults('anthropic', '/v1/responses', catalog)
+    ).toEqual({
+      upstream_path: '/v1/messages',
+      auth: { type: 'header', name: 'x-api-key', value: '{api_key}' },
+    })
   })
 })

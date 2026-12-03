@@ -22,17 +22,18 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getSystemOptions } from '../api'
 
-export function useSystemOptions(options?: {
-  enabled?: boolean
-  errorToast?: boolean
-}) {
+export function useSystemOptions(
+  options: boolean | { enabled?: boolean; errorToast?: boolean } = true
+) {
   return useQuery({
     queryKey: ['system-options'],
     queryFn: async () => requireServerSuccess(await getSystemOptions()),
     staleTime: 5 * 60 * 1000,
-    enabled: options?.enabled,
+    enabled: typeof options === 'boolean' ? options : options.enabled,
     meta:
-      options?.errorToast === false ? { errorToast: false } : undefined,
+      typeof options === 'object' && options.errorToast === false
+        ? { errorToast: false }
+        : undefined,
   })
 }
 

@@ -21,6 +21,7 @@ import {
   createRouter,
   createRootRoute,
   createMemoryHistory,
+  createRoute,
   RouterContextProvider,
 } from '@tanstack/react-router'
 import {
@@ -52,6 +53,25 @@ import { ChannelMutateDrawer } from '../drawers/channel-mutate-drawer'
 
 const originalAuth = useAuthStore.getState().auth
 let client: QueryClient
+
+function renderWithChannelsRouter(ui: React.ReactNode) {
+  const root = createRootRoute()
+  const authenticated = createRoute({
+    getParentRoute: () => root,
+    id: '_authenticated',
+  })
+  const channels = createRoute({
+    getParentRoute: () => authenticated,
+    path: '/channels/',
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([authenticated.addChildren([channels])]),
+    history: createMemoryHistory({ initialEntries: ['/channels'] }),
+  })
+  return render(
+    <RouterContextProvider router={router}>{ui}</RouterContextProvider>
+  )
+}
 
 function fixture(): InferenceStatus {
   return {
@@ -163,7 +183,7 @@ it.each([
       balance_updated_time: 0,
     })
     const user = userEvent.setup()
-    render(
+    renderWithChannelsRouter(
       <QueryClientProvider client={client}>
         <ChannelsProvider>
           <ChannelRowActionsLayoutContext.Provider value={layout}>

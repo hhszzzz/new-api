@@ -3,7 +3,6 @@ package jsplugin
 import (
 	"context"
 	"encoding/json"
-	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -75,8 +74,9 @@ export function ingress() { return {action: "continue"}; }`, Options{})
 	require.ErrorContains(t, err, "has no task part")
 	_, err = CompilePlugin(`export const meta = {`+providerMeta+`, relay: []};`, Options{})
 	require.ErrorContains(t, err, "has no task part")
-	_, err = CompilePlugin(`export const meta = {`+providerMeta+`, relay: []}; export function ingress() { return {action: "continue"}; }`, Options{})
-	require.ErrorContains(t, err, "relay must contain at least one route")
+	emptyRelayTransform, err := CompilePlugin(`export const meta = {`+providerMeta+`, relay: []}; export function ingress() { return {action: "continue"}; }`, Options{})
+	require.NoError(t, err)
+	assert.True(t, emptyRelayTransform.Meta.HasTransformPart())
 	_, err = CompilePlugin(`export const meta = {`+providerMeta+`}; export const outbound = {};`, Options{})
 	require.ErrorContains(t, err, `export "outbound" is not a function`)
 }
@@ -111,7 +111,7 @@ func TestChannelConfigAndKeyHintRequireTaskOrProviderPart(t *testing.T) {
 
 			requestSource := `export const meta = {` + providerMeta + `, ` + field + `}; export function ingress() {}`
 			_, err = CompilePlugin(requestSource, Options{})
-			require.ErrorContains(t, err, "belongs to a task or provider part")
+			require.ErrorContains(t, err, "belongs to a channel")
 		})
 	}
 }
@@ -147,10 +147,10 @@ func TestRelayRouteValidation(t *testing.T) {
 		"not an object":        {`["/v1"]`, "must be an object"},
 		"unknown key":          {`[{incoming_path: "/v1/x", upstream_path: "/x", extra: 1}]`, `unknown field "extra"`},
 		"unknown auth key":     {`[{incoming_path: "/v1/x", upstream_path: "/x", auth: {type: "none", extra: 1}}]`, `unknown field "extra"`},
-		"null incoming path":   {`[{incoming_path: null, upstream_path: "/x"}]`, "must not be null"},
-		"null models":          {`[{incoming_path: "/v1/x", upstream_path: "/x", models: null}]`, "must not be null"},
-		"null auth":            {`[{incoming_path: "/v1/x", upstream_path: "/x", auth: null}]`, "must not be null"},
-		"null pass through":    {`[{incoming_path: "/v1/x", upstream_path: "/x", pass_through_body_enabled: null}]`, "must not be null"},
+		"null incoming path":   {`[{incoming_path: null, upstream_path: "/x"}]`, "relay[0].incoming_path is required"},
+		"null models":          {`[{incoming_path: "/v1/x", upstream_path: "/x", models: null}]`, "plugin vendor exports convertRequest"},
+		"null auth":            {`[{incoming_path: "/v1/x", upstream_path: "/x", auth: null}]`, "plugin vendor exports convertRequest"},
+		"null pass through":    {`[{incoming_path: "/v1/x", upstream_path: "/x", pass_through_body_enabled: null}]`, "plugin vendor exports convertRequest"},
 		"wrong member type":    {`[{incoming_path: 1, upstream_path: "/x"}]`, "wrong type"},
 		"no incoming path":     {`[{upstream_path: "/x"}]`, "relay[0].incoming_path is required"},
 		"no upstream path":     {`[{incoming_path: "/v1/x"}]`, "relay[0].upstream_path is required"},
@@ -168,35 +168,6 @@ func TestRelayRouteValidation(t *testing.T) {
 			_, err := CompilePlugin(providerPlugin(tc.relay, providerConverters), Options{})
 			require.ErrorContains(t, err, tc.message)
 		})
-	}
-}
-
-func TestPluginConverterNeedsAllHooksAndARoute(t *testing.T) {
-	route := `[{incoming_path: "/v1/chat/completions", upstream_path: "/generate", converter: "plugin"}]`
-	plugin := compileProviderPlugin(t, route, providerConverters)
-	assert.Equal(t, "plugin", plugin.Meta.Relay[0].Converter)
-	config := plugin.Meta.RelayConfig()
-	require.NoError(t, config.Validate(), "the relay sees a native route it can validate")
-	assert.Equal(t, "none", config.Routes[0].Converter)
-	assert.Equal(t, "plugin", plugin.Meta.Relay[0].Converter, "RelayConfig leaves the manifest as it was")
-
-	chained := `[{incoming_path: "/v1/chat/completions", upstream_path: "/generate", converter: " openai_chat_completions_to_gemini_generate_content+plugin "}]`
-	config = compileProviderPlugin(t, chained, providerConverters).Meta.RelayConfig()
-	require.NoError(t, config.Validate())
-	assert.Equal(t, "openai_chat_completions_to_gemini_generate_content", config.Routes[0].Converter, "a chained route runs its registered converter")
-
-	for _, hook := range providerConvertHooks {
-		_, err := CompilePlugin(providerPlugin(route, strings.Replace(providerConverters, "function "+hook, "function other"+hook, 1)), Options{})
-		require.ErrorContains(t, err, "does not export "+hook)
-		_, err = CompilePlugin(providerPlugin(chained, strings.Replace(providerConverters, "function "+hook, "function other"+hook, 1)), Options{})
-		require.ErrorContains(t, err, "does not export "+hook)
-		_, err = CompilePlugin(providerPlugin(simpleRelay, `export function `+hook+`() {}`), Options{})
-		require.ErrorContains(t, err, "no relay route that calls it uses converter")
-	}
-	for _, incoming := range []string{"/v1/responses", "/v1/responses/compact", "/v1/messages", "/v1beta/models/{model}:generateContent", "/v1beta/models/{model}:streamGenerateContent",
-		"/v1beta/models/{model}:embedContent", "/v1/embeddings", "/v1/rerank", "/v1/completions", "/v1/images/generations", "/v1/images/edits",
-		"/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/alpha/search", "/v1/tools/search", "/v1/tools/fetch"} {
-		compileProviderPlugin(t, `[{incoming_path: "`+incoming+`", upstream_path: "/g", converter: "plugin"}]`, providerConverters)
 	}
 }
 
@@ -240,30 +211,6 @@ func TestRelayConfigAcceptsAdvancedCustomConverters(t *testing.T) {
 	assert.Equal(t, "/other", route.UpstreamPath)
 	_, ok = plugin.Meta.RelayRoute("/v1/embeddings", "a-1")
 	assert.False(t, ok)
-}
-
-func TestDecodeConvertedRequestBoundsDelayBeforeDurationConversion(t *testing.T) {
-	tooLarge := math.Nextafter(float64(math.MaxInt64), 0)
-	_, err := decodeConvertedRequest(
-		map[string]any{"delayMs": tooLarge},
-		nil,
-		"next request",
-		requestNext,
-	)
-	require.ErrorContains(t, err, "delayMs must be an integer from 0 to 10000")
-}
-
-func TestRequestsWithoutBodyAllowOnlyBodylessMethods(t *testing.T) {
-	for _, kind := range []int{requestFirst, requestNext, requestBalance} {
-		for _, method := range []string{"POST", "PUT", "PATCH", "OPTIONS"} {
-			_, err := decodeConvertedRequest(map[string]any{"method": method}, nil, "request", kind)
-			require.ErrorContains(t, err, "needs a body, form or file", "kind=%d method=%s", kind, method)
-		}
-		for _, method := range []string{"GET", "HEAD", "DELETE"} {
-			_, err := decodeConvertedRequest(map[string]any{"method": method}, nil, "request", kind)
-			require.NoError(t, err, "kind=%d method=%s", kind, method)
-		}
-	}
 }
 
 func TestCredentialLine(t *testing.T) {

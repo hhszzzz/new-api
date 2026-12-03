@@ -64,6 +64,11 @@ export const ADVANCED_CUSTOM_CONVERTER_OPTIONS = [
     triggerLabel: 'To Gemini Generate Content',
   },
   {
+    value: 'openai_responses_to_claude_messages',
+    label: 'OpenAI Responses to Anthropic Messages',
+    triggerLabel: 'To Anthropic Messages',
+  },
+  {
     value: 'gemini_generate_content_to_openai_chat_completions',
     label: 'Gemini Generate Content to OpenAI Chat',
     triggerLabel: 'To OpenAI Chat',

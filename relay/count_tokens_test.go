@@ -81,7 +81,11 @@ func TestCountTokensHelperForwardsNativeProviderPluginRoute(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
 
-	otherSettings := hostdto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.RelayConfig()}
+	encodedConfig, err := common.Marshal(plugin.Meta.RelayConfig())
+	require.NoError(t, err)
+	var advancedCustom hostdto.AdvancedCustomConfig
+	require.NoError(t, common.Unmarshal(encodedConfig, &advancedCustom))
+	otherSettings := hostdto.ChannelOtherSettings{AdvancedCustom: &advancedCustom}
 	c, info, recorder := newCountTokensTestContext(t, server.URL, constant.ChannelTypeTaskPlugin, hostdto.ChannelSettings{}, otherSettings)
 	pinned := jsplugin.PinnedPlugin{Generation: jsplugin.DefaultRegistry.Generation(), Plugin: plugin}
 	common.SetContextKey(c, constant.ContextKeyProviderPlugin, pinned)

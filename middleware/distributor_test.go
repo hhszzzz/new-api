@@ -17,8 +17,10 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/service/clientpolicy"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -211,6 +213,11 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 }
 
 func distributorEndpointPluginSource(key string, channelType int) string {
+	return distributorEndpointPluginSourceWithModels(key, channelType, "task-model")
+}
+
+func distributorEndpointPluginSourceWithModels(key string, channelType int, models ...string) string {
+	encoded, _ := common.Marshal(models)
 	return fmt.Sprintf(`
 export const meta = {
   apiVersion: 1,
@@ -219,7 +226,7 @@ export const meta = {
   version: "1.0.0",
   author: {name: "Test"},
   channelTypes: [%d],
-  models: ["task-model"],
+  models: %s,
   fetchMode: "per_task",
   protocols: [{name: "openai_responses", supports: ["stream", "sync", "background"]}],
 };
@@ -228,11 +235,11 @@ export function parseSubmitResponse() { return {taskId: "task"}; }
 export function buildQueryRequest() { return {}; }
 export function parseTaskResult() { return {status: "SUCCESS"}; }
 export const protocols = {openai_responses: {
-  decodeRequest: function(ctx) { return {kind: "submit", model: "task-model", requestBody: ctx.body.value}; },
+  decodeRequest: function(ctx) { return {kind: "submit", model: ctx.model, requestBody: ctx.body.value}; },
   renderEvents: function() { return {events: [], state: null, done: false}; },
   renderFinal: function() { return {output: []}; },
 }};
-`, key, key, channelType)
+`, key, key, channelType, encoded)
 }
 
 func TestTokenModelLimitAllowsLegacyAliasAndModifierVariant(t *testing.T) {
@@ -284,11 +291,23 @@ func TestTokenModelLimitAllowsExemptAtNameByFullName(t *testing.T) {
 
 func TestDistributeHidesTaskPluginDetailsButLogsDiagnostics(t *testing.T) {
 	require.NoError(t, i18n.Init())
+	const group = "private-plugin-error-test-group"
+	previousDB := model.DB
+	db, err := gorm.Open(sqlite.Open("file:distributor_task_plugin_visibility?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Ability{}))
+	require.NoError(t, db.Create(&model.Ability{Group: group, Model: "task-model", ChannelId: 999, Enabled: false}).Error)
+	model.DB = db
+	t.Cleanup(func() {
+		model.DB = previousDB
+		sqlDB, dbErr := db.DB()
+		require.NoError(t, dbErr)
+		require.NoError(t, sqlDB.Close())
+	})
 	previousCacheEnabled := common.MemoryCacheEnabled
 	common.MemoryCacheEnabled = true
 	t.Cleanup(func() { common.MemoryCacheEnabled = previousCacheEnabled })
 
-	const group = "private-plugin-error-test-group"
 	for _, locale := range []struct{ language, message string }{
 		{"en", "No available channel for model task-model under group " + group + ": the model is claimed by a task plugin, which has no enabled channel serving it (distributor)"},
 		{"zh-CN", "分组 " + group + " 下模型 task-model 无可用渠道：该模型由任务插件认领，但当前没有启用的渠道可服务此模型（distributor）"},
@@ -364,7 +383,7 @@ func TestNoAvailableChannelMessageWithoutPlugin(t *testing.T) {
 	plain, _ := gin.CreateTestContext(nil)
 	plain.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	plain.Request.Header.Set("Accept-Language", "en")
-	generic := noAvailableChannelMessage(plain, "default", "gpt-4o")
+	generic := noAvailableChannelMessage(plain, "default", "gpt-4o", i18n.MsgDistributorNoAvailableChannel)
 	assert.NotContains(t, generic, "task plugin")
 	assert.Contains(t, generic, "gpt-4o")
 }
@@ -561,4 +580,143 @@ func TestDistributeReportsMalformedBodyOnce(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
 	assert.True(t, strings.HasPrefix(body.Error.Message, "Invalid request: "), body.Error.Message)
 	assert.Equal(t, 1, strings.Count(body.Error.Message, "Invalid request"), body.Error.Message)
+}
+
+func TestSharedChannelTypeServesEachDeclaringPlugin(t *testing.T) {
+	registry := jsplugin.NewRegistry()
+	_, err := registry.Register(distributorEndpointPluginSourceWithModels("zhipu-video", constant.ChannelTypeZhipu_v4, "glm-video", "glm-shared"), jsplugin.Options{})
+	require.NoError(t, err)
+	_, err = registry.Register(distributorEndpointPluginSourceWithModels("zhipu-image", constant.ChannelTypeZhipu_v4, "glm-image", "glm-shared"), jsplugin.Options{})
+	require.NoError(t, err)
+	generation := registry.Generation()
+	require.Empty(t, registry.RoutingErrors())
+	channel := &model.Channel{Id: 1, Type: constant.ChannelTypeZhipu_v4}
+
+	for _, testCase := range []struct{ model, plugin string }{
+		{model: "glm-video", plugin: "zhipu-video"},
+		{model: "glm-image", plugin: "zhipu-image"},
+		{model: "glm-shared", plugin: "zhipu-image"},
+	} {
+		t.Run(testCase.model, func(t *testing.T) {
+			candidates := generation.LookupEndpointCandidates("POST", "/v1/responses", testCase.model)
+			require.NotEmpty(t, candidates)
+			c, _ := gin.CreateTestContext(nil)
+			c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{Generation: generation, Plugin: candidates[len(candidates)-1].Plugin})
+			c.Set(jsplugin.ContextKeyPinnedEndpoint, jsplugin.PinnedEndpoint{
+				Generation: generation,
+				Plugin:     candidates[len(candidates)-1].Plugin,
+				Protocol:   candidates[len(candidates)-1].Protocol,
+				Operation:  candidates[len(candidates)-1].Operation,
+				Model:      testCase.model,
+				Candidates: candidates,
+			})
+			expected := candidates[len(candidates)-1].Plugin.Meta.Key
+			c.Set("expected_task_plugin_key", expected)
+
+			assert.True(t, channelMatchesExpectedTaskPlugin(c, channel, expected))
+			require.Nil(t, SetupContextForSelectedChannel(c, channel, testCase.model, false))
+			value, exists := c.Get(jsplugin.ContextKeyPinnedEndpoint)
+			require.True(t, exists)
+			assert.Equal(t, testCase.plugin, value.(jsplugin.PinnedEndpoint).Plugin.Meta.Key)
+		})
+	}
+}
+
+func TestDistributeModelAvailability(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	autoGroups := setting.AutoGroups2JsonString()
+	usableGroups := setting.UserUsableGroups2JSONString()
+	groupRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(autoGroups))
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(usableGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(groupRatios))
+	})
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["default","vip"]`))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1}`))
+
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := setupChannelRoutingTestDB(t, dialect)
+			for _, channel := range []*model.Channel{
+				{Group: "default", Models: "online", Status: common.ChannelStatusEnabled},
+				{Group: "default", Models: "auto-paused", Status: common.ChannelStatusAutoDisabled},
+				{Group: "vip", Models: "deepseek-flash", Status: common.ChannelStatusManuallyDisabled},
+				{Group: "private", Models: "private-only", Status: common.ChannelStatusEnabled},
+			} {
+				channel.Type = constant.ChannelTypeOpenAI
+				channel.Key = "routing-test"
+				require.NoError(t, db.Create(channel).Error)
+				require.NoError(t, channel.AddAbilities(db))
+			}
+			for _, cache := range []bool{false, true} {
+				common.MemoryCacheEnabled = cache
+				model.InitChannelCache()
+				for _, tc := range []struct {
+					name, group, model, path string
+					tokenGroups              []string
+					status                   int
+					lookupFailure            bool
+				}{
+					{name: "unknown", group: "default", model: "unknown", status: http.StatusNotFound},
+					{name: "other group only", path: "/v1/messages", group: "default", model: "private-only", status: http.StatusNotFound},
+					{name: "manually disabled", path: "/v1/messages", group: "vip", model: "deepseek-flash", status: http.StatusServiceUnavailable},
+					{name: "automatically disabled", group: "default", model: "auto-paused", status: http.StatusServiceUnavailable},
+					{name: "normalized model in later auto group", group: "auto", model: "deepseek-flash@effort:max", status: http.StatusServiceUnavailable},
+					{name: "restricted auto groups", group: "auto", tokenGroups: []string{"default"}, model: "deepseek-flash", status: http.StatusNotFound},
+					{name: "enabled", group: "auto", model: "online", status: http.StatusNoContent},
+					{name: "lookup error", group: "auto", model: "unknown", status: http.StatusServiceUnavailable, lookupFailure: true},
+					{name: "healthy group after lookup error", group: "auto", tokenGroups: []string{"vip", "default"}, model: "online", status: http.StatusNoContent, lookupFailure: true},
+				} {
+					t.Run(fmt.Sprintf("cache=%t/%s", cache, tc.name), func(t *testing.T) {
+						if tc.lookupFailure {
+							failNext := true
+							queries := db.Callback().Query()
+							abilityTable := db.NamingStrategy.TableName("Ability")
+							const callback = "test:fail_first_route_lookup"
+							require.NoError(t, queries.Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+								if failNext && tx.Statement.Table == abilityTable {
+									failNext = false
+									tx.AddError(errors.New("channel lookup failed"))
+								}
+							}))
+							t.Cleanup(func() {
+								require.NoError(t, queries.Remove(callback))
+								assert.Equal(t, cache && tc.status == http.StatusNoContent, failNext)
+							})
+						}
+						path := common.GetStringIfEmpty(tc.path, "/v1/chat/completions")
+						router := gin.New()
+						router.POST(path, func(c *gin.Context) {
+							common.SetContextKey(c, constant.ContextKeyUsingGroup, tc.group)
+							common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+							common.SetContextKey(c, constant.ContextKeyUserGroups, []string{"default", "vip"})
+							tokenGroups := tc.tokenGroups
+							if tokenGroups == nil && tc.group == "auto" {
+								tokenGroups = []string{"default", "vip"}
+							}
+							if tokenGroups != nil {
+								common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, tokenGroups)
+							}
+						}, Distribute(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+						req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"model":%q}`, tc.model)))
+						req.Header.Set("Content-Type", "application/json")
+						req.Header.Set("Accept-Language", "en")
+						w := httptest.NewRecorder()
+						router.ServeHTTP(w, req)
+						require.Equal(t, tc.status, w.Code, w.Body.String())
+						if tc.status == http.StatusNotFound {
+							if strings.HasPrefix(path, "/v1/messages") {
+								assert.Contains(t, w.Body.String(), `"type":"not_found_error"`)
+							} else {
+								assert.Contains(t, w.Body.String(), `"code":"model_not_found"`)
+							}
+							assert.Contains(t, w.Body.String(), "Model "+tc.model+" is not configured for any group available to this request")
+						}
+					})
+				}
+			}
+		})
+	}
 }

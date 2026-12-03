@@ -2,7 +2,6 @@ package model
 
 import (
 	"fmt"
-	hostdto "github.com/QuantumNous/new-api/dto"
 	"slices"
 	"strings"
 	"sync"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -404,8 +404,10 @@ func updatePricing() bool {
 		if ability.ChannelType == constant.ChannelTypeTaskPlugin || ordinaryChannelModels[ability.Model] {
 			continue
 		}
-		plugin, claimed := pluginGeneration.GetByChannelType(ability.ChannelType)
-		if !claimed || !slices.Contains(pluginGeneration.PluginsByModel(ability.Model), plugin) {
+		claimed := slices.ContainsFunc(pluginGeneration.PluginsByModel(ability.Model), func(plugin *jsplugin.LoadedPlugin) bool {
+			return slices.Contains(plugin.Meta.ChannelTypes, ability.ChannelType)
+		})
+		if !claimed {
 			ordinaryChannelModels[ability.Model] = true
 		}
 	}

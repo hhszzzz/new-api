@@ -2,16 +2,16 @@ package service
 
 import (
 	"fmt"
-	hostdto "github.com/QuantumNous/new-api/dto"
-	hosttypes "github.com/QuantumNous/new-api/types"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 )
 
 func formatNotifyType(channelId int, status int) string {
@@ -29,7 +29,7 @@ func shouldCloseActiveWebSocketsAfterDisable(channelId int) (bool, *model.Channe
 
 // disable & notify
 func DisableChannel(channelError hosttypes.ChannelError, reason string) {
-	common.SysLog(fmt.Sprintf("通道「%s」（#%d）发生错误，准备禁用，原因：%s", channelError.ChannelName, channelError.ChannelId, common.LocalLogPreview(reason)))
+	common.SysLog(common.LogText("channel %q (#%d) failed, disabling it, reason: %s", channelError.ChannelName, channelError.ChannelId, common.LocalLogPreview(reason)))
 
 	// 检查是否启用自动禁用功能
 	if !channelError.AutoBan {
@@ -126,8 +126,15 @@ func ShouldDisableChannel(err *hosttypes.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
-	if hosttypes.IsChannelError(err) {
+	// Channel key and config errors fail for every request, so they disable.
+	// Errors new-api raised itself never do: the request may not have reached
+	// the upstream, and their message can carry client input that would
+	// otherwise match a disable keyword.
+	switch RelayErrorSource(err) {
+	case "channel":
 		return true
+	case "local":
+		return false
 	}
 	if hosttypes.IsSkipRetryError(err) {
 		return false
