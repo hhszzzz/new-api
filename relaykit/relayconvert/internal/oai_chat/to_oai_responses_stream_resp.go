@@ -158,6 +158,18 @@ func (s *ChatToResponsesStreamState) SetStreamUsage(usage *dto.Usage) {
 	}
 }
 
+func (s *ChatToResponsesStreamState) MarkIncomplete(reason string) {
+	if s == nil {
+		return
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return
+	}
+	s.status = "incomplete"
+	s.incompleteDetails = &dto.IncompleteDetails{Reason: reason}
+}
+
 func (s *ChatToResponsesStreamState) StartHostedTool(start HostedToolStreamStart) ([]ChatToResponsesStreamEvent, error) {
 	if s == nil {
 		return nil, fmt.Errorf("Chat-to-Responses stream state is required")

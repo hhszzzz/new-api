@@ -113,6 +113,24 @@ func TestGeminiGenerateContentRequestToOpenAIChatPreservesZeroScalarsAndDropsTop
 	assert.Zero(t, *converted.N)
 }
 
+func TestGeminiGenerateContentRequestToOpenAIChatPreservesPenaltyScalars(t *testing.T) {
+	frequencyPenalty := float32(0)
+	presencePenalty := float32(0.75)
+	converted, err := GeminiGenerateContentRequestToOpenAIChat(&dto.GeminiChatRequest{
+		Contents: []dto.GeminiChatContent{{Role: "user", Parts: []dto.GeminiPart{{Text: "hello"}}}},
+		GenerationConfig: dto.GeminiChatGenerationConfig{
+			FrequencyPenalty: &frequencyPenalty,
+			PresencePenalty:  &presencePenalty,
+		},
+	}, &convmeta.Values{UpstreamModelName: "chat-test"})
+
+	require.NoError(t, err)
+	require.NotNil(t, converted.FrequencyPenalty)
+	assert.Zero(t, *converted.FrequencyPenalty)
+	require.NotNil(t, converted.PresencePenalty)
+	assert.Equal(t, 0.75, *converted.PresencePenalty)
+}
+
 func TestGeminiGenerateContentRequestToOpenAIChatRestoresParametersJSONSchema(t *testing.T) {
 	converted, err := GeminiGenerateContentRequestToOpenAIChat(&dto.GeminiChatRequest{
 		Contents: []dto.GeminiChatContent{{Role: "user", Parts: []dto.GeminiPart{{Text: "hello"}}}},

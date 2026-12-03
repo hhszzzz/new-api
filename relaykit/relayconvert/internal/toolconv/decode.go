@@ -527,7 +527,7 @@ func decodeClaudeDefinition(raw json.RawMessage) (Definition, error) {
 		}, nil
 	}
 	if toolType == "" || toolType == "custom" {
-		parameters, ok := sharedclaude.FunctionParametersToInputSchema(kitutil.ObjectMember(raw, "input_schema"))
+		parameters, _, ok := sharedclaude.FunctionParametersToInputSchema(kitutil.ObjectMember(raw, "input_schema"))
 		if !ok {
 			return Definition{}, fmt.Errorf("invalid Claude input_schema")
 		}

@@ -29,6 +29,8 @@ func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 	var aux struct {
 		Alias
 		SystemInstructionSnake *GeminiChatContent `json:"system_instruction,omitempty"`
+		SafetySettingsSnake    []GeminiChatSafetySettings `json:"safety_settings,omitempty"`
+		CachedContentSnake     string                     `json:"cached_content,omitempty"`
 		ContinuationTokenSnake json.RawMessage    `json:"continuation_token,omitempty"`
 	}
 
@@ -40,6 +42,12 @@ func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 
 	if aux.SystemInstructionSnake != nil {
 		r.SystemInstructions = aux.SystemInstructionSnake
+	}
+	if aux.SafetySettingsSnake != nil {
+		r.SafetySettings = aux.SafetySettingsSnake
+	}
+	if aux.CachedContentSnake != "" {
+		r.CachedContent = aux.CachedContentSnake
 	}
 	if aux.ContinuationTokenSnake != nil {
 		r.ContinuationToken = aux.ContinuationTokenSnake
@@ -447,6 +455,32 @@ type GeminiChatGenerationConfig struct {
 	ThinkingConfig             *GeminiThinkingConfig `json:"thinkingConfig,omitempty"`
 	SpeechConfig               json.RawMessage       `json:"speechConfig,omitempty"` // RawMessage to allow flexible speech config
 	ImageConfig                json.RawMessage       `json:"imageConfig,omitempty"`  // RawMessage to allow flexible image config
+	unknownFields               map[string]json.RawMessage
+}
+
+// MarshalJSON keeps newer Gemini generationConfig fields intact when an older
+// relaykit version parses and forwards a native Gemini request. Cross-protocol
+// feature analysis can then reject or explicitly report those fields instead
+// of silently losing them during DTO serialization.
+func (c GeminiChatGenerationConfig) MarshalJSON() ([]byte, error) {
+	type Alias GeminiChatGenerationConfig
+	encoded, err := kitutil.Marshal(Alias(c))
+	if err != nil {
+		return nil, err
+	}
+	if len(c.unknownFields) == 0 {
+		return encoded, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := kitutil.Unmarshal(encoded, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range c.unknownFields {
+		if _, exists := fields[key]; !exists {
+			fields[key] = value
+		}
+	}
+	return kitutil.Marshal(fields)
 }
 
 // UnmarshalJSON allows GeminiChatGenerationConfig to accept both snake_case and camelCase fields.
@@ -479,6 +513,17 @@ func (c *GeminiChatGenerationConfig) UnmarshalJSON(data []byte) error {
 	}
 
 	*c = GeminiChatGenerationConfig(aux.Alias)
+	var rawFields map[string]json.RawMessage
+	if err := kitutil.Unmarshal(data, &rawFields); err != nil {
+		return err
+	}
+	knownFields := strings.Fields("temperature topP top_p topK top_k maxOutputTokens max_output_tokens candidateCount candidate_count stopSequences stop_sequences responseMimeType response_mime_type responseSchema response_schema responseJsonSchema response_json_schema presencePenalty presence_penalty frequencyPenalty frequency_penalty responseLogprobs response_logprobs logprobs enableEnhancedCivicAnswers enable_enhanced_civic_answers mediaResolution media_resolution mediaProcessing media_processing seed responseModalities response_modalities thinkingConfig thinking_config speechConfig speech_config imageConfig image_config")
+	for _, field := range knownFields {
+		delete(rawFields, field)
+	}
+	if len(rawFields) > 0 {
+		c.unknownFields = rawFields
+	}
 
 	// Prioritize snake_case if present
 	if aux.TopPSnake != nil {

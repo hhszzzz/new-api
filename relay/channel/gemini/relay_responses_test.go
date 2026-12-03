@@ -124,6 +124,51 @@ func TestGeminiResponsesHandlerMapsBlockedPromptToIncompleteRefusal(t *testing.T
 	assert.Equal(t, "gemini_block_reason=SAFETY", c.GetString(string(constant.ContextKeyAdminRejectReason)))
 }
 
+func TestGeminiResponsesHandlerEmitsGroundedSearchCall(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Set(common.RequestIdKey, "gemini-responses-search-test")
+
+	info := newGeminiResponsesRelayInfo(false)
+	prepareGeminiResponsesProtocolState(t, c, info)
+	payload := dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{
+				Role:  "model",
+				Parts: []dto.GeminiPart{{Text: "Here is the result."}},
+			},
+			GroundingMetadata: &dto.GeminiGroundingMetadata{
+				WebSearchQueries: []string{" first query ", "", "second query", "first query"},
+			},
+		}},
+		UsageMetadata: dto.GeminiUsageMetadata{
+			PromptTokenCount:     2,
+			CandidatesTokenCount: 4,
+			TotalTokenCount:      6,
+		},
+	}
+	body, err := common.Marshal(payload)
+	require.NoError(t, err)
+
+	_, apiError := GeminiResponsesHandler(c, info, &http.Response{Body: io.NopCloser(bytes.NewReader(body))})
+	require.Nil(t, apiError)
+	var response dto.OpenAIResponsesResponse
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Len(t, response.Output, 2)
+	searchCall := response.Output[1]
+	assert.Equal(t, "web_search_call", searchCall.Type)
+	assert.True(t, strings.HasPrefix(searchCall.ID, "ws_"))
+	assert.Equal(t, "completed", searchCall.Status)
+	var action struct {
+		Type    string   `json:"type"`
+		Queries []string `json:"queries"`
+	}
+	require.NoError(t, common.Unmarshal(searchCall.Action, &action))
+	assert.Equal(t, "search", action.Type)
+	assert.Equal(t, []string{"first query", "second query"}, action.Queries)
+}
+
 func TestGeminiResponsesStreamHandlerReturnsOpenAIResponsesSSE(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -251,43 +296,55 @@ func TestGeminiResponsesStreamHandlerMapsBlockedPromptToIncompleteRefusal(t *tes
 }
 
 func TestGeminiTruncatedStreamDoesNotSynthesizeResponsesCompletion(t *testing.T) {
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	c.Set(common.RequestIdKey, "gemini-responses-truncated-test")
+	for _, tc := range []struct {
+		name         string
+		finishReason string
+	}{
+		{name: "missing finish reason"},
+		{name: "unspecified finish reason", finishReason: "FINISH_REASON_UNSPECIFIED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Set(common.RequestIdKey, "gemini-responses-truncated-test")
 
-	oldStreamingTimeout := constant.StreamingTimeout
-	constant.StreamingTimeout = 30
-	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+			oldStreamingTimeout := constant.StreamingTimeout
+			constant.StreamingTimeout = 30
+			t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
 
-	info := newGeminiResponsesRelayInfo(true)
-	first := dto.GeminiChatResponse{
-		Candidates: []dto.GeminiChatCandidate{{
-			Content: dto.GeminiChatContent{
-				Role:  "model",
-				Parts: []dto.GeminiPart{{Text: "partial"}},
-			},
-		}},
+			info := newGeminiResponsesRelayInfo(true)
+			candidate := dto.GeminiChatCandidate{
+				Content: dto.GeminiChatContent{
+					Role:  "model",
+					Parts: []dto.GeminiPart{{Text: "partial"}},
+				},
+			}
+			if tc.finishReason != "" {
+				candidate.FinishReason = &tc.finishReason
+			}
+			first := dto.GeminiChatResponse{Candidates: []dto.GeminiChatCandidate{candidate}}
+			firstData, err := common.Marshal(first)
+			require.NoError(t, err)
+			streamBody := strings.Join([]string{
+				"data: " + string(firstData),
+				"",
+				"data: [DONE]",
+				"",
+			}, "\n")
+
+			usage, apiErr := GeminiResponsesStreamHandler(c, info, &http.Response{
+				Body: io.NopCloser(strings.NewReader(streamBody)),
+			})
+
+			require.NotNil(t, usage)
+			assert.Equal(t, 1, usage.CompletionTokens)
+			require.NotNil(t, apiErr)
+			assert.Contains(t, apiErr.Error(), "terminal finish reason")
+			assert.Contains(t, recorder.Body.String(), `"delta":"partial"`)
+			assert.NotContains(t, recorder.Body.String(), `event: response.completed`)
+		})
 	}
-	firstData, err := common.Marshal(first)
-	require.NoError(t, err)
-	streamBody := strings.Join([]string{
-		"data: " + string(firstData),
-		"",
-		"data: [DONE]",
-		"",
-	}, "\n")
-
-	usage, apiErr := GeminiResponsesStreamHandler(c, info, &http.Response{
-		Body: io.NopCloser(strings.NewReader(streamBody)),
-	})
-
-	require.NotNil(t, usage)
-	assert.Equal(t, 1, usage.CompletionTokens)
-	require.NotNil(t, apiErr)
-	assert.Contains(t, apiErr.Error(), "terminal finish reason")
-	assert.Contains(t, recorder.Body.String(), `"delta":"partial"`)
-	assert.NotContains(t, recorder.Body.String(), `event: response.completed`)
 }
 
 func newGeminiResponsesRelayInfo(isStream bool) *relaycommon.RelayInfo {

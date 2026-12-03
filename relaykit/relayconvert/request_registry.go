@@ -339,8 +339,16 @@ func executeRequestSteps(c context.Context, info convmeta.Meta, from types.Relay
 			continue // The actual edit result was recorded above.
 		case "top_k", "speed":
 			diagnostic.Code, diagnostic.LossClass, diagnostic.Message = "omitted_generation_tuning", types.ConversionLossTuning, "target protocol cannot express "+field+"; upstream generation uses its native default"
+		case "frequency_penalty", "presence_penalty":
+			diagnostic.Code, diagnostic.LossClass, diagnostic.Message = "omitted_generation_tuning", types.ConversionLossTuning, "target protocol cannot express "+field+"; the Gemini value was applied only to the intermediate Chat request"
 		case "stop":
 			diagnostic.Code, diagnostic.LossClass, diagnostic.Message = "stop_emulated", types.ConversionLossTuning, "gateway truncates visible text at stop sequences; upstream continues and its full usage is billed"
+		default:
+			if ProtocolForFormat(from) == ProtocolGemini && geminiRequestFieldMayBeOmitted(field) {
+				diagnostic.Code = "omitted_gemini_request_field"
+				diagnostic.LossClass = types.ConversionLossSemantic
+				diagnostic.Message = geminiRequestFieldLossMessage(field)
+			}
 		}
 		diagnostics = append(diagnostics, diagnostic)
 	}

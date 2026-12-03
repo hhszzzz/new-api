@@ -444,6 +444,25 @@ func (s *ResponseStreamState) SetUsage(usage *dto.Usage) {
 	}
 }
 
+// MarkIncomplete overrides the final Responses lifecycle state when an
+// upstream reports a terminal condition that cannot be represented by a
+// normal Chat finish reason.
+func (s *ResponseStreamState) MarkIncomplete(reason string) {
+	if s == nil || s.To != types.RelayFormatOpenAIResponses {
+		return
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return
+	}
+	for _, state := range s.stepStates {
+		if responsesState, ok := state.(*ChatToResponsesStreamState); ok {
+			responsesState.MarkIncomplete(reason)
+			return
+		}
+	}
+}
+
 // FailResponsesStream emits protocol-native terminal error events when the
 // target is OpenAI Responses. It returns handled=false for other targets.
 func (s *ResponseStreamState) FailResponsesStream(code string, message string, param string) ([]ResponseResult, bool) {

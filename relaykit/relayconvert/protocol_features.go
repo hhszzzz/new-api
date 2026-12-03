@@ -24,6 +24,8 @@ type RequestFeatureSet struct {
 	HasAdditionalTools        bool     `json:"has_additional_tools"`
 	HasStopSequences          bool     `json:"has_stop_sequences"`
 	HasTopK                   bool     `json:"has_top_k"`
+	HasFrequencyPenalty       bool     `json:"has_frequency_penalty"`
+	HasPresencePenalty        bool     `json:"has_presence_penalty"`
 	StopSequenceCount         int      `json:"stop_sequence_count,omitempty"`
 	HasMultipleCandidates     bool     `json:"has_multiple_candidates"`
 	HasOutputConstraint       bool     `json:"has_output_constraint"`
@@ -75,6 +77,8 @@ func MergeRequestFeatureSets(featureSets ...RequestFeatureSet) RequestFeatureSet
 		merged.HasAdditionalTools = merged.HasAdditionalTools || features.HasAdditionalTools
 		merged.HasStopSequences = merged.HasStopSequences || features.HasStopSequences
 		merged.HasTopK = merged.HasTopK || features.HasTopK
+		merged.HasFrequencyPenalty = merged.HasFrequencyPenalty || features.HasFrequencyPenalty
+		merged.HasPresencePenalty = merged.HasPresencePenalty || features.HasPresencePenalty
 		merged.StopSequenceCount = max(merged.StopSequenceCount, features.StopSequenceCount)
 		merged.HasMultipleCandidates = merged.HasMultipleCandidates || features.HasMultipleCandidates
 		merged.HasOutputConstraint = merged.HasOutputConstraint || features.HasOutputConstraint
@@ -345,13 +349,15 @@ func hasOutputConstraint(value any) bool {
 
 func inspectGeminiRequestFeatures(request map[string]any, features *RequestFeatureSet) {
 	config, _ := request["generationConfig"].(map[string]any)
-	portable := strings.Fields("temperature topP top_p topK top_k maxOutputTokens max_output_tokens stopSequences stop_sequences candidateCount candidate_count thinkingConfig thinking_config responseSchema response_schema responseJsonSchema response_json_schema responseMimeType response_mime_type")
+	portable := strings.Fields("temperature topP top_p topK top_k maxOutputTokens max_output_tokens stopSequences stop_sequences candidateCount candidate_count thinkingConfig thinking_config responseSchema response_schema responseJsonSchema response_json_schema responseMimeType response_mime_type frequencyPenalty frequency_penalty presencePenalty presence_penalty")
 	for field, value := range config {
 		if value != nil && !slices.Contains(portable, field) {
 			features.RequiredFields = append(features.RequiredFields, "generationConfig."+field)
 		}
 	}
 	features.HasTopK = nonNullValue(config, "topK") || nonNullValue(config, "top_k")
+	features.HasFrequencyPenalty = nonNullValue(config, "frequencyPenalty") || nonNullValue(config, "frequency_penalty")
+	features.HasPresencePenalty = nonNullValue(config, "presencePenalty") || nonNullValue(config, "presence_penalty")
 	features.StopSequenceCount = max(requestSequenceCount(config["stopSequences"]), requestSequenceCount(config["stop_sequences"]))
 	features.HasStopSequences = features.StopSequenceCount > 0
 	features.HasMultipleCandidates = requestNumberGreaterThanOne(config["candidateCount"]) || requestNumberGreaterThanOne(config["candidate_count"])
@@ -681,6 +687,16 @@ func AnalyzeConversionFeatures(protocol, upstream Protocol, features RequestFeat
 		}
 		lossyFields = append(lossyFields, "speed")
 	}
+	if protocol == ProtocolGemini && upstream == ProtocolMessages && allowDirectiveDrop {
+		if features.HasFrequencyPenalty {
+			lossyFields = append(lossyFields, "frequency_penalty")
+		}
+		if features.HasPresencePenalty {
+			lossyFields = append(lossyFields, "presence_penalty")
+		}
+	} else if protocol == ProtocolGemini && upstream == ProtocolMessages && (features.HasFrequencyPenalty || features.HasPresencePenalty) {
+		return "Gemini frequency/presence penalties have no Messages protocol equivalent", nil
+	}
 	if features.StopSequenceCount > 5 && upstream == ProtocolGemini || features.StopSequenceCount > 4 && protocol == ProtocolGemini {
 		return "stop sequence count exceeds the conversion route's supported limit", nil
 	}
@@ -703,6 +719,13 @@ func AnalyzeConversionFeatures(protocol, upstream Protocol, features RequestFeat
 	}
 	for _, field := range features.RequiredFields {
 		if conversionFieldSupported(protocol, upstream, field) {
+			continue
+		}
+		// Gemini-only request state and newer generationConfig fields can be
+		// omitted only under the explicit lossy policy. Keep this scoped to a
+		// Gemini source so another protocol's unknown-field policy is unchanged.
+		if protocol == ProtocolGemini && allowDirectiveDrop && geminiRequestFieldMayBeOmitted(field) {
+			lossyFields = append(lossyFields, field)
 			continue
 		}
 		if allowLossy && slices.Contains([]string{"metadata", "client_metadata", "user"}, field) {
@@ -769,6 +792,27 @@ func AnalyzeConversionFeatures(protocol, upstream Protocol, features RequestFeat
 		), nil
 	}
 	return "", append(lossyFields, lossyContentTypes...)
+}
+
+func geminiRequestFieldMayBeOmitted(field string) bool {
+	switch field {
+	case "safetySettings", "safety_settings", "cachedContent", "cached_content", "continuationToken", "continuation_token", "generation_config":
+		return true
+	}
+	return strings.HasPrefix(field, "generationConfig.") || strings.HasPrefix(field, "generation_config.")
+}
+
+func geminiRequestFieldLossMessage(field string) string {
+	switch field {
+	case "safetySettings", "safety_settings":
+		return fmt.Sprintf("Gemini request field %q is omitted; the upstream will apply its native safety thresholds instead", field)
+	case "cachedContent", "cached_content":
+		return fmt.Sprintf("Gemini request field %q is omitted; the upstream will not reuse this cached Gemini context", field)
+	case "continuationToken", "continuation_token":
+		return fmt.Sprintf("Gemini request field %q is omitted; the upstream request will not resume this Gemini continuation", field)
+	default:
+		return fmt.Sprintf("Gemini request field %q is omitted; the upstream will use its native default for this generation option", field)
+	}
 }
 
 func conversionFieldSupported(protocol, upstream Protocol, field string) bool {

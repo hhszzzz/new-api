@@ -6,6 +6,7 @@ import (
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
@@ -153,19 +154,27 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 	}
 
 	usage, streamAPIError := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
-		if geminiPromptBlockReason(geminiResponse) != "" {
+		blockedPrompt := geminiPromptBlockReason(geminiResponse) != ""
+		if blockedPrompt {
 			upstreamCompleted = true
 			info.StreamStatus.MarkTerminalSuccess()
 		}
 		for _, candidate := range geminiResponse.Candidates {
-			if candidate.FinishReason != nil && *candidate.FinishReason != "" {
+			if candidate.FinishReason != nil && strings.TrimSpace(*candidate.FinishReason) != "" &&
+				!strings.EqualFold(strings.TrimSpace(*candidate.FinishReason), "FINISH_REASON_UNSPECIFIED") {
 				upstreamCompleted = true
 				info.StreamStatus.MarkTerminalSuccess()
 				break
 			}
 		}
 		hostedBridge.Observe(geminiResponse)
-		return sendChunk(geminiResponse)
+		if !sendChunk(geminiResponse) {
+			return false
+		}
+		if blockedPrompt {
+			state.MarkIncomplete("content_filter")
+		}
+		return true
 	})
 	if streamAPIError != nil {
 		return usage, streamAPIError

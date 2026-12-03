@@ -30,8 +30,10 @@ type geminiGroundingSupport struct {
 }
 
 type renderedGeminiPart struct {
-	text      string
-	startByte int
+	text          string
+	emittedText   string
+	startByte     int
+	partStartByte int
 }
 
 type streamedGeminiPartSpan struct {
@@ -55,7 +57,37 @@ type geminiGroundingStreamCandidate struct {
 	chunks   []geminiGroundingChunk
 }
 
-func groundingAnnotationsToChat(metadata *dto.GeminiGroundingMetadata, content dto.GeminiChatContent, rendered string) []byte {
+// GroundingWebSearchQueries returns the distinct hosted-search queries that
+// Gemini reports for a response. The provider may repeat metadata across
+// candidates or stream chunks, so callers can safely accumulate this result
+// without manufacturing duplicate Responses tool calls.
+func GroundingWebSearchQueries(response *dto.GeminiChatResponse) []string {
+	if response == nil {
+		return nil
+	}
+	queries := make([]string, 0)
+	seen := make(map[string]struct{})
+	for candidateIndex := range response.Candidates {
+		metadata := response.Candidates[candidateIndex].GroundingMetadata
+		if metadata == nil {
+			continue
+		}
+		for _, query := range metadata.WebSearchQueries {
+			query = strings.TrimSpace(query)
+			if query == "" {
+				continue
+			}
+			if _, exists := seen[query]; exists {
+				continue
+			}
+			seen[query] = struct{}{}
+			queries = append(queries, query)
+		}
+	}
+	return queries
+}
+
+func groundingAnnotationsToChat(metadata *dto.GeminiGroundingMetadata, parts []renderedGeminiPart, rendered string) []byte {
 	if metadata == nil || len(metadata.GroundingChunks) == 0 || len(metadata.GroundingSupports) == 0 {
 		return nil
 	}
@@ -68,7 +100,6 @@ func groundingAnnotationsToChat(metadata *dto.GeminiGroundingMetadata, content d
 		return nil
 	}
 
-	parts := locateRenderedGeminiParts(content, rendered)
 	textPartCount := 0
 	soleTextPart := -1
 	for index := range parts {
@@ -108,7 +139,7 @@ func newGeminiGroundingStreamCandidate() *geminiGroundingStreamCandidate {
 	return &geminiGroundingStreamCandidate{parts: make(map[int]*streamedGeminiPart)}
 }
 
-func (s *geminiGroundingStreamCandidate) appendContent(content dto.GeminiChatContent, rendered string) {
+func (s *geminiGroundingStreamCandidate) appendContent(content dto.GeminiChatContent, renderedParts []renderedGeminiPart, rendered string) {
 	if s == nil {
 		return
 	}
@@ -116,12 +147,12 @@ func (s *geminiGroundingStreamCandidate) appendContent(content dto.GeminiChatCon
 		s.parts = make(map[int]*streamedGeminiPart)
 	}
 
-	renderedParts := locateRenderedGeminiParts(content, rendered)
 	renderedBase := s.rendered.Len()
+	renderedCursor := 0
 	for index := range content.Parts {
 		partContent := content.Parts[index]
 		text := partContent.Text
-		if text == "" || partContent.Thought {
+		if text == "" || partContent.Thought || index >= len(renderedParts) || renderedParts[index].startByte < 0 {
 			continue
 		}
 		part := s.parts[index]
@@ -129,19 +160,31 @@ func (s *geminiGroundingStreamCandidate) appendContent(content dto.GeminiChatCon
 			part = &streamedGeminiPart{}
 			s.parts[index] = part
 		}
-		partStart := part.text.Len()
-		part.text.WriteString(text)
+		previousText := part.text.String()
+		partDelta, accumulatedText := GeminiStreamDelta(previousText, text)
+		part.text.Reset()
+		part.text.WriteString(accumulatedText)
 
-		// A standalone newline is intentionally omitted by the existing Gemini
-		// renderer. Keep it in the source part so later byte offsets stay correct,
-		// but do not claim that it has a corresponding rendered span.
-		if text == "\n" || index >= len(renderedParts) || renderedParts[index].startByte < 0 {
+		renderedPart := renderedParts[index]
+		if renderedPart.startByte < 0 || renderedPart.emittedText == "" || partDelta == "" {
 			continue
 		}
-		renderedStart := renderedBase + renderedParts[index].startByte
+		relativeStart := renderedPart.startByte
+		if relativeStart < 0 {
+			continue
+		}
+		if relativeStart < renderedCursor {
+			continue
+		}
+		renderedCursor = relativeStart + len(renderedPart.emittedText)
+		renderedStart := renderedBase + relativeStart
+		partStart := renderedPart.partStartByte
+		if !strings.HasPrefix(text, previousText) {
+			partStart += len(previousText)
+		}
 		part.spans = append(part.spans, streamedGeminiPartSpan{
 			partStartByte:     partStart,
-			partEndByte:       partStart + len(text),
+			partEndByte:       partStart + len(renderedPart.emittedText),
 			renderedStartByte: renderedStart,
 		})
 	}
@@ -300,27 +343,6 @@ func marshalGroundingAnnotations(annotations []any) []byte {
 		return nil
 	}
 	return encoded
-}
-
-func locateRenderedGeminiParts(content dto.GeminiChatContent, rendered string) []renderedGeminiPart {
-	parts := make([]renderedGeminiPart, len(content.Parts))
-	cursor := 0
-	for index := range content.Parts {
-		part := content.Parts[index]
-		text := part.Text
-		parts[index] = renderedGeminiPart{text: text, startByte: -1}
-		if text == "" || part.Thought || cursor > len(rendered) {
-			continue
-		}
-		relative := strings.Index(rendered[cursor:], text)
-		if relative < 0 {
-			continue
-		}
-		start := cursor + relative
-		parts[index].startByte = start
-		cursor = start + len(text)
-	}
-	return parts
 }
 
 func groundingRuneRange(rendered string, part renderedGeminiPart, startByte int, endByte int) (int, int, bool) {

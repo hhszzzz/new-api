@@ -231,6 +231,12 @@ func GeminiGenerateContentRequestToOpenAIChatWithContext(c context.Context, gemi
 	if geminiRequest.GenerationConfig.TopP != nil {
 		openaiRequest.TopP = kitutil.GetPointer(*geminiRequest.GenerationConfig.TopP)
 	}
+	if geminiRequest.GenerationConfig.FrequencyPenalty != nil {
+		openaiRequest.FrequencyPenalty = kitutil.GetPointer(float64(*geminiRequest.GenerationConfig.FrequencyPenalty))
+	}
+	if geminiRequest.GenerationConfig.PresencePenalty != nil {
+		openaiRequest.PresencePenalty = kitutil.GetPointer(float64(*geminiRequest.GenerationConfig.PresencePenalty))
+	}
 	// OpenAI Chat Completions has no standard top_k field. CC Switch follows the
 	// same strict-compatible rule for Anthropic conversion and omits it rather
 	// than sending an extension that many Chat-only upstreams reject.

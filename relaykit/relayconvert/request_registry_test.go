@@ -515,6 +515,62 @@ func TestConversionPresentationMetadataPolicy(t *testing.T) {
 	}
 }
 
+func TestGeminiLossyConversionReportsOmittedProviderState(t *testing.T) {
+	const body = `{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"safetySettings":[{"category":"HARM_CATEGORY_HATE_SPEECH","threshold":"BLOCK_NONE"}],"cachedContent":"cachedContents/123","continuationToken":"resume-token","generationConfig":{"maxOutputTokens":64,"frequencyPenalty":0,"presencePenalty":0.75,"futureOption":"provider-specific"}}`
+	var request dto.GeminiChatRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(body), &request))
+
+	for _, policy := range []types.ConversionLossPolicy{types.ConversionLossPolicyStrict, types.ConversionLossPolicySafe} {
+		session := NewConversionSession(&convmeta.Values{Options: &convmeta.Options{ToolLossPolicy: policy}})
+		_, err := session.Request(nil, types.RelayFormatClaude, &request)
+		var loss *types.ConversionLossError
+		require.ErrorAs(t, err, &loss)
+	}
+
+	session := NewConversionSession(&convmeta.Values{
+		ChannelMetaAttached: true,
+		UpstreamModelName:   "claude-test",
+		Options: &convmeta.Options{
+			ToolLossPolicy:     types.ConversionLossPolicyLossy,
+			AllowDirectiveDrop: true,
+		},
+	})
+	result, err := session.Request(nil, types.RelayFormatClaude, &request)
+	require.NoError(t, err)
+	assert.IsType(t, &dto.ClaudeRequest{}, result.Value)
+
+	require.Len(t, result.Diagnostics, 6)
+	paths := make([]string, 0, len(result.Diagnostics))
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Path == "frequency_penalty" || diagnostic.Path == "presence_penalty" {
+			assert.Equal(t, "omitted_generation_tuning", diagnostic.Code)
+			assert.Equal(t, types.ConversionLossTuning, diagnostic.LossClass)
+		} else {
+			assert.Equal(t, "omitted_gemini_request_field", diagnostic.Code)
+			assert.Equal(t, types.ConversionLossSemantic, diagnostic.LossClass)
+		}
+		assert.Equal(t, types.ConversionDiagnosticWarning, diagnostic.Severity)
+		assert.Equal(t, string(types.RelayFormatGemini), string(diagnostic.From))
+		assert.Equal(t, string(types.RelayFormatClaude), string(diagnostic.To))
+		paths = append(paths, diagnostic.Path)
+	}
+	assert.ElementsMatch(t, []string{
+		"safetySettings",
+		"cachedContent",
+		"continuationToken",
+		"generationConfig.futureOption",
+		"frequency_penalty",
+		"presence_penalty",
+	}, paths)
+	encoded, err := kitutil.Marshal(result.Value)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "cachedContents/123")
+	assert.NotContains(t, string(encoded), "resume-token")
+	assert.NotContains(t, string(encoded), "futureOption")
+	assert.NotContains(t, string(encoded), "frequency_penalty")
+	assert.NotContains(t, string(encoded), "presence_penalty")
+}
+
 func TestConversionPreservesGeminiContentBeforeToolCall(t *testing.T) {
 	var request dto.GeminiChatRequest
 	require.NoError(t, kitutil.Unmarshal([]byte(`{"contents":[{"role":"model","parts":[{"text":"Inspect this image"},{"inlineData":{"mimeType":"image/png","data":"AA=="}},{"functionCall":{"id":"call_1","name":"lookup","args":{"q":"image"}}}]}]}`), &request))

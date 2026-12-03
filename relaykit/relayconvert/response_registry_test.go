@@ -511,16 +511,81 @@ func TestConvertGeminiResponseToClaudeMatchesCCSwitchVisibleParts(t *testing.T) 
 	assert.Equal(t, requestConverterGeminiToClaude, result.Converter)
 	assert.Equal(t, []ResponseStep{{Converter: requestConverterGeminiToClaude, From: types.RelayFormatGemini, To: types.RelayFormatClaude}}, result.Steps)
 	response := result.Value.(*dto.ClaudeResponse)
-	require.Len(t, response.Content, 3)
+	require.Len(t, response.Content, 4)
 	assert.Equal(t, "text", response.Content[0].Type)
 	assert.Equal(t, "before", response.Content[0].GetText())
-	assert.Equal(t, "tool_use", response.Content[1].Type)
-	assert.Equal(t, "call_1", response.Content[1].Id)
-	assert.Equal(t, "lookup", response.Content[1].Name)
-	assertJSONValue(t, `{"q":"x"}`, response.Content[1].Input)
-	assert.Equal(t, "text", response.Content[2].Type)
-	assert.Equal(t, "after", response.Content[2].GetText())
+	assert.Equal(t, "image", response.Content[1].Type)
+	require.NotNil(t, response.Content[1].Source)
+	assert.Equal(t, "base64", response.Content[1].Source.Type)
+	assert.Equal(t, "image/png", response.Content[1].Source.MediaType)
+	assert.Equal(t, "aGVsbG8=", response.Content[1].Source.Data)
+	assert.Equal(t, "tool_use", response.Content[2].Type)
+	assert.Equal(t, "call_1", response.Content[2].Id)
+	assert.Equal(t, "lookup", response.Content[2].Name)
+	assertJSONValue(t, `{"q":"x"}`, response.Content[2].Input)
+	assert.Equal(t, "text", response.Content[3].Type)
+	assert.Equal(t, "after", response.Content[3].GetText())
 	assert.Equal(t, "tool_use", response.StopReason)
+}
+
+func TestConvertGeminiResponseToClaudePreservesMediaAndCodeParts(t *testing.T) {
+	result, err := ConvertResponse(nil, nil, types.RelayFormatClaude, &dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{
+			{InlineData: &dto.GeminiInlineData{MimeType: "application/pdf", Data: "UERG"}},
+			{InlineData: &dto.GeminiInlineData{MimeType: "text/plain", Data: "SGVsbG8gZG9j"}},
+			{InlineData: &dto.GeminiInlineData{MimeType: "audio/ogg", Data: "T0dH"}},
+			{FileData: &dto.GeminiFileData{MimeType: "image/jpeg", FileUri: "https://files.example/image.jpg"}},
+			{FileData: &dto.GeminiFileData{MimeType: "application/pdf", FileUri: "gs://bucket/file.pdf"}},
+			{ExecutableCode: &dto.GeminiPartExecutableCode{Language: "python", Code: "print(1)"}},
+			{CodeExecutionResult: &dto.GeminiPartCodeExecutionResult{Outcome: "OUTCOME_OK", Output: "1"}},
+		}}}},
+	})
+	require.NoError(t, err)
+	response := result.Value.(*dto.ClaudeResponse)
+	require.Len(t, response.Content, 7)
+
+	assert.Equal(t, "document", response.Content[0].Type)
+	assert.Equal(t, "UERG", response.Content[0].Source.Data)
+	assert.Equal(t, "text", response.Content[1].Source.Type)
+	assert.Equal(t, "Hello doc", response.Content[1].Source.Data)
+	assert.Equal(t, "text", response.Content[2].Type)
+	assert.Contains(t, response.Content[2].GetText(), "data:audio/ogg;base64,T0dH")
+	assert.Equal(t, "image", response.Content[3].Type)
+	assert.Equal(t, "url", response.Content[3].Source.Type)
+	assert.Equal(t, "https://files.example/image.jpg", response.Content[3].Source.Url)
+	assert.Equal(t, "text", response.Content[4].Type)
+	assert.Contains(t, response.Content[4].GetText(), "gs://bucket/file.pdf")
+	assert.Contains(t, response.Content[5].GetText(), "print(1)")
+	assert.Contains(t, response.Content[6].GetText(), "```output")
+	assert.Contains(t, response.Content[6].GetText(), "1")
+}
+
+func TestConvertGeminiResponseToClaudeKeepsCitationOnMatchingRepeatedTextBlock(t *testing.T) {
+	geminiResponse := &dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{
+				{Text: "same"},
+				{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "aGVsbG8="}},
+				{Text: "same"},
+			}},
+			GroundingMetadata: &dto.GeminiGroundingMetadata{
+				GroundingChunks:   []byte(`[{"web":{"uri":"https://example.com/second","title":"Second"}}]`),
+				GroundingSupports: []byte(`[{"segment":{"partIndex":2,"startIndex":0,"endIndex":4,"text":"same"},"groundingChunkIndices":[0]}]`),
+			},
+		}},
+	}
+	result, err := ConvertResponse(nil, nil, types.RelayFormatClaude, geminiResponse)
+	require.NoError(t, err)
+	response := result.Value.(*dto.ClaudeResponse)
+	require.Len(t, response.Content, 3)
+	assert.Empty(t, response.Content[0].Citations)
+	require.NotEmpty(t, response.Content[2].Citations)
+	var citations []map[string]any
+	require.NoError(t, kitutil.Unmarshal(response.Content[2].Citations, &citations))
+	require.Len(t, citations, 1)
+	assert.Equal(t, "web_search_result_location", citations[0]["type"])
+	assert.Equal(t, "https://example.com/second", citations[0]["url"])
+	assert.Equal(t, "same", citations[0]["cited_text"])
 }
 
 func assertJSONValue(t *testing.T, expected string, actual any) {
@@ -583,6 +648,48 @@ func TestConvertGeminiStreamToClaudeSkipsThoughtsAndDefersTools(t *testing.T) {
 	finalized, err := FinalizeStreamResponse(nil, nil, state)
 	require.NoError(t, err)
 	assert.Empty(t, finalized)
+}
+
+func TestConvertGeminiStreamToClaudePreservesGroundingCitationDeltas(t *testing.T) {
+	state, err := NewResponseStreamState(types.RelayFormatGemini, types.RelayFormatClaude, ResponseStreamOptions{
+		ID:    "msg_citation",
+		Model: "public-model",
+	})
+	require.NoError(t, err)
+
+	first, err := ConvertStreamResponseChunk(nil, nil, state, &dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{{Text: "cited text"}}}}},
+	})
+	require.NoError(t, err)
+	assertClaudeStreamHasTextDelta(t, first, "cited text")
+
+	stop := "STOP"
+	second, err := ConvertStreamResponseChunk(nil, nil, state, &dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			FinishReason: &stop,
+			GroundingMetadata: &dto.GeminiGroundingMetadata{
+				GroundingChunks:   []byte(`[{"web":{"uri":"https://example.com/source","title":"Source"}}]`),
+				GroundingSupports: []byte(`[{"segment":{"partIndex":0,"startIndex":0,"endIndex":10,"text":"cited text"},"groundingChunkIndices":[0]}]`),
+			},
+		}},
+		UsageMetadata:    dto.GeminiUsageMetadata{PromptTokenCount: 2, CandidatesTokenCount: 2, TotalTokenCount: 4},
+		HasUsageMetadata: true,
+	})
+	require.NoError(t, err)
+	var citation *dto.ClaudeMediaMessage
+	for _, result := range second {
+		response, ok := result.Value.(*dto.ClaudeResponse)
+		if ok && response.Type == "content_block_delta" && response.Delta != nil && response.Delta.Type == "citations_delta" {
+			citation = response.Delta
+			break
+		}
+	}
+	require.NotNil(t, citation)
+	var citationBody map[string]any
+	require.NoError(t, kitutil.Unmarshal(citation.Citation, &citationBody))
+	assert.Equal(t, "web_search_result_location", citationBody["type"])
+	assert.Equal(t, "https://example.com/source", citationBody["url"])
+	assert.Equal(t, "cited text", citationBody["cited_text"])
 }
 
 func TestConvertGeminiStreamToClaudeMergesSplitUsageMetadata(t *testing.T) {
@@ -815,6 +922,28 @@ func TestConvertStreamResponseStatefulDirectConverters(t *testing.T) {
 	assert.Equal(t, ConverterOpenAIResponsesToOpenAIChat, responsesResults[0].Converter)
 	assert.Equal(t, []ResponseStep{{Converter: ConverterOpenAIResponsesToOpenAIChat, From: types.RelayFormatOpenAIResponses, To: types.RelayFormatOpenAI}}, responsesResults[0].Steps)
 	require.IsType(t, dto.ChatCompletionsStreamResponse{}, responsesResults[len(responsesResults)-1].Value)
+}
+
+func TestMarkIncompleteOverridesTheFinalResponsesReason(t *testing.T) {
+	state, err := NewResponseStreamState(types.RelayFormatGemini, types.RelayFormatOpenAIResponses, ResponseStreamOptions{
+		ID:    "resp_blocked",
+		Model: "gemini-test",
+	})
+	require.NoError(t, err)
+	_, err = ConvertStreamResponseChunk(nil, nil, state, &dto.GeminiChatResponse{
+		PromptFeedback: &dto.GeminiChatPromptFeedback{BlockReason: respPtr("PROHIBITED_CONTENT")},
+	})
+	require.NoError(t, err)
+	state.MarkIncomplete("content_filter")
+
+	final, err := FinalizeStreamResponse(nil, nil, state)
+	require.NoError(t, err)
+	require.NotEmpty(t, final)
+	lastEvent, ok := final[len(final)-1].Value.(ChatToResponsesStreamEvent)
+	require.True(t, ok)
+	assert.Equal(t, "response.incomplete", lastEvent.Type)
+	require.NotNil(t, lastEvent.Payload.Response.IncompleteDetails)
+	assert.Equal(t, "content_filter", lastEvent.Payload.Response.IncompleteDetails.Reason)
 }
 
 func TestClaudeStreamToGeminiKeepsUsageAcrossPartialSnapshots(t *testing.T) {
@@ -1321,6 +1450,97 @@ func TestConvertResponseToResponsesRestoresRecordedCustomTools(t *testing.T) {
 				"response.custom_tool_call_input.done ls",
 				`response.output_item.done custom_tool_call "ls"`,
 			}, toolEvents)
+		})
+	}
+}
+
+// Gemini promptTokenCount includes cache reads; cachedContentTokenCount must
+// report them on every route that builds Gemini usage from chat usage.
+func TestConvertResponseToGeminiReportsCachedContentTokens(t *testing.T) {
+	const claudeUsage = `{"input_tokens":2054,"cache_creation_input_tokens":0,"cache_read_input_tokens":12981,"output_tokens":42}`
+	const chatUsage = `{"prompt_tokens":1000,"completion_tokens":5,"total_tokens":1005,"prompt_tokens_details":{"cached_tokens":800}}`
+	tests := []struct {
+		name       string
+		from       types.RelayFormat
+		response   any
+		stream     []any
+		stateless  any
+		wantPrompt int
+		wantCached int
+	}{
+		{
+			name:     "claude",
+			from:     types.RelayFormatClaude,
+			response: claudeStreamChunk(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":` + claudeUsage + `}`),
+			stream: []any{
+				claudeStreamChunk(`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[],"usage":{"input_tokens":2054,"cache_creation_input_tokens":0,"cache_read_input_tokens":12981,"output_tokens":1}}}`),
+				claudeStreamChunk(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`),
+				claudeStreamChunk(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`),
+				claudeStreamChunk(`{"type":"content_block_stop","index":0}`),
+				claudeStreamChunk(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":` + claudeUsage + `}`),
+				claudeStreamChunk(`{"type":"message_stop"}`),
+			},
+			wantPrompt: 15035,
+			wantCached: 12981,
+		},
+		{
+			name: "chat",
+			from: types.RelayFormatOpenAI,
+			response: &dto.OpenAITextResponse{
+				Choices: []dto.OpenAITextResponseChoice{{Message: dto.Message{Role: "assistant", Content: "hi"}, FinishReason: "stop"}},
+				Usage: dto.Usage{
+					PromptTokens:        1000,
+					CompletionTokens:    5,
+					TotalTokens:         1005,
+					PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 800},
+				},
+			},
+			stream: []any{
+				chatStreamChunk(`{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`),
+				chatStreamChunk(`{"id":"c1","choices":[],"usage":` + chatUsage + `}`),
+			},
+			stateless:  chatStreamChunk(`{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":` + chatUsage + `}`),
+			wantPrompt: 1000,
+			wantCached: 800,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := &convmeta.Values{}
+			result, err := ConvertResponse(nil, info, types.RelayFormatGemini, tt.response)
+			require.NoError(t, err)
+			gemini, ok := result.Value.(*dto.GeminiChatResponse)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantPrompt, gemini.UsageMetadata.PromptTokenCount)
+			assert.Equal(t, tt.wantCached, gemini.UsageMetadata.CachedContentTokenCount)
+
+			state, err := NewResponseStreamState(tt.from, types.RelayFormatGemini, ResponseStreamOptions{})
+			require.NoError(t, err)
+			var results []ResponseResult
+			for _, chunk := range tt.stream {
+				chunkResults, err := ConvertStreamResponseChunk(nil, info, state, chunk)
+				require.NoError(t, err)
+				results = append(results, chunkResults...)
+			}
+			finals, err := FinalizeStreamResponse(nil, info, state)
+			require.NoError(t, err)
+			results = append(results, finals...)
+			require.NotEmpty(t, results)
+			// Gemini clients read usage from the last chunk.
+			last, ok := results[len(results)-1].Value.(*dto.GeminiChatResponse)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantPrompt, last.UsageMetadata.PromptTokenCount)
+			assert.Equal(t, tt.wantCached, last.UsageMetadata.CachedContentTokenCount)
+
+			if tt.stateless == nil {
+				return
+			}
+			result, err = ConvertStreamResponse(nil, info, types.RelayFormatGemini, tt.stateless)
+			require.NoError(t, err)
+			chunk, ok := result.Value.(*dto.GeminiChatResponse)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantPrompt, chunk.UsageMetadata.PromptTokenCount)
+			assert.Equal(t, tt.wantCached, chunk.UsageMetadata.CachedContentTokenCount)
 		})
 	}
 }
