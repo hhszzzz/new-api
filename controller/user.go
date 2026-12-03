@@ -2076,6 +2076,7 @@ type UpdateUserSettingRequest struct {
 	ChannelNotifyEnabled             *bool   `json:"channel_notify_enabled,omitempty"`
 	AcceptUnsetModelRatioModel       bool    `json:"accept_unset_model_ratio_model"`
 	RecordIpLog                      bool    `json:"record_ip_log"`
+	HideFromRankings                 *bool   `json:"hide_from_rankings,omitempty"`
 }
 
 func UpdateUserSetting(c *gin.Context) {
@@ -2175,6 +2176,9 @@ func UpdateUserSetting(c *gin.Context) {
 	if req.QuotaWarningEnabled != nil {
 		settings.QuotaWarningEnabled = req.QuotaWarningEnabled
 	}
+	if req.HideFromRankings != nil {
+		settings.HideFromRankings = *req.HideFromRankings
+	}
 	if c.GetInt("role") >= common.RoleAdminUser {
 		if req.UpstreamModelUpdateNotifyEnabled != nil {
 			settings.UpstreamModelUpdateNotifyEnabled = *req.UpstreamModelUpdateNotifyEnabled
@@ -2218,6 +2222,9 @@ func UpdateUserSetting(c *gin.Context) {
 	if err := model.UpdateUserSetting(user.Id, settings); err != nil {
 		common.ApiErrorT(c, "Update failed")
 		return
+	}
+	if req.HideFromRankings != nil {
+		service.InvalidateRankingsCache()
 	}
 
 	common.ApiSuccessT(c, "Settings updated", nil)

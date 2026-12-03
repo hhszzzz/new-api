@@ -1015,7 +1015,13 @@ func rankingViewerGroupSet(canViewPrivate bool, viewerGroups []string) map[strin
 func buildRankingUserUsage(rows []model.RankingUserQuotaRow, totalTokens int64, totalQuota int64, canViewPrivate bool, viewerGroups []string, quotaPerUnit float64) *RankingUserUsage {
 	allowedGroups := rankingViewerGroupSet(canViewPrivate, viewerGroups)
 	aggregates := make(map[string]*rankingUserAggregate)
+	var hiddenTokens, hiddenQuota int64
 	for _, row := range rows {
+		if row.HideFromRankings {
+			hiddenTokens += row.TotalTokens
+			hiddenQuota += row.TotalQuota
+			continue
+		}
 		rawUsername := strings.TrimSpace(row.Username)
 		if rawUsername == "" {
 			continue
@@ -1090,6 +1096,11 @@ func buildRankingUserUsage(rows []model.RankingUserQuotaRow, totalTokens int64, 
 		// totals here would leak usage from groups the viewer cannot inspect.
 		rankingTotalTokens = sumVisibleRankingTokens(aggregateRows)
 		rankingTotalQuota = sumVisibleRankingQuota(aggregateRows)
+	} else {
+		// User opt-outs must be reflected in the section totals as well as the
+		// rows, so their usage cannot be inferred from the difference.
+		rankingTotalTokens = max(rankingTotalTokens-hiddenTokens, 0)
+		rankingTotalQuota = max(rankingTotalQuota-hiddenQuota, 0)
 	}
 	usage := &RankingUserUsage{
 		TotalTokens: rankingTotalTokens,

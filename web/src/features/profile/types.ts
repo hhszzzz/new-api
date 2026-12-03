@@ -152,6 +152,8 @@ export interface UserSettings {
   upstream_model_update_notify_enabled?: boolean
   /** Receive channel notifications (admin only); absent means on for root only */
   channel_notify_enabled?: boolean
+  /** Omit this user's usage from the public user leaderboard. */
+  hide_from_rankings?: boolean
   /** Preferred interface/API response language */
   language?: string
   /** Model-radar driven reasoning tier override */
@@ -198,6 +200,7 @@ export interface UpdateUserSettingsRequest {
   accept_unset_model_ratio_model?: boolean
   upstream_model_update_notify_enabled?: boolean
   channel_notify_enabled?: boolean
+  hide_from_rankings?: boolean
 }
 
 /**

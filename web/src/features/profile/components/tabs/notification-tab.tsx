@@ -442,6 +442,20 @@ export function NotificationTab({
             }
           />
         </div>
+
+        <SettingsControlGroup>
+          <SettingsSwitchField
+            controlId='hideFromRankings'
+            label={t('Hide me from the user leaderboard')}
+            description={t(
+              'When enabled, your account and usage will not appear in the user leaderboard.'
+            )}
+            checked={settings.hide_from_rankings ?? false}
+            onCheckedChange={(checked) =>
+              updateField('hide_from_rankings', checked)
+            }
+          />
+        </SettingsControlGroup>
       </div>
 
       {/* Save Button */}

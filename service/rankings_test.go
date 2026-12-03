@@ -253,18 +253,18 @@ func TestMaskRankingUsernameDoesNotRevealShortNames(t *testing.T) {
 	}
 }
 
-func TestBuildRankingUserUsageMasksNamesWithoutChangingAdminRanking(t *testing.T) {
+func TestBuildRankingUserUsageMasksNamesAndHonorsPrivacyPreference(t *testing.T) {
 	rows := []model.RankingUserQuotaRow{
 		{UserID: 1, Username: "alice", UseGroup: "team", TotalTokens: 100, TotalQuota: 500000},
 		{UserID: 1, Username: "alice", UseGroup: "", TotalTokens: 50, TotalQuota: 250000},
-		{UserID: 2, Username: "bob", UseGroup: "secret", TotalTokens: 0, TotalQuota: 750000},
+		{UserID: 2, Username: "bob", UseGroup: "secret", TotalTokens: 75, TotalQuota: 750000, HideFromRankings: true},
 	}
 	// Regular viewers see only the groups they belong to; every other row is
 	// dropped before aggregation.
 	regularUsage := buildRankingUserUsage(rows, 150, 1500000, false, []string{"team", ""}, 500000)
-	adminUsage := buildRankingUserUsage(rows, 150, 1500000, true, nil, 500000)
+	adminUsage := buildRankingUserUsage(rows, 225, 1500000, true, nil, 500000)
 	require.Len(t, regularUsage.Users, 1)
-	require.Len(t, adminUsage.Users, 2)
+	require.Len(t, adminUsage.Users, 1)
 	assert.Equal(t, "a***e", regularUsage.Users[0].Username)
 	assert.Equal(t, int64(500000), regularUsage.Users[0].TotalQuota)
 	assert.Equal(t, int64(100), regularUsage.TotalTokens)
@@ -272,8 +272,8 @@ func TestBuildRankingUserUsageMasksNamesWithoutChangingAdminRanking(t *testing.T
 	assert.Len(t, regularUsage.Users[0].Groups, 1)
 	assert.Equal(t, "team", regularUsage.Users[0].Groups[0].UseGroup)
 	assert.Equal(t, "alice", adminUsage.Users[0].Username)
-	assert.Equal(t, "bob", adminUsage.Users[1].Username)
-	assert.Equal(t, int64(1500000), adminUsage.TotalQuota)
+	assert.Equal(t, int64(150), adminUsage.TotalTokens)
+	assert.Equal(t, int64(750000), adminUsage.TotalQuota)
 	// Unscoped regular usage (legacy helper callers with no group list) is not
 	// produced by the controller; nil memberships mean an empty allowlist.
 	assert.Len(t, buildRankingUserUsage(rows, 150, 1500000, false, nil, 500000).Users, 0)

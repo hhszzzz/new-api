@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -90,6 +91,52 @@ func TestRankingUserQuotaTotalsResolvesMissingUsernameAndDropsUnattributedRows(t
 	assert.NotContains(t, quotaByUsername, "")
 }
 
+func TestRankingUserQuotaTotalsOmitsUsersWhoHideFromRankings(t *testing.T) {
+	require.NoError(t, DB.Exec("DELETE FROM quota_data").Error)
+	require.NoError(t, DB.Exec("DELETE FROM quota_data_scoped").Error)
+	t.Cleanup(func() {
+		DB.Exec("DELETE FROM quota_data")
+		DB.Exec("DELETE FROM quota_data_scoped")
+	})
+
+	hiddenSetting, err := common.Marshal(struct {
+		HideFromRankings bool `json:"hide_from_rankings"`
+	}{HideFromRankings: true})
+	require.NoError(t, err)
+	users := []User{
+		{Username: "ranking-hidden", Password: "password", AffCode: "ranking-hidden-aff", Setting: string(hiddenSetting)},
+		{Username: "ranking-visible", Password: "password", AffCode: "ranking-visible-aff"},
+		{Username: "ranking-legacy-hidden", Password: "password", AffCode: "ranking-legacy-hidden-aff", Setting: string(hiddenSetting)},
+	}
+	require.NoError(t, DB.Create(&users).Error)
+	t.Cleanup(func() {
+		for _, user := range users {
+			DB.Unscoped().Delete(&User{}, user.Id)
+		}
+	})
+	require.NoError(t, DB.Create(&[]ScopedQuotaData{
+		{UserID: users[0].Id, Username: users[0].Username, CreatedAt: 3600, UseGroup: "default", Quota: 900, Count: 1},
+		{UserID: users[1].Id, Username: users[1].Username, CreatedAt: 3600, UseGroup: "default", Quota: 500, Count: 1},
+	}).Error)
+	require.NoError(t, DB.Create(&QuotaData{
+		Username: users[2].Username, CreatedAt: 3600, UseGroup: "default", Quota: 250, Count: 1,
+	}).Error)
+
+	rows, err := GetRankingUserQuotaTotals(0, 7200, nil, true, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	hideByUsername := make(map[string]bool, len(rows))
+	userIDByUsername := make(map[string]int, len(rows))
+	for _, row := range rows {
+		hideByUsername[row.Username] = row.HideFromRankings
+		userIDByUsername[row.Username] = row.UserID
+	}
+	assert.True(t, hideByUsername["ranking-hidden"])
+	assert.False(t, hideByUsername["ranking-visible"])
+	assert.True(t, hideByUsername["ranking-legacy-hidden"])
+	assert.Equal(t, users[2].Id, userIDByUsername["ranking-legacy-hidden"])
+}
+
 func TestRankingQuotaBucketsCanAnchorToRequestedRangeStart(t *testing.T) {
 	require.NoError(t, DB.Exec("DELETE FROM quota_data").Error)
 	require.NoError(t, DB.Exec("DELETE FROM quota_data_scoped").Error)
@@ -150,7 +197,12 @@ func TestRankingAggregatesConfiguredDatabases(t *testing.T) {
 
 			require.NoError(t, db.Migrator().DropTable(&ScopedQuotaData{}, &QuotaData{}, &User{}))
 			require.NoError(t, db.AutoMigrate(&User{}, &QuotaData{}, &ScopedQuotaData{}))
-			require.NoError(t, db.Create(&User{Id: 901, Username: "resolved", Password: "password"}).Error)
+			hiddenSetting, err := common.Marshal(dto.UserSetting{HideFromRankings: true})
+			require.NoError(t, err)
+			require.NoError(t, db.Create(&[]User{
+				{Id: 901, Username: "resolved", Password: "password", AffCode: "ranking-resolved-aff"},
+				{Id: 902, Username: "hidden", Password: "password", AffCode: "ranking-hidden-aff", Setting: string(hiddenSetting)},
+			}).Error)
 			require.NoError(t, db.Create(&[]QuotaData{
 				{ModelName: "usage-window", CreatedAt: 3600, TokenUsed: 100, Count: 3},
 				{ModelName: "usage-window", CreatedAt: 8000, TokenUsed: 50, Count: 4},
@@ -174,8 +226,12 @@ func TestRankingAggregatesConfiguredDatabases(t *testing.T) {
 			users, err := GetRankingUserQuotaTotals(0, 7200, nil, true, nil)
 			require.NoError(t, err)
 			require.Len(t, users, 2)
-			usernames := []string{users[0].Username, users[1].Username}
-			assert.ElementsMatch(t, []string{"resolved", "hidden"}, usernames)
+			hiddenByUsername := make(map[string]bool, len(users))
+			for _, user := range users {
+				hiddenByUsername[user.Username] = user.HideFromRankings
+			}
+			assert.False(t, hiddenByUsername["resolved"])
+			assert.True(t, hiddenByUsername["hidden"])
 
 			modelUsage, err := GetModelUsageTotals(0, 7200)
 			require.NoError(t, err)

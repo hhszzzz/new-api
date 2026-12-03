@@ -24,6 +24,10 @@ func TestRankingsUserUsageScopesTotalsAndMasksPrivateUsernames(t *testing.T) {
 	require.NoError(t, db.Create(&model.Ability{
 		Group: "default", Model: "ranking-visible-model", ChannelId: 981, Enabled: true,
 	}).Error)
+	require.NoError(t, db.Create(&model.User{
+		Id: 2, Username: "bob", Password: "password", AffCode: "rankings-optout-bob",
+		Setting: `{"hide_from_rankings":true}`,
+	}).Error)
 	now := time.Now().Unix()
 	start := now - 3600
 	end := now
@@ -55,7 +59,7 @@ func TestRankingsUserUsageScopesTotalsAndMasksPrivateUsernames(t *testing.T) {
 	admin := invokeRankingsUsageRequest(t, requestURL, 9, common.RoleAdminUser)
 	require.Equal(t, http.StatusOK, admin.Code)
 	assert.Contains(t, admin.Body.String(), "alice")
-	assert.Contains(t, admin.Body.String(), "bob")
+	assert.NotContains(t, admin.Body.String(), `"username":"bob"`)
 	assert.NotContains(t, admin.Body.String(), "a***e")
 	var regularPayload struct {
 		Data service.RankingsResponse `json:"data"`
@@ -67,11 +71,11 @@ func TestRankingsUserUsageScopesTotalsAndMasksPrivateUsernames(t *testing.T) {
 	require.NoError(t, common.Unmarshal(admin.Body.Bytes(), &adminPayload))
 	require.NotNil(t, regularPayload.Data.UserUsage)
 	require.NotNil(t, adminPayload.Data.UserUsage)
-	// Group scoping: the regular viewer belongs to "team" only, so bob's
-	// rows (default/secret) stay invisible while alice's team row is shown
-	// with the scoping-adjusted share.
+	// The regular viewer belongs to "team" only, and bob opted out. Alice's
+	// team row is shown with the scoping-adjusted share; bob stays hidden for
+	// both regular viewers and administrators.
 	require.Len(t, regularPayload.Data.UserUsage.Users, 1)
-	require.Len(t, adminPayload.Data.UserUsage.Users, 2)
+	require.Len(t, adminPayload.Data.UserUsage.Users, 1)
 	assert.Equal(t, "a***e", regularPayload.Data.UserUsage.Users[0].Username)
 	assert.Len(t, regularPayload.Data.UserUsage.Users[0].Groups, 1)
 	assert.Equal(t, "team", regularPayload.Data.UserUsage.Users[0].Groups[0].UseGroup)
@@ -82,6 +86,7 @@ func TestRankingsUserUsageScopesTotalsAndMasksPrivateUsernames(t *testing.T) {
 	assert.Equal(t, regularPayload.Data.UserUsage.Users[0].TotalQuota, regularPayload.Data.UserUsage.TotalQuota)
 	assert.Equal(t, regularPayload.Data.UserUsage.Users[0].TotalUSD, regularPayload.Data.UserUsage.TotalUSD)
 	assert.Greater(t, adminPayload.Data.UserUsage.TotalQuota, regularPayload.Data.UserUsage.TotalQuota)
+	assert.Equal(t, int64(700000), adminPayload.Data.UserUsage.TotalQuota)
 	// Per-model usage follows the same viewer visibility as the main
 	// leaderboard: the session admin sees the admin-only model name while
 	// regular viewers get it folded into "Others".

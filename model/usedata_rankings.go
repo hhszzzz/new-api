@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/dto"
 	"gorm.io/gorm"
 )
 
@@ -28,13 +29,14 @@ type RankingQuotaBucket struct {
 // client-facing requested model so visibility redaction matches the main
 // leaderboard.
 type RankingUserQuotaRow struct {
-	UserID      int    `json:"-"`
-	Username    string `json:"-"`
-	UseGroup    string `json:"-"`
-	ModelName   string `json:"-"`
-	ModelScope  int    `json:"-"`
-	TotalTokens int64  `json:"total_tokens"`
-	TotalQuota  int64  `json:"total_quota"`
+	UserID           int    `json:"-"`
+	Username         string `json:"-"`
+	UseGroup         string `json:"-"`
+	ModelName        string `json:"-"`
+	ModelScope       int    `json:"-"`
+	HideFromRankings bool   `json:"-"`
+	TotalTokens      int64  `json:"total_tokens"`
+	TotalQuota       int64  `json:"total_quota"`
 }
 
 // viewerGroups is nil for an unscoped view; an empty non-nil slice permits no groups.
@@ -144,6 +146,10 @@ func GetRankingUserQuotaTotals(startTime int64, endTime int64, visibleModelNames
 	}
 
 	rows := append(legacyRows, scopedRows...)
+	hiddenUserIDs, userIDsByUsername, err := rankingUserPrivacy(rows)
+	if err != nil {
+		return nil, err
+	}
 	userIDSet := make(map[int]struct{})
 	for _, row := range rows {
 		if row.UserID > 0 && strings.TrimSpace(row.Username) == "" {
@@ -175,6 +181,10 @@ func GetRankingUserQuotaTotals(startTime int64, endTime int64, visibleModelNames
 	attributedRows := make([]RankingUserQuotaRow, 0, len(rows))
 	for _, row := range rows {
 		row.Username = strings.TrimSpace(row.Username)
+		if row.UserID <= 0 {
+			row.UserID = userIDsByUsername[row.Username]
+		}
+		_, row.HideFromRankings = hiddenUserIDs[row.UserID]
 		if row.Username == "" {
 			row.Username = usernamesByID[row.UserID]
 		}
@@ -184,6 +194,72 @@ func GetRankingUserQuotaTotals(startTime int64, endTime int64, visibleModelNames
 		attributedRows = append(attributedRows, row)
 	}
 	return sanitizeRankingUserQuotaRows(attributedRows, visibleModelNames, canViewPrivate), nil
+}
+
+func rankingUserPrivacy(rows []RankingUserQuotaRow) (map[int]struct{}, map[string]int, error) {
+	userIDs := make(map[int]struct{})
+	usernames := make(map[string]struct{})
+	for _, row := range rows {
+		if row.UserID > 0 {
+			userIDs[row.UserID] = struct{}{}
+		} else if username := strings.TrimSpace(row.Username); username != "" {
+			usernames[username] = struct{}{}
+		}
+	}
+	if len(userIDs) == 0 && len(usernames) == 0 {
+		return nil, nil, nil
+	}
+
+	ids := make([]int, 0, len(userIDs))
+	for userID := range userIDs {
+		ids = append(ids, userID)
+	}
+	names := make([]string, 0, len(usernames))
+	for username := range usernames {
+		names = append(names, username)
+	}
+
+	hiddenUserIDs := make(map[int]struct{})
+	userIDsByUsername := make(map[string]int, len(names))
+	const userSettingBatchSize = 400
+	for start := 0; start < max(len(ids), len(names)); start += userSettingBatchSize {
+		idEnd := min(start+userSettingBatchSize, len(ids))
+		nameEnd := min(start+userSettingBatchSize, len(names))
+		batchIDs := ids[min(start, len(ids)):idEnd]
+		batchNames := names[min(start, len(names)):nameEnd]
+		var users []struct {
+			ID       int    `gorm:"column:id"`
+			Username string `gorm:"column:username"`
+			Setting  string `gorm:"column:setting"`
+		}
+		query := DB.Unscoped().Model(&User{}).Select("id", "username", "setting")
+		switch {
+		case len(batchIDs) > 0 && len(batchNames) > 0:
+			query = query.Where("id IN ? OR username IN ?", batchIDs, batchNames)
+		case len(batchIDs) > 0:
+			query = query.Where("id IN ?", batchIDs)
+		case len(batchNames) > 0:
+			query = query.Where("username IN ?", batchNames)
+		}
+		if err := query.Find(&users).Error; err != nil {
+			return nil, nil, err
+		}
+		for _, user := range users {
+			if user.Username != "" {
+				userIDsByUsername[user.Username] = user.ID
+			}
+			if strings.TrimSpace(user.Setting) == "" {
+				continue
+			}
+			var setting dto.UserSetting
+			if err := common.Unmarshal([]byte(user.Setting), &setting); err != nil || setting.HideFromRankings {
+				// Malformed settings fail closed so a broken preference cannot
+				// expose the user's ranking entry.
+				hiddenUserIDs[user.ID] = struct{}{}
+			}
+		}
+	}
+	return hiddenUserIDs, userIDsByUsername, nil
 }
 
 func rankingBucketExpr(bucketSize int64, bucketAnchor int64) string {

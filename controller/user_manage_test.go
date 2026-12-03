@@ -692,6 +692,13 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 			want:        kept(dto.UserSetting{NotifyType: dto.NotifyTypeEmail, QuotaWarningEnabled: &on, ChannelNotifyEnabled: &off}),
 		},
 		{
+			name:        "user can update their rankings privacy preference",
+			role:        common.RoleCommonUser,
+			body:        `{"notify_type":"email","hide_from_rankings":true}`,
+			wantSuccess: true,
+			want:        kept(dto.UserSetting{NotifyType: dto.NotifyTypeEmail, QuotaWarningEnabled: &off, ChannelNotifyEnabled: &on, UpstreamModelUpdateNotifyEnabled: true, HideFromRankings: true}),
+		},
+		{
 			name:        "user cannot change the administrator switches",
 			role:        common.RoleCommonUser,
 			body:        switchesChanged,
