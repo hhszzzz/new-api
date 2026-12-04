@@ -153,12 +153,17 @@ type PromptAuditRequest struct {
 	DeliveryStatus     string
 	CoverageComplete   bool
 	CoverageIncomplete bool
-	Output             string
-	Wordlist           *PromptWordlistMatch
-	Stream             bool
-	RawFullText        string
-	OriginalSnapshot   *dto.PromptAuditSnapshot
-	OriginalOutput     string
+	// MediaCoverageIncomplete marks attachments requested for inspection that
+	// were skipped, only partly extracted, or could not be sent to a moderation
+	// endpoint. Blocking inspection treats this separately from references such
+	// as previous_response_id, whose incomplete coverage has different semantics.
+	MediaCoverageIncomplete bool
+	Output                  string
+	Wordlist                *PromptWordlistMatch
+	Stream                  bool
+	RawFullText             string
+	OriginalSnapshot        *dto.PromptAuditSnapshot
+	OriginalOutput          string
 	// WordlistOnly holds a request that generates nothing to the local wordlist
 	// gate alone; see InspectPrompt.
 	WordlistOnly  bool
@@ -372,6 +377,7 @@ func PromptAuditUnavailableError(c *gin.Context) *hosttypes.NewAPIError {
 		hosttypes.ErrorCodePromptAuditUnavailable,
 		http.StatusServiceUnavailable,
 		hosttypes.ErrOptionWithSkipRetry(),
+		hosttypes.ErrOptionWithNoRecordErrorLog(),
 	)
 }
 
@@ -540,7 +546,7 @@ func RecordPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
 	}
 	coverageComplete := request.CoverageComplete
 	if direction == PromptAuditDirectionInput {
-		coverageComplete = !request.CoverageIncomplete
+		coverageComplete = !request.CoverageIncomplete && !request.MediaCoverageIncomplete
 	}
 	digest := sha256.Sum256([]byte(fullText))
 	audit := &model.PromptAudit{
@@ -749,7 +755,7 @@ func checkPromptAuditWithSetting(c *gin.Context, request PromptAuditRequest, set
 		result.InspectionType, result.Wordlist = "wordlist_model", request.Wordlist
 	}
 	if direction == PromptAuditDirectionInput {
-		result.CoverageComplete = !request.CoverageIncomplete
+		result.CoverageComplete = !request.CoverageIncomplete && !request.MediaCoverageIncomplete
 	}
 	if !PromptAuditAppliesToRequest(c, setting, mode) {
 		AttachPromptAuditResult(c, result)

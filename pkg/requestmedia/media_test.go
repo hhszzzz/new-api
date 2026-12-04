@@ -121,5 +121,44 @@ func TestExtractRequestMediaDocumentsAndImages(t *testing.T) {
 		require.Len(t, res.Documents, 1)
 		assert.Len(t, res.Documents[0].Text, 100)
 		assert.True(t, res.Documents[0].Truncated)
+		assert.True(t, res.CoverageIncomplete)
+	})
+}
+
+func TestExtractRequestMediaReportsIncompleteCoverageForSkippedMedia(t *testing.T) {
+	t.Run("unreadable document", func(t *testing.T) {
+		data := base64.StdEncoding.EncodeToString([]byte("not a PDF"))
+		body := `{"messages":[{"role":"user","content":[{"type":"file","file":{"filename":"report.pdf","file_data":"data:application/pdf;base64,` + data + `"}}]}]}`
+		result := ExtractRequestMedia(context.Background(), []byte(body), Options{ExtractDocuments: true})
+		assert.Empty(t, result.Documents)
+		assert.True(t, result.CoverageIncomplete)
+	})
+
+	t.Run("document count limit", func(t *testing.T) {
+		data := base64.StdEncoding.EncodeToString([]byte("first document"))
+		body := `{"messages":[{"role":"user","content":[{"type":"file","file":{"filename":"a.txt","file_data":"data:text/plain;base64,` + data + `"}},{"type":"file","file":{"filename":"b.txt","file_data":"data:text/plain;base64,` + data + `"}}]}]}`
+		result := ExtractRequestMedia(context.Background(), []byte(body), Options{ExtractDocuments: true, MaxDocuments: 1})
+		assert.Len(t, result.Documents, 1)
+		assert.True(t, result.CoverageIncomplete)
+	})
+
+	t.Run("image count limit", func(t *testing.T) {
+		body := `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"image_url","image_url":{"url":"https://example.com/second.png"}}]}]}`
+		result := ExtractRequestMedia(context.Background(), []byte(body), Options{ExtractImages: true, MaxImages: 1})
+		assert.Len(t, result.Images, 1)
+		assert.True(t, result.CoverageIncomplete)
+	})
+
+	t.Run("invalid inline image base64", func(t *testing.T) {
+		body := `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,abcd?"}}]}]}`
+		result := ExtractRequestMedia(context.Background(), []byte(body), Options{ExtractImages: true})
+		assert.Empty(t, result.Images)
+		assert.True(t, result.CoverageIncomplete)
+	})
+
+	t.Run("scan body limit", func(t *testing.T) {
+		body := bytes.Repeat([]byte{' '}, DefaultMaxScanBodyBytes+1)
+		result := ExtractRequestMedia(context.Background(), body, Options{ExtractDocuments: true})
+		assert.True(t, result.CoverageIncomplete)
 	})
 }

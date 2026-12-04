@@ -1,6 +1,6 @@
 module github.com/QuantumNous/new-api/pluginkit
 
-go 1.25.1
+go 1.26.10
 
 require (
 	github.com/MoeForge/moego v0.1.0-alpha.5

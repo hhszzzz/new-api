@@ -506,6 +506,15 @@ func InspectPrompt(c *gin.Context, request PromptAuditRequest) (PromptAuditResul
 		AttachPromptAuditResult(c, result)
 		return result, nil
 	}
+	if direction == PromptAuditDirectionInput && request.MediaCoverageIncomplete {
+		userPolicy := configured.PolicyFor(dto.PromptScopeUser)
+		blockingModelAudit := auditConfigured && configured.Mode == prompt_audit_setting.ModeBlocking &&
+			(userPolicy.ModelAudit && configured.InspectAttachments || configured.InspectImages)
+		blockingWordlist := promptAuditWordlistBlocksScope(dto.PromptScopeUser, configured)
+		if blockingModelAudit || blockingWordlist {
+			return failPromptAuditMediaCoverage(c, request, configured)
+		}
+	}
 	match, err := matchPromptWordlists(wordlistSnapshot, configured)
 
 	// A request that generates nothing (a token count) is held to the wordlist
@@ -590,6 +599,71 @@ func InspectPrompt(c *gin.Context, request PromptAuditRequest) (PromptAuditResul
 		hosttypes.ErrOptionWithNoRecordErrorLog(),
 	}
 	return result, hosttypes.NewErrorWithStatusCode(errors.New(i18n.T(c, messageID)), code, status, options...)
+}
+
+func promptAuditWordlistBlocksScope(scope dto.PromptAuditScope, configured prompt_audit_setting.PromptAuditSetting) bool {
+	if !setting.ShouldCheckPromptSensitive() {
+		return false
+	}
+	policy := configured.PolicyFor(scope)
+	libraries := promptWordlists.Load()
+	for _, id := range policy.LibraryIDs {
+		action := ""
+		if id == prompt_audit_setting.ManualWordlistID {
+			if !configured.ManualWordlistActive() {
+				continue
+			}
+			action = prompt_audit_setting.NormalizeWordlistAction(configured.ManualWordlistAction)
+		} else {
+			if libraries == nil {
+				return true
+			}
+			entry, exists := libraries.Libraries[id]
+			if !exists {
+				return true
+			}
+			if !entry.Enabled {
+				continue
+			}
+			action = prompt_audit_setting.NormalizeWordlistAction(entry.Action)
+		}
+		if action == prompt_audit_setting.WordlistActionBlock {
+			return true
+		}
+	}
+	return false
+}
+
+func failPromptAuditMediaCoverage(c *gin.Context, request PromptAuditRequest, configured prompt_audit_setting.PromptAuditSetting) (PromptAuditResult, *hosttypes.NewAPIError) {
+	fullText := promptAuditJoinedText(request.Snapshot, request.Output)
+	recordFullText := fullText
+	if strings.TrimSpace(request.RawFullText) != "" {
+		recordFullText = request.RawFullText
+	}
+	if strings.TrimSpace(recordFullText) == "" {
+		recordFullText = "[attachment inspection incomplete]"
+	}
+	digest := sha256.Sum256([]byte(fullText))
+	result := PromptAuditResult{
+		Enabled: true, Blocked: true, Mode: configured.Mode, Direction: PromptAuditDirectionInput,
+		Outcome: PromptAuditDecisionUnavailable, Decision: PromptAuditDecisionUnavailable,
+		FailureKind: "media_coverage_incomplete", ConfigVersion: configured.ConfigVersion,
+		CoverageComplete: false, ActualAction: PromptAuditActionUnavailable,
+		InputChars: utf8.RuneCountInString(recordFullText), InputSHA256: hex.EncodeToString(digest[:]),
+		SegmentCount: len(request.Snapshot.Segments),
+	}
+	payload, err := common.Marshal(promptAuditPayload{
+		Version: 1, Direction: PromptAuditDirectionInput, CoverageComplete: false,
+		Segments: request.Snapshot.OrderedSegments(), Output: request.Output,
+	})
+	if err != nil {
+		logger.LogWarn(c, "prompt audit incomplete-media payload encoding failed")
+		return result, PromptAuditUnavailableError(c)
+	}
+	result.AuditID = persistPromptAuditDecision(c, request, configured, result, recordFullText, payload, model.PromptAuditStatusFailed)
+	AttachPromptAuditResult(c, result)
+	logPromptAuditDecision(c, result)
+	return result, PromptAuditUnavailableError(c)
 }
 
 func StartPromptWordlistRunner() {

@@ -60,7 +60,7 @@ func patchGeminiZeroCompletionUsage(c *gin.Context, info *relaycommon.RelayInfo,
 	}
 	estimated := service.ResponseText2Usage(c, responseText, info.UpstreamModelName, usage.PromptTokens)
 	usage.CompletionTokens = estimated.CompletionTokens
-	usedInline := inlineOutput.addEstimatedCompletion(usage, info)
+	usedInline := inlineOutput.fillZeroCompletion(usage, info)
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	// Settlement prefers BillingUsage, so fill the missing completion in the
 	// original upstream dialect without discarding cache or modality details.
@@ -179,7 +179,7 @@ func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, r
 	var inlineOutput geminiInlineOutput
 	inlineOutput.observe(response)
 	usage := service.ResponseText2Usage(c, geminiResponseUsageText(response), info.UpstreamModelName, info.GetEstimatePromptTokens())
-	if inlineOutput.addEstimatedCompletion(usage, info) {
+	if inlineOutput.fillZeroCompletion(usage, info) {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
 	attachEstimatedGeminiBillingUsage(usage)
@@ -256,10 +256,11 @@ func (o geminiInlineOutput) estimate() (completionTokens int, imageTokens int, a
 	return completionTokens, imageTokens, audioTokens, clamp
 }
 
-// addEstimatedCompletion adds inline media tokens to a local text estimate,
-// then records the image and audio portions for modality-specific billing.
-func (o geminiInlineOutput) addEstimatedCompletion(usage *dto.Usage, info *relaycommon.RelayInfo) bool {
-	if usage == nil {
+// fillZeroCompletion estimates inline media only when text estimation produced
+// no completion tokens, then records the image and audio portions for
+// modality-specific billing.
+func (o geminiInlineOutput) fillZeroCompletion(usage *dto.Usage, info *relaycommon.RelayInfo) bool {
+	if usage == nil || usage.CompletionTokens > 0 {
 		return false
 	}
 	mediaTokens, imageTokens, audioTokens, clamp := o.estimate()
@@ -269,14 +270,10 @@ func (o geminiInlineOutput) addEstimatedCompletion(usage *dto.Usage, info *relay
 	if mediaTokens == 0 {
 		return false
 	}
-	baseCompletionTokens := max(usage.CompletionTokens, 0)
-	completionTokens, totalClamp := common.QuotaFromFloatChecked(float64(baseCompletionTokens) + float64(mediaTokens))
+	completionTokens, totalClamp := common.QuotaFromFloatChecked(float64(mediaTokens))
 	if info != nil && info.QuotaClamp == nil {
 		info.QuotaClamp = totalClamp
 	}
-	appliedMediaTokens := max(completionTokens-baseCompletionTokens, 0)
-	imageTokens = min(imageTokens, appliedMediaTokens)
-	audioTokens = min(audioTokens, max(appliedMediaTokens-imageTokens, 0))
 	usage.CompletionTokens = completionTokens
 	usage.CompletionTokenDetails.ImageTokens = imageTokens
 	usage.CompletionTokenDetails.AudioTokens = audioTokens
@@ -464,7 +461,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		} else {
 			usage = &dto.Usage{}
 		}
-		if inlineOutput.addEstimatedCompletion(usage, info) {
+		if inlineOutput.fillZeroCompletion(usage, info) {
 			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 		}

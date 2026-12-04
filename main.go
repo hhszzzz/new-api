@@ -390,9 +390,11 @@ func InitResources() error {
 		if err := model.MigrateSensitiveWords(); err != nil {
 			common.SysError(common.LogText("failed to migrate sensitive words: %s", err.Error()))
 		}
-		if err := model.MigrateContentModeration(); err != nil {
-			common.SysError(common.LogText("failed to migrate content moderation: %s", err.Error()))
+		if err := migrateContentModerationAtStartup(); err != nil {
+			return err
 		}
+	} else if err := model.EnsureNoEnabledLegacyContentModeration(); err != nil {
+		return fmt.Errorf("failed to validate content moderation on non-master node: %w", err)
 	}
 	model.InitOptionMap()
 
@@ -438,5 +440,12 @@ func InitResources() error {
 
 	service.StartAuthArtifactCleanup()
 
+	return nil
+}
+
+func migrateContentModerationAtStartup() error {
+	if err := model.MigrateContentModeration(); err != nil {
+		return fmt.Errorf("failed to migrate content moderation: %w", err)
+	}
 	return nil
 }

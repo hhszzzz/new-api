@@ -478,7 +478,8 @@ func (s *ConfigSchema) KeywordFields() []string {
 // field of meta.channelConfig.
 func decodeConfigField(value gjson.Result, subject string, depth int, channel bool) (*configField, error) {
 	if depth > maxConfigSchemaDepth {
-		return nil, fmt.Errorf("%s nests deeper than %d levels", strings.SplitN(subject, ".", 2)[0], maxConfigSchemaDepth)
+		name, _, _ := strings.Cut(subject, ".")
+		return nil, fmt.Errorf("%s nests deeper than %d levels", name, maxConfigSchemaDepth)
 	}
 	if !value.IsObject() {
 		return nil, fmt.Errorf("%s must be an object", subject)

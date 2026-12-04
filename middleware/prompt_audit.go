@@ -154,29 +154,41 @@ func ReinspectRelayPromptAfterRequestProcessing(c *gin.Context, format types.Rel
 
 func enrichPromptAuditMedia(c *gin.Context, configured prompt_audit_setting.PromptAuditSetting, auditRequest *service.PromptAuditRequest) {
 	if c == nil || c.Request == nil || auditRequest == nil {
+		if auditRequest != nil {
+			auditRequest.MediaCoverageIncomplete = true
+		}
 		return
 	}
 	seeker, err := common.GetRequestBody(c)
 	if err != nil || seeker == nil {
+		auditRequest.MediaCoverageIncomplete = true
 		return
 	}
 	reader, ok := seeker.(io.Reader)
 	if !ok {
+		auditRequest.MediaCoverageIncomplete = true
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(reader, requestmedia.DefaultMaxScanBodyBytes+1))
-	_, _ = seeker.Seek(0, io.SeekStart)
-	if err != nil || len(body) == 0 || len(body) > requestmedia.DefaultMaxScanBodyBytes {
+	_, seekErr := seeker.Seek(0, io.SeekStart)
+	if err != nil || seekErr != nil || len(body) > requestmedia.DefaultMaxScanBodyBytes {
+		auditRequest.MediaCoverageIncomplete = true
+		return
+	}
+	if len(body) == 0 {
 		return
 	}
 	extractImages := configured.InspectImages &&
-		configured.Mode == prompt_audit_setting.ModeBlocking &&
-		configured.HasEnabledModerationInputEndpoint()
+		configured.Mode == prompt_audit_setting.ModeBlocking
 	mediaResult := requestmedia.ExtractRequestMedia(c.Request.Context(), body, requestmedia.Options{
 		ExtractDocuments: configured.InspectAttachments,
 		ExtractImages:    extractImages,
 		LatestTurnOnly:   configured.BlockingLatestTurnOnly && configured.Mode == prompt_audit_setting.ModeBlocking,
 	})
+	auditRequest.MediaCoverageIncomplete = auditRequest.MediaCoverageIncomplete || mediaResult.CoverageIncomplete
+	if extractImages && len(mediaResult.Images) > 0 && !configured.HasEnabledModerationInputEndpoint() {
+		auditRequest.MediaCoverageIncomplete = true
+	}
 	if len(mediaResult.Images) > 0 {
 		auditRequest.Images = mediaResult.Images
 	}

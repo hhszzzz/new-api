@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -22,6 +23,13 @@ type contentModerationPluginConfig struct {
 	Images     *bool    `json:"images"`
 	Categories []string `json:"categories"`
 	Replies    bool     `json:"replies"`
+}
+
+type contentModerationMigrationCandidate struct {
+	instance request_plugin_setting.Instance
+	config   contentModerationPluginConfig
+	baseURL  string
+	model    string
 }
 
 var contentModerationCategoryMap = map[string]string{
@@ -94,6 +102,21 @@ func MigrateContentModeration() error {
 		if err != nil {
 			return err
 		}
+		candidates, allGroups, groups, err := contentModerationMigrationCandidates(modInstances)
+		if err != nil {
+			return err
+		}
+		mode := strings.TrimSpace(currentOptions["prompt_audit.mode"])
+		wasOff := mode == "" || mode == prompt_audit_setting.ModeOff
+		if len(candidates) > 0 && (!wasOff || hasExistingPromptAuditConfig(currentOptions)) {
+			currentAllGroups, currentGroups, err := promptAuditMigrationGroupScope(currentOptions)
+			if err != nil {
+				return err
+			}
+			if !samePromptAuditMigrationGroupScope(currentAllGroups, currentGroups, allGroups, groups) {
+				return errors.New("the existing prompt-audit scope differs from the enabled content-moderation scope; no migration was applied, so reconcile the saved scopes before restarting")
+			}
+		}
 
 		var endpoints []prompt_audit_setting.Endpoint
 		if raw := strings.TrimSpace(currentOptions["prompt_audit.endpoints_secret"]); raw != "" {
@@ -110,31 +133,17 @@ func MigrateContentModeration() error {
 		}
 
 		updates := make(map[string]string)
-		anyEnabledWithURL := false
+		anyEnabledWithURL := len(candidates) > 0
 		anyReplies := false
 		anyAllUser := false
 		anyImagesTrue := false
 		anyImagesFalse := false
-		anyGlobal := false
 		anyUnrestrictedCategories := false
-		hasNonGlobalGroups := false
-		var mergedGroups []string
 		mappedCategorySet := map[string]bool{}
 
-		for _, inst := range modInstances {
-			var cfg contentModerationPluginConfig
-			if len(inst.Config) > 0 {
-				_ = common.Unmarshal(inst.Config, &cfg)
-			}
-			baseURL := normalizeModerationBaseURL(cfg.URL)
-			if !inst.Enabled || baseURL == "" {
-				continue
-			}
-			anyEnabledWithURL = true
-			modelName := strings.TrimSpace(cfg.Model)
-			if modelName == "" {
-				modelName = prompt_audit_setting.DefaultModerationModel
-			}
+		for _, candidate := range candidates {
+			inst, cfg := candidate.instance, candidate.config
+			baseURL, modelName := candidate.baseURL, candidate.model
 			if cfg.Replies {
 				anyReplies = true
 			}
@@ -145,16 +154,6 @@ func MigrateContentModeration() error {
 				anyImagesTrue = true
 			} else {
 				anyImagesFalse = true
-			}
-			if inst.Global {
-				anyGlobal = true
-			} else if len(inst.Groups) > 0 {
-				hasNonGlobalGroups = true
-				for _, g := range inst.Groups {
-					if g = strings.TrimSpace(g); g != "" && !slices.Contains(mergedGroups, g) {
-						mergedGroups = append(mergedGroups, g)
-					}
-				}
 			}
 			if len(cfg.Categories) == 0 {
 				anyUnrestrictedCategories = true
@@ -210,8 +209,6 @@ func MigrateContentModeration() error {
 			}
 			updates["prompt_audit.endpoints_secret"] = string(encoded)
 
-			mode := strings.TrimSpace(currentOptions["prompt_audit.mode"])
-			wasOff := mode == "" || mode == prompt_audit_setting.ModeOff
 			if wasOff {
 				updates["prompt_audit.mode"] = prompt_audit_setting.ModeBlocking
 			}
@@ -257,27 +254,15 @@ func MigrateContentModeration() error {
 				}
 			}
 
-			if hasNonGlobalGroups && len(mergedGroups) > 0 {
-				allGroups := strings.TrimSpace(currentOptions["prompt_audit.all_groups"])
-				if wasOff && !anyGlobal && (allGroups == "" || allGroups == "true") {
-					updates["prompt_audit.all_groups"] = "false"
-					if encodedGroups, err := common.Marshal(mergedGroups); err == nil {
-						updates["prompt_audit.groups"] = string(encodedGroups)
-					}
-				} else if allGroups == "false" {
-					var existingGroups []string
-					if rawGroups := strings.TrimSpace(currentOptions["prompt_audit.groups"]); rawGroups != "" {
-						_ = common.UnmarshalJsonStr(rawGroups, &existingGroups)
-					}
-					for _, g := range mergedGroups {
-						if !slices.Contains(existingGroups, g) {
-							existingGroups = append(existingGroups, g)
-						}
-					}
-					if encodedGroups, err := common.Marshal(existingGroups); err == nil {
-						updates["prompt_audit.groups"] = string(encodedGroups)
-					}
+			if wasOff && !allGroups {
+				updates["prompt_audit.all_groups"] = "false"
+				encodedGroups, err := common.Marshal(groups)
+				if err != nil {
+					return err
 				}
+				updates["prompt_audit.groups"] = string(encodedGroups)
+			} else if wasOff && allGroups {
+				updates["prompt_audit.all_groups"] = "true"
 			}
 		}
 
@@ -311,6 +296,148 @@ func MigrateContentModeration() error {
 		common.SysLog(common.LogText("migrated %d content-moderation plugin instances to prompt_audit", migratedCount))
 	}
 	return nil
+}
+
+// EnsureNoEnabledLegacyContentModeration prevents non-master nodes from
+// starting while shared options still enable the retired request plugin. Only
+// the master may migrate those options, so this check must remain read-only.
+func EnsureNoEnabledLegacyContentModeration() error {
+	if DB == nil {
+		return errors.New("database is not initialized")
+	}
+	var instancesOption Option
+	err := DB.Where(&Option{Key: request_plugin_setting.InstancesOption}).First(&instancesOption).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read option %s: %w", request_plugin_setting.InstancesOption, err)
+	}
+	if strings.TrimSpace(instancesOption.Value) == "" {
+		return nil
+	}
+	var instances []request_plugin_setting.Instance
+	if err := common.UnmarshalJsonStr(instancesOption.Value, &instances); err != nil {
+		return fmt.Errorf("decode option %s: %w", request_plugin_setting.InstancesOption, err)
+	}
+	if slices.ContainsFunc(instances, func(instance request_plugin_setting.Instance) bool {
+		return instance.Enabled && instance.Plugin == "content-moderation"
+	}) {
+		return errors.New("enabled content-moderation request-plugin instances remain in shared options; a master node must migrate them before a non-master node can start")
+	}
+	return nil
+}
+
+// contentModerationMigrationCandidates rejects legacy instance scopes that
+// the native prompt-audit settings cannot represent without changing which
+// requests reach a moderation endpoint. The native settings have one shared
+// group scope and no model scope, so all active migrated endpoints must agree.
+func contentModerationMigrationCandidates(instances []request_plugin_setting.Instance) ([]contentModerationMigrationCandidate, bool, []string, error) {
+	var candidates []contentModerationMigrationCandidate
+	scopeSet := false
+	allGroups := true
+	var groups []string
+	for _, instance := range instances {
+		if !instance.Enabled {
+			continue
+		}
+		var config contentModerationPluginConfig
+		if len(instance.Config) > 0 {
+			if err := common.Unmarshal(instance.Config, &config); err != nil {
+				return nil, false, nil, fmt.Errorf("decode content-moderation instance %q config: %w", instance.ID, err)
+			}
+		}
+		baseURL := strings.TrimSpace(config.URL)
+		if baseURL == "" {
+			// This was the default in the retired plugin's config schema.
+			baseURL = prompt_audit_setting.DefaultModerationBaseURL + "/moderations"
+		}
+		baseURL = normalizeModerationBaseURL(baseURL)
+		if baseURL == "" {
+			return nil, false, nil, fmt.Errorf("enabled content-moderation instance %q has an invalid endpoint URL", instance.ID)
+		}
+		if len(instance.Models) > 0 {
+			return nil, false, nil, fmt.Errorf("enabled content-moderation instance %q has a model filter that prompt audit cannot represent; adjust the saved request-plugin scope before restarting", instance.ID)
+		}
+		instanceGroups := normalizeModerationGroups(instance.Groups)
+		instanceAllGroups := instance.Global
+		if !instanceAllGroups && len(instanceGroups) == 0 {
+			// A non-global instance with no groups never matched a request.
+			continue
+		}
+		if !scopeSet {
+			scopeSet = true
+			allGroups, groups = instanceAllGroups, instanceGroups
+		} else if !samePromptAuditMigrationGroupScope(allGroups, groups, instanceAllGroups, instanceGroups) {
+			return nil, false, nil, errors.New("enabled content-moderation instances have different group scopes; no migration was applied, so reconcile the saved scopes before restarting")
+		}
+		modelName := strings.TrimSpace(config.Model)
+		if modelName == "" {
+			modelName = prompt_audit_setting.DefaultModerationModel
+		}
+		candidates = append(candidates, contentModerationMigrationCandidate{
+			instance: instance,
+			config:   config,
+			baseURL:  baseURL,
+			model:    modelName,
+		})
+	}
+	return candidates, allGroups, groups, nil
+}
+
+func hasExistingPromptAuditConfig(options map[string]string) bool {
+	for _, key := range contentModerationAuditOptionKeys {
+		if key == "prompt_audit.mode" {
+			continue
+		}
+		if strings.TrimSpace(options[key]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func promptAuditMigrationGroupScope(options map[string]string) (bool, []string, error) {
+	allGroups := true
+	if raw := strings.TrimSpace(options["prompt_audit.all_groups"]); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return false, nil, fmt.Errorf("invalid prompt_audit.all_groups option: %w", err)
+		}
+		allGroups = parsed
+	}
+	var groups []string
+	if raw := strings.TrimSpace(options["prompt_audit.groups"]); raw != "" {
+		if err := common.UnmarshalJsonStr(raw, &groups); err != nil {
+			return false, nil, fmt.Errorf("decode prompt_audit.groups option: %w", err)
+		}
+	}
+	return allGroups, normalizeModerationGroups(groups), nil
+}
+
+func normalizeModerationGroups(groups []string) []string {
+	normalized := make([]string, 0, len(groups))
+	for _, group := range groups {
+		group = strings.TrimSpace(group)
+		if group != "" && !slices.Contains(normalized, group) {
+			normalized = append(normalized, group)
+		}
+	}
+	return normalized
+}
+
+func samePromptAuditMigrationGroupScope(leftAll bool, left []string, rightAll bool, right []string) bool {
+	if leftAll != rightAll {
+		return false
+	}
+	if leftAll {
+		return true
+	}
+	left = normalizeModerationGroups(left)
+	right = normalizeModerationGroups(right)
+	slices.Sort(left)
+	slices.Sort(right)
+	return slices.Equal(left, right)
 }
 
 func readPromptAuditOptionsTx(tx *gorm.DB) (map[string]string, error) {

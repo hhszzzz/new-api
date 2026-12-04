@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -9,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -212,4 +215,201 @@ func TestChannelFieldsAreClassified(t *testing.T) {
 		assert.Truef(t, classified(name),
 			"channel field %q is not classified; add it to channelSensitiveFields, channelNonSensitiveFields, channelOperationalFields, or channelReadOnlyFields in channel_authz.go", name)
 	}
+}
+
+func newSensitivePromptChannel(t *testing.T) *model.Channel {
+	t.Helper()
+	settings := hostdto.ChannelOtherSettings{
+		AllowServiceTier: true,
+		SensitiveWordsReplace: map[string]string{
+			"private phrase": "safe phrase",
+		},
+		SensitivePatternsReplace: []hostdto.SensitivePromptPatternReplacement{
+			{Pattern: `secret-(\d+)`, Replacement: "token-$1"},
+		},
+	}
+	channel := &model.Channel{
+		Type:   1,
+		Status: common.ChannelStatusEnabled,
+		Name:   "sensitive-prompt-channel",
+		Key:    "sk-test",
+		Models: "gpt-test",
+		Group:  "default",
+	}
+	channel.SetOtherSettings(settings)
+	require.NoError(t, model.DB.Create(channel).Error)
+	return channel
+}
+
+func setupSensitivePromptChannelControllerTest(t *testing.T) {
+	t.Helper()
+	previousMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = previousMaster })
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(db))
+}
+
+func callChannelRead(t *testing.T, handler gin.HandlerFunc, target string, userID, role, channelID int) *httptest.ResponseRecorder {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("id", userID)
+	ctx.Set("role", role)
+	ctx.Request = httptest.NewRequest(http.MethodGet, target, nil)
+	if channelID > 0 {
+		ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(channelID)}}
+	}
+	handler(ctx)
+	return recorder
+}
+
+func TestChannelReadsRedactSensitivePromptReplacementsWithoutSensitiveWrite(t *testing.T) {
+	setupSensitivePromptChannelControllerTest(t)
+	channel := newSensitivePromptChannel(t)
+
+	adminDetail := callChannelRead(t, GetChannel, "/api/channel/"+fmt.Sprint(channel.Id), 2, common.RoleAdminUser, channel.Id)
+	require.Equal(t, http.StatusOK, adminDetail.Code)
+	var detailResponse struct {
+		Success bool          `json:"success"`
+		Data    model.Channel `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(adminDetail.Body.Bytes(), &detailResponse))
+	require.True(t, detailResponse.Success)
+	assert.NotContains(t, detailResponse.Data.OtherSettings, "sensitive_words_replace")
+	assert.NotContains(t, detailResponse.Data.OtherSettings, "sensitive_patterns_replace")
+	assert.Contains(t, detailResponse.Data.OtherSettings, "allow_service_tier")
+
+	for _, test := range []struct {
+		name    string
+		handler gin.HandlerFunc
+		target  string
+	}{
+		{name: "all channels", handler: GetAllChannels, target: "/api/channel/"},
+		{name: "search channels", handler: SearchChannels, target: "/api/channel/search?keyword=sensitive-prompt-channel"},
+		{name: "aggregate-aware search", handler: SearchChannels, target: "/api/channel/search?keyword=sensitive-prompt-channel&aggregate_mode=true"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := callChannelRead(t, test.handler, test.target, 2, common.RoleAdminUser, 0)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			var response struct {
+				Success bool `json:"success"`
+				Data    struct {
+					Items []model.Channel `json:"items"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			require.True(t, response.Success)
+			require.NotEmpty(t, response.Data.Items)
+			for _, item := range response.Data.Items {
+				assert.NotContains(t, item.OtherSettings, "sensitive_words_replace")
+				assert.NotContains(t, item.OtherSettings, "sensitive_patterns_replace")
+			}
+		})
+	}
+
+	rootDetail := callChannelRead(t, GetChannel, "/api/channel/"+fmt.Sprint(channel.Id), 1, common.RoleRootUser, channel.Id)
+	require.Equal(t, http.StatusOK, rootDetail.Code)
+	assert.Contains(t, rootDetail.Body.String(), "sensitive_words_replace")
+	assert.Contains(t, rootDetail.Body.String(), "sensitive_patterns_replace")
+}
+
+func TestUpdateChannelPreservesRedactedSensitivePromptReplacementsForChannelWriter(t *testing.T) {
+	setupSensitivePromptChannelControllerTest(t)
+	channel := newSensitivePromptChannel(t)
+
+	adminDetail := callChannelRead(t, GetChannel, "/api/channel/"+fmt.Sprint(channel.Id), 2, common.RoleAdminUser, channel.Id)
+	require.Equal(t, http.StatusOK, adminDetail.Code)
+	var detailResponse struct {
+		Data model.Channel `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(adminDetail.Body.Bytes(), &detailResponse))
+
+	payload, err := common.Marshal(map[string]any{
+		"id":       channel.Id,
+		"type":     channel.Type,
+		"name":     "updated without sensitive permission",
+		"key":      channel.Key,
+		"models":   "gpt-test,gpt-next",
+		"group":    channel.Group,
+		"settings": detailResponse.Data.OtherSettings,
+	})
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("id", 2)
+	ctx.Set("role", common.RoleAdminUser)
+	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", bytes.NewReader(payload))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	UpdateChannel(ctx)
+
+	var updateResponse struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Data    struct {
+			OtherSettings string `json:"settings"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &updateResponse))
+	require.True(t, updateResponse.Success, updateResponse.Message)
+	assert.NotContains(t, updateResponse.Data.OtherSettings, "sensitive_words_replace")
+	assert.NotContains(t, updateResponse.Data.OtherSettings, "sensitive_patterns_replace")
+	updated, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, "gpt-test,gpt-next", updated.Models)
+	storedSettings := updated.GetOtherSettings()
+	assert.Equal(t, map[string]string{"private phrase": "safe phrase"}, storedSettings.SensitiveWordsReplace)
+	assert.Equal(t, []hostdto.SensitivePromptPatternReplacement{{Pattern: `secret-(\d+)`, Replacement: "token-$1"}}, storedSettings.SensitivePatternsReplace)
+}
+
+func TestUpdateChannelSensitivePromptReplacementsRequireSensitiveWrite(t *testing.T) {
+	setupSensitivePromptChannelControllerTest(t)
+	channel := newSensitivePromptChannel(t)
+
+	change := func(userID, role int, words map[string]string, name string) *httptest.ResponseRecorder {
+		t.Helper()
+		settings := channel.GetOtherSettings()
+		settings.SensitiveWordsReplace = words
+		channel.SetOtherSettings(settings)
+		payload, err := common.Marshal(map[string]any{
+			"id":       channel.Id,
+			"type":     channel.Type,
+			"name":     name,
+			"key":      channel.Key,
+			"models":   channel.Models,
+			"group":    channel.Group,
+			"settings": channel.OtherSettings,
+		})
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", userID)
+		ctx.Set("role", role)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", bytes.NewReader(payload))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		UpdateChannel(ctx)
+		return recorder
+	}
+
+	admin := change(2, common.RoleAdminUser, map[string]string{"private phrase": "exposed"}, "unauthorized replacement")
+	var adminResponse struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(admin.Body.Bytes(), &adminResponse))
+	assert.False(t, adminResponse.Success)
+	unchanged, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"private phrase": "safe phrase"}, unchanged.GetOtherSettings().SensitiveWordsReplace)
+
+	root := change(1, common.RoleRootUser, map[string]string{"private phrase": "authorized replacement"}, "authorized replacement")
+	var rootResponse struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(root.Body.Bytes(), &rootResponse))
+	require.True(t, rootResponse.Success, rootResponse.Message)
+	updated, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"private phrase": "authorized replacement"}, updated.GetOtherSettings().SensitiveWordsReplace)
 }

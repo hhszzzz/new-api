@@ -101,7 +101,8 @@ func convertGeminiChatResponseToClaudeMessages(c context.Context, info convmeta.
 			uri := strings.TrimSpace(part.FileData.FileUri)
 			mimeType := strings.TrimSpace(part.FileData.MimeType)
 			lowerURI := strings.ToLower(uri)
-			lowerMIME := strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0]))
+			mediaType, _, _ := strings.Cut(mimeType, ";")
+			lowerMIME := strings.ToLower(strings.TrimSpace(mediaType))
 			if (strings.HasPrefix(lowerURI, "https://") || strings.HasPrefix(lowerURI, "http://")) && claudeImageMimeType(lowerMIME) {
 				content = append(content, dto.ClaudeMediaMessage{
 					Type: "image",
@@ -446,7 +447,8 @@ func convertGeminiChatStreamResponseChunkToClaudeMessages(c context.Context, inf
 					mimeType := strings.TrimSpace(part.FileData.MimeType)
 					uri := strings.TrimSpace(part.FileData.FileUri)
 					lowerURI := strings.ToLower(uri)
-					lowerMIME := strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0]))
+					mediaType, _, _ := strings.Cut(mimeType, ";")
+					lowerMIME := strings.ToLower(strings.TrimSpace(mediaType))
 					if (strings.HasPrefix(lowerURI, "https://") || strings.HasPrefix(lowerURI, "http://")) && claudeImageMimeType(lowerMIME) {
 						visibleText.WriteString(fmt.Sprintf("![image](%s)", uri))
 					} else {

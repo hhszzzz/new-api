@@ -53,7 +53,7 @@ import {
   formatQuotaWithCurrency,
   getCurrencyLabel,
 } from '@/lib/currency'
-import { formatTimestampToDate } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
 import { truncateText } from '@/lib/utils'
@@ -1121,7 +1121,9 @@ export function useChannelsColumns(
             const autoDisabledCount = aggregateChannel.auto_disabled_count || 0
             const channelCountBadge = (
               <StatusBadge
-                label={t('{{count}} channels', { count: childCount })}
+                label={t('{{count}} channels', {
+                  count: formatNumber(childCount, locale),
+                })}
                 variant='neutral'
                 size='sm'
                 copyable={false}
@@ -1144,7 +1146,7 @@ export function useChannelsColumns(
                       </TooltipTrigger>
                       <TooltipContent side='top'>
                         {t('{{count}} auto-disabled', {
-                          count: autoDisabledCount,
+                          count: formatNumber(autoDisabledCount, locale),
                         })}
                       </TooltipContent>
                     </Tooltip>

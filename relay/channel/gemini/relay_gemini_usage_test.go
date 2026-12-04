@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -1159,8 +1160,8 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 	}{
 		{"audio", []dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8, 0},
 		{"image", []dto.GeminiPart{imagePart, imagePart}, 2 * 1400, 0, 2 * 1400},
-		{"audio with text", []dto.GeminiPart{textPart, audioPart, audioPart, audioPart}, textTokens + 8, 8, 0},
-		{"image with text", []dto.GeminiPart{textPart, imagePart}, textTokens + 1400, 0, 1400},
+		{"audio with text uses text estimate only", []dto.GeminiPart{textPart, audioPart, audioPart, audioPart}, textTokens, 0, 0},
+		{"image with text uses text estimate only", []dto.GeminiPart{textPart, imagePart}, textTokens, 0, 0},
 	} {
 		for _, metadata := range []struct {
 			name                 string
@@ -1237,24 +1238,43 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 	}
 }
 
-// Prompt-only usageMetadata that already lists an AUDIO candidate detail
-// without a candidate token count settles with the inline estimate once
-// (replacing it for audio, or clearing it when only images were estimated).
-func TestGeminiChatHandlerPromptOnlyUsageReplacesAudioCandidateDetail(t *testing.T) {
+// Prompt-only modality details are replaced with inline estimates only when
+// text estimation is zero; otherwise upstream details remain untouched.
+func TestGeminiChatHandlerPromptOnlyUsageUsesInlineEstimateOnlyWithoutText(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	audioPart := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "audio/l16; rate=24000; channels=1", Data: pcm100ms}}
 	imagePart := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "iVBORw0KGgo="}}
+	textPart := dto.GeminiPart{Text: "spoken output"}
+	textTokens := tokenkit.Estimate("gemini-3.8-flash", textPart.Text)
 
 	for _, tc := range []struct {
-		name                 string
-		parts                []dto.GeminiPart
-		wantCompletionTokens int
-		wantAudioTokens      int
-		wantImageTokens      int
+		name                  string
+		parts                 []dto.GeminiPart
+		wantCompletionTokens  int
+		wantAudioTokens       int
+		wantImageTokens       int
+		inputCandidateDetails []dto.GeminiPromptTokensDetails
+		wantCandidateDetails  []dto.GeminiPromptTokensDetails
 	}{
-		{"audio replaces stale media details", []dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8, 0},
-		{"image replaces stale media details", []dto.GeminiPart{imagePart}, 1400, 0, 1400},
+		{
+			"audio estimate replaces stale media details",
+			[]dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8, 0,
+			[]dto.GeminiPromptTokensDetails{{Modality: "audio", TokenCount: 5}, {Modality: "image", TokenCount: 9}},
+			[]dto.GeminiPromptTokensDetails{{Modality: "AUDIO", TokenCount: 8}},
+		},
+		{
+			"image estimate replaces stale media details",
+			[]dto.GeminiPart{imagePart}, 1400, 0, 1400,
+			[]dto.GeminiPromptTokensDetails{{Modality: "audio", TokenCount: 5}, {Modality: "image", TokenCount: 9}},
+			[]dto.GeminiPromptTokensDetails{{Modality: "IMAGE", TokenCount: 1400}},
+		},
+		{
+			"text estimate preserves upstream modality details",
+			[]dto.GeminiPart{textPart, audioPart, imagePart}, textTokens, 5, 9,
+			[]dto.GeminiPromptTokensDetails{{Modality: "AUDIO", TokenCount: 5}, {Modality: "IMAGE", TokenCount: 9}},
+			[]dto.GeminiPromptTokensDetails{{Modality: "AUDIO", TokenCount: 5}, {Modality: "IMAGE", TokenCount: 9}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -1273,12 +1293,9 @@ func TestGeminiChatHandlerPromptOnlyUsageReplacesAudioCandidateDetail(t *testing
 					{Content: dto.GeminiChatContent{Role: "model", Parts: tc.parts}},
 				},
 				UsageMetadata: dto.GeminiUsageMetadata{
-					PromptTokenCount: 151,
-					TotalTokenCount:  151,
-					CandidatesTokensDetails: []dto.GeminiPromptTokensDetails{
-						{Modality: "audio", TokenCount: 5},
-						{Modality: "image", TokenCount: 9},
-					},
+					PromptTokenCount:        151,
+					TotalTokenCount:         151,
+					CandidatesTokensDetails: tc.inputCandidateDetails,
 				},
 			}
 			body, err := common.Marshal(payload)
@@ -1296,6 +1313,7 @@ func TestGeminiChatHandlerPromptOnlyUsageReplacesAudioCandidateDetail(t *testing
 			assert.Equal(t, tc.wantCompletionTokens, settled.CompletionTokens)
 			assert.Equal(t, tc.wantAudioTokens, settled.CompletionTokenDetails.AudioTokens)
 			assert.Equal(t, tc.wantImageTokens, settled.CompletionTokenDetails.ImageTokens)
+			assert.Equal(t, tc.wantCandidateDetails, usage.BillingUsage.GeminiUsageMetadata.CandidatesTokensDetails)
 		})
 	}
 }
@@ -1305,11 +1323,23 @@ func TestGeminiInlineOutputEstimateRecordsQuotaClamp(t *testing.T) {
 	info := &relaycommon.RelayInfo{}
 	inlineOutput := geminiInlineOutput{images: common.MaxQuota}
 
-	require.True(t, inlineOutput.addEstimatedCompletion(usage, info))
+	require.True(t, inlineOutput.fillZeroCompletion(usage, info))
 	assert.Equal(t, common.MaxQuota, usage.CompletionTokens)
 	assert.Equal(t, common.MaxQuota, usage.CompletionTokenDetails.ImageTokens)
 	require.NotNil(t, info.QuotaClamp)
 	assert.Equal(t, common.QuotaClampOverflow, info.QuotaClamp.Kind)
+}
+
+func TestGeminiInlineOutputEstimateDoesNotAddToTextCompletion(t *testing.T) {
+	usage := &dto.Usage{CompletionTokens: 17}
+	info := &relaycommon.RelayInfo{}
+	inlineOutput := geminiInlineOutput{images: 1, audio: 100 * time.Millisecond}
+
+	assert.False(t, inlineOutput.fillZeroCompletion(usage, info))
+	assert.Equal(t, 17, usage.CompletionTokens)
+	assert.Zero(t, usage.CompletionTokenDetails.ImageTokens)
+	assert.Zero(t, usage.CompletionTokenDetails.AudioTokens)
+	assert.Nil(t, info.QuotaClamp)
 }
 
 // Google Search grounding records the unique trimmed non-empty queries

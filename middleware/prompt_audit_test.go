@@ -15,6 +15,8 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/requestmedia"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -571,4 +573,113 @@ func TestPromptAuditInspectsAttachmentsAndImagesWithoutPersistingBase64(t *testi
 	assert.Equal(t, service.PromptAuditDecisionBlock, imgAudit.Decision)
 	assert.NotContains(t, string(imgAudit.ScanPayload), secretImgB64, "base64 image data must never be persisted into ScanPayload")
 	assert.NotContains(t, string(imgAudit.FullPrompt), secretImgB64, "base64 image data must never be persisted into FullPrompt")
+}
+
+func TestPromptAuditFailsClosedWhenMediaCoverageIsIncomplete(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousDB := model.DB
+	db, err := gorm.Open(sqlite.Open("file:prompt_audit_incomplete_media?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	model.DB = db
+	previousConfig := prompt_audit_setting.GetSetting()
+	previousSensitiveEnabled := setting.CheckSensitiveEnabled
+	previousPromptSensitiveEnabled := setting.CheckSensitiveOnPromptEnabled
+	t.Cleanup(func() {
+		model.DB = previousDB
+		previousConfig.PublishConfig()
+		setting.SetCheckSensitiveEnabled(previousSensitiveEnabled)
+		setting.SetCheckSensitiveOnPromptEnabled(previousPromptSensitiveEnabled)
+	})
+	setting.SetCheckSensitiveEnabled(false)
+	setting.SetCheckSensitiveOnPromptEnabled(false)
+
+	var guardCalls atomic.Int32
+	guard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		guardCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Safety: Safe\nCategories: None"}}]}`))
+	}))
+	defer guard.Close()
+	configured := promptAuditMiddlewareTestConfig(guard.URL)
+	configured.ProbeBlockEnabled = false
+	configured.InspectAttachments = true
+	configured.PublishConfig()
+
+	t.Run("unreadable document attachment", func(t *testing.T) {
+		invalidPDF := base64.StdEncoding.EncodeToString([]byte("not a PDF"))
+		body := `{"model":"chat-model","messages":[{"role":"user","content":[{"type":"text","text":"please summarize this paragraph"},{"type":"file","file":{"filename":"report.pdf","file_data":"data:application/pdf;base64,` + invalidPDF + `"}}]}]}`
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+
+		cleanup, allowed := inspectPromptBeforeDistribution(c, &ModelRequest{Model: "chat-model"})
+		if cleanup != nil {
+			cleanup()
+		}
+		assert.False(t, allowed)
+		assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+		assert.Contains(t, recorder.Body.String(), string(hosttypes.ErrorCodePromptAuditUnavailable))
+		assert.Zero(t, guardCalls.Load(), "the guard must not pass text while an attachment remains uninspected")
+		common.CleanupBodyStorage(c)
+	})
+
+	t.Run("request body exceeds the media scan limit", func(t *testing.T) {
+		largeBody := bytes.Repeat([]byte{' '}, requestmedia.DefaultMaxScanBodyBytes+1)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set(common.KeyRequestBody, largeBody)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+
+		auditRequest := service.PromptAuditRequest{
+			Snapshot: relaydto.PromptAuditSnapshot{Segments: []relaydto.PromptAuditSegment{{
+				Role: "user", Scope: relaydto.PromptScopeUser, User: true, Text: "please summarize this paragraph",
+			}}},
+			Protocol: "openai", Model: "chat-model",
+		}
+		enrichPromptAuditMedia(c, configured, &auditRequest)
+		require.True(t, auditRequest.MediaCoverageIncomplete)
+		result, apiErr := service.InspectPrompt(c, auditRequest)
+		require.Error(t, apiErr)
+		assert.Equal(t, hosttypes.ErrorCodePromptAuditUnavailable, apiErr.GetErrorCode())
+		assert.True(t, result.Blocked)
+		assert.False(t, result.CoverageComplete)
+		assert.Equal(t, "media_coverage_incomplete", result.FailureKind)
+		assert.Zero(t, guardCalls.Load(), "a scan-limit gap must fail before the guard can pass partial input")
+		common.CleanupBodyStorage(c)
+	})
+
+	t.Run("attachment-only request with no extracted text", func(t *testing.T) {
+		invalidPDF := base64.StdEncoding.EncodeToString([]byte("not a PDF"))
+		body := []byte(`{"model":"chat-model","messages":[{"role":"user","content":[{"type":"file","file":{"filename":"report.pdf","file_data":"data:application/pdf;base64,` + invalidPDF + `"}}]}]}`)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set(common.KeyRequestBody, body)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+
+		auditRequest := service.PromptAuditRequest{Protocol: "openai", Model: "chat-model"}
+		enrichPromptAuditMedia(c, configured, &auditRequest)
+		require.True(t, auditRequest.MediaCoverageIncomplete)
+		result, apiErr := service.InspectPrompt(c, auditRequest)
+		require.Error(t, apiErr)
+		assert.Equal(t, hosttypes.ErrorCodePromptAuditUnavailable, apiErr.GetErrorCode())
+		assert.True(t, result.Blocked)
+		assert.False(t, result.CoverageComplete)
+		assert.Equal(t, "media_coverage_incomplete", result.FailureKind)
+		assert.Zero(t, guardCalls.Load(), "an attachment-only request must not pass with an empty inspected prompt")
+		common.CleanupBodyStorage(c)
+	})
+
+	var audits []model.PromptAudit
+	require.NoError(t, db.Order("id asc").Find(&audits).Error)
+	require.Len(t, audits, 3)
+	for _, audit := range audits {
+		assert.Equal(t, model.PromptAuditStatusFailed, audit.Status)
+		assert.Equal(t, "media_coverage_incomplete", audit.ErrorCode)
+		assert.False(t, audit.CoverageComplete)
+	}
 }

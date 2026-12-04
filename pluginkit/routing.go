@@ -534,7 +534,13 @@ func validateModelScope(models []string, subject string) error {
 }
 
 func pathHasParameter(routePath, name string) bool {
-	return slices.Contains(strings.Split(routePath, "/"), ":"+name)
+	parameter := ":" + name
+	for segment := range strings.SplitSeq(routePath, "/") {
+		if segment == parameter {
+			return true
+		}
+	}
+	return false
 }
 
 // TaskIDInQuery reports whether a query route reads its task id from the

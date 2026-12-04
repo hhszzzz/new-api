@@ -1,6 +1,77 @@
 package controller
 
-import "github.com/QuantumNous/new-api/model"
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/QuantumNous/new-api/common"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/authz"
+)
+
+func redactChannelSensitivePromptReplacements(channel *model.Channel) {
+	if channel == nil || channel.OtherSettings == "" {
+		return
+	}
+	var settings map[string]json.RawMessage
+	if err := common.UnmarshalJsonStr(channel.OtherSettings, &settings); err != nil {
+		channel.OtherSettings = "{}"
+		return
+	}
+	delete(settings, "sensitive_words_replace")
+	delete(settings, "sensitive_patterns_replace")
+	if len(settings) == 0 {
+		channel.OtherSettings = ""
+		return
+	}
+	encoded, err := common.Marshal(settings)
+	if err != nil {
+		channel.OtherSettings = "{}"
+		return
+	}
+	channel.OtherSettings = string(encoded)
+}
+
+func redactChannelReadSettings(callerID, callerRole int, channels []*model.Channel) {
+	if authz.Can(callerID, callerRole, authz.ChannelSensitiveWrite) {
+		return
+	}
+	for _, channel := range channels {
+		redactChannelSensitivePromptReplacements(channel)
+	}
+}
+
+// preserveUnspecifiedSensitivePromptReplacements keeps redacted rules from
+// disappearing when a ChannelWrite-only caller saves an unrelated channel
+// field. Explicitly submitted values remain visible to the existing sensitive
+// change check and are rejected without ChannelSensitiveWrite.
+func preserveUnspecifiedSensitivePromptReplacements(channel *PatchChannel, origin *model.Channel, requestData map[string]any) error {
+	if channel == nil || origin == nil {
+		return nil
+	}
+	settingsValue, provided := requestData["settings"]
+	if !provided || settingsValue == nil {
+		return nil
+	}
+	var submitted map[string]json.RawMessage
+	if err := common.UnmarshalJsonStr(channel.OtherSettings, &submitted); err != nil {
+		return fmt.Errorf("decode channel settings before preserving sensitive prompt replacements: %w", err)
+	}
+	var current hostdto.ChannelOtherSettings
+	if err := common.UnmarshalJsonStr(channel.OtherSettings, &current); err != nil {
+		return fmt.Errorf("decode channel settings before preserving sensitive prompt replacements: %w", err)
+	}
+	original := origin.GetOtherSettings()
+	if _, explicitlySubmitted := submitted["sensitive_words_replace"]; !explicitlySubmitted {
+		current.SensitiveWordsReplace = original.SensitiveWordsReplace
+	}
+	if _, explicitlySubmitted := submitted["sensitive_patterns_replace"]; !explicitlySubmitted {
+		current.SensitivePatternsReplace = original.SensitivePatternsReplace
+	}
+	channel.SetOtherSettings(current)
+	return nil
+}
 
 func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, requestData map[string]any) bool {
 	if _, ok := requestData["type"]; ok && channel.Type != origin.Type {
@@ -76,21 +147,21 @@ func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, re
 // channelHasSensitiveChanges with a precise old-vs-new comparison; this set is
 // used to exclude them from the fail-closed scan for unknown fields.
 var channelSensitiveFields = map[string]struct{}{
-	"type":                       {},
-	"key":                        {},
-	"base_url":                   {},
+	"type":                              {},
+	"key":                               {},
+	"base_url":                          {},
 	"aggregate_id":                      {},
 	"inherit_aggregate_base_url":        {},
 	"inherit_aggregate_proxy":           {},
 	"inherit_aggregate_client_policy":   {},
 	"inherit_aggregate_header_override": {},
-	"openai_organization":        {},
-	"header_override":            {},
-	"param_override":             {},
-	"setting":                    {},
-	"other":                      {},
-	"settings":                   {},
-	"key_mode":                   {},
+	"openai_organization":               {},
+	"header_override":                   {},
+	"param_override":                    {},
+	"setting":                           {},
+	"other":                             {},
+	"settings":                          {},
+	"key_mode":                          {},
 }
 
 // channelOperationalFields lists fields managed by operation endpoints instead
@@ -144,25 +215,25 @@ func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]an
 // to the fail-closed branch and is treated as sensitive. The
 // TestChannelFieldsAreClassified guard test enforces this.
 var channelNonSensitiveFields = map[string]struct{}{
-	"id":                  {},
-	"test_model":          {},
-	"name":                {},
-	"weight":              {},
-	"models":              {},
-	"group":               {},
-	"model_mapping":       {},
-	"status_code_mapping": {},
-	"priority":            {},
-	"rpm_limit":           {},
-	"concurrency_limit":   {},
-	"user_rate_limits":    {},
-	"auto_ban":            {},
-	"other_info":          {},
-	"tag":                 {},
-	"remark":              {},
-	"schedule":            {},
-	"channel_info":        {},
-	"multi_key_mode":      {},
+	"id":                        {},
+	"test_model":                {},
+	"name":                      {},
+	"weight":                    {},
+	"models":                    {},
+	"group":                     {},
+	"model_mapping":             {},
+	"status_code_mapping":       {},
+	"priority":                  {},
+	"rpm_limit":                 {},
+	"concurrency_limit":         {},
+	"user_rate_limits":          {},
+	"auto_ban":                  {},
+	"other_info":                {},
+	"tag":                       {},
+	"remark":                    {},
+	"schedule":                  {},
+	"channel_info":              {},
+	"multi_key_mode":            {},
 	"aggregate_name":            {},
 	"aggregate_base_url":        {},
 	"aggregate_remark":          {},

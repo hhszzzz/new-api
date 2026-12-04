@@ -94,13 +94,12 @@ func TestMigrateContentModeration(t *testing.T) {
 		assert.Equal(t, rev, optionsRevision(t))
 	})
 
-	t.Run("disabled or invalid URL instances are retired without enabling prompt_audit", func(t *testing.T) {
+	t.Run("disabled instances are retired without enabling prompt_audit", func(t *testing.T) {
 		db := useFrontendOptionMigrationDB(t)
 		require.NoError(t, db.AutoMigrate(&SystemTask{}))
 
 		instances := `[
-			{"id":"rp_off","name":"Disabled Mod","plugin":"content-moderation","enabled":false,"global":true,"groups":[],"models":[],"config":{"url":"https://api.openai.com/v1/moderations"}},
-			{"id":"rp_bad","name":"Bad URL","plugin":"content-moderation","enabled":true,"global":true,"groups":[],"models":[],"config":{"url":"not-a-url"}}
+			{"id":"rp_off","name":"Disabled Mod","plugin":"content-moderation","enabled":false,"global":true,"groups":[],"models":[],"config":{"url":"not-a-url"}}
 		]`
 		require.NoError(t, db.Create(&Option{Key: request_plugin_setting.InstancesOption, Value: instances}).Error)
 
@@ -108,6 +107,75 @@ func TestMigrateContentModeration(t *testing.T) {
 		assert.Equal(t, "[]", requireOptionValue(t, db, request_plugin_setting.InstancesOption))
 		requireOptionMissing(t, db, "prompt_audit.endpoints_secret")
 		requireOptionMissing(t, db, "prompt_audit.mode")
+	})
+
+	t.Run("invalid enabled URL leaves the legacy instance intact", func(t *testing.T) {
+		db := useFrontendOptionMigrationDB(t)
+		require.NoError(t, db.AutoMigrate(&SystemTask{}))
+
+		instances := `[{"id":"rp_bad","name":"Bad URL","plugin":"content-moderation","enabled":true,"global":true,"groups":[],"models":[],"config":{"url":"not-a-url"}}]`
+		require.NoError(t, db.Create(&Option{Key: request_plugin_setting.InstancesOption, Value: instances}).Error)
+
+		err := MigrateContentModeration()
+		require.ErrorContains(t, err, "invalid endpoint URL")
+		assert.Equal(t, instances, requireOptionValue(t, db, request_plugin_setting.InstancesOption))
+		requireOptionMissing(t, db, "prompt_audit.endpoints_secret")
+		assert.Zero(t, optionsRevision(t))
+	})
+
+	t.Run("existing global prompt-audit scope is not widened to a legacy group scope", func(t *testing.T) {
+		db := useFrontendOptionMigrationDB(t)
+		require.NoError(t, db.AutoMigrate(&SystemTask{}))
+
+		instances := `[{"id":"rp_group","name":"Group Mod","plugin":"content-moderation","enabled":true,"global":false,"groups":["vip"],"models":[],"config":{"url":"https://api.openai.com/v1/moderations"}}]`
+		endpoints := `[{"id":"guard-1","protocol":"qwen3guard","name":"Guard","base_url":"https://guard.example.com/v1","model":"sileader/qwen3guard:0.6b","timeout_ms":3000,"input_limit":4000,"concurrency":8,"enabled":true,"purpose":"classify","directions":["input"]}]`
+		require.NoError(t, db.Create(&[]Option{
+			{Key: request_plugin_setting.InstancesOption, Value: instances},
+			{Key: "prompt_audit.mode", Value: prompt_audit_setting.ModeBlocking},
+			{Key: "prompt_audit.all_groups", Value: "true"},
+			{Key: "prompt_audit.endpoints_secret", Value: endpoints},
+		}).Error)
+
+		err := MigrateContentModeration()
+		require.ErrorContains(t, err, "scope differs")
+		assert.Equal(t, instances, requireOptionValue(t, db, request_plugin_setting.InstancesOption))
+		assert.Equal(t, endpoints, requireOptionValue(t, db, "prompt_audit.endpoints_secret"))
+		assert.Equal(t, "true", requireOptionValue(t, db, "prompt_audit.all_groups"))
+		assert.Zero(t, optionsRevision(t))
+	})
+
+	t.Run("model and distinct group scopes are rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			instances string
+			want      string
+		}{
+			{
+				name:      "model filter",
+				instances: `[{"id":"rp_model","name":"Model Mod","plugin":"content-moderation","enabled":true,"global":true,"groups":[],"models":["gpt-4o"],"config":{"url":"https://api.openai.com/v1/moderations"}}]`,
+				want:      "model filter",
+			},
+			{
+				name: "different groups",
+				instances: `[
+					{"id":"rp_vip","name":"VIP Mod","plugin":"content-moderation","enabled":true,"global":false,"groups":["vip"],"models":[],"config":{"url":"https://one.example.com/v1/moderations"}},
+					{"id":"rp_beta","name":"Beta Mod","plugin":"content-moderation","enabled":true,"global":false,"groups":["beta"],"models":[],"config":{"url":"https://two.example.com/v1/moderations"}}
+				]`,
+				want: "different group scopes",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db := useFrontendOptionMigrationDB(t)
+				require.NoError(t, db.AutoMigrate(&SystemTask{}))
+				require.NoError(t, db.Create(&Option{Key: request_plugin_setting.InstancesOption, Value: tc.instances}).Error)
+
+				err := MigrateContentModeration()
+				require.ErrorContains(t, err, tc.want)
+				assert.Equal(t, tc.instances, requireOptionValue(t, db, request_plugin_setting.InstancesOption))
+				requireOptionMissing(t, db, "prompt_audit.endpoints_secret")
+				assert.Zero(t, optionsRevision(t))
+			})
+		}
 	})
 
 	t.Run("coexists with existing prompt_audit config and deduplicates matching endpoints", func(t *testing.T) {
@@ -143,6 +211,33 @@ func TestMigrateContentModeration(t *testing.T) {
 		var cats []string
 		require.NoError(t, common.UnmarshalJsonStr(requireOptionValue(t, db, "prompt_audit.enabled_categories"), &cats))
 		assert.Equal(t, []string{"jailbreak", "violent", "non_violent_illegal_acts"}, cats)
+	})
+}
+
+func TestEnsureNoEnabledLegacyContentModeration(t *testing.T) {
+	t.Run("enabled legacy instance blocks startup without changing options", func(t *testing.T) {
+		db := useFrontendOptionMigrationDB(t)
+		instances := `[{"id":"rp_mod","name":"Mod","plugin":"content-moderation","enabled":true,"global":true,"groups":[],"models":[],"config":{}}]`
+		require.NoError(t, db.Create(&Option{Key: request_plugin_setting.InstancesOption, Value: instances}).Error)
+
+		err := EnsureNoEnabledLegacyContentModeration()
+		require.ErrorContains(t, err, "a master node must migrate them")
+		assert.Equal(t, instances, requireOptionValue(t, db, request_plugin_setting.InstancesOption))
+	})
+
+	t.Run("disabled legacy instance passes", func(t *testing.T) {
+		db := useFrontendOptionMigrationDB(t)
+		instances := `[{"id":"rp_mod","name":"Mod","plugin":"content-moderation","enabled":false,"global":true,"groups":[],"models":[],"config":{"url":"not-a-url"}}]`
+		require.NoError(t, db.Create(&Option{Key: request_plugin_setting.InstancesOption, Value: instances}).Error)
+
+		require.NoError(t, EnsureNoEnabledLegacyContentModeration())
+		assert.Equal(t, instances, requireOptionValue(t, db, request_plugin_setting.InstancesOption))
+	})
+
+	t.Run("no legacy instance passes", func(t *testing.T) {
+		db := useFrontendOptionMigrationDB(t)
+		require.NoError(t, EnsureNoEnabledLegacyContentModeration())
+		requireOptionMissing(t, db, request_plugin_setting.InstancesOption)
 	})
 }
 

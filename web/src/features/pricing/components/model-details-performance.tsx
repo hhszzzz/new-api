@@ -47,6 +47,7 @@ import { normalizeStatusTimeline } from '@/features/performance-metrics/lib/mode
 import type { ModelStatusModel } from '@/features/performance-metrics/status-types'
 import type { PerformanceGroup } from '@/features/performance-metrics/types'
 import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
@@ -188,7 +189,9 @@ export function ModelDetailsPerformance(props: {
       ),
     [props.status]
   )
-  const availabilitySeries = useMemo<UptimeDayPoint[]>(
+  const availabilitySeries = useMemo<
+    Pick<UptimeDayPoint, 'date' | 'uptime_pct'>[]
+  >(
     () =>
       normalizeStatusTimeline(
         props.status?.timeline ?? [],
@@ -198,8 +201,6 @@ export function ModelDetailsPerformance(props: {
         .map((point) => ({
           date: new Date(point.ts * 1000).toISOString(),
           uptime_pct: toUptimePct(point.success_rate ?? 0),
-          incidents: (point.success_rate ?? 0) < 100 ? 1 : 0,
-          outage_minutes: 0,
         })),
     [initialTimestamp, props.generatedAt, props.status]
   )
@@ -244,13 +245,15 @@ export function ModelDetailsPerformance(props: {
     status.timeline,
     props.generatedAt ?? initialTimestamp
   )
-  const incidentCount = timeline.filter(
+  const affectedHourCount = timeline.filter(
     (point) => point.status === 'degraded' || point.status === 'failed'
   ).length
   const successRateHint =
-    incidentCount > 0
-      ? t('{{count}} incidents in the last 24 hours', { count: incidentCount })
-      : t('No incidents in the last 24 hours')
+    affectedHourCount > 0
+      ? t('{{count}} affected hours in the last 24 hours', {
+          count: formatNumber(affectedHourCount, locale),
+        })
+      : t('No affected hours in the last 24 hours')
 
   return (
     <div className='flex flex-col gap-4'>
@@ -434,10 +437,12 @@ export function ModelDetailsPerformance(props: {
             'Success rate excludes business rejections and includes the current partial hour.'
           )}
           accent={
-            incidentCount > 0 ? (
+            affectedHourCount > 0 ? (
               <span className='inline-flex items-center gap-1 text-amber-600 dark:text-amber-400'>
                 <AlertTriangle className='size-3.5' />
-                {t('{{count}} incidents', { count: incidentCount })}
+                {t('{{count}} affected hours', {
+                  count: formatNumber(affectedHourCount, locale),
+                })}
               </span>
             ) : null
           }

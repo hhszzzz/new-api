@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"hash/maphash"
@@ -15,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/tidwall/gjson"
 )
@@ -255,8 +255,9 @@ type DocumentText struct {
 
 // Result holds all extracted images and documents from a request body.
 type Result struct {
-	Images    []ImageRef
-	Documents []DocumentText
+	Images             []ImageRef
+	Documents          []DocumentText
+	CoverageIncomplete bool
 }
 
 // ExtractRequestMedia scans a JSON request body for inline/remote images and
@@ -265,8 +266,11 @@ func ExtractRequestMedia(ctx context.Context, body []byte, opts Options) Result 
 	if !opts.ExtractDocuments && !opts.ExtractImages {
 		return Result{}
 	}
-	if len(body) == 0 || len(body) > DefaultMaxScanBodyBytes || !gjson.ValidBytes(body) {
+	if len(body) == 0 {
 		return Result{}
+	}
+	if len(body) > DefaultMaxScanBodyBytes || !gjson.ValidBytes(body) {
+		return Result{CoverageIncomplete: true}
 	}
 	if opts.MaxDocuments <= 0 {
 		opts.MaxDocuments = DefaultMaxDocumentCount
@@ -293,6 +297,7 @@ func ExtractRequestMedia(ctx context.Context, body []byte, opts Options) Result 
 
 	var result Result
 	docBudget := opts.MaxTotalDocChars
+	documentsSeen := 0
 	var docMu sync.Mutex
 
 	// Walk view in document order to collect inline media (images & documents)
@@ -311,15 +316,27 @@ func ExtractRequestMedia(ctx context.Context, body []byte, opts Options) Result 
 				return
 			}
 			mKind := MediaKind(item.Mime, item.Filename)
-			if mKind == "image" && opts.ExtractImages {
+			if mKind == "image" {
+				if !opts.ExtractImages {
+					return
+				}
 				if len(result.Images) >= opts.MaxImages {
+					result.CoverageIncomplete = true
 					return
 				}
 				decoded := item.Size()
 				if decoded <= 0 || decoded > opts.MaxImageBytes {
+					result.CoverageIncomplete = true
 					return
 				}
-				dataURL := "data:" + safeMime(item.Mime) + ";base64," + strings.Map(stripSpace, item.Data)
+				imageData := strings.Map(stripSpace, item.Data)
+				decodedImageBytes, err := base64.StdEncoding.Strict().ValidateString(imageData)
+				if err != nil || decodedImageBytes <= 0 || decodedImageBytes > opts.MaxImageBytes {
+					result.CoverageIncomplete = true
+					return
+				}
+				decoded = int(decodedImageBytes)
+				dataURL := "data:" + safeMime(item.Mime) + ";base64," + imageData
 				sum := sha256.Sum256([]byte(dataURL))
 				result.Images = append(result.Images, ImageRef{
 					URL:          dataURL,
@@ -332,15 +349,18 @@ func ExtractRequestMedia(ctx context.Context, body []byte, opts Options) Result 
 			if opts.ExtractDocuments {
 				format := TextFormat(item.Mime, item.Filename)
 				if format == "" {
+					result.CoverageIncomplete = true
 					return
 				}
 				docMu.Lock()
-				remainingDocs := opts.MaxDocuments - len(result.Documents)
+				remainingDocs := opts.MaxDocuments - documentsSeen
 				budget := min(opts.MaxDocumentChars, docBudget)
 				docMu.Unlock()
 				if remainingDocs <= 0 || budget <= 0 {
+					result.CoverageIncomplete = true
 					return
 				}
+				documentsSeen++
 				var extracted ExtractedText
 				if format == FormatText {
 					extracted = ReadText(base64.NewDecoder(base64.StdEncoding, strings.NewReader(item.Data)), budget)
@@ -348,6 +368,9 @@ func ExtractRequestMedia(ctx context.Context, body []byte, opts Options) Result 
 					extracted = readInlineDocument(ctx, item, format, budget)
 				}
 				extractions.Add(1)
+				if extracted.Unchecked != "" || extracted.Truncated {
+					result.CoverageIncomplete = true
+				}
 				if strings.TrimSpace(extracted.Text) != "" {
 					docMu.Lock()
 					docBudget -= UTF16Len(extracted.Text)
@@ -363,8 +386,13 @@ func ExtractRequestMedia(ctx context.Context, body []byte, opts Options) Result 
 			}
 			return
 		}
-		if kind == "image" && url != "" && opts.ExtractImages {
+		if kind == "image" && opts.ExtractImages {
+			if url == "" {
+				result.CoverageIncomplete = true
+				return
+			}
 			if len(result.Images) >= opts.MaxImages {
+				result.CoverageIncomplete = true
 				return
 			}
 			sum := sha256.Sum256([]byte(url))
@@ -412,14 +440,23 @@ func walkExtractedAttachments(value gjson.Result, pointer, key, parentType strin
 		switch {
 		case key == "image_url" && value.Get("url").Type == gjson.String:
 			u := value.Get("url").Str
-			if strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
+			if _, ok := ParseMediaRef(u); ok {
+				// ScanMedia replaced inline data with a ref; the recursive walk
+				// visits and classifies that attachment once.
+			} else if strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
 				visit("image", "", u, "", "", pointer+"/url")
+			} else {
+				visit("image", "", "", "", "", pointer+"/url")
 			}
 		case key == "source" && blockType == "url":
 			if parentType == "image" {
 				u := value.Get("url").Str
-				if strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
+				if _, ok := ParseMediaRef(u); ok {
+					// The recursive walk handles the inline attachment ref.
+				} else if strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
 					visit("image", "", u, "", "", pointer+"/url")
+				} else {
+					visit("image", "", "", "", "", pointer+"/url")
 				}
 			}
 		}
@@ -440,6 +477,8 @@ func walkExtractedAttachments(value gjson.Result, pointer, key, parentType strin
 		} else if key == "image_url" {
 			if strings.HasPrefix(value.Str, "https://") || strings.HasPrefix(value.Str, "http://") {
 				visit("image", "", value.Str, "", "", pointer)
+			} else {
+				visit("image", "", "", "", "", pointer)
 			}
 		}
 	}

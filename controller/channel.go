@@ -352,6 +352,7 @@ func GetAllChannels(c *gin.Context) {
 	for _, datum := range channelData {
 		clearChannelInfo(datum)
 	}
+	redactChannelReadSettings(c.GetInt("id"), c.GetInt("role"), channelData)
 	if err := model.HydrateChannelAggregateSnapshots(channelData); err != nil {
 		common.ApiError(c, err)
 		return
@@ -508,6 +509,7 @@ func SearchChannels(c *gin.Context) {
 		for _, channel := range channels {
 			clearChannelInfo(channel)
 		}
+		redactChannelReadSettings(c.GetInt("id"), c.GetInt("role"), channels)
 		populateChannelScheduleStates(channels)
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
@@ -619,6 +621,7 @@ func SearchChannels(c *gin.Context) {
 	for _, datum := range pagedData {
 		clearChannelInfo(datum)
 	}
+	redactChannelReadSettings(c.GetInt("id"), c.GetInt("role"), pagedData)
 	populateChannelScheduleStates(pagedData)
 
 	c.JSON(http.StatusOK, gin.H{
@@ -646,6 +649,7 @@ func GetChannel(c *gin.Context) {
 	}
 	if channel != nil {
 		clearChannelInfo(channel)
+		redactChannelReadSettings(c.GetInt("id"), c.GetInt("role"), []*model.Channel{channel})
 		channel.PopulateScheduleStateAt(time.Now())
 		model.HydrateChannelUserRateLimitUsernames(channel)
 	}
@@ -1558,8 +1562,15 @@ func UpdateChannel(c *gin.Context) {
 	// value into a generated default policy, so keep the stored settings instead of
 	// overwriting them: an advanced_custom channel needs advanced_custom to serve any
 	// request at all, and its routes are exactly what such an edit would drop.
+	canWriteSensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
 	if value, provided := requestData["settings"]; !provided || value == nil {
 		channel.OtherSettings = originChannel.OtherSettings
+	}
+	if !canWriteSensitive {
+		if err := preserveUnspecifiedSensitivePromptReplacements(&channel, originChannel, requestData); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	_, rpmLimitProvided := requestData["rpm_limit"]
 	_, concurrencyLimitProvided := requestData["concurrency_limit"]
@@ -1603,8 +1614,7 @@ func UpdateChannel(c *gin.Context) {
 	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
 	channel.ChannelInfo = originChannel.ChannelInfo
 
-	if channelHasSensitiveChanges(&channel, originChannel, requestData) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+	if channelHasSensitiveChanges(&channel, originChannel, requestData) && !canWriteSensitive {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -1832,6 +1842,9 @@ func UpdateChannel(c *gin.Context) {
 	recordManageAudit(c, "channel.update", updateAudit)
 	channel.Key = ""
 	clearChannelInfo(&channel.Channel)
+	if !canWriteSensitive {
+		redactChannelSensitivePromptReplacements(&channel.Channel)
+	}
 	model.HydrateChannelUserRateLimitUsernames(&channel.Channel)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
