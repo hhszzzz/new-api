@@ -61,8 +61,15 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var streamFunctionCallNames []string
 	var streamErr *hosttypes.NewAPIError
 	upstreamCompleted := false
+	// Some OpenAI-compatible relays reuse one tool-call index for parallel
+	// calls to the same function. Repair the indexes before the chunk reaches
+	// any downstream converter (Messages, Responses or native passthrough).
+	toolIndexNormalizer := &toolCallIndexNormalizer{}
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		if data != "" {
+			data = toolIndexNormalizer.rewriteStreamChunk(data)
+		}
 		if lastStreamData != "" {
 			if err := HandleStreamFormat(c, info, lastStreamData); err != nil {
 				streamErr = hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError)

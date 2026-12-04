@@ -61,6 +61,8 @@ func OaiChatBufferedStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 	created := int64(0)
 	model := ""
 	var usage *dto.Usage
+	// Repair duplicated parallel tool-call indexes before aggregation.
+	toolIndexNormalizer := &toolCallIndexNormalizer{}
 
 	err := helper.ScanJSONSSE(helper.BoundedStreamReader(resp.Body), func(data string) (bool, error) {
 		if data == "[DONE]" {
@@ -78,6 +80,9 @@ func OaiChatBufferedStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 				service.MarkProtocolUnsupportedStreamError(streamError)
 				return false, streamError
 			}
+		}
+		for i := range chunk.Choices {
+			toolIndexNormalizer.normalizeDelta(chunk.Choices[i].Index, &chunk.Choices[i].Delta)
 		}
 		if responseID == "" && chunk.ID != "" {
 			responseID = chunk.ID

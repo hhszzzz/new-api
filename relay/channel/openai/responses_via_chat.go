@@ -88,6 +88,9 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	streamErr := (*hosttypes.NewAPIError)(nil)
 	upstreamCompleted := false
 	var upstreamFailure *hosttypes.NewAPIError
+	// Repair duplicated parallel tool-call indexes before the Responses
+	// converter, which requires a distinct index per function call.
+	toolIndexNormalizer := &toolCallIndexNormalizer{}
 
 	sendEvent := func(event relayconvert.ChatToResponsesStreamEvent) bool {
 		protocolstate.ObserveResponsesStream(c, &event.Payload)
@@ -169,6 +172,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			sr.Stop(streamErr)
 			return
 		}
+		toolIndexNormalizer.normalizeChunk(&chunk)
 		if chunk.IsFinished() {
 			upstreamCompleted = true
 			info.StreamStatus.MarkTerminalSuccess()
