@@ -819,6 +819,103 @@ func TestUnifiedProtocolHTTPMatrix(t *testing.T) {
 	}
 }
 
+func TestUnifiedProtocolReplacesOnlyUpstreamSystemPromptText(t *testing.T) {
+	tests := []struct {
+		name        string
+		source      relayconvert.Protocol
+		requestMode string
+		body        string
+	}{
+		{
+			name:        "structured native Messages request",
+			source:      relayconvert.ProtocolMessages,
+			requestMode: hostdto.ProtocolRequestStructured,
+			body:        `{"model":"protocol-public","system":"Claude Code blocked secret-123","messages":[{"role":"user","content":"Claude Code blocked secret-456"}],"max_tokens":64}`,
+		},
+		{
+			name:        "passthrough native Messages request",
+			source:      relayconvert.ProtocolMessages,
+			requestMode: hostdto.ProtocolRequestPassthrough,
+			body:        `{"model":"protocol-public","system":"Claude Code blocked secret-123","messages":[{"role":"user","content":"Claude Code blocked secret-456"}],"max_tokens":64}`,
+		},
+		{
+			name:        "structured Chat request converted to Messages",
+			source:      relayconvert.ProtocolChat,
+			requestMode: hostdto.ProtocolRequestStructured,
+			body:        `{"model":"protocol-public","messages":[{"role":"system","content":"Claude Code blocked secret-123"},{"role":"user","content":"Claude Code blocked secret-456"}],"max_tokens":64}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, user, gateway, finished := protocolHTTPFixture(t)
+			upstreamBodies := make(chan []byte, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "read upstream request", http.StatusBadRequest)
+					return
+				}
+				upstreamBodies <- body
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, protocolUpstreamReply(relayconvert.ProtocolMessages, false))
+			}))
+			t.Cleanup(upstream.Close)
+			protocolHTTPChannel(t, tt.source, relayconvert.ProtocolMessages, upstream.URL)
+
+			var channel model.Channel
+			require.NoError(t, db.Where("name = ?", "protocol-boundary").First(&channel).Error)
+			otherSettings := channel.GetOtherSettings()
+			otherSettings.ProtocolPolicy.RequestMode = tt.requestMode
+			otherSettings.SensitiveWordsReplace = map[string]string{
+				"Claude Code": "Claude",
+				"blocked":     "[redacted]",
+			}
+			otherSettings.SensitivePatternsReplace = []hostdto.SensitivePromptPatternReplacement{
+				{Pattern: `(?i)secret-(\d+)`, Replacement: "token-$1"},
+			}
+			channel.SetOtherSettings(otherSettings)
+			require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("settings", channel.OtherSettings).Error)
+
+			request, err := http.NewRequest(http.MethodPost, gateway.URL+relayconvert.CanonicalPath(tt.source, protocolTestModel), strings.NewReader(tt.body))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer "+protocolTestToken)
+			request.Header.Set("Content-Type", "application/json")
+			response, err := gateway.Client().Do(request)
+			require.NoError(t, err)
+			defer response.Body.Close()
+			responseBody, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode, string(responseBody))
+			select {
+			case <-finished:
+			case <-time.After(10 * time.Second):
+				t.Fatal("request did not finish")
+			}
+
+			var upstreamBody []byte
+			select {
+			case upstreamBody = <-upstreamBodies:
+			case <-time.After(10 * time.Second):
+				t.Fatal("upstream did not receive the request")
+			}
+			system := gjson.GetBytes(upstreamBody, "system")
+			systemText := system.String()
+			if system.IsArray() {
+				systemText = system.Get("0.text").String()
+			}
+			assert.Equal(t, "Claude [redacted] token-123", systemText)
+			userContent := gjson.GetBytes(upstreamBody, "messages.0.content")
+			userText := userContent.String()
+			if userContent.IsArray() {
+				userText = userContent.Get("0.text").String()
+			}
+			assert.Equal(t, "Claude Code blocked secret-456", userText)
+			assertProtocolHTTPAccounting(t, db, user.Id, 5, 1)
+		})
+	}
+}
+
 func TestUnifiedProtocolHTTPOutputPolicy(t *testing.T) {
 	for _, target := range []relayconvert.Protocol{relayconvert.ProtocolChat, relayconvert.ProtocolMessages} {
 		for _, stream := range []bool{false, true} {

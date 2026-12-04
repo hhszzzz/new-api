@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -230,6 +231,27 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 			return apiErr
 		}
 		body = common.NewReplayableBodyReader(storage)
+		if len(info.ChannelOtherSettings.SensitiveWordsReplace) > 0 || len(info.ChannelOtherSettings.SensitivePatternsReplace) > 0 {
+			original, readErr := storage.Bytes()
+			if readErr != nil {
+				return hosttypes.NewErrorWithStatusCode(readErr, hosttypes.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
+			}
+			transformed, transformErr := relaycommon.ApplySensitivePromptReplacements(original, plan.UpstreamProtocol, info.ChannelOtherSettings)
+			if transformErr != nil {
+				if errors.Is(transformErr, relaycommon.ErrSensitivePromptBodyTooLarge) {
+					return hosttypes.NewErrorWithStatusCode(transformErr, hosttypes.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, hosttypes.ErrOptionWithSkipRetry())
+				}
+				return newConvertRequestFailedError(c, info, transformErr)
+			}
+			if !bytes.Equal(original, transformed) {
+				outbound, closer, bodyErr := relaycommon.NewOutboundJSONBody(transformed)
+				if bodyErr != nil {
+					return newConvertRequestFailedError(c, info, bodyErr)
+				}
+				defer closer.Close()
+				body = outbound
+			}
+		}
 	} else {
 		converted, err := convertRequestForProtocolPlan(c, info, adaptor, plan, request)
 		if err != nil {
@@ -275,6 +297,13 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 		}
 		if apiErr := requestplugin.Egress(c, info, jsonBody); apiErr != nil {
 			return apiErr
+		}
+		jsonBody, err = relaycommon.ApplySensitivePromptReplacements(jsonBody, plan.UpstreamProtocol, info.ChannelOtherSettings)
+		if err != nil {
+			if errors.Is(err, relaycommon.ErrSensitivePromptBodyTooLarge) {
+				return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, hosttypes.ErrOptionWithSkipRetry())
+			}
+			return newConvertRequestFailedError(c, info, err)
 		}
 		outbound, closer, err := relaycommon.NewOutboundJSONBody(jsonBody)
 		if err != nil {

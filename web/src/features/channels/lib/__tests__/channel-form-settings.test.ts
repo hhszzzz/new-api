@@ -135,6 +135,93 @@ describe('channel form prompt_audit_exempt settings', () => {
   })
 })
 
+describe('channel form sensitive prompt replacement settings', () => {
+  test('writes literal and ordered regex replacements into channel settings', () => {
+    const payload = transformFormDataToUpdatePayload(
+      {
+        ...CHANNEL_FORM_DEFAULT_VALUES,
+        sensitive_words_replace: '{"Claude Code":"Claude"}',
+        sensitive_patterns_replace:
+          '[{"pattern":"(?i)\\\\bsecret\\\\b","replacement":"[redacted]"}]',
+      },
+      5
+    )
+
+    expect(settingsFrom(payload)).toMatchObject({
+      sensitive_words_replace: { 'Claude Code': 'Claude' },
+      sensitive_patterns_replace: [
+        { pattern: '(?i)\\bsecret\\b', replacement: '[redacted]' },
+      ],
+    })
+  })
+
+  test('removes cleared replacement rules while preserving other settings', () => {
+    const payload = transformFormDataToUpdatePayload(
+      {
+        ...CHANNEL_FORM_DEFAULT_VALUES,
+        sensitive_words_replace: '',
+        sensitive_patterns_replace: '[]',
+        settings:
+          '{"other_flag":true,"sensitive_words_replace":{"old":"new"},"sensitive_patterns_replace":[{"pattern":"old","replacement":"new"}]}',
+      },
+      5
+    )
+
+    const settings = settingsFrom(payload)
+    expect(settings.other_flag).toBe(true)
+    expect(settings).not.toHaveProperty('sensitive_words_replace')
+    expect(settings).not.toHaveProperty('sensitive_patterns_replace')
+  })
+
+  test('hydrates replacement rules from channel settings', () => {
+    const values = transformChannelToFormDefaults({
+      id: 1,
+      type: 1,
+      name: 'channel',
+      channel_info: {},
+      settings:
+        '{"sensitive_words_replace":{"Claude Code":"Claude"},"sensitive_patterns_replace":[{"pattern":"secret","replacement":"hidden"}]}',
+    } as Channel)
+
+    expect(JSON.parse(values.sensitive_words_replace ?? '')).toEqual({
+      'Claude Code': 'Claude',
+    })
+    expect(JSON.parse(values.sensitive_patterns_replace ?? '')).toEqual([
+      { pattern: 'secret', replacement: 'hidden' },
+    ])
+  })
+
+  test('rejects malformed literal and regex replacement settings', async () => {
+    const { channelFormSchema } = await import('../channel-form')
+    const base = {
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      name: 'channel',
+      models: 'model-a',
+    }
+
+    expect(
+      channelFormSchema.safeParse({
+        ...base,
+        sensitive_words_replace: '{"word":"replacement"}',
+        sensitive_patterns_replace:
+          '[{"pattern":"(?i)\\\\bsecret\\\\b","replacement":""}]',
+      }).success
+    ).toBe(true)
+    expect(
+      channelFormSchema.safeParse({
+        ...base,
+        sensitive_words_replace: '["word"]',
+      }).success
+    ).toBe(false)
+    expect(
+      channelFormSchema.safeParse({
+        ...base,
+        sensitive_patterns_replace: '{"pattern":"secret"}',
+      }).success
+    ).toBe(false)
+  })
+})
+
 describe('channel form context_limits settings', () => {
   test('writes matching rules into the settings JSON', () => {
     const payload = transformFormDataToUpdatePayload(

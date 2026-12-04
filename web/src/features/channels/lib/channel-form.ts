@@ -157,6 +157,37 @@ function isOptionalJsonObject(value: string | undefined): boolean {
   }
 }
 
+function isOptionalSensitiveWordsReplace(value: string | undefined): boolean {
+  try {
+    const parsed = parseOptionalJson(value)
+    if (parsed === undefined) return true
+    if (!isJsonObjectValue(parsed)) return false
+    return Object.entries(parsed).every(
+      ([source, replacement]) =>
+        source.trim().length > 0 && typeof replacement === 'string'
+    )
+  } catch {
+    return false
+  }
+}
+
+function isOptionalSensitivePatternsReplace(value: string | undefined): boolean {
+  try {
+    const parsed = parseOptionalJson(value)
+    if (parsed === undefined) return true
+    if (!Array.isArray(parsed)) return false
+    return parsed.every(
+      (rule) =>
+        isJsonObjectValue(rule) &&
+        typeof rule.pattern === 'string' &&
+        rule.pattern.trim().length > 0 &&
+        typeof rule.replacement === 'string'
+    )
+  } catch {
+    return false
+  }
+}
+
 function isOptionalModelMapping(value: string | undefined): boolean {
   try {
     const parsed = parseOptionalJson(value)
@@ -328,6 +359,20 @@ export const channelFormSchema = z
     protocol_allow_lossy_conversion: z.boolean().optional(),
     protocol_model_overrides: protocolModelOverridesTextSchema.optional(),
     context_limits: contextLimitsTextSchema.optional(),
+    sensitive_words_replace: z
+      .string()
+      .optional()
+      .refine(
+        isOptionalSensitiveWordsReplace,
+        'Sensitive word replacements must be a JSON object with string values'
+      ),
+    sensitive_patterns_replace: z
+      .string()
+      .optional()
+      .refine(
+        isOptionalSensitivePatternsReplace,
+        'Sensitive pattern replacements must be a JSON array of pattern/replacement objects'
+      ),
     admission_wait_timeout_ms: z.number().int().min(1_000).max(300_000),
     admission_heartbeat_interval_ms: z.number().int().min(1_000).max(30_000),
     admission_max_waiting_total: z.number().int().min(1).max(1_000),
@@ -620,6 +665,8 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   protocol_allow_lossy_conversion: false,
   protocol_model_overrides: '[]',
   context_limits: '[]',
+  sensitive_words_replace: '',
+  sensitive_patterns_replace: '',
   admission_wait_timeout_ms: 30_000,
   admission_heartbeat_interval_ms: 5_000,
   admission_max_waiting_total: 20,
@@ -770,6 +817,8 @@ export function transformChannelToFormDefaults(
   let protocolModelOverrides = '[]'
   let protocolPolicyJSON: string | undefined
   let contextLimits = '[]'
+  let sensitiveWordsReplace = ''
+  let sensitivePatternsReplace = ''
   let admissionControl: Record<string, unknown> = {}
   let pluginConfig: Record<string, unknown> = {}
   let pluginRoutes: Record<string, boolean> = {}
@@ -811,6 +860,12 @@ export function transformChannelToFormDefaults(
         : ''
       disableModelOnError = parsed.disable_model_on_error === true
       promptAuditExempt = parsed.prompt_audit_exempt === true
+      if (isJsonObjectValue(parsed.sensitive_words_replace)) {
+        sensitiveWordsReplace = JSON.stringify(parsed.sensitive_words_replace, null, 2)
+      }
+      if (Array.isArray(parsed.sensitive_patterns_replace)) {
+        sensitivePatternsReplace = JSON.stringify(parsed.sensitive_patterns_replace, null, 2)
+      }
       if (parsed.advanced_custom) {
         advancedCustom = stringifyAdvancedCustomConfig(parsed.advanced_custom)
       }
@@ -948,6 +1003,8 @@ export function transformChannelToFormDefaults(
     protocol_allow_lossy_conversion: protocolAllowLossyConversion,
     protocol_model_overrides: protocolModelOverrides,
     context_limits: contextLimits,
+    sensitive_words_replace: sensitiveWordsReplace,
+    sensitive_patterns_replace: sensitivePatternsReplace,
     admission_wait_timeout_ms:
       typeof admissionControl.wait_timeout_ms === 'number'
         ? admissionControl.wait_timeout_ms
@@ -1280,6 +1337,20 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     settingsObj.context_limits = contextLimitRules
   } else if ('context_limits' in settingsObj) {
     delete settingsObj.context_limits
+  }
+
+  const sensitiveWordsReplace = parseOptionalJson(formData.sensitive_words_replace)
+  if (isJsonObjectValue(sensitiveWordsReplace) && Object.keys(sensitiveWordsReplace).length > 0) {
+    settingsObj.sensitive_words_replace = sensitiveWordsReplace
+  } else {
+    delete settingsObj.sensitive_words_replace
+  }
+
+  const sensitivePatternsReplace = parseOptionalJson(formData.sensitive_patterns_replace)
+  if (Array.isArray(sensitivePatternsReplace) && sensitivePatternsReplace.length > 0) {
+    settingsObj.sensitive_patterns_replace = sensitivePatternsReplace
+  } else {
+    delete settingsObj.sensitive_patterns_replace
   }
 
   settingsObj.admission_control = {

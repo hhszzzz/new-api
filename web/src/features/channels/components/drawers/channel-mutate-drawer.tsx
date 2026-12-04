@@ -2267,6 +2267,82 @@ export function ChannelMutateDrawer({
     />
   )
 
+  const sensitivePromptReplacementFields = (
+    <div
+      role='group'
+      aria-label={t('Sensitive prompt replacements')}
+      className='space-y-4 rounded-lg border p-4'
+    >
+      <CardHeading
+        title={t('Sensitive prompt replacements')}
+        icon={<Code className='size-4' />}
+        iconTone='chart-4'
+      />
+      <p className='text-muted-foreground text-sm'>
+        {t(
+          'These rules change only upstream system and developer prompts. User messages and assistant replies are unchanged.'
+        )}
+      </p>
+      <FormField
+        control={form.control}
+        name='sensitive_words_replace'
+        render={({ field }) => (
+          <FormItem className='space-y-3'>
+            <div className='space-y-1'>
+              <FormLabel>{t('Literal replacements')}</FormLabel>
+              <FormDescription>
+                {t(
+                  'Replace exact text before sending the prompt upstream. Entries run in alphabetical order by source text.'
+                )}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <JsonEditor
+                value={field.value || ''}
+                onChange={field.onChange}
+                disabled={sensitiveLocked || isSubmitting}
+                keyPlaceholder={t('Sensitive word')}
+                valuePlaceholder={t('Replacement text')}
+                keyLabel={t('Sensitive word')}
+                valueLabel={t('Replacement text')}
+                emptyMessage={t('No literal replacements configured.')}
+                template={{ 'Claude Code': 'Claude' }}
+              />
+            </FormControl>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+      <FormField
+        control={form.control}
+        name='sensitive_patterns_replace'
+        render={({ field }) => (
+          <FormItem className='space-y-3 border-t pt-4'>
+            <div className='space-y-1'>
+              <FormLabel>{t('Regex replacements')}</FormLabel>
+              <FormDescription>
+                {t(
+                  'Apply ordered Go RE2 patterns. An empty replacement removes the matched text.'
+                )}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <JsonCodeEditor
+                value={field.value || ''}
+                onChange={field.onChange}
+                disabled={sensitiveLocked || isSubmitting}
+                ariaLabel={t('Regex replacements')}
+                placeholder='[{"pattern":"(?i)\\bsecret\\b","replacement":"[redacted]"}]'
+                heightClassName='h-36 min-h-36 max-h-36'
+              />
+            </FormControl>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+    </div>
+  )
+
   const passthroughFields = (
     <FormField
       control={form.control}
@@ -6090,6 +6166,7 @@ export function ChannelMutateDrawer({
                 {passthroughFields}
                 {systemPromptFields}
                 {systemPromptOverrideFields}
+                {sensitivePromptReplacementFields}
               </fieldset>
             </div>
             {fieldPassthroughFields}

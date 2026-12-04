@@ -49,6 +49,54 @@ func TestChannelValidateSettingsRejectsInvalidHTTPTransport(t *testing.T) {
 	}
 }
 
+func TestChannelValidateSettingsValidatesSensitivePromptReplacements(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings hostdto.ChannelOtherSettings
+		wantErr  string
+	}{
+		{
+			name: "literal and regex replacements are valid",
+			settings: hostdto.ChannelOtherSettings{
+				SensitiveWordsReplace: map[string]string{"Claude Code": "Claude"},
+				SensitivePatternsReplace: []hostdto.SensitivePromptPatternReplacement{
+					{Pattern: `(?i)secret-(\d+)`, Replacement: "token-$1"},
+				},
+			},
+		},
+		{
+			name: "empty literal source is rejected",
+			settings: hostdto.ChannelOtherSettings{
+				SensitiveWordsReplace: map[string]string{"": "replacement"},
+			},
+			wantErr: "empty source",
+		},
+		{
+			name: "invalid regex is rejected",
+			settings: hostdto.ChannelOtherSettings{
+				SensitivePatternsReplace: []hostdto.SensitivePromptPatternReplacement{
+					{Pattern: "(", Replacement: ""},
+				},
+			},
+			wantErr: "pattern is invalid",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			channel := &Channel{}
+			channel.SetOtherSettings(tt.settings)
+			err := channel.ValidateSettings()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
 func TestAdvancedCustomChannelRequiresModelListRouteOnlyWhenUpdateChecksEnabled(t *testing.T) {
 	inferenceRoute := hostdto.AdvancedCustomRoute{
 		IncomingPath: "/v1/chat/completions",

@@ -1738,6 +1738,53 @@ test('request processing configuration does not mark the network category as con
   ).not.toHaveAccessibleName(/Configured/)
 })
 
+test('sensitive prompt replacement rules load and save with request processing', async () => {
+  editingChannel = {
+    ...editingChannel,
+    settings: JSON.stringify({
+      sensitive_words_replace: { 'Claude Code': 'Claude' },
+      sensitive_patterns_replace: [
+        { pattern: 'secret-(\\d+)', replacement: 'token-$1' },
+      ],
+    }),
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockImplementation(async (_url, payload) => {
+      editingChannel = { ...editingChannel, ...(payload as Partial<Channel>) }
+      return { data: { success: true } }
+    })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+
+  const replacements = screen.getByRole('group', {
+    name: 'Sensitive prompt replacements',
+  })
+  expect(within(replacements).getByDisplayValue('Claude Code')).toBeVisible()
+  expect(within(replacements).getByDisplayValue('Claude')).toBeVisible()
+  expect(
+    within(replacements).getByRole('textbox', { name: 'Regex replacements' })
+  ).toHaveValue(
+    JSON.stringify(
+      [{ pattern: 'secret-(\\d+)', replacement: 'token-$1' }],
+      null,
+      2
+    )
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+  const payload = put.mock.calls[0]?.[1] as { settings: string }
+  expect(JSON.parse(payload.settings)).toMatchObject({
+    sensitive_words_replace: { 'Claude Code': 'Claude' },
+    sensitive_patterns_replace: [
+      { pattern: 'secret-(\\d+)', replacement: 'token-$1' },
+    ],
+  })
+})
+
 test.each([1, 57, 58, 59, 60])(
   'provider %s marks a saved Responses WebSocket setting in Request & Response and clears the mark when disabled',
   async (type) => {

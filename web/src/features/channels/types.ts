@@ -412,11 +412,19 @@ export interface ChannelOtherSettings {
   admission_control?: ChannelAdmissionControlSettings
   disable_model_on_error?: boolean
   prompt_audit_exempt?: boolean
+  sensitive_words_replace?: Record<string, string>
+  sensitive_patterns_replace?: SensitivePromptPatternReplacement[]
   context_limits?: ChannelContextLimitRule[]
   client_policy?: {
     mode?: 'unrestricted' | 'allow' | 'deny'
     clients?: string[]
   }
+}
+
+/** Ordered Go RE2 replacement applied to upstream system/developer prompt text. */
+export interface SensitivePromptPatternReplacement {
+  pattern: string
+  replacement: string
 }
 
 export interface ChannelAdmissionControlSettings {

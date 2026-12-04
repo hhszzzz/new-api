@@ -164,6 +164,12 @@ type ChannelOtherSettings struct {
 	// The request is still stored as an uninspected audit record while recording
 	// is on, so the gateway keeps a record of what passed through it.
 	PromptAuditExempt bool `json:"prompt_audit_exempt,omitempty"`
+	// SensitiveWordsReplace applies literal replacements to system/developer
+	// prompt text before it is sent to this channel's upstream provider.
+	SensitiveWordsReplace map[string]string `json:"sensitive_words_replace,omitempty"`
+	// SensitivePatternsReplace applies ordered Go RE2 replacements to system/
+	// developer prompt text. An empty replacement removes matching text.
+	SensitivePatternsReplace []SensitivePromptPatternReplacement `json:"sensitive_patterns_replace,omitempty"`
 	// ContextLimits declares per-model context windows (in tokens) for the
 	// models served by this channel. The first rule whose model_pattern matches
 	// wins. Declared values are advertised through the models listing so
@@ -177,6 +183,52 @@ type ChannelOtherSettings struct {
 	// off, keyed by route (see pluginkit.RelayRouteKey). Only entries that
 	// differ from the route's default are kept.
 	PluginRoutes map[string]bool `json:"plugin_routes,omitempty"`
+}
+
+// SensitivePromptPatternReplacement replaces matches in upstream system
+// prompt text. Pattern uses Go RE2 syntax and Replacement supports $1/${1}.
+type SensitivePromptPatternReplacement struct {
+	Pattern     string `json:"pattern"`
+	Replacement string `json:"replacement"`
+}
+
+const (
+	maxSensitivePromptReplacementRules = 256
+	maxSensitivePromptRuleTextBytes    = 4096
+)
+
+// ValidateSensitivePromptReplacements checks literal and RE2 rules before a
+// channel configuration is stored.
+func (s *ChannelOtherSettings) ValidateSensitivePromptReplacements() error {
+	if s == nil {
+		return nil
+	}
+	if len(s.SensitiveWordsReplace) > maxSensitivePromptReplacementRules {
+		return fmt.Errorf("sensitive_words_replace must not exceed %d entries", maxSensitivePromptReplacementRules)
+	}
+	for word, replacement := range s.SensitiveWordsReplace {
+		if strings.TrimSpace(word) == "" {
+			return fmt.Errorf("sensitive_words_replace contains an empty source")
+		}
+		if len(word) > maxSensitivePromptRuleTextBytes || len(replacement) > maxSensitivePromptRuleTextBytes {
+			return fmt.Errorf("sensitive_words_replace entries must not exceed %d bytes", maxSensitivePromptRuleTextBytes)
+		}
+	}
+	if len(s.SensitivePatternsReplace) > maxSensitivePromptReplacementRules {
+		return fmt.Errorf("sensitive_patterns_replace must not exceed %d entries", maxSensitivePromptReplacementRules)
+	}
+	for i, rule := range s.SensitivePatternsReplace {
+		if strings.TrimSpace(rule.Pattern) == "" {
+			return fmt.Errorf("sensitive_patterns_replace[%d].pattern is required", i)
+		}
+		if len(rule.Pattern) > maxSensitivePromptRuleTextBytes || len(rule.Replacement) > maxSensitivePromptRuleTextBytes {
+			return fmt.Errorf("sensitive_patterns_replace[%d] entries must not exceed %d bytes", i, maxSensitivePromptRuleTextBytes)
+		}
+		if _, err := regexp.Compile(rule.Pattern); err != nil {
+			return fmt.Errorf("sensitive_patterns_replace[%d].pattern is invalid: %w", i, err)
+		}
+	}
+	return nil
 }
 
 type ChannelAdmissionControl struct {

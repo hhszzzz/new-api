@@ -1876,6 +1876,9 @@ func (channel *Channel) ValidateSettings() error {
 	if err := channelOtherSettings.ValidateAdmissionControl(); err != nil {
 		return err
 	}
+	if err := channelOtherSettings.ValidateSensitivePromptReplacements(); err != nil {
+		return err
+	}
 	if preset := common.GetAdvancedCustomPreset(channel.Type); preset != nil {
 		channelOtherSettings.AdvancedCustom = preset
 	}
