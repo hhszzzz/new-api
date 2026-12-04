@@ -36,10 +36,11 @@ type promptAuditEndpointUpdate struct {
 	Enabled     bool     `json:"enabled"`
 	Purpose     string   `json:"purpose"`
 	Directions  []string `json:"directions"`
-	// A threshold of 0 keeps the stored value when the update omits it, which is
-	// what a page that predates the field sends.
-	BlockThreshold  float64 `json:"block_threshold"`
-	ReviewThreshold float64 `json:"review_threshold"`
+	// An omitted threshold (nil) keeps the stored value, which is what a page
+	// that predates the field sends. An explicit 0 resets moderation nodes back
+	// to upstream boolean flags.
+	BlockThreshold  *float64 `json:"block_threshold"`
+	ReviewThreshold *float64 `json:"review_threshold"`
 }
 
 type promptAuditConfigUpdate struct {
@@ -58,6 +59,8 @@ type promptAuditConfigUpdate struct {
 	IncludeAdmins          *bool                                                      `json:"include_admins"`
 	RecordAll              *bool                                                      `json:"record_all"`
 	ExpandBase64           *bool                                                      `json:"expand_base64"`
+	InspectAttachments     *bool                                                      `json:"inspect_attachments"`
+	InspectImages          *bool                                                      `json:"inspect_images"`
 	ManualWordlistAction   *string                                                    `json:"manual_wordlist_action"`
 	EnabledCategories      *[]string                                                  `json:"enabled_categories"`
 	ControversialBlocks    *[]string                                                  `json:"controversial_block_categories"`
@@ -257,6 +260,12 @@ func UpdatePromptAuditConfig(c *gin.Context) {
 	}
 	if update.ExpandBase64 != nil {
 		values["prompt_audit.expand_base64"] = strconv.FormatBool(*update.ExpandBase64)
+	}
+	if update.InspectAttachments != nil {
+		values["prompt_audit.inspect_attachments"] = strconv.FormatBool(*update.InspectAttachments)
+	}
+	if update.InspectImages != nil {
+		values["prompt_audit.inspect_images"] = strconv.FormatBool(*update.InspectImages)
 	}
 	if update.ManualWordlistAction != nil {
 		values["prompt_audit.manual_wordlist_action"] = *update.ManualWordlistAction
@@ -965,6 +974,8 @@ func promptAuditConfigResponse(setting prompt_audit_setting.PromptAuditSetting) 
 		"include_admins":                 setting.IncludeAdmins,
 		"record_all":                     setting.RecordAll,
 		"expand_base64":                  setting.ExpandBase64,
+		"inspect_attachments":            setting.InspectAttachments,
+		"inspect_images":                 setting.InspectImages,
 		"enabled_categories":             append([]string{}, setting.EnabledCategories...),
 		"controversial_block_categories": append([]string{}, setting.ControversialBlocks...),
 		"review_enabled":                 setting.ReviewEnabled, "review_prompt": setting.ReviewPrompt,
@@ -1045,15 +1056,22 @@ func mergePromptAuditEndpointUpdates(current []prompt_audit_setting.Endpoint, up
 		if name == "" {
 			name = id
 		}
-		blockThreshold, reviewThreshold := endpoint.BlockThreshold, endpoint.ReviewThreshold
+		var blockThreshold, reviewThreshold float64
+		if endpoint.BlockThreshold != nil {
+			blockThreshold = *endpoint.BlockThreshold
+		}
+		if endpoint.ReviewThreshold != nil {
+			reviewThreshold = *endpoint.ReviewThreshold
+		}
 		protocol := prompt_audit_setting.NormalizeEndpointProtocol(endpoint.Protocol)
 		if existing, ok := existingEndpoints[lookupID]; ok {
 			// A request that omits a threshold keeps what is stored rather than
-			// resetting it to the protocol default.
-			if blockThreshold == 0 {
+			// resetting it. Non-moderation protocols also keep stored values on 0
+			// for clients that predate the field.
+			if endpoint.BlockThreshold == nil || (protocol != prompt_audit_setting.EndpointProtocolModeration && blockThreshold == 0) {
 				blockThreshold = existing.BlockThreshold
 			}
-			if reviewThreshold == 0 {
+			if endpoint.ReviewThreshold == nil || (protocol != prompt_audit_setting.EndpointProtocolModeration && reviewThreshold == 0) {
 				reviewThreshold = existing.ReviewThreshold
 			}
 		}

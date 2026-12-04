@@ -1,4 +1,4 @@
-package requestplugin
+package requestmedia
 
 import (
 	"bytes"
@@ -166,15 +166,15 @@ func TestPDFStreamDecodeBounds(t *testing.T) {
 		name     string
 		contents string
 		extra    string
-		want     extractedText
+		want     ExtractedText
 	}{
-		{"indirect parameters", pdfStream("/Filter /FlateDecode /DecodeParms 6 0 R", content), "<< /Predictor 12 /Columns 1048576 >>", extractedText{unchecked: uncheckedTooLarge}},
-		{"indirect columns", pdfStream("/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 6 0 R >>", content), "1048576", extractedText{unchecked: uncheckedTooLarge}},
-		{"parameters in an array", pdfStream("/Filter [/FlateDecode] /DecodeParms [6 0 R]", content), "<< /Predictor 12 /Columns 1048576 >>", extractedText{unchecked: uncheckedTooLarge}},
-		{"long filter chain", pdfStream("/Filter ["+chain+"]", content), "null", extractedText{unchecked: uncheckedTooLarge}},
-		{"predictor within bounds", pdfStream("/Filter /FlateDecode /DecodeParms 6 0 R", predicted), "<< /Predictor 12 /Columns 4 >>", extractedText{text: "Rows"}},
-		{"partial content stream", pdfStream("/Filter /FlateDecode", string(corruptFlate)), "null", extractedText{text: "Partial", truncated: true}},
-		{"one part past the bounds", "[7 0 R 8 0 R]", "<< /Predictor 12 /Columns 1048576 >>", extractedText{text: "Shown", truncated: true}},
+		{"indirect parameters", pdfStream("/Filter /FlateDecode /DecodeParms 6 0 R", content), "<< /Predictor 12 /Columns 1048576 >>", ExtractedText{Unchecked: UncheckedTooLarge}},
+		{"indirect columns", pdfStream("/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 6 0 R >>", content), "1048576", ExtractedText{Unchecked: UncheckedTooLarge}},
+		{"parameters in an array", pdfStream("/Filter [/FlateDecode] /DecodeParms [6 0 R]", content), "<< /Predictor 12 /Columns 1048576 >>", ExtractedText{Unchecked: UncheckedTooLarge}},
+		{"long filter chain", pdfStream("/Filter ["+chain+"]", content), "null", ExtractedText{Unchecked: UncheckedTooLarge}},
+		{"predictor within bounds", pdfStream("/Filter /FlateDecode /DecodeParms 6 0 R", predicted), "<< /Predictor 12 /Columns 4 >>", ExtractedText{Text: "Rows"}},
+		{"partial content stream", pdfStream("/Filter /FlateDecode", string(corruptFlate)), "null", ExtractedText{Text: "Partial", Truncated: true}},
+		{"one part past the bounds", "[7 0 R 8 0 R]", "<< /Predictor 12 /Columns 1048576 >>", ExtractedText{Text: "Shown", Truncated: true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			writer := newPDFWriter()
@@ -185,7 +185,7 @@ func TestPDFStreamDecodeBounds(t *testing.T) {
 			writer.object(7, pdfStream("", textContent("Shown")))
 			writer.object(8, pdfStream("/Filter /FlateDecode /DecodeParms 6 0 R", content))
 			data := writer.finish(writer.xref(9, writer.rows(1, 2, 3, 4, 5, 6, 7, 8), "", nil))
-			assert.Equal(t, test.want, pdfText(data, 100, deadline))
+			assert.Equal(t, test.want, PDFText(data, 100, deadline))
 		})
 	}
 	writer := newPDFWriter()
@@ -198,7 +198,7 @@ func TestPDFStreamDecodeBounds(t *testing.T) {
 		return encoded
 	}
 	data := writer.finish(writer.xref(6, writer.rows(1, 2, 3, 4, 5), xrefPredictor, corruptXref))
-	assert.Equal(t, extractedText{unchecked: uncheckedUnreadable}, pdfText(data, 100, deadline))
+	assert.Equal(t, ExtractedText{Unchecked: UncheckedUnreadable}, PDFText(data, 100, deadline))
 }
 
 // checkPDF builds the cross-reference table the library builds and holds
@@ -229,13 +229,13 @@ func TestCheckPDFObjectStreams(t *testing.T) {
 	// Objects read out of a compressed object stream, over a predicted
 	// cross-reference stream, read as usual.
 	valid := write(pages, nil, nil)
-	assert.Equal(t, "", checkPDF(valid, deadline))
-	assert.Equal(t, extractedText{text: "Hello"}, pdfText(valid, 100, deadline))
+	assert.Equal(t, "", CheckPDF(valid, deadline))
+	assert.Equal(t, ExtractedText{Text: "Hello"}, PDFText(valid, 100, deadline))
 	compressed := func(dictionary string) string {
 		data, first := objectStreamData([]int{2, 3, 5}, []string{pagesObject, pageObject, fontObject})
 		return pdfStream(fmt.Sprintf("/Type /ObjStm /N 3 /First %d /Filter /FlateDecode %s", first, dictionary), string(flateBytes([]byte(data))))
 	}
-	assert.Equal(t, extractedText{text: "Hello"}, pdfText(write(compressed(""), nil, nil), 100, deadline))
+	assert.Equal(t, ExtractedText{Text: "Hello"}, PDFText(write(compressed(""), nil, nil), 100, deadline))
 
 	for _, test := range []struct {
 		name   string
@@ -244,16 +244,16 @@ func TestCheckPDFObjectStreams(t *testing.T) {
 		rows   map[int][3]int64
 		want   string
 	}{
-		{"count past the data", objectStream("/N "+huge, []int{2, 3, 5}, pagesObject, pageObject, fontObject), nil, nil, uncheckedTooLarge},
-		{"indirect count", objectStream("/N 9 0 R", []int{2, 3, 5}, pagesObject, pageObject, fontObject), map[int]string{9: huge}, nil, uncheckedTooLarge},
-		{"length that resolves to nothing", "<< /Type /ObjStm /N 3 /First 4 /Length 99 0 R >>\nstream\n2 0 \nendstream", nil, nil, uncheckedTooLarge},
-		{"indirect predictor columns", compressed("/DecodeParms 9 0 R"), map[int]string{9: "<< /Predictor 12 /Columns 1099511627776 >>"}, nil, uncheckedTooLarge},
-		{"extends a stream past its count", objectStream("/Extends 9 0 R", []int{8}, "null"), map[int]string{9: objectStream("/N "+huge, []int{2}, pagesObject)}, nil, uncheckedTooLarge},
-		{"count held in the stream itself", objectStream("/N 8 0 R", []int{2, 3, 5, 8}, pagesObject, pageObject, fontObject, "3"), nil, map[int][3]int64{8: {2, 6, 3}}, uncheckedUnreadable},
-		{"object stream in an object stream", pages, map[int]string{8: objectStream("", []int{6}, "null")}, map[int][3]int64{6: {2, 8, 0}, 8: {2, 6, 3}}, uncheckedUnreadable},
+		{"count past the data", objectStream("/N "+huge, []int{2, 3, 5}, pagesObject, pageObject, fontObject), nil, nil, UncheckedTooLarge},
+		{"indirect count", objectStream("/N 9 0 R", []int{2, 3, 5}, pagesObject, pageObject, fontObject), map[int]string{9: huge}, nil, UncheckedTooLarge},
+		{"length that resolves to nothing", "<< /Type /ObjStm /N 3 /First 4 /Length 99 0 R >>\nstream\n2 0 \nendstream", nil, nil, UncheckedTooLarge},
+		{"indirect predictor columns", compressed("/DecodeParms 9 0 R"), map[int]string{9: "<< /Predictor 12 /Columns 1099511627776 >>"}, nil, UncheckedTooLarge},
+		{"extends a stream past its count", objectStream("/Extends 9 0 R", []int{8}, "null"), map[int]string{9: objectStream("/N "+huge, []int{2}, pagesObject)}, nil, UncheckedTooLarge},
+		{"count held in the stream itself", objectStream("/N 8 0 R", []int{2, 3, 5, 8}, pagesObject, pageObject, fontObject, "3"), nil, map[int][3]int64{8: {2, 6, 3}}, UncheckedUnreadable},
+		{"object stream in an object stream", pages, map[int]string{8: objectStream("", []int{6}, "null")}, map[int][3]int64{6: {2, 8, 0}, 8: {2, 6, 3}}, UncheckedUnreadable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, checkPDF(write(test.stream, test.extra, test.rows), deadline))
+			assert.Equal(t, test.want, CheckPDF(write(test.stream, test.extra, test.rows), deadline))
 		})
 	}
 
@@ -266,7 +266,7 @@ func TestCheckPDFObjectStreams(t *testing.T) {
 	older[2] = [3]int64{2, 6, 0}
 	previous := writer.xref(7, older, "", nil)
 	hidden := writer.finish(writer.xref(8, map[int][3]int64{6: {3, 0, 0}}, fmt.Sprintf("/Size 9 /Prev %d", previous), nil))
-	assert.Equal(t, uncheckedTooLarge, checkPDF(hidden, deadline))
+	assert.Equal(t, UncheckedTooLarge, CheckPDF(hidden, deadline))
 
 	// A newer table's free row leaves the older row in the library's table
 	// too, so the object it places is held to the value bound.
@@ -281,7 +281,7 @@ func TestCheckPDFObjectStreams(t *testing.T) {
 	}
 	previous = writer.table(rows, "")
 	freed := writer.finish(writer.table(map[int]string{6: "0000000000 65535 f"}, fmt.Sprintf("/Prev %d", previous)))
-	assert.Equal(t, uncheckedTooLarge, checkPDF(freed, deadline))
+	assert.Equal(t, UncheckedTooLarge, CheckPDF(freed, deadline))
 }
 
 // A cross-reference stream is decoded as the library decodes it: by the
@@ -295,8 +295,8 @@ func TestCheckPDFCrossReferenceStream(t *testing.T) {
 		want       string
 	}{
 		{"predicted rows", xrefPredictor, ""},
-		{"columns past the bound", "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1099511627776 >>", uncheckedTooLarge},
-		{"extra field widths", xrefPredictor + " /W [1 4 2 8 8 8]", uncheckedUnreadable},
+		{"columns past the bound", "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1099511627776 >>", UncheckedTooLarge},
+		{"extra field widths", xrefPredictor + " /W [1 4 2 8 8 8]", UncheckedUnreadable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			writer := newPDFWriter()
@@ -304,7 +304,7 @@ func TestCheckPDFCrossReferenceStream(t *testing.T) {
 			writer.object(4, pdfStream("", textContent("Hello")))
 			writer.object(5, fontObject)
 			data := writer.finish(writer.xref(6, writer.rows(1, 2, 3, 4, 5), test.dictionary, xrefRows))
-			assert.Equal(t, test.want, checkPDF(data, deadline))
+			assert.Equal(t, test.want, CheckPDF(data, deadline))
 		})
 	}
 }

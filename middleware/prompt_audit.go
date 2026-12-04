@@ -3,11 +3,13 @@ package middleware
 import (
 	"errors"
 	hosttypes "github.com/QuantumNous/new-api/types"
+	"io"
 	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/requestmedia"
 	"github.com/QuantumNous/new-api/relay/helper"
 	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -109,6 +111,9 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 		// turned the audit node's own rate limit into refused counts.
 		WordlistOnly: strings.HasPrefix(c.Request.URL.Path, "/v1/messages/count_tokens"),
 	}
+	if !taskRequest && (configured.InspectAttachments || configured.InspectImages) {
+		enrichPromptAuditMedia(c, configured, &auditRequest)
+	}
 	result, apiErr := service.InspectPrompt(c, auditRequest)
 	if apiErr != nil {
 		service.RecordPromptAuditError(c, result, apiErr, modelName, isStream)
@@ -140,7 +145,52 @@ func ReinspectRelayPromptAfterRequestProcessing(c *gin.Context, format types.Rel
 	if responses, ok := request.(*relaydto.OpenAIResponsesRequest); ok {
 		auditRequest.CoverageIncomplete = strings.TrimSpace(responses.PreviousResponseID) != ""
 	}
+	configured := prompt_audit_setting.GetSetting()
+	if configured.InspectAttachments || configured.InspectImages {
+		enrichPromptAuditMedia(c, configured, &auditRequest)
+	}
 	return service.ReinspectPromptAfterRequestProcessing(c, auditRequest)
+}
+
+func enrichPromptAuditMedia(c *gin.Context, configured prompt_audit_setting.PromptAuditSetting, auditRequest *service.PromptAuditRequest) {
+	if c == nil || c.Request == nil || auditRequest == nil {
+		return
+	}
+	seeker, err := common.GetRequestBody(c)
+	if err != nil || seeker == nil {
+		return
+	}
+	reader, ok := seeker.(io.Reader)
+	if !ok {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(reader, requestmedia.DefaultMaxScanBodyBytes+1))
+	_, _ = seeker.Seek(0, io.SeekStart)
+	if err != nil || len(body) == 0 || len(body) > requestmedia.DefaultMaxScanBodyBytes {
+		return
+	}
+	extractImages := configured.InspectImages &&
+		configured.Mode == prompt_audit_setting.ModeBlocking &&
+		configured.HasEnabledModerationInputEndpoint()
+	mediaResult := requestmedia.ExtractRequestMedia(c.Request.Context(), body, requestmedia.Options{
+		ExtractDocuments: configured.InspectAttachments,
+		ExtractImages:    extractImages,
+		LatestTurnOnly:   configured.BlockingLatestTurnOnly && configured.Mode == prompt_audit_setting.ModeBlocking,
+	})
+	if len(mediaResult.Images) > 0 {
+		auditRequest.Images = mediaResult.Images
+	}
+	for _, doc := range mediaResult.Documents {
+		if strings.TrimSpace(doc.Text) == "" {
+			continue
+		}
+		auditRequest.Snapshot.Segments = append(auditRequest.Snapshot.Segments, relaydto.PromptAuditSegment{
+			Role:  "user",
+			Scope: relaydto.PromptScopeUser,
+			User:  true,
+			Text:  doc.Text,
+		})
+	}
 }
 
 func beginPromptAuditUserRateLimit(c *gin.Context, format types.RelayFormat, taskRequest bool, modelName string, isStream bool) (func(), bool) {

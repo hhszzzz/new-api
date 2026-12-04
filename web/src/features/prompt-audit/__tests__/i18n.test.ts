@@ -83,6 +83,8 @@ const DYNAMIC_KEYS = [
   'Change prompt audit configuration, test nodes, and retry failed jobs.',
   'Delete prompt audits',
   'Preview and delete terminal prompt audit records.',
+  'Moderation nodes must be classification nodes.',
+  'Moderation thresholds must both be 0 or satisfy 0 < review <= block <= 1.',
   // Protocol labels are looked up from the stored protocol value.
   ...PROMPT_AUDIT_PROTOCOLS.map((protocol) =>
     getPromptAuditProtocolName(protocol)

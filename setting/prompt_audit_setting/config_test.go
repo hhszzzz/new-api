@@ -143,6 +143,32 @@ func TestPromptAuditSettingValidation(t *testing.T) {
 			setting.ProbeSemanticEnabled = true
 			setting.Endpoints = append(setting.Endpoints, Endpoint{ID: "jev", Protocol: EndpointProtocolTypeSafe, BaseURL: "https://api.typesafe.ai", Enabled: false, TimeoutMS: DefaultEndpointTimeoutMS, InputLimit: DefaultEndpointInputLimit, Concurrency: DefaultEndpointConcurrency})
 		}, wantErr: "typesafe classification endpoint"},
+		{name: "moderation endpoint defaults model and allows zero thresholds", mutate: func(setting *PromptAuditSetting) {
+			setting.Endpoints[0].Protocol = EndpointProtocolModeration
+			setting.Endpoints[0].Model = ""
+			setting.Endpoints[0].BlockThreshold = 0
+			setting.Endpoints[0].ReviewThreshold = 0
+		}},
+		{name: "moderation endpoint allows custom thresholds", mutate: func(setting *PromptAuditSetting) {
+			setting.Endpoints[0].Protocol = EndpointProtocolModeration
+			setting.Endpoints[0].Model = DefaultModerationModel
+			setting.Endpoints[0].ReviewThreshold = 0.5
+			setting.Endpoints[0].BlockThreshold = 0.8
+		}},
+		{name: "moderation endpoint rejects partial zero threshold", mutate: func(setting *PromptAuditSetting) {
+			setting.Endpoints[0].Protocol = EndpointProtocolModeration
+			setting.Endpoints[0].BlockThreshold = 0.8
+			setting.Endpoints[0].ReviewThreshold = 0
+		}, wantErr: "moderation thresholds"},
+		{name: "moderation endpoint rejects review above block", mutate: func(setting *PromptAuditSetting) {
+			setting.Endpoints[0].Protocol = EndpointProtocolModeration
+			setting.Endpoints[0].ReviewThreshold = 0.9
+			setting.Endpoints[0].BlockThreshold = 0.7
+		}, wantErr: "moderation thresholds"},
+		{name: "moderation node cannot review", mutate: func(setting *PromptAuditSetting) {
+			setting.Endpoints[0].Protocol = EndpointProtocolModeration
+			setting.Endpoints[0].Purpose = EndpointPurposeReview
+		}, wantErr: "moderation protocol"},
 	}
 
 	for _, test := range tests {

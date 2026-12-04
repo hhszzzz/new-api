@@ -31,6 +31,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/requestmedia"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
@@ -164,6 +165,7 @@ type PromptAuditRequest struct {
 	RequestKind   string
 	SessionKey    string
 	HumanPrompt   string
+	Images        []requestmedia.ImageRef `json:"-"`
 	GroupKey      string
 	groupPrepared bool
 }
@@ -174,6 +176,7 @@ type promptAuditPayload struct {
 	Segments         []dto.PromptAuditSegment `json:"segments,omitempty"`
 	Output           string                   `json:"output,omitempty"`
 	CoverageComplete bool                     `json:"coverage_complete"`
+	Images           []requestmedia.ImageRef  `json:"-"`
 }
 
 type promptAuditPolicySnapshot struct {
@@ -184,6 +187,8 @@ type promptAuditPolicySnapshot struct {
 	ReviewEnabled          bool     `json:"review_enabled"`
 	ReviewPrompt           string   `json:"review_prompt,omitempty"`
 	BlockingLatestTurnOnly bool     `json:"blocking_latest_turn_only"`
+	InspectAttachments     *bool    `json:"inspect_attachments,omitempty"`
+	InspectImages          *bool    `json:"inspect_images,omitempty"`
 	TotalTimeoutMS         int      `json:"total_timeout_ms"`
 	ChunkOverlap           int      `json:"chunk_overlap"`
 	ChunkConcurrency       int      `json:"chunk_concurrency"`
@@ -777,8 +782,11 @@ func checkPromptAuditWithSetting(c *gin.Context, request PromptAuditRequest, set
 			result.InspectedScopes = append(result.InspectedScopes, string(scope))
 		}
 	}
+	if direction != PromptAuditDirectionInput || !setting.InspectImages || mode != prompt_audit_setting.ModeBlocking || !setting.HasEnabledModerationInputEndpoint() {
+		request.Images = nil
+	}
 	segments := request.Snapshot.OrderedSegments()
-	if len(segments) == 0 && strings.TrimSpace(request.Output) == "" && result.CoverageComplete {
+	if len(segments) == 0 && strings.TrimSpace(request.Output) == "" && len(request.Images) == 0 && result.CoverageComplete {
 		result.Outcome = "skipped_no_text"
 		AttachPromptAuditResult(c, result)
 		return result, nil
@@ -795,22 +803,34 @@ func checkPromptAuditWithSetting(c *gin.Context, request PromptAuditRequest, set
 	if strings.TrimSpace(request.RawFullText) != "" {
 		recordFullText = request.RawFullText
 	}
+	if strings.TrimSpace(recordFullText) == "" && len(request.Images) > 0 {
+		recordFullText = fmt.Sprintf("[%d image(s)]", len(request.Images))
+	}
 	result.InputChars = utf8.RuneCountInString(recordFullText)
 	result.SegmentCount = len(segments)
 	digest := sha256.Sum256([]byte(fullText))
 	result.InputSHA256 = hex.EncodeToString(digest[:])
-	payload := promptAuditPayload{Version: 1, Direction: direction, Segments: segments, Output: request.Output, CoverageComplete: result.CoverageComplete}
+	payload := promptAuditPayload{Version: 1, Direction: direction, Segments: segments, Output: request.Output, CoverageComplete: result.CoverageComplete, Images: request.Images}
 	payloadBytes, err := common.Marshal(payload)
 	if err != nil {
 		result.Outcome, result.Decision, result.Blocked, result.FailureKind = PromptAuditDecisionUnavailable, PromptAuditDecisionUnavailable, mode == prompt_audit_setting.ModeBlocking, "payload_encode_failed"
 		AttachPromptAuditResult(c, result)
 		return result, hosttypes.NewErrorWithStatusCode(errors.New("prompt audit payload is unavailable"), hosttypes.ErrorCodePromptAuditUnavailable, http.StatusServiceUnavailable, hosttypes.ErrOptionWithSkipRetry())
 	}
-	digest = sha256.Sum256(payloadBytes)
-	result.InputSHA256 = hex.EncodeToString(digest[:])
+	if len(request.Images) > 0 {
+		hasher := sha256.New()
+		_, _ = hasher.Write(payloadBytes)
+		for _, img := range request.Images {
+			_, _ = hasher.Write([]byte("|img:" + img.Digest))
+		}
+		result.InputSHA256 = hex.EncodeToString(hasher.Sum(nil))
+	} else {
+		digest = sha256.Sum256(payloadBytes)
+		result.InputSHA256 = hex.EncodeToString(digest[:])
+	}
 	chunks := splitPromptAuditPayload(payload, minimumPromptAuditInputLimit(setting, direction), setting.ChunkOverlap)
 	result.ChunkCount = len(chunks)
-	if len(segments) == 0 && strings.TrimSpace(request.Output) == "" {
+	if len(segments) == 0 && strings.TrimSpace(request.Output) == "" && len(request.Images) == 0 {
 		result.Reviewed, result.Outcome, result.Decision = false, "coverage_incomplete", PromptAuditDecisionFlag
 		result.ActualAction = PromptAuditActionMark
 		result.AuditID = persistPromptAuditDecision(c, request, setting, result, recordFullText, payloadBytes, model.PromptAuditStatusDone)
@@ -925,6 +945,7 @@ func evaluatePromptAuditPayload(ctx context.Context, setting prompt_audit_settin
 	}
 	main, definitions := payload, payload
 	main.Segments, definitions.Segments = nil, nil
+	definitions.Images = nil
 	for _, segment := range payload.Segments {
 		if segment.ToolDefinition {
 			definitions.Segments = append(definitions.Segments, segment)
@@ -1017,8 +1038,17 @@ func evaluatePromptAuditPayloadPart(ctx context.Context, setting prompt_audit_se
 	// chunk at once, keeps the scan bounded and lets a blocked chunk stop the
 	// remaining batches before they are paid for.
 	concurrency := promptAuditBatchSize(setting, endpoints)
+	imagesAuditedByModeration := false
 	for start := 0; start < len(chunks); start += concurrency {
 		outcomes := scanPromptAuditChunkBatch(ctx, setting, endpoints, chunks[start:min(start+concurrency, len(chunks))])
+		if start == 0 && len(outcomes) > 0 && outcomes[0].err == nil {
+			for _, ep := range endpoints {
+				if ep.ID == outcomes[0].result.EndpointID && ep.IsModerationEndpoint() {
+					imagesAuditedByModeration = true
+					break
+				}
+			}
+		}
 		// A blocked chunk ends the scan. Siblings that share its batch were
 		// already in flight, so they run to completion, but their verdicts are
 		// discarded: the audit record stays byte-for-byte what a serial scan
@@ -1048,6 +1078,27 @@ func evaluatePromptAuditPayloadPart(ctx context.Context, setting prompt_audit_se
 		}
 		if batchErr != nil {
 			return PromptAuditResult{}, batchErr
+		}
+	}
+	if len(payload.Images) > 0 && payload.Direction == PromptAuditDirectionInput && !imagesAuditedByModeration && aggregate.result.Decision != PromptAuditDecisionBlock {
+		var moderationEndpoints []prompt_audit_setting.Endpoint
+		for _, ep := range endpoints {
+			if ep.IsModerationEndpoint() {
+				moderationEndpoints = append(moderationEndpoints, ep)
+			}
+		}
+		if len(moderationEndpoints) > 0 {
+			imageChunk := promptAuditPayload{
+				Version:          payload.Version,
+				Direction:        PromptAuditDirectionInput,
+				CoverageComplete: payload.CoverageComplete,
+				Images:           payload.Images,
+			}
+			imgResult, imgErr := scanPromptAuditPayload(ctx, setting, moderationEndpoints, imageChunk)
+			if imgErr != nil {
+				return PromptAuditResult{}, imgErr
+			}
+			aggregate.absorb(imgResult)
 		}
 	}
 	result = aggregate.result
@@ -1189,8 +1240,12 @@ func scanPromptAuditPayload(ctx context.Context, setting prompt_audit_setting.Pr
 	default:
 		return PromptAuditResult{}, &promptAuditGuardError{code: "concurrency_saturated", retryable: true}
 	}
+	imageOnly := promptAuditPayloadRuneCount(chunk) == 0 && len(chunk.Images) > 0
 	var lastErr error
 	for _, endpoint := range endpoints {
+		if imageOnly && !endpoint.IsModerationEndpoint() {
+			continue
+		}
 		if ctx.Err() != nil {
 			return PromptAuditResult{}, &promptAuditGuardError{code: "total_timeout", retryable: true, timeout: true, cause: ctx.Err()}
 		}
@@ -1557,6 +1612,284 @@ func typeSafeVerdict(scores map[string]float64, enabledCategories, controversial
 	return result
 }
 
+const (
+	promptAuditModerationBatchMaxImages = 8
+	promptAuditModerationBatchMaxBytes  = 32 << 20
+)
+
+var promptAuditModerationCategoryMap = map[string]string{
+	"violence":               "violent",
+	"violence/graphic":       "violent",
+	"illicit/violent":        "violent",
+	"harassment/threatening": "violent",
+	"hate/threatening":       "violent",
+	"illicit":                "non_violent_illegal_acts",
+	"sexual":                 "sexual_content_or_sexual_acts",
+	"sexual/minors":          "sexual_content_or_sexual_acts",
+	"self-harm":              "suicide_and_self_harm",
+	"self-harm/intent":       "suicide_and_self_harm",
+	"self-harm/instructions": "suicide_and_self_harm",
+	"harassment":             "unethical_acts",
+	"hate":                   "unethical_acts",
+}
+
+func promptAuditModerationsURL(baseURL string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", errors.New("invalid prompt audit base URL")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", errors.New("invalid prompt audit base URL")
+	}
+	path := strings.TrimRight(parsed.Path, "/")
+	for _, suffix := range []string{"/v1/moderations", "/moderations"} {
+		if strings.HasSuffix(strings.ToLower(path), suffix) {
+			path = path[:len(path)-len(suffix)]
+			break
+		}
+	}
+	if path == "" {
+		path = "/v1"
+	} else if !strings.HasSuffix(strings.ToLower(path), "/v1") {
+		path += "/v1"
+	}
+	parsed.Path = strings.TrimRight(path, "/") + "/moderations"
+	parsed.RawPath = ""
+	return parsed.String(), nil
+}
+
+type promptAuditModerationPart struct {
+	Type     string                         `json:"type"`
+	Text     string                         `json:"text,omitempty"`
+	ImageURL *promptAuditModerationImageURL `json:"image_url,omitempty"`
+}
+
+type promptAuditModerationImageURL struct {
+	URL string `json:"url"`
+}
+
+type promptAuditModerationRequest struct {
+	Model string `json:"model"`
+	Input any    `json:"input"`
+}
+
+type promptAuditModerationResponse struct {
+	Model   string `json:"model"`
+	Results []struct {
+		Flagged        bool               `json:"flagged"`
+		Categories     map[string]bool    `json:"categories"`
+		CategoryScores map[string]float64 `json:"category_scores"`
+	} `json:"results"`
+}
+
+func moderationChunkText(chunk promptAuditPayload) string {
+	if chunk.Direction == PromptAuditDirectionOutput {
+		return strings.TrimSpace(chunk.Output)
+	}
+	parts := make([]string, 0, len(chunk.Segments))
+	for _, segment := range chunk.Segments {
+		if text := strings.TrimSpace(segment.Text); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func moderationImageBatches(images []requestmedia.ImageRef) [][]requestmedia.ImageRef {
+	if len(images) == 0 {
+		return nil
+	}
+	var batches [][]requestmedia.ImageRef
+	var current []requestmedia.ImageRef
+	currentBytes := 0
+	for _, img := range images {
+		imgBytes := max(img.DecodedBytes, 0)
+		if len(current) > 0 && (len(current) >= promptAuditModerationBatchMaxImages || (imgBytes > 0 && currentBytes+imgBytes > promptAuditModerationBatchMaxBytes)) {
+			batches = append(batches, current)
+			current = nil
+			currentBytes = 0
+		}
+		current = append(current, img)
+		currentBytes += imgBytes
+	}
+	if len(current) > 0 {
+		batches = append(batches, current)
+	}
+	return batches
+}
+
+func callPromptAuditModerationEndpoint(ctx context.Context, endpoint prompt_audit_setting.Endpoint, chunk promptAuditPayload, enabledCategories, controversialBlocks []string) (PromptAuditResult, error) {
+	requestURL, err := promptAuditModerationsURL(endpoint.BaseURL)
+	if err != nil {
+		return PromptAuditResult{}, &promptAuditGuardError{code: "configuration_invalid", cause: err}
+	}
+	modelName := strings.TrimSpace(endpoint.Model)
+	if modelName == "" {
+		modelName = prompt_audit_setting.DefaultModerationModel
+	}
+	text := moderationChunkText(chunk)
+	var images []requestmedia.ImageRef
+	if chunk.Direction != PromptAuditDirectionOutput {
+		images = chunk.Images
+	}
+	if text == "" && len(images) == 0 {
+		return PromptAuditResult{}, &promptAuditGuardError{code: "empty_input"}
+	}
+
+	if len(images) == 0 {
+		return callPromptAuditModerationBatch(ctx, endpoint, requestURL, modelName, text, nil, enabledCategories, controversialBlocks)
+	}
+
+	batches := moderationImageBatches(images)
+	aggregate := promptAuditChunkAggregate{
+		result:     PromptAuditResult{Reviewed: true, Safety: "Safe", Decision: PromptAuditDecisionPass, EndpointID: endpoint.ID, EndpointModel: modelName},
+		categories: map[string]struct{}{},
+		unknown:    map[string]struct{}{},
+	}
+	for i, batch := range batches {
+		batchText := ""
+		if i == 0 {
+			batchText = text
+		}
+		res, err := callPromptAuditModerationBatch(ctx, endpoint, requestURL, modelName, batchText, batch, enabledCategories, controversialBlocks)
+		if err != nil {
+			return PromptAuditResult{}, err
+		}
+		aggregate.absorb(res)
+		if aggregate.result.Decision == PromptAuditDecisionBlock {
+			break
+		}
+	}
+	aggregate.result.Categories = orderedPromptAuditCategories(aggregate.categories)
+	aggregate.result.UnknownCategories = sortedPromptAuditKeys(aggregate.unknown)
+	aggregate.result.Blocked = aggregate.result.Decision == PromptAuditDecisionBlock
+	aggregate.result.Outcome = aggregate.result.Decision
+	return aggregate.result, nil
+}
+
+func callPromptAuditModerationBatch(ctx context.Context, endpoint prompt_audit_setting.Endpoint, requestURL, modelName, text string, images []requestmedia.ImageRef, enabledCategories, controversialBlocks []string) (PromptAuditResult, error) {
+	var input any
+	if len(images) == 0 {
+		input = text
+	} else {
+		parts := make([]promptAuditModerationPart, 0, len(images)+1)
+		if text != "" {
+			parts = append(parts, promptAuditModerationPart{Type: "text", Text: text})
+		}
+		for _, img := range images {
+			parts = append(parts, promptAuditModerationPart{
+				Type:     "image_url",
+				ImageURL: &promptAuditModerationImageURL{URL: img.URL},
+			})
+		}
+		input = parts
+	}
+	body, err := common.Marshal(promptAuditModerationRequest{Model: modelName, Input: input})
+	if err != nil {
+		return PromptAuditResult{}, &promptAuditGuardError{code: "request_encode_failed", cause: err}
+	}
+	responseBody, err := postPromptAuditEndpoint(ctx, endpoint, requestURL, body)
+	if err != nil {
+		return PromptAuditResult{}, err
+	}
+	var response promptAuditModerationResponse
+	if err := common.Unmarshal(responseBody, &response); err != nil || len(response.Results) == 0 {
+		return PromptAuditResult{}, &promptAuditGuardError{
+			code:   "invalid_response",
+			detail: promptAuditErrorDetailSnippet(responseBody),
+			cause:  err,
+		}
+	}
+	result := moderationVerdict(response, enabledCategories, controversialBlocks, endpoint.ReviewThreshold, endpoint.BlockThreshold)
+	result.EndpointID = endpoint.ID
+	if trimmed := strings.TrimSpace(response.Model); trimmed != "" {
+		result.EndpointModel = trimmed
+	} else {
+		result.EndpointModel = modelName
+	}
+	return result, nil
+}
+
+func moderationVerdict(response promptAuditModerationResponse, enabledCategories, controversialBlocks []string, reviewThreshold, blockThreshold float64) PromptAuditResult {
+	scores := make(map[string]float64)
+	known := map[string]struct{}{}
+	unknown := map[string]struct{}{}
+	anyFlagged := false
+
+	for _, item := range response.Results {
+		if item.Flagged {
+			anyFlagged = true
+		}
+		for rawCat, score := range item.CategoryScores {
+			key := strings.ToLower(strings.TrimSpace(rawCat))
+			mapped, ok := promptAuditModerationCategoryMap[key]
+			if !ok {
+				continue
+			}
+			if prev, exists := scores[mapped]; !exists || score > prev {
+				scores[mapped] = score
+			}
+		}
+		for rawCat, hit := range item.Categories {
+			if !hit {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(rawCat))
+			if mapped, ok := promptAuditModerationCategoryMap[key]; ok {
+				known[mapped] = struct{}{}
+			} else if key != "" {
+				unknown[promptAuditUnknownCategoryID(key)] = struct{}{}
+			}
+		}
+	}
+
+	if reviewThreshold > 0 && blockThreshold > 0 {
+		result := typeSafeVerdict(scores, enabledCategories, controversialBlocks, reviewThreshold, blockThreshold)
+		if len(scores) == 0 {
+			result.Scores = nil
+		}
+		return result
+	}
+
+	enabled := make(map[string]struct{}, len(enabledCategories))
+	for _, cat := range enabledCategories {
+		enabled[normalizePromptAuditCategory(cat)] = struct{}{}
+	}
+	result := PromptAuditResult{
+		Reviewed: true,
+		Safety:   "Safe",
+		Decision: PromptAuditDecisionPass,
+	}
+	if len(scores) > 0 {
+		result.Scores = scores
+	}
+	if len(known) == 0 && len(unknown) == 0 && !anyFlagged {
+		result.Outcome = result.Decision
+		return result
+	}
+	if len(known) == 0 && len(unknown) == 0 && anyFlagged {
+		unknown["flagged"] = struct{}{}
+	}
+	result.Safety = "Unsafe"
+	result.Categories = orderedPromptAuditCategories(known)
+	result.UnknownCategories = sortedPromptAuditKeys(unknown)
+	matchedEnabled := false
+	for _, cat := range result.Categories {
+		if _, ok := enabled[cat]; ok {
+			matchedEnabled = true
+			break
+		}
+	}
+	if matchedEnabled || len(result.UnknownCategories) > 0 {
+		result.Decision = PromptAuditDecisionBlock
+	} else {
+		result.Decision = PromptAuditDecisionFlag
+	}
+	result.Blocked = result.Decision == PromptAuditDecisionBlock
+	result.Outcome = result.Decision
+	return result
+}
+
 // promptAuditEndpointURL resolves the address a node is actually called at,
 // dispatching on its protocol. It is what the node test reports so a failing
 // request names the path it asked for: a base URL with a stray segment shows up
@@ -1564,6 +1897,9 @@ func typeSafeVerdict(scores map[string]float64, enabledCategories, controversial
 func promptAuditEndpointURL(endpoint prompt_audit_setting.Endpoint) (string, error) {
 	if endpoint.IsTypeSafeEndpoint() {
 		return promptAuditTypeSafeURL(endpoint.BaseURL)
+	}
+	if endpoint.IsModerationEndpoint() {
+		return promptAuditModerationsURL(endpoint.BaseURL)
 	}
 	return promptAuditChatCompletionsURL(endpoint.BaseURL)
 }
@@ -1634,6 +1970,9 @@ func postPromptAuditEndpoint(ctx context.Context, endpoint prompt_audit_setting.
 func callPromptAuditEndpoint(ctx context.Context, endpoint prompt_audit_setting.Endpoint, chunk promptAuditPayload, enabledCategories, controversialBlocks []string) (PromptAuditResult, error) {
 	if endpoint.IsTypeSafeEndpoint() {
 		return callPromptAuditTypeSafeEndpoint(ctx, endpoint, chunk, enabledCategories, controversialBlocks)
+	}
+	if endpoint.IsModerationEndpoint() {
+		return callPromptAuditModerationEndpoint(ctx, endpoint, chunk, enabledCategories, controversialBlocks)
 	}
 	requestURL, err := promptAuditChatCompletionsURL(endpoint.BaseURL)
 	if err != nil {
@@ -2104,8 +2443,11 @@ func promptAuditPayloadRuneCount(payload promptAuditPayload) int {
 }
 
 func splitPromptAuditPayload(payload promptAuditPayload, limit, overlap int) []promptAuditPayload {
-	if limit <= 0 || promptAuditPayloadRuneCount(payload) == 0 {
+	if limit <= 0 || (promptAuditPayloadRuneCount(payload) == 0 && len(payload.Images) == 0) {
 		return nil
+	}
+	if len(payload.Segments) == 0 && strings.TrimSpace(payload.Output) == "" && len(payload.Images) > 0 {
+		return []promptAuditPayload{payload}
 	}
 	if encoded, err := common.Marshal(payload); err == nil && utf8.RuneCount(encoded) <= limit {
 		return []promptAuditPayload{payload}
@@ -2166,7 +2508,10 @@ func splitPromptAuditPayload(payload promptAuditPayload, limit, overlap int) []p
 		prioritized = append(prioritized, result[latestUserChunk])
 		prioritized = append(prioritized, result[:latestUserChunk]...)
 		prioritized = append(prioritized, result[latestUserChunk+1:]...)
-		return prioritized
+		result = prioritized
+	}
+	if len(payload.Images) > 0 && len(result) > 0 {
+		result[0].Images = payload.Images
 	}
 	return result
 }
@@ -2284,7 +2629,15 @@ func promptAuditCacheKey(setting prompt_audit_setting.PromptAuditSetting, payloa
 			models = append(models, endpoint.Purpose+":"+endpoint.ID+":"+endpoint.Model)
 		}
 	}
-	digest := sha256.Sum256([]byte(setting.ConfigVersion + "|" + promptAuditReviewTemplateV1 + "|" + promptAuditTypeSafeQuestionSetVersion + "|" + payload.Direction + "|" + strings.Join(categories, ",") + "|" + strings.Join(models, ",") + "|" + promptHash))
+	imageSuffix := ""
+	if len(payload.Images) > 0 {
+		digests := make([]string, len(payload.Images))
+		for i, img := range payload.Images {
+			digests[i] = img.Digest
+		}
+		imageSuffix = "|img:" + strings.Join(digests, ",")
+	}
+	digest := sha256.Sum256([]byte(setting.ConfigVersion + "|" + promptAuditReviewTemplateV1 + "|" + promptAuditTypeSafeQuestionSetVersion + "|" + payload.Direction + "|" + strings.Join(categories, ",") + "|" + strings.Join(models, ",") + "|" + promptHash + imageSuffix))
 	// Isolate verdicts computed before mixed-risk aggregation was corrected.
 	return "new-api:prompt-audit:result:v2:" + hex.EncodeToString(digest[:])
 }
@@ -2383,12 +2736,16 @@ func newPromptAuditRecord(c *gin.Context, request PromptAuditRequest, setting pr
 		audit.MatchedScope = string(result.Wordlist.Scope)
 	}
 	retentionLimit := setting.FullPromptRetentionLimit()
+	inspectAttachments := setting.InspectAttachments
+	inspectImages := setting.InspectImages
 	policySnapshot := promptAuditPolicySnapshot{
 		Version: 2, ConfigVersion: setting.ConfigVersion, EnabledCategories: append([]string(nil), setting.EnabledCategories...),
 		ControversialBlocks: append([]string(nil), setting.ControversialBlocks...), ReviewEnabled: setting.ReviewEnabled,
 		ReviewPrompt: setting.ReviewPrompt, TotalTimeoutMS: setting.TotalTimeoutMS, ChunkOverlap: setting.ChunkOverlap,
 		ChunkConcurrency:       setting.ChunkConcurrency,
 		BlockingLatestTurnOnly: setting.BlockingLatestTurnOnly,
+		InspectAttachments:     &inspectAttachments,
+		InspectImages:          &inspectImages,
 		CacheTTLSeconds:        setting.CacheTTLSeconds, GlobalConcurrency: setting.GlobalConcurrency,
 		EndpointConcurrency: setting.EndpointConcurrency,
 		FullPromptMaxRunes:  &retentionLimit,
@@ -3183,6 +3540,12 @@ func processNextPromptAudit(ctx context.Context, workerID string) bool {
 		setting.ControversialBlocks = append([]string(nil), snapshot.ControversialBlocks...)
 		setting.ReviewEnabled, setting.ReviewPrompt = snapshot.ReviewEnabled, snapshot.ReviewPrompt
 		setting.BlockingLatestTurnOnly = snapshot.BlockingLatestTurnOnly
+		if snapshot.InspectAttachments != nil {
+			setting.InspectAttachments = *snapshot.InspectAttachments
+		}
+		if snapshot.InspectImages != nil {
+			setting.InspectImages = *snapshot.InspectImages
+		}
 		currentEndpoints := make(map[string]prompt_audit_setting.Endpoint, len(setting.Endpoints))
 		for _, endpoint := range setting.Endpoints {
 			currentEndpoints[endpoint.ID] = endpoint
@@ -3200,6 +3563,8 @@ func processNextPromptAudit(ctx context.Context, workerID string) bool {
 			urlFor := promptAuditChatCompletionsURL
 			if endpoint.IsTypeSafeEndpoint() {
 				urlFor = promptAuditTypeSafeURL
+			} else if endpoint.IsModerationEndpoint() {
+				urlFor = promptAuditModerationsURL
 			}
 			snapshotURL, snapshotErr := urlFor(endpoint.BaseURL)
 			currentURL, currentErr := urlFor(current.BaseURL)

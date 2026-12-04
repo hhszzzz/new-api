@@ -486,6 +486,8 @@ export function validatePromptAuditFilters(
  */
 export const TYPESAFE_DEFAULT_MODEL = 'jev-latest'
 export const TYPESAFE_BASE_URL = 'https://api.typesafe.ai'
+export const MODERATION_DEFAULT_MODEL = 'omni-moderation-latest'
+export const MODERATION_BASE_URL = 'https://api.openai.com/v1'
 export const QWEN3GUARD_DEFAULT_MODEL = 'sileader/qwen3guard:0.6b'
 export const TYPESAFE_MAX_INPUT_LIMIT = 16000
 export const DEFAULT_BLOCK_THRESHOLD = 0.7
@@ -493,17 +495,23 @@ export const DEFAULT_REVIEW_THRESHOLD = 0.35
 export const DEFAULT_PROBE_SEMANTIC_THRESHOLD = 0.85
 
 /**
- * The three choices the audit model form offers. Purpose and protocol are two
+ * The four choices the audit model form offers. Purpose and protocol are two
  * server fields, but an operator picks one thing: a Qwen3Guard classifier, a
- * TypeSafe classifier, or the gray-area reviewer.
+ * TypeSafe classifier, an OpenAI Moderation classifier, or the gray-area reviewer.
  */
-export type PromptAuditNodeKind = 'qwen3guard' | 'typesafe' | 'review'
+export type PromptAuditNodeKind =
+  | 'qwen3guard'
+  | 'typesafe'
+  | 'moderation'
+  | 'review'
 
 export function promptAuditNodeKind(
   endpoint: Pick<PromptAuditEndpoint, 'purpose' | 'protocol'>
 ): PromptAuditNodeKind {
   if (endpoint.purpose === 'review') return 'review'
-  return endpoint.protocol === 'typesafe' ? 'typesafe' : 'qwen3guard'
+  if (endpoint.protocol === 'typesafe') return 'typesafe'
+  if (endpoint.protocol === 'moderation') return 'moderation'
+  return 'qwen3guard'
 }
 
 /** A zero threshold means "use the protocol default", on both sides. */
@@ -523,12 +531,12 @@ export function promptAuditEndpointThresholds(
 }
 
 /**
- * The field changes one kind selection implies. Switching to TypeSafe fills the
- * TypeSafe defaults the way the server would, so the form never shows a
- * Qwen3Guard repository id or an empty base URL on a JEV node. A base URL the
- * operator typed is left alone; only an empty one is filled, and filling it goes
- * through promptAuditEndpointBaseURLUpdate so a saved token is still cleared
- * when the destination changes.
+ * The field changes one kind selection implies. Switching to TypeSafe or
+ * Moderation fills their defaults the way the server would, so the form never
+ * shows a mismatched default model or an empty base URL. A custom base URL the
+ * operator typed is left alone; replacing a default goes through
+ * promptAuditEndpointBaseURLUpdate so a saved token is still cleared when the
+ * destination changes.
  */
 export function promptAuditNodeKindUpdate(
   endpoint: PromptAuditEndpointDraft,
@@ -537,16 +545,41 @@ export function promptAuditNodeKindUpdate(
   if (kind === 'review') {
     return { purpose: 'review' }
   }
+  const trimmedModel = endpoint.model.trim()
+  const trimmedURL = endpoint.base_url.trim()
   if (kind === 'qwen3guard') {
     const update: Partial<PromptAuditEndpointDraft> = {
       purpose: 'classify',
       protocol: 'qwen3guard',
     }
     if (
-      endpoint.model.trim() === '' ||
-      endpoint.model === TYPESAFE_DEFAULT_MODEL
+      trimmedModel === '' ||
+      trimmedModel === TYPESAFE_DEFAULT_MODEL ||
+      trimmedModel === MODERATION_DEFAULT_MODEL
     ) {
       update.model = QWEN3GUARD_DEFAULT_MODEL
+    }
+    return update
+  }
+  if (kind === 'moderation') {
+    const update: Partial<PromptAuditEndpointDraft> = {
+      purpose: 'classify',
+      protocol: 'moderation',
+      block_threshold: 0,
+      review_threshold: 0,
+    }
+    if (
+      trimmedModel === '' ||
+      trimmedModel === QWEN3GUARD_DEFAULT_MODEL ||
+      trimmedModel === TYPESAFE_DEFAULT_MODEL
+    ) {
+      update.model = MODERATION_DEFAULT_MODEL
+    }
+    if (trimmedURL === '' || trimmedURL === TYPESAFE_BASE_URL) {
+      Object.assign(
+        update,
+        promptAuditEndpointBaseURLUpdate(endpoint, MODERATION_BASE_URL)
+      )
     }
     return update
   }
@@ -558,12 +591,13 @@ export function promptAuditNodeKindUpdate(
     review_threshold: thresholds.review,
   }
   if (
-    endpoint.model.trim() === '' ||
-    endpoint.model === QWEN3GUARD_DEFAULT_MODEL
+    trimmedModel === '' ||
+    trimmedModel === QWEN3GUARD_DEFAULT_MODEL ||
+    trimmedModel === MODERATION_DEFAULT_MODEL
   ) {
     update.model = TYPESAFE_DEFAULT_MODEL
   }
-  if (endpoint.base_url.trim() === '') {
+  if (trimmedURL === '' || trimmedURL === MODERATION_BASE_URL) {
     Object.assign(
       update,
       promptAuditEndpointBaseURLUpdate(endpoint, TYPESAFE_BASE_URL)
@@ -768,7 +802,8 @@ export function validatePromptAuditConfig(
     }
     if (
       endpoint.protocol !== 'qwen3guard' &&
-      endpoint.protocol !== 'typesafe'
+      endpoint.protocol !== 'typesafe' &&
+      endpoint.protocol !== 'moderation'
     ) {
       return 'Select a valid audit node protocol.'
     }
@@ -776,6 +811,9 @@ export function validatePromptAuditConfig(
     // review verdict, so it can only classify. The server refuses the pair too.
     if (endpoint.protocol === 'typesafe' && endpoint.purpose !== 'classify') {
       return 'TypeSafe nodes must be classification nodes.'
+    }
+    if (endpoint.protocol === 'moderation' && endpoint.purpose !== 'classify') {
+      return 'Moderation nodes must be classification nodes.'
     }
     if (endpoint.protocol === 'typesafe') {
       const thresholds = promptAuditEndpointThresholds(endpoint)
@@ -788,6 +826,16 @@ export function validatePromptAuditConfig(
       }
       if (endpoint.input_limit > TYPESAFE_MAX_INPUT_LIMIT) {
         return 'TypeSafe node input limits must not exceed 16000 characters.'
+      }
+    }
+    if (endpoint.protocol === 'moderation') {
+      const review = endpoint.review_threshold
+      const block = endpoint.block_threshold
+      if (
+        (review !== 0 || block !== 0) &&
+        (!(review > 0) || review > block || block > 1)
+      ) {
+        return 'Moderation thresholds must both be 0 or satisfy 0 < review <= block <= 1.'
       }
     }
     if (endpoint.purpose === 'classify' && endpoint.directions.length === 0) {

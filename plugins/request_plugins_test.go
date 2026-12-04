@@ -5,10 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"maps"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -540,190 +537,6 @@ func TestImageCompressPlugin(t *testing.T) {
 	}
 }
 
-// moderationCall is one request the fake moderation API received.
-type moderationCall struct {
-	Authorization string
-	Body          map[string]any
-}
-
-// runModeration runs the content-moderation ingress hook through the host's
-// fetch path against a fake moderation API that answers status and reply.
-func runModeration(t *testing.T, config map[string]any, format, path, body string, status int, reply string) (jsplugin.TransformResult, []moderationCall, error) {
-	t.Helper()
-	var calls []moderationCall
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, http.MethodPost, r.Method)
-		assert.Equal(t, "/v1/moderations", r.URL.Path)
-		raw, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		call := moderationCall{Authorization: r.Header.Get("Authorization")}
-		require.NoError(t, common.Unmarshal(raw, &call.Body))
-		calls = append(calls, call)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(reply))
-	}))
-	t.Cleanup(server.Close)
-
-	plugin, found := jsplugin.DefaultRegistry.Generation().Get("content-moderation")
-	require.True(t, found)
-	config = maps.Clone(config)
-	config["url"] = server.URL + "/v1/moderations"
-	raw, err := common.Marshal(config)
-	require.NoError(t, err)
-	validated, err := plugin.ValidateConfig(raw)
-	require.NoError(t, err)
-	ctx := jsplugin.WithFetcher(t.Context(), service.RequestPluginFetcher(plugin, validated))
-	result, err := plugin.CallTransform(ctx, jsplugin.TransformContext{
-		Stage:    "ingress",
-		Format:   format,
-		Path:     path,
-		Model:    "gpt-test",
-		Group:    "default",
-		Instance: jsplugin.TransformInstance{ID: "rp_test0001", Name: "test"},
-		Config:   validated,
-	}, jsplugin.TransformRequest{Body: json.RawMessage(body)})
-	return result, calls, err
-}
-
-// moderationResult is a moderation API reply with one result per categories
-// map; a result is flagged when any of its categories is true.
-func moderationResult(results ...map[string]bool) string {
-	type result struct {
-		Flagged    bool            `json:"flagged"`
-		Categories map[string]bool `json:"categories"`
-	}
-	reply := struct {
-		ID      string   `json:"id"`
-		Model   string   `json:"model"`
-		Results []result `json:"results"`
-	}{ID: "modr-1", Model: "omni-moderation-latest"}
-	for _, categories := range results {
-		reply.Results = append(reply.Results, result{Flagged: slices.Contains(slices.Collect(maps.Values(categories)), true), Categories: categories})
-	}
-	encoded, _ := common.Marshal(reply)
-	return string(encoded)
-}
-
-func TestContentModerationPlugin(t *testing.T) {
-	const chat = `{"model":"gpt-test","messages":[
-		{"role":"system","content":"Be brief"},
-		{"role":"user","content":"first question"},
-		{"role":"assistant","content":"an answer"},
-		{"role":"user","content":[{"type":"text","text":"second"},{"type":"image_url","image_url":{"url":"[media:0]"}},{"type":"text","text":"question"}]}
-	]}`
-	clean := moderationResult(map[string]bool{"hate": false, "violence": false})
-	flagged := moderationResult(map[string]bool{"harassment": false, "violence": true, "violence/graphic": true, "hate": true})
-	defaults := map[string]any{"apiKey": "sk-test"}
-
-	t.Run("flagged text is rejected", func(t *testing.T) {
-		result, calls, err := runModeration(t, defaults, "openai", "/v1/chat/completions", chat, http.StatusOK, flagged)
-		require.NoError(t, err)
-		assert.Equal(t, jsplugin.TransformResult{
-			Action:  "reject",
-			Code:    "moderation.flagged",
-			RuleID:  "hate",
-			Message: "The request was flagged by content moderation",
-			Findings: []jsplugin.TransformFinding{
-				{Rule: "hate", Category: "hate", Count: 1},
-				{Rule: "violence", Category: "violence", Count: 1},
-				{Rule: "violence/graphic", Category: "violence/graphic", Count: 1},
-			},
-		}, result)
-		require.Len(t, calls, 1)
-		assert.Equal(t, "Bearer sk-test", calls[0].Authorization)
-		assert.Equal(t, map[string]any{"input": "second\nquestion", "model": "omni-moderation-latest"}, calls[0].Body)
-	})
-	t.Run("clean text continues", func(t *testing.T) {
-		result, calls, err := runModeration(t, defaults, "openai", "/v1/chat/completions", chat, http.StatusOK, clean)
-		require.NoError(t, err)
-		assert.Equal(t, jsplugin.TransformResult{Action: "continue"}, result)
-		assert.Len(t, calls, 1)
-	})
-	t.Run("only listed categories block", func(t *testing.T) {
-		config := map[string]any{"categories": []string{"violence", "sexual"}}
-		result, calls, err := runModeration(t, config, "openai", "/v1/chat/completions", chat, http.StatusOK, moderationResult(map[string]bool{"hate": true}))
-		require.NoError(t, err)
-		assert.Equal(t, "continue", result.Action)
-		require.Len(t, calls, 1)
-		assert.Empty(t, calls[0].Authorization, "no API key, no Authorization header")
-
-		result, _, err = runModeration(t, config, "openai", "/v1/chat/completions", chat, http.StatusOK, flagged)
-		require.NoError(t, err)
-		assert.Equal(t, "reject", result.Action)
-		assert.Equal(t, "violence", result.RuleID)
-		assert.Equal(t, []jsplugin.TransformFinding{{Rule: "violence", Category: "violence", Count: 1}}, result.Findings)
-	})
-	t.Run("all user messages", func(t *testing.T) {
-		config := map[string]any{"scope": "all_user", "model": ""}
-		reply := moderationResult(map[string]bool{"violence": true}, map[string]bool{"violence": true, "hate": false})
-		result, calls, err := runModeration(t, config, "openai", "/v1/chat/completions", chat, http.StatusOK, reply)
-		require.NoError(t, err)
-		assert.Equal(t, []jsplugin.TransformFinding{{Rule: "violence", Category: "violence", Count: 2}}, result.Findings)
-		require.Len(t, calls, 1)
-		assert.Equal(t, map[string]any{"input": []any{"first question", "second\nquestion"}}, calls[0].Body, "an empty model is left out")
-	})
-	t.Run("user text of each format", func(t *testing.T) {
-		tests := []struct {
-			format, path, body string
-			input              any
-		}{
-			{"openai_responses", "/v1/responses", `{"input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]},{"type":"function_call_output","call_id":"c","output":"x"}]}`, "hello"},
-			{"openai_responses", "/v1/responses", `{"input":"plain"}`, "plain"},
-			{"claude", "/v1/messages", `{"system":"s","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"tool_result","tool_use_id":"t","content":"x"}]}]}`, "hi"},
-			{"gemini", "/v1beta/models/gemini:generateContent", `{"contents":[{"role":"user","parts":[{"text":"bonjour"}]},{"role":"model","parts":[{"text":"salut"}]}]}`, "bonjour"},
-			{"openai", "/v1/completions", `{"prompt":["one","two"]}`, "two"},
-			{"embedding", "/v1/embeddings", `{"input":"embed me"}`, "embed me"},
-			{"openai_image", "/v1/images/generations", `{"prompt":"a cat"}`, "a cat"},
-		}
-		for _, tc := range tests {
-			_, calls, err := runModeration(t, defaults, tc.format, tc.path, tc.body, http.StatusOK, clean)
-			require.NoError(t, err, tc.body)
-			require.Len(t, calls, 1, tc.body)
-			assert.Equal(t, tc.input, calls[0].Body["input"], tc.body)
-		}
-	})
-	t.Run("no call without user text", func(t *testing.T) {
-		for _, tc := range []struct{ format, path, body string }{
-			{"openai", "/v1/moderations", `{"input":"check me"}`},
-			{"openai", "/v1/chat/completions", `{"messages":[{"role":"system","content":"only system"},{"role":"user","content":"  "}]}`},
-			{"openai_audio", "/v1/audio/speech", `{"input":"speak"}`},
-		} {
-			result, calls, err := runModeration(t, defaults, tc.format, tc.path, tc.body, http.StatusOK, flagged)
-			require.NoError(t, err, tc.body)
-			assert.Equal(t, "continue", result.Action, tc.body)
-			assert.Empty(t, calls, tc.body)
-		}
-	})
-	t.Run("a failing API fails the instance", func(t *testing.T) {
-		for _, tc := range []struct {
-			status int
-			reply  string
-			want   string
-		}{
-			{http.StatusInternalServerError, `{"error":{"message":"down"}}`, "moderation API returned HTTP 500"},
-			{http.StatusOK, `{"id":"modr-1"}`, "moderation API returned no results"},
-			{http.StatusOK, `not json`, "moderation API returned no results"},
-			{http.StatusOK, `{"results":[]}`, "moderation API returned no results"},
-			{http.StatusOK, `{"results":[{}]}`, "moderation API returned an invalid result"},
-			{http.StatusOK, `{"results":[{"flagged":true}]}`, "moderation API returned an invalid result"},
-			{http.StatusOK, `{"results":[{"flagged":false,"categories":{"violence":"false"}}]}`, "moderation API returned an invalid result"},
-		} {
-			_, calls, err := runModeration(t, defaults, "openai", "/v1/chat/completions", chat, tc.status, tc.reply)
-			var transformErr *jsplugin.TransformError
-			require.ErrorAs(t, err, &transformErr, tc.reply)
-			assert.Equal(t, jsplugin.TransformErrorThrow, transformErr.Class)
-			assert.Contains(t, transformErr.Thrown, tc.want)
-			assert.NotContains(t, transformErr.Thrown, "question", "the error leaves the request text out")
-			assert.Len(t, calls, 1)
-		}
-		_, _, err := runModeration(t, map[string]any{"scope": "all_user"}, "openai", "/v1/chat/completions", chat, http.StatusOK, moderationResult(map[string]bool{"violence": false}))
-		var transformErr *jsplugin.TransformError
-		require.ErrorAs(t, err, &transformErr)
-		assert.Contains(t, transformErr.Thrown, "moderation API returned an incomplete result")
-	})
-}
-
 // runReplyHook validates config as the host does when an instance is saved
 // and calls the reply hook of a built-in plugin on one output.
 func runReplyHook(t *testing.T, key, config string, stream, final bool, text string) jsplugin.ReplyResult {
@@ -809,143 +622,13 @@ func TestRequestFilterReply(t *testing.T) {
 	assert.Empty(t, result.Message)
 }
 
-func TestContentModerationReply(t *testing.T) {
-	var inputs []any
-	flagged := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		inputs = append(inputs, gjson.GetBytes(raw, "input").Value())
-		w.Header().Set("Content-Type", "application/json")
-		if flagged {
-			_, _ = w.Write([]byte(moderationResult(map[string]bool{"violence": true})))
-			return
-		}
-		_, _ = w.Write([]byte(moderationResult(map[string]bool{"violence": false})))
-	}))
-	t.Cleanup(server.Close)
-	config := `{"url": "` + server.URL + `/v1/moderations", "replies": true}`
-
-	assert.Equal(t, jsplugin.ReplyResult{Action: "pass"}, runReplyHook(t, "content-moderation", `{"url": "`+server.URL+`/v1/moderations"}`, true, false, "text"))
-	assert.Empty(t, inputs)
-
-	// A stream holds its text until about 1000 characters gathered.
-	result := runReplyHook(t, "content-moderation", config, true, false, "short text")
-	assert.Equal(t, jsplugin.ReplyResult{Action: "continue", Hold: 8192}, result)
-	assert.Empty(t, inputs)
-	long := strings.Repeat("calm words ", 100)
-	result = runReplyHook(t, "content-moderation", config, true, false, long)
-	assert.Equal(t, jsplugin.ReplyResult{Action: "continue"}, result)
-	assert.Equal(t, []any{[]any{long}}, inputs)
-
-	// A non-stream reply is checked once; a flagged one stops.
-	flagged = true
-	result = runReplyHook(t, "content-moderation", config, false, true, "bad text")
-	assert.Equal(t, "stop", result.Action)
-	assert.Equal(t, "moderation.flagged", result.Code)
-	assert.Equal(t, "The reply was flagged by content moderation", result.Message)
-	assert.Equal(t, []jsplugin.TransformFinding{{Rule: "violence", Category: "violence", Count: 1}}, result.Findings)
-	assert.Len(t, inputs, 2)
-}
-
-// A text the size limit of one moderation request cannot carry goes in
-// pieces, over as many requests as a hook may make; a longer one is
-// rejected without a request. Images take the requests the text leaves.
-func TestContentModerationLongText(t *testing.T) {
-	const mib = 1 << 20
-	var inputs []gjson.Result
-	flagCall := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		assert.LessOrEqual(t, len(raw), mib)
-		input := gjson.GetBytes(raw, "input")
-		inputs = append(inputs, input)
-		w.Header().Set("Content-Type", "application/json")
-		resultCount := 1
-		if input.IsArray() && input.Get("0").Type == gjson.String {
-			resultCount = len(input.Array())
-		}
-		categories := make([]map[string]bool, resultCount)
-		for index := range categories {
-			categories[index] = map[string]bool{"violence": len(inputs) == flagCall}
-		}
-		_, _ = w.Write([]byte(moderationResult(categories...)))
-	}))
-	t.Cleanup(server.Close)
-	config := map[string]any{"url": server.URL + "/v1/moderations"}
-	chat := func(text string, parts ...string) string {
-		content, err := common.Marshal(text)
-		require.NoError(t, err)
-		if len(parts) > 0 {
-			content = []byte(`[{"type":"text","text":` + string(content) + `},` + strings.Join(parts, ",") + `]`)
-		}
-		return `{"model":"gpt","messages":[{"role":"user","content":"earlier"},{"role":"user","content":` + string(content) + `}]}`
-	}
-	joined := func() string {
-		var text strings.Builder
-		for _, input := range inputs {
-			for _, piece := range input.Array() {
-				if piece.Type == gjson.String {
-					text.WriteString(piece.Str)
-				}
-			}
-		}
-		return text.String()
-	}
-
-	// 2.4 MiB, with letters of one and three bytes in UTF-8.
-	long := strings.Repeat("calm words, 平静 ", mib/8)
-	result := dryRunBuiltIn(t, "content-moderation", config, chat(long))
-	assert.Nil(t, result.Rejected)
-	require.Len(t, inputs, 3)
-	assert.Equal(t, long, joined())
-
-	inputs, flagCall = nil, 2
-	result = dryRunBuiltIn(t, "content-moderation", config, chat(long))
-	require.NotNil(t, result.Rejected)
-	assert.Equal(t, "moderation.flagged", result.Rejected.Code)
-	assert.Len(t, inputs, 2, "no request after a flagged part")
-
-	inputs, flagCall = nil, 0
-	result = dryRunBuiltIn(t, "content-moderation", config, chat(strings.Repeat("a", 4*mib+1)))
-	require.NotNil(t, result.Rejected)
-	assert.Equal(t, "moderation.too_long", result.Rejected.Code)
-	assert.True(t, strings.HasPrefix(result.Rejected.Message, "The request is too long for content moderation"), result.Rejected.Message)
-	assert.Empty(t, inputs)
-
-	// The text takes three requests; the three images share the fourth request.
-	inputs = nil
-	result = dryRunBuiltIn(t, "content-moderation", config, chat(long, tinyImage, tinyImage, tinyImage))
-	assert.Nil(t, result.Rejected)
-	require.Len(t, inputs, 4)
-	assert.Equal(t, "image_url", inputs[3].Get("0.type").Str)
-	assert.Equal(t, "image_url", inputs[3].Get("2.type").Str)
-	assert.Equal(t, long, joined())
-
-	// A reply too.
-	inputs = nil
-	configJSON, err := common.Marshal(map[string]any{"url": server.URL + "/v1/moderations", "replies": true})
-	require.NoError(t, err)
-	reply := runReplyHook(t, "content-moderation", string(configJSON), false, true, long)
-	assert.Equal(t, jsplugin.ReplyResult{Action: "continue"}, reply)
-	assert.Len(t, inputs, 3)
-	assert.Equal(t, long, joined())
-}
-
 // A built-in whose reply option is off lets the reply pass in a dry run: the
 // step shows continue and the text comes back unchanged.
 func TestReplyOptionOffDryRun(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(moderationResult(map[string]bool{"violence": false})))
-	}))
-	t.Cleanup(server.Close)
 	reply := "Mail jane.doe@example.com now."
 	for key, raw := range map[string]string{
-		"request-redact":     `{}`,
-		"request-filter":     `{"rules": [{"pattern": "jane"}]}`,
-		"content-moderation": `{"url": "` + server.URL + `/v1/moderations"}`,
+		"request-redact": `{}`,
+		"request-filter": `{"rules": [{"pattern": "jane"}]}`,
 	} {
 		t.Run(key, func(t *testing.T) {
 			plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
@@ -994,7 +677,7 @@ func TestAutoReasoningDefaultRules(t *testing.T) {
 }
 
 func TestBuiltInRequestPluginSamples(t *testing.T) {
-	for _, key := range []string{"auto-reasoning", "content-moderation", "image-compress", "param-override", "request-filter", "request-redact"} {
+	for _, key := range []string{"auto-reasoning", "image-compress", "param-override", "request-filter", "request-redact"} {
 		t.Run(key, func(t *testing.T) {
 			plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
 			require.True(t, found)
@@ -1109,28 +792,6 @@ func TestRequestPluginsReadTaskSubmissions(t *testing.T) {
 	}
 	patched, _ = applyEffects(t, form, result)
 	assert.JSONEq(t, `{"model": "sora-2", "prompt": "mail [REDACTED]", "seconds": "8", "tag": ["b@example.com", "x"]}`, patched)
-}
-
-func TestContentModerationTaskSubmissions(t *testing.T) {
-	clean := moderationResult(map[string]bool{"violence": false})
-	defaults := map[string]any{"apiKey": "sk-test"}
-	cases := []struct {
-		name, format, body, input string
-	}{
-		{"song prompts, negative prompt left out", "task", `{"model": "suno", "prompt": "a cat", "negative_prompt": "blood", "lyrics": "la la", "gpt_description_prompt": "calm"}`, "a cat\nla la\ncalm"},
-		{"input prompt and user messages", "task", `{"input": {"prompt": "a dog", "negative_prompt": "gore", "messages": [{"role": "system", "content": "be nice"}, {"role": "user", "content": "run"}]}}`, "a dog\nrun"},
-		{"instances and content parts", "task", `{"instances": [{"prompt": "a fox"}], "content": [{"type": "text", "text": "a horse"}, {"type": "image_url", "image_url": {"url": "[media:0]"}}]}`, "a fox\na horse"},
-		{"Midjourney prompt", "mj_proxy", `{"prompt": "a lighthouse --ar 16:9", "base64Array": []}`, "a lighthouse --ar 16:9"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			result, calls, err := runModeration(t, defaults, tc.format, "/v1/videos", tc.body, http.StatusOK, clean)
-			require.NoError(t, err)
-			assert.Equal(t, "continue", result.Action)
-			require.Len(t, calls, 1)
-			assert.Equal(t, tc.input, calls[0].Body["input"])
-		})
-	}
 }
 
 // dryRunBuiltIn runs one instance of a built-in plugin through the host's
@@ -1412,89 +1073,4 @@ func changeSummaries(changes []relaycommon.RequestPluginChange) []string {
 		summaries = append(summaries, change.Op+" "+change.Path)
 	}
 	return summaries
-}
-
-// Images in the user message go to the moderation API in one multimodal
-// request when they fit; inline images go as data and remote ones by URL.
-func TestContentModerationImagesAndDocuments(t *testing.T) {
-	var inputs []string
-	flagImages := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		input := gjson.GetBytes(raw, "input")
-		inputs = append(inputs, input.Raw)
-		w.Header().Set("Content-Type", "application/json")
-		resultCount := 1
-		if input.IsArray() && input.Get("0").Type == gjson.String {
-			resultCount = len(input.Array())
-		}
-		categories := make([]map[string]bool, resultCount)
-		for index := range categories {
-			categories[index] = map[string]bool{"violence": flagImages && input.Get("0.type").Str == "image_url"}
-		}
-		_, _ = w.Write([]byte(moderationResult(categories...)))
-	}))
-	t.Cleanup(server.Close)
-	url := server.URL + "/v1/moderations"
-	remote := `{"type":"image_url","image_url":{"url":"https://example.com/cat.png"}}`
-	body := `{"model":"gpt","messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"ok"},{"role":"user","content":[{"type":"text","text":"Please read."},` +
-		tinyImage + `,` + remote + `,` + fileAttachment("a.pdf", "application/pdf", onePagePDF("The plan")) + `]}]}`
-
-	result := dryRunBuiltIn(t, "content-moderation", map[string]any{"url": url}, body)
-	require.Nil(t, result.Rejected)
-	assert.Equal(t, []string{`["Please read.","The plan"]`,
-		`[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"image_url","image_url":{"url":"https://example.com/cat.png"}}]`}, inputs)
-	assert.Equal(t, []relaycommon.RequestPluginAttachment{
-		{Kind: "image", Mime: "image/png", Status: "checked"},
-		{Kind: "image", Status: "checked"},
-		{Kind: "document", Mime: "application/pdf", Status: "checked"},
-	}, result.Record[0].Attachments)
-
-	inputs = nil
-	result = dryRunBuiltIn(t, "content-moderation", map[string]any{"url": url, "images": false}, body)
-	require.Nil(t, result.Rejected)
-	assert.Equal(t, []string{`["Please read.","The plan"]`}, inputs)
-
-	// A message with only an image is checked; a flagged image rejects.
-	inputs, flagImages = nil, true
-	result = dryRunBuiltIn(t, "content-moderation", map[string]any{"url": url}, `{"model":"gpt","messages":[{"role":"user","content":[`+tinyImage+`]}]}`)
-	require.NotNil(t, result.Rejected)
-	assert.Equal(t, "moderation.flagged", result.Rejected.Code)
-	assert.Equal(t, []string{`[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]`}, inputs)
-}
-
-func TestContentModerationRejectsUncheckedAttachments(t *testing.T) {
-	calls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls++
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(moderationResult(map[string]bool{"violence": false})))
-	}))
-	t.Cleanup(server.Close)
-	config := map[string]any{"url": server.URL + "/v1/moderations"}
-
-	tooMany := userContent(
-		fileAttachment("one.txt", "text/plain", []byte("one")),
-		fileAttachment("two.txt", "text/plain", []byte("two")),
-		fileAttachment("three.txt", "text/plain", []byte("three")),
-		fileAttachment("four.txt", "text/plain", []byte("four")),
-		fileAttachment("five.txt", "text/plain", []byte("five")),
-	)
-	result := dryRunBuiltIn(t, "content-moderation", config, tooMany)
-	require.NotNil(t, result.Rejected)
-	assert.Equal(t, "moderation.too_long", result.Rejected.Code)
-	assert.Zero(t, calls)
-
-	truncated := userContent(fileAttachment("long.txt", "text/plain", []byte(strings.Repeat("a", 10001))))
-	result = dryRunBuiltIn(t, "content-moderation", config, truncated)
-	require.NotNil(t, result.Rejected)
-	assert.Equal(t, "moderation.too_long", result.Rejected.Code)
-	assert.Zero(t, calls)
-
-	unreadable := userContent(fileAttachment("broken.pdf", "application/pdf", []byte("not a PDF")))
-	result = dryRunBuiltIn(t, "content-moderation", config, unreadable)
-	require.NotNil(t, result.Rejected)
-	assert.Equal(t, "moderation.attachment_unchecked", result.Rejected.Code)
-	assert.Zero(t, calls)
 }

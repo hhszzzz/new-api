@@ -2,7 +2,9 @@ package middleware
 
 import (
 	"bytes"
+	"encoding/base64"
 	hosttypes "github.com/QuantumNous/new-api/types"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -478,4 +480,95 @@ func TestPromptAuditRecordsRequestsNoGateInspected(t *testing.T) {
 	var stored int64
 	require.NoError(t, db.Model(&model.PromptAudit{}).Where("status = ?", model.PromptAuditStatusStored).Count(&stored).Error)
 	assert.EqualValues(t, 1, stored, "an inspected request is not stored a second time")
+}
+
+func TestPromptAuditInspectsAttachmentsAndImagesWithoutPersistingBase64(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousDB := model.DB
+	db, err := gorm.Open(sqlite.Open("file:prompt_audit_media_e2e?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	model.DB = db
+	previousConfig := prompt_audit_setting.GetSetting()
+	previousWords := setting.SensitiveWordsSnapshot()
+	previousSensitiveEnabled := setting.CheckSensitiveEnabled
+	previousPromptSensitiveEnabled := setting.CheckSensitiveOnPromptEnabled
+	t.Cleanup(func() {
+		model.DB = previousDB
+		previousConfig.PublishConfig()
+		setting.SensitiveWordsFromString(strings.Join(previousWords, "\n"))
+		setting.SetCheckSensitiveEnabled(previousSensitiveEnabled)
+		setting.SetCheckSensitiveOnPromptEnabled(previousPromptSensitiveEnabled)
+	})
+
+	var receivedModerationBody string
+	modServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, readErr := io.ReadAll(r.Body)
+		require.NoError(t, readErr)
+		receivedModerationBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"omni-moderation-latest","results":[{"flagged":true,"categories":{"violence":true},"category_scores":{"violence":0.95}}]}`))
+	}))
+	t.Cleanup(modServer.Close)
+
+	configured := promptAuditMiddlewareTestConfig(modServer.URL)
+	configured.Mode = prompt_audit_setting.ModeBlocking
+	configured.InspectAttachments = true
+	configured.InspectImages = true
+	configured.Endpoints = []prompt_audit_setting.Endpoint{{
+		ID: "mod-node", Protocol: prompt_audit_setting.EndpointProtocolModeration,
+		BaseURL: modServer.URL, Model: prompt_audit_setting.DefaultModerationModel,
+		TimeoutMS: 2000, InputLimit: 4000, Concurrency: 4, Enabled: true,
+		Purpose: prompt_audit_setting.EndpointPurposeClassify, Directions: []string{"input"},
+	}}
+	configured.PublishConfig()
+
+	// 1. Document text extracted from an inline TXT attachment triggers the local wordlist gate.
+	setting.SensitiveWordsFromString("forbidden_attachment_phrase")
+	setting.SetCheckSensitiveEnabled(true)
+	setting.SetCheckSensitiveOnPromptEnabled(true)
+	docBase64 := base64.StdEncoding.EncodeToString([]byte("hello forbidden_attachment_phrase world"))
+	docBody := `{"model":"gpt-4o","messages":[{"role":"user","content":[{"type":"text","text":"please read"},{"type":"file","file":{"filename":"note.txt","file_data":"data:text/plain;base64,` + docBase64 + `"}}]}]}`
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(docBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("id", 9)
+	c.Set("username", "media-user")
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	cleanup, allowed := inspectPromptBeforeDistribution(c, &ModelRequest{Model: "gpt-4o"})
+	if cleanup != nil {
+		cleanup()
+	}
+	assert.False(t, allowed)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// 2. Inline base64 image is sent to the moderation endpoint, blocked, and NEVER persisted into ScanPayload or FullPrompt.
+	setting.SensitiveWordsFromString("")
+	setting.SetCheckSensitiveEnabled(false)
+	setting.SetCheckSensitiveOnPromptEnabled(false)
+	const secretImgB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
+	imgBody := `{"model":"gpt-4o","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + secretImgB64 + `"}}]}]}`
+	rec = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(imgBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("id", 9)
+	c.Set("username", "media-user")
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	cleanup, allowed = inspectPromptBeforeDistribution(c, &ModelRequest{Model: "gpt-4o"})
+	if cleanup != nil {
+		cleanup()
+	}
+	assert.False(t, allowed)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, receivedModerationBody, secretImgB64, "moderation endpoint must receive the inline image")
+
+	var audits []model.PromptAudit
+	require.NoError(t, db.Order("id asc").Find(&audits).Error)
+	require.Len(t, audits, 2)
+	imgAudit := audits[1]
+	assert.Equal(t, service.PromptAuditDecisionBlock, imgAudit.Decision)
+	assert.NotContains(t, string(imgAudit.ScanPayload), secretImgB64, "base64 image data must never be persisted into ScanPayload")
+	assert.NotContains(t, string(imgAudit.FullPrompt), secretImgB64, "base64 image data must never be persisted into FullPrompt")
 }

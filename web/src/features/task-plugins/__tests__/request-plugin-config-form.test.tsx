@@ -140,8 +140,8 @@ const filterPlugin: TaskPluginOption = {
 }
 
 const moderationPlugin: TaskPluginOption = {
-  key: 'content-moderation',
-  name: 'Content moderation',
+  key: 'custom-moderation',
+  name: 'Custom moderation',
   models: [],
   task: false,
   provider: false,
@@ -465,7 +465,7 @@ test('a required rule field left empty is marked on its row once a save is tried
 })
 
 test('an address without http:// or https:// shows its error and blocks the save', async () => {
-  const { user, dialog, onSave } = await openEditor('Content moderation')
+  const { user, dialog, onSave } = await openEditor('Custom moderation')
   const url = within(dialog).getByRole('textbox', {
     name: 'Moderation endpoint',
   })
@@ -480,7 +480,7 @@ test('an address without http:// or https:// shows its error and blocks the save
 })
 
 test('a key field hides what is typed until the toggle shows it', async () => {
-  const { user, dialog } = await openEditor('Content moderation')
+  const { user, dialog } = await openEditor('Custom moderation')
   const key = within(dialog).getByLabelText('API key')
   expect(key).toHaveAttribute('type', 'password')
 

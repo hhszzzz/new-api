@@ -31,6 +31,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
+  MODERATION_BASE_URL,
+  MODERATION_DEFAULT_MODEL,
   QWEN3GUARD_DEFAULT_MODEL,
   TYPESAFE_BASE_URL,
   TYPESAFE_DEFAULT_MODEL,
@@ -616,5 +618,55 @@ describe('prompt audit settings page', () => {
     expect(screen.queryByLabelText('Audit directions')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Block threshold')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Review threshold')).not.toBeInTheDocument()
+  })
+
+  test('choosing OpenAI Moderation fills defaults and saves attachment and image switches', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+    await screen.findByText('Enforcement policy')
+
+    await user.click(screen.getByRole('button', { name: 'Add audit model' }))
+    await screen.findByLabelText('Audit model purpose')
+
+    await user.selectOptions(
+      screen.getByLabelText('Audit model purpose'),
+      'moderation'
+    )
+
+    expect(screen.getByLabelText('Model')).toHaveValue(MODERATION_DEFAULT_MODEL)
+    expect(screen.getByLabelText('Base URL')).toHaveValue(MODERATION_BASE_URL)
+    expect(screen.getByLabelText('Block threshold')).toHaveValue(0)
+    expect(screen.getByLabelText('Review threshold')).toHaveValue(0)
+
+    await user.click(
+      screen.getByRole('switch', {
+        name: 'Inspect document attachments (PDF / DOCX / text)',
+      })
+    )
+    await user.click(
+      screen.getByRole('switch', { name: 'Inspect image attachments' })
+    )
+    await user.click(
+      await screen.findByRole('button', { name: 'Save settings' })
+    )
+
+    await waitFor(() => {
+      const put = apiMock.put.mock.calls.at(-1)
+      const body = put?.[1] as {
+        inspect_attachments: boolean
+        inspect_images: boolean
+        endpoints: Record<string, unknown>[]
+      }
+      expect(body.inspect_attachments).toBe(false)
+      expect(body.inspect_images).toBe(false)
+      expect(body.endpoints.at(-1)).toMatchObject({
+        protocol: 'moderation',
+        purpose: 'classify',
+        base_url: MODERATION_BASE_URL,
+        model: MODERATION_DEFAULT_MODEL,
+        block_threshold: 0,
+        review_threshold: 0,
+      })
+    })
   })
 })

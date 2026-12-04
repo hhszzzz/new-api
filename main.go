@@ -390,6 +390,9 @@ func InitResources() error {
 		if err := model.MigrateSensitiveWords(); err != nil {
 			common.SysError(common.LogText("failed to migrate sensitive words: %s", err.Error()))
 		}
+		if err := model.MigrateContentModeration(); err != nil {
+			common.SysError(common.LogText("failed to migrate content moderation: %s", err.Error()))
+		}
 	}
 	model.InitOptionMap()
 

@@ -278,6 +278,26 @@ export function EnforcementSection({
           )}
         />
         <SettingsSwitchField
+          controlId='prompt-audit-inspect-attachments'
+          checked={config.inspect_attachments ?? true}
+          onCheckedChange={(inspect_attachments) =>
+            onChange({ inspect_attachments })
+          }
+          label={t('Inspect document attachments (PDF / DOCX / text)')}
+          description={t(
+            'Extract text from attached PDF, DOCX, and plain-text/code files so wordlists and audit models inspect them too.'
+          )}
+        />
+        <SettingsSwitchField
+          controlId='prompt-audit-inspect-images'
+          checked={config.inspect_images ?? true}
+          onCheckedChange={(inspect_images) => onChange({ inspect_images })}
+          label={t('Inspect image attachments')}
+          description={t(
+            'Send inline and remote images to enabled OpenAI Moderation nodes during blocking input audits. Image bytes are never stored in audit records.'
+          )}
+        />
+        <SettingsSwitchField
           controlId='prompt-audit-blocking-latest-turn-only'
           checked={config.blocking_latest_turn_only ?? true}
           onCheckedChange={(blocking_latest_turn_only) =>
@@ -379,7 +399,7 @@ export function EnforcementSection({
             />
             <FieldDescription>
               {t(
-                'Qwen3Guard always returns its complete classification; these selections only control the blocking policy.'
+                'Audit models return their complete classification; these selections control which categories trigger blocking.'
               )}
             </FieldDescription>
           </Field>

@@ -90,6 +90,8 @@ function promptAuditConfigDraft(
     include_admins: config.include_admins ?? true,
     record_all: config.record_all ?? true,
     expand_base64: config.expand_base64 ?? true,
+    inspect_attachments: config.inspect_attachments ?? true,
+    inspect_images: config.inspect_images ?? true,
     manual_wordlist_action: config.manual_wordlist_action ?? 'block',
     enabled_categories: [...config.enabled_categories],
     controversial_block_categories: [

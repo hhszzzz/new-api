@@ -43,6 +43,8 @@ import {
   validatePromptAuditConfig,
   promptAuditNodeKind,
   promptAuditNodeKindUpdate,
+  MODERATION_BASE_URL,
+  MODERATION_DEFAULT_MODEL,
   QWEN3GUARD_DEFAULT_MODEL,
   promptAuditScoreLabel,
   promptAuditScoreRows,
@@ -760,6 +762,81 @@ describe('prompt audit TypeSafe nodes', () => {
   test('reports no score rows for a verdict that has none', () => {
     expect(promptAuditScoreRows(undefined)).toEqual([])
     expect(promptAuditScoreRows({})).toEqual([])
+  })
+
+  test('supports moderation node kind defaults and threshold rules', () => {
+    const MODERATION_NODE = {
+      ...QWEN3GUARD_NODE,
+      protocol: 'moderation' as const,
+      base_url: MODERATION_BASE_URL,
+      model: MODERATION_DEFAULT_MODEL,
+      block_threshold: 0,
+      review_threshold: 0,
+    }
+    expect(promptAuditNodeKind(MODERATION_NODE)).toBe('moderation')
+    expect(
+      promptAuditNodeKind({ purpose: 'review', protocol: 'moderation' })
+    ).toBe('review')
+
+    const toModeration = promptAuditNodeKindUpdate(
+      draftOf({ ...QWEN3GUARD_NODE, base_url: '', model: '' }),
+      'moderation'
+    )
+    expect(toModeration).toMatchObject({
+      purpose: 'classify',
+      protocol: 'moderation',
+      model: MODERATION_DEFAULT_MODEL,
+      base_url: MODERATION_BASE_URL,
+      block_threshold: 0,
+      review_threshold: 0,
+    })
+
+    // Zero thresholds trust upstream flags; valid custom thresholds are accepted.
+    expect(
+      validatePromptAuditConfig({
+        ...VALID_CONFIG,
+        endpoints: [MODERATION_NODE],
+      })
+    ).toBeNull()
+    expect(
+      validatePromptAuditConfig({
+        ...VALID_CONFIG,
+        endpoints: [
+          { ...MODERATION_NODE, review_threshold: 0.4, block_threshold: 0.8 },
+        ],
+      })
+    ).toBeNull()
+
+    // Partial zero, inverted range, or review purpose are rejected.
+    expect(
+      validatePromptAuditConfig({
+        ...VALID_CONFIG,
+        endpoints: [
+          { ...MODERATION_NODE, review_threshold: 0, block_threshold: 0.8 },
+        ],
+      })
+    ).toBe(
+      'Moderation thresholds must both be 0 or satisfy 0 < review <= block <= 1.'
+    )
+    expect(
+      validatePromptAuditConfig({
+        ...VALID_CONFIG,
+        endpoints: [
+          { ...MODERATION_NODE, review_threshold: 0.9, block_threshold: 0.6 },
+        ],
+      })
+    ).toBe(
+      'Moderation thresholds must both be 0 or satisfy 0 < review <= block <= 1.'
+    )
+    expect(
+      validatePromptAuditConfig({
+        ...VALID_CONFIG,
+        endpoints: [
+          QWEN3GUARD_NODE,
+          { ...MODERATION_NODE, id: 'mod-rev', purpose: 'review' },
+        ],
+      })
+    ).toBe('Moderation nodes must be classification nodes.')
   })
 })
 

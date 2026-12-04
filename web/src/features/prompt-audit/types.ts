@@ -84,9 +84,10 @@ export interface PromptAuditCategory {
 /**
  * How an audit node is called. 'qwen3guard' is an OpenAI-compatible guard model
  * that answers with a safety label; 'typesafe' is a TypeSafe/JEV node that
- * answers with a probability per question.
+ * answers with a probability per question; 'moderation' is an OpenAI-compatible
+ * /v1/moderations node supporting text and optional multimodal image inputs.
  */
-export type PromptAuditNodeProtocol = 'qwen3guard' | 'typesafe'
+export type PromptAuditNodeProtocol = 'qwen3guard' | 'typesafe' | 'moderation'
 export type PromptAuditEndpointPurpose = 'classify' | 'review'
 
 export interface PromptAuditEndpoint {
@@ -135,6 +136,8 @@ export interface PromptAuditConfig {
   include_admins?: boolean
   record_all?: boolean
   expand_base64?: boolean
+  inspect_attachments?: boolean
+  inspect_images?: boolean
   manual_wordlist_action: PromptWordlistAction
   enabled_categories: string[]
   controversial_block_categories: string[]

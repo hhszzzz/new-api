@@ -145,6 +145,7 @@ func TestPromptAuditRejectsEnabledSelfReferencingEndpoints(t *testing.T) {
 	for _, endpoint := range []prompt_audit_setting.Endpoint{
 		{ID: "guard", Protocol: prompt_audit_setting.EndpointProtocolQwen3Guard, BaseURL: "https://GATEWAY.example.com.:9443/v1", Enabled: true},
 		{ID: "typesafe", Protocol: prompt_audit_setting.EndpointProtocolTypeSafe, BaseURL: "http://gateway.example.com/v1", Enabled: true},
+		{ID: "moderation", Protocol: prompt_audit_setting.EndpointProtocolModeration, BaseURL: "https://gateway.example.com/v1/moderations", Enabled: true},
 	} {
 		err := rejectPromptAuditSelfReference([]prompt_audit_setting.Endpoint{endpoint})
 		require.Error(t, err, "enabled %s endpoint must not recurse through the gateway", endpoint.Protocol)
@@ -155,6 +156,41 @@ func TestPromptAuditRejectsEnabledSelfReferencingEndpoints(t *testing.T) {
 		BaseURL: "https://gateway.example.com/v1", Enabled: false,
 	}
 	assert.NoError(t, rejectPromptAuditSelfReference([]prompt_audit_setting.Endpoint{disabled}))
+}
+
+func TestPromptAuditModerationThresholdsCanResetToZero(t *testing.T) {
+	current := []prompt_audit_setting.Endpoint{{
+		ID:              "mod-1",
+		Protocol:        prompt_audit_setting.EndpointProtocolModeration,
+		BaseURL:         "https://api.openai.com/v1",
+		Model:           prompt_audit_setting.DefaultModerationModel,
+		Purpose:         prompt_audit_setting.EndpointPurposeClassify,
+		BlockThreshold:  0.80,
+		ReviewThreshold: 0.40,
+		Enabled:         true,
+	}}
+
+	// Omitting thresholds preserves stored values.
+	omitted := mergePromptAuditEndpointUpdates(current, []promptAuditEndpointUpdate{{
+		ID: "mod-1", Protocol: prompt_audit_setting.EndpointProtocolModeration,
+		BaseURL: "https://api.openai.com/v1", Model: prompt_audit_setting.DefaultModerationModel,
+		Purpose: prompt_audit_setting.EndpointPurposeClassify, Enabled: true,
+	}})
+	require.Len(t, omitted, 1)
+	assert.Equal(t, 0.80, omitted[0].BlockThreshold)
+	assert.Equal(t, 0.40, omitted[0].ReviewThreshold)
+
+	// Explicitly sending 0 resets moderation thresholds back to upstream boolean flag mode.
+	zero := 0.0
+	reset := mergePromptAuditEndpointUpdates(current, []promptAuditEndpointUpdate{{
+		ID: "mod-1", Protocol: prompt_audit_setting.EndpointProtocolModeration,
+		BaseURL: "https://api.openai.com/v1", Model: prompt_audit_setting.DefaultModerationModel,
+		Purpose: prompt_audit_setting.EndpointPurposeClassify, Enabled: true,
+		BlockThreshold: &zero, ReviewThreshold: &zero,
+	}})
+	require.Len(t, reset, 1)
+	assert.Zero(t, reset[0].BlockThreshold)
+	assert.Zero(t, reset[0].ReviewThreshold)
 }
 
 // TestPromptAuditRetiredFiltersAreRefused covers the filters the records screen

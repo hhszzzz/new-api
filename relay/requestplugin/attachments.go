@@ -20,6 +20,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pkg/requestmedia"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/tidwall/gjson"
@@ -29,14 +30,14 @@ import (
 // unchecked; text past a cap is truncated.
 const (
 	// maxDocumentBytes bounds the decoded size of a PDF or DOCX file.
-	maxDocumentBytes = 10 << 20
+	maxDocumentBytes = requestmedia.MaxDocumentBytes
 	// maxRequestTextChars bounds the attachment text read for one request,
 	// in UTF-16 code units: four attachments read whole.
-	maxRequestTextChars = 512 << 10
+	maxRequestTextChars = requestmedia.MaxRequestTextChars
 	// documentTimeout bounds reading one PDF or DOCX file.
-	documentTimeout = 3 * time.Second
+	documentTimeout = requestmedia.DocumentTimeout
 	// documentWait bounds the wait for a document slot.
-	documentWait = 5 * time.Second
+	documentWait = requestmedia.DocumentWait
 	// maxRecordedAttachments bounds the attachments of one record entry.
 	maxRecordedAttachments = 16
 	// maxFetchMedia and maxFetchMediaBytes bound the media one utils.fetch
@@ -46,7 +47,7 @@ const (
 )
 
 // documentSlots bounds the PDF and DOCX files read at once in the process.
-var documentSlots = make(chan struct{}, 2)
+var documentSlots = requestmedia.DocumentSlots
 
 // The reasons an attachment is unchecked.
 const (

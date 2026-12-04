@@ -44,6 +44,7 @@ import {
 } from '@/features/system-settings/components/settings-form-layout'
 
 import {
+  MODERATION_BASE_URL,
   promptAuditEndpointBaseURLUpdate,
   promptAuditNodeKind,
   promptAuditNodeKindUpdate,
@@ -203,6 +204,9 @@ export function AuditModelCard({
                 <NativeSelectOption value='typesafe'>
                   {t('TypeSafe JEV classification')}
                 </NativeSelectOption>
+                <NativeSelectOption value='moderation'>
+                  {t('OpenAI Moderation (/v1/moderations)')}
+                </NativeSelectOption>
                 <NativeSelectOption value='review'>
                   {t('Gray-area review model')}
                 </NativeSelectOption>
@@ -246,11 +250,7 @@ export function AuditModelCard({
               </FieldLabel>
               <Input
                 id={`prompt-audit-node-url-${index}`}
-                placeholder={
-                  nodeKind === 'typesafe'
-                    ? TYPESAFE_BASE_URL
-                    : 'https://guard.example.com/v1'
-                }
+                placeholder={promptAuditNodeURLPlaceholder(nodeKind)}
                 value={endpoint.base_url}
                 onChange={(event) =>
                   onChange(
@@ -262,13 +262,19 @@ export function AuditModelCard({
                 }
               />
               <FieldDescription>
-                {nodeKind === 'typesafe'
-                  ? t(
-                      'Address of a TypeSafe service; /v1/systemone is appended automatically.'
-                    )
-                  : t(
-                      'Address of an OpenAI-compatible service; /chat/completions is appended automatically.'
-                    )}
+                {nodeKind === 'typesafe' &&
+                  t(
+                    'Address of a TypeSafe service; /v1/systemone is appended automatically.'
+                  )}
+                {nodeKind === 'moderation' &&
+                  t(
+                    'Address of an OpenAI-compatible moderation service; /moderations is appended automatically.'
+                  )}
+                {nodeKind !== 'typesafe' &&
+                  nodeKind !== 'moderation' &&
+                  t(
+                    'Address of an OpenAI-compatible service; /chat/completions is appended automatically.'
+                  )}
               </FieldDescription>
             </Field>
           </SettingsFormGridItem>
@@ -328,31 +334,41 @@ export function AuditModelCard({
             </div>
           </SettingsFormGridItem>
 
-          {nodeKind === 'typesafe' ? (
+          {nodeKind === 'typesafe' || nodeKind === 'moderation' ? (
             <SettingsFormGridItem span='full'>
               <div className='grid gap-x-5 gap-y-6 sm:grid-cols-2'>
                 <NumberField
                   id={`prompt-audit-node-block-threshold-${index}`}
                   label={t('Block threshold')}
                   value={endpoint.block_threshold}
-                  min={0.01}
+                  min={nodeKind === 'moderation' ? 0 : 0.01}
                   max={1}
                   step={0.01}
-                  description={t(
-                    'Probability at or above which a category is Unsafe.'
-                  )}
+                  description={
+                    nodeKind === 'moderation'
+                      ? t(
+                          'Leave both thresholds at 0 to trust upstream category flags, or set 0 < review <= block <= 1 to score category_scores.'
+                        )
+                      : t('Probability at or above which a category is Unsafe.')
+                  }
                   onChange={(block_threshold) => onChange({ block_threshold })}
                 />
                 <NumberField
                   id={`prompt-audit-node-review-threshold-${index}`}
                   label={t('Review threshold')}
                   value={endpoint.review_threshold}
-                  min={0.01}
+                  min={nodeKind === 'moderation' ? 0 : 0.01}
                   max={1}
                   step={0.01}
-                  description={t(
-                    'Probability at or above which a category is Controversial.'
-                  )}
+                  description={
+                    nodeKind === 'moderation'
+                      ? t(
+                          'Optional score threshold for Controversial when custom thresholds are enabled; 0 uses upstream flags.'
+                        )
+                      : t(
+                          'Probability at or above which a category is Controversial.'
+                        )
+                  }
                   onChange={(review_threshold) =>
                     onChange({ review_threshold })
                   }
@@ -418,6 +434,13 @@ export function AuditModelCard({
 // protocol. The label key is a t('...') literal the i18n key scraper can see.
 function promptAuditNodeKindLabel(kind: PromptAuditNodeKind): string {
   if (kind === 'typesafe') return 'TypeSafe JEV classification'
+  if (kind === 'moderation') return 'OpenAI Moderation (/v1/moderations)'
   if (kind === 'review') return 'Gray-area review model'
   return 'Qwen3Guard classification'
+}
+
+function promptAuditNodeURLPlaceholder(kind: PromptAuditNodeKind): string {
+  if (kind === 'typesafe') return TYPESAFE_BASE_URL
+  if (kind === 'moderation') return MODERATION_BASE_URL
+  return 'https://guard.example.com/v1'
 }

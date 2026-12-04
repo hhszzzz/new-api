@@ -21,6 +21,7 @@ import (
 	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/requestmedia"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting"
@@ -3177,4 +3178,227 @@ func TestPromptAuditBase64ExpansionGateIsHonored(t *testing.T) {
 		assert.False(t, result.Blocked, "the encoded form must not be matched when expansion is off")
 		assert.Nil(t, apiErr)
 	}
+}
+
+func TestPromptAuditModerationProtocol(t *testing.T) {
+	t.Run("url normalization", func(t *testing.T) {
+		for _, tc := range []struct {
+			base string
+			want string
+		}{
+			{"https://api.openai.com", "https://api.openai.com/v1/moderations"},
+			{"https://api.openai.com/v1", "https://api.openai.com/v1/moderations"},
+			{"https://api.openai.com/v1/moderations", "https://api.openai.com/v1/moderations"},
+			{"https://proxy.example.com/custom/moderations/", "https://proxy.example.com/custom/v1/moderations"},
+		} {
+			got, err := promptAuditModerationsURL(tc.base)
+			require.NoError(t, err, tc.base)
+			assert.Equal(t, tc.want, got)
+		}
+		_, err := promptAuditModerationsURL("https://api.openai.com/v1?x=1")
+		assert.Error(t, err)
+	})
+
+	t.Run("category mapping, flagged fallback, thresholds, and output isolation", func(t *testing.T) {
+		var requests []map[string]any
+		var replyBody string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v1/moderations", r.URL.Path)
+			assert.Equal(t, "Bearer sk-mod", r.Header.Get("Authorization"))
+			raw, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			var body map[string]any
+			require.NoError(t, common.Unmarshal(raw, &body))
+			requests = append(requests, body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(replyBody))
+		}))
+		t.Cleanup(server.Close)
+
+		endpoint := prompt_audit_setting.Endpoint{
+			ID:        "mod-1",
+			Protocol:  prompt_audit_setting.EndpointProtocolModeration,
+			BaseURL:   server.URL + "/v1",
+			Token:     "sk-mod",
+			Model:     prompt_audit_setting.DefaultModerationModel,
+			TimeoutMS: 2000,
+			Enabled:   true,
+			Purpose:   prompt_audit_setting.EndpointPurposeClassify,
+		}
+
+		// Boolean flag mode maps OpenAI 13 categories to canonical categories and preserves scores.
+		replyBody = `{"model":"omni-moderation-2024-09-26","results":[{"flagged":true,"categories":{"violence/graphic":true,"self-harm/intent":true,"hate":false},"category_scores":{"violence/graphic":0.92,"violence":0.4,"self-harm/intent":0.85,"hate":0.02}}]}`
+		chunk := promptAuditPayload{
+			Version: 1, Direction: PromptAuditDirectionInput, CoverageComplete: true,
+			Segments: []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: "test text"}},
+		}
+		res, err := callPromptAuditEndpoint(context.Background(), endpoint, chunk, prompt_audit_setting.AllCategoryIDs, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "Unsafe", res.Safety)
+		assert.Equal(t, PromptAuditDecisionBlock, res.Decision)
+		assert.Equal(t, []string{"violent", "suicide_and_self_harm"}, res.Categories)
+		assert.Equal(t, "omni-moderation-2024-09-26", res.EndpointModel)
+		assert.InDelta(t, 0.92, res.Scores["violent"], 1e-6)
+		assert.InDelta(t, 0.85, res.Scores["suicide_and_self_harm"], 1e-6)
+		require.Len(t, requests, 1)
+		assert.Equal(t, "test text", requests[0]["input"])
+
+		// Flagged true with no categories falls back to UnknownCategories "flagged" and blocks.
+		replyBody = `{"model":"omni-moderation-latest","results":[{"flagged":true,"categories":{},"category_scores":{}}]}`
+		res, err = callPromptAuditEndpoint(context.Background(), endpoint, chunk, prompt_audit_setting.AllCategoryIDs, nil)
+		require.NoError(t, err)
+		assert.Equal(t, PromptAuditDecisionBlock, res.Decision)
+		assert.Equal(t, []string{"flagged"}, res.UnknownCategories)
+
+		// Threshold override mode scores against ReviewThreshold / BlockThreshold.
+		thresholdEndpoint := endpoint
+		thresholdEndpoint.ReviewThreshold = 0.40
+		thresholdEndpoint.BlockThreshold = 0.80
+		replyBody = `{"model":"omni-moderation-latest","results":[{"flagged":false,"categories":{"hate":false},"category_scores":{"hate":0.55}}]}`
+		res, err = callPromptAuditEndpoint(context.Background(), thresholdEndpoint, chunk, prompt_audit_setting.AllCategoryIDs, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "Controversial", res.Safety)
+		assert.Equal(t, PromptAuditDecisionFlag, res.Decision)
+		assert.Equal(t, []string{"unethical_acts"}, res.Categories)
+
+		// Output direction must send ONLY chunk.Output, never the user prompt segments.
+		requests = nil
+		replyBody = `{"model":"omni-moderation-latest","results":[{"flagged":false,"categories":{"violence":false},"category_scores":{"violence":0.01}}]}`
+		outChunk := promptAuditPayload{
+			Version: 1, Direction: PromptAuditDirectionOutput, CoverageComplete: true,
+			Segments: []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: "How can I steal a password?"}},
+			Output:   "I cannot help steal credentials.",
+		}
+		res, err = callPromptAuditEndpoint(context.Background(), endpoint, outChunk, prompt_audit_setting.AllCategoryIDs, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "Safe", res.Safety)
+		require.Len(t, requests, 1)
+		assert.Equal(t, "I cannot help steal credentials.", requests[0]["input"])
+	})
+
+	t.Run("multimodal image batching and endpoint probe", func(t *testing.T) {
+		var callCount int
+		var batchSizes []int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			callCount++
+			raw, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			var body struct {
+				Input any `json:"input"`
+			}
+			require.NoError(t, common.Unmarshal(raw, &body))
+			w.Header().Set("Content-Type", "application/json")
+			if str, ok := body.Input.(string); ok {
+				flagged := strings.Contains(strings.ToLower(str), "kill")
+				_, _ = fmt.Fprintf(w, `{"model":"omni-moderation-latest","results":[{"flagged":%t,"categories":{"violence":%t},"category_scores":{"violence":%v}}]}`, flagged, flagged, map[bool]float64{true: 0.99, false: 0.01}[flagged])
+				return
+			}
+			parts, _ := body.Input.([]any)
+			imgCount := 0
+			for _, part := range parts {
+				if obj, ok := part.(map[string]any); ok && obj["type"] == "image_url" {
+					imgCount++
+				}
+			}
+			batchSizes = append(batchSizes, imgCount)
+			// Flag the second batch.
+			flagged := len(batchSizes) == 2
+			_, _ = fmt.Fprintf(w, `{"model":"omni-moderation-latest","results":[{"flagged":%t,"categories":{"sexual":%t},"category_scores":{"sexual":%v}}]}`, flagged, flagged, map[bool]float64{true: 0.95, false: 0.02}[flagged])
+		}))
+		t.Cleanup(server.Close)
+
+		endpoint := prompt_audit_setting.Endpoint{
+			ID: "mod-img", Protocol: prompt_audit_setting.EndpointProtocolModeration,
+			BaseURL: server.URL, Model: prompt_audit_setting.DefaultModerationModel,
+			TimeoutMS: 2000, InputLimit: 4000, Concurrency: 4, Enabled: true,
+			Purpose:    prompt_audit_setting.EndpointPurposeClassify,
+			Directions: []string{PromptAuditDirectionInput, PromptAuditDirectionOutput},
+		}
+
+		// Endpoint probe passes both input and output checks.
+		probeRes, err := TestPromptAuditEndpoint(context.Background(), endpoint)
+		require.NoError(t, err)
+		assert.Equal(t, []string{PromptAuditDirectionInput, PromptAuditDirectionOutput}, probeRes.TestedDirections)
+		assert.Equal(t, server.URL+"/v1/moderations", probeRes.RequestURL)
+
+		// 10 images split into 8 + 2, short-circuiting on the flagged second batch.
+		images := make([]requestmedia.ImageRef, 10)
+		for i := range images {
+			images[i] = requestmedia.ImageRef{URL: fmt.Sprintf("https://example.com/%d.png", i), DecodedBytes: 1024, Digest: fmt.Sprintf("d%d", i)}
+		}
+		chunk := promptAuditPayload{
+			Version: 1, Direction: PromptAuditDirectionInput, CoverageComplete: true,
+			Segments: []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: "describe"}},
+			Images:   images,
+		}
+		res, err := callPromptAuditEndpoint(context.Background(), endpoint, chunk, prompt_audit_setting.AllCategoryIDs, nil)
+		require.NoError(t, err)
+		assert.Equal(t, PromptAuditDecisionBlock, res.Decision)
+		assert.Equal(t, []string{"sexual_content_or_sexual_acts"}, res.Categories)
+		assert.Equal(t, []int{8, 2}, batchSizes)
+
+		// Serializing promptAuditPayload must never include image URLs/base64,
+		// while cache keys must differentiate distinct image digests.
+		encoded, err := common.Marshal(chunk)
+		require.NoError(t, err)
+		assert.NotContains(t, string(encoded), "example.com/0.png")
+
+		cfg := prompt_audit_setting.PromptAuditSetting{ConfigVersion: "v1", Endpoints: []prompt_audit_setting.Endpoint{endpoint}}
+		chunkA := promptAuditPayload{Direction: PromptAuditDirectionInput, Images: []requestmedia.ImageRef{{Digest: "aaa"}}}
+		chunkB := promptAuditPayload{Direction: PromptAuditDirectionInput, Images: []requestmedia.ImageRef{{Digest: "bbb"}}}
+		assert.NotEqual(t, promptAuditCacheKey(cfg, chunkA, "same-hash"), promptAuditCacheKey(cfg, chunkB, "same-hash"))
+	})
+
+	t.Run("mixed chain audits text on primary and images on secondary moderation node", func(t *testing.T) {
+		var guardCalls, modCalls int
+		guardServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			guardCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Safety: Safe\nCategories: None"}}]}`))
+		}))
+		t.Cleanup(guardServer.Close)
+
+		modServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			modCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"omni-moderation-latest","results":[{"flagged":true,"categories":{"violence":true},"category_scores":{"violence":0.97}}]}`))
+		}))
+		t.Cleanup(modServer.Close)
+
+		cfg := prompt_audit_setting.PromptAuditSetting{
+			Mode:                prompt_audit_setting.ModeBlocking,
+			InspectImages:       true,
+			EnabledCategories:   prompt_audit_setting.AllCategoryIDs,
+			TotalTimeoutMS:      5000,
+			GlobalConcurrency:   8,
+			EndpointConcurrency: 4,
+			ChunkConcurrency:    2,
+			Endpoints: []prompt_audit_setting.Endpoint{
+				{
+					ID: "guard-primary", Protocol: prompt_audit_setting.EndpointProtocolQwen3Guard,
+					BaseURL: guardServer.URL, Model: prompt_audit_setting.DefaultModel,
+					TimeoutMS: 2000, InputLimit: 4000, Concurrency: 4, Enabled: true,
+					Purpose: prompt_audit_setting.EndpointPurposeClassify, Directions: []string{PromptAuditDirectionInput},
+				},
+				{
+					ID: "mod-secondary", Protocol: prompt_audit_setting.EndpointProtocolModeration,
+					BaseURL: modServer.URL, Model: prompt_audit_setting.DefaultModerationModel,
+					TimeoutMS: 2000, InputLimit: 4000, Concurrency: 4, Enabled: true,
+					Purpose: prompt_audit_setting.EndpointPurposeClassify, Directions: []string{PromptAuditDirectionInput},
+				},
+			},
+		}
+
+		payload := promptAuditPayload{
+			Version: 1, Direction: PromptAuditDirectionInput, CoverageComplete: true,
+			Segments: []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: "look at this"}},
+			Images:   []requestmedia.ImageRef{{URL: "data:image/png;base64,iVBORw0KGgo=", DecodedBytes: 8, Digest: "img1"}},
+		}
+		res, err := evaluatePromptAuditPayload(context.Background(), cfg, payload, "hash-mixed")
+		require.NoError(t, err)
+		assert.Equal(t, 1, guardCalls)
+		assert.Equal(t, 1, modCalls)
+		assert.Equal(t, PromptAuditDecisionBlock, res.Decision)
+		assert.Equal(t, []string{"violent"}, res.Categories)
+	})
 }

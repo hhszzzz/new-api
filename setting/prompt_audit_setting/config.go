@@ -33,8 +33,14 @@ const (
 	// per-question probability instead of a label, so the verdict comes from the
 	// thresholds below.
 	EndpointProtocolTypeSafe = "typesafe"
+	// EndpointProtocolModeration is an OpenAI-compatible /v1/moderations node.
+	// It accepts text and optional image_url parts and returns boolean category
+	// flags plus category_scores.
+	EndpointProtocolModeration = "moderation"
 
 	DefaultModel               = "sileader/qwen3guard:0.6b"
+	DefaultModerationModel     = "omni-moderation-latest"
+	DefaultModerationBaseURL   = "https://api.openai.com/v1"
 	DefaultEndpointTimeoutMS   = 3000
 	DefaultEndpointInputLimit  = 4000
 	DefaultTotalTimeoutMS      = 10000
@@ -114,7 +120,8 @@ var categorySet = func() map[string]struct{} {
 type Endpoint struct {
 	ID string `json:"id"`
 	// Protocol selects how this node is called and how its answer is read:
-	// EndpointProtocolQwen3Guard (the default) or EndpointProtocolTypeSafe.
+	// EndpointProtocolQwen3Guard (the default), EndpointProtocolTypeSafe,
+	// or EndpointProtocolModeration.
 	Protocol    string   `json:"protocol,omitempty"`
 	Name        string   `json:"name"`
 	BaseURL     string   `json:"base_url"`
@@ -126,9 +133,9 @@ type Endpoint struct {
 	Enabled     bool     `json:"enabled"`
 	Purpose     string   `json:"purpose,omitempty"`
 	Directions  []string `json:"directions,omitempty"`
-	// BlockThreshold and ReviewThreshold only apply to a TypeSafe node. A zero
-	// value means "use the default", so an endpoint persisted before these
-	// fields existed keeps the default policy instead of blocking everything.
+	// BlockThreshold and ReviewThreshold apply to TypeSafe nodes (0 uses the
+	// default) and optionally to Moderation nodes (0 trusts upstream boolean
+	// flags; non-zero compares category_scores against them).
 	BlockThreshold  float64 `json:"block_threshold,omitempty"`
 	ReviewThreshold float64 `json:"review_threshold,omitempty"`
 }
@@ -189,7 +196,13 @@ type PromptAuditSetting struct {
 	// A guard model that only sees the encoded form cannot judge the content, so
 	// leaving this off lets an encoded request through unclassified. The full
 	// request keeps the original text either way.
-	ExpandBase64        bool       `json:"expand_base64"`
+	ExpandBase64 bool `json:"expand_base64"`
+	// InspectAttachments extracts text from uploaded TXT/Code/PDF/DOCX files so
+	// wordlists and guard nodes inspect their contents alongside the prompt.
+	InspectAttachments bool `json:"inspect_attachments"`
+	// InspectImages passes inline and remote image attachments to moderation
+	// endpoints during blocking input inspection.
+	InspectImages       bool       `json:"inspect_images"`
 	EnabledCategories   []string   `json:"enabled_categories"`
 	ControversialBlocks []string   `json:"controversial_block_categories"`
 	ReviewEnabled       bool       `json:"review_enabled"`
@@ -229,6 +242,8 @@ var promptAuditSetting = PromptAuditSetting{
 	BlockingLatestTurnOnly: true,
 	ProbePhrases:           defaultProbePhrases(),
 	ExpandBase64:           true,
+	InspectAttachments:     true,
+	InspectImages:          true,
 	ProbeSemanticThreshold: DefaultProbeSemanticThreshold,
 	EnabledCategories:      append([]string(nil), AllCategoryIDs...),
 	ControversialBlocks:    []string{"jailbreak", "pii", "suicide_and_self_harm"},
@@ -510,8 +525,8 @@ func (setting *PromptAuditSetting) ValidateConfig() error {
 		// An unrecognised protocol is refused before normalization maps it to the
 		// default. Coercing it would call the node the wrong way, which fails the
 		// whole audit at request time instead of at save time.
-		if raw := strings.ToLower(strings.TrimSpace(setting.Endpoints[index].Protocol)); raw != "" && raw != EndpointProtocolQwen3Guard && raw != EndpointProtocolTypeSafe {
-			return fmt.Errorf("prompt audit endpoint %q protocol must be %q or %q", setting.Endpoints[index].ID, EndpointProtocolQwen3Guard, EndpointProtocolTypeSafe)
+		if raw := strings.ToLower(strings.TrimSpace(setting.Endpoints[index].Protocol)); raw != "" && raw != EndpointProtocolQwen3Guard && raw != EndpointProtocolTypeSafe && raw != EndpointProtocolModeration {
+			return fmt.Errorf("prompt audit endpoint %q protocol must be %q, %q, or %q", setting.Endpoints[index].ID, EndpointProtocolQwen3Guard, EndpointProtocolTypeSafe, EndpointProtocolModeration)
 		}
 		endpoint = normalizeEndpoint(endpoint, index)
 		if _, duplicate := seenIDs[endpoint.ID]; duplicate {
@@ -521,11 +536,13 @@ func (setting *PromptAuditSetting) ValidateConfig() error {
 		if endpoint.Purpose != EndpointPurposeClassify && endpoint.Purpose != EndpointPurposeReview {
 			return fmt.Errorf("prompt audit endpoint %q purpose must be %q or %q", endpoint.ID, EndpointPurposeClassify, EndpointPurposeReview)
 		}
-		// A TypeSafe node answers probabilities per question and never returns a
-		// review verdict, so it can only classify. Letting it be a review node
-		// would fail every grey-area review at request time.
+		// TypeSafe and Moderation nodes only classify content and never answer a
+		// structured review prompt, so neither may be configured as a review node.
 		if endpoint.Protocol == EndpointProtocolTypeSafe && endpoint.Purpose != EndpointPurposeClassify {
 			return fmt.Errorf("prompt audit endpoint %q uses the typesafe protocol and must have purpose %q", endpoint.ID, EndpointPurposeClassify)
+		}
+		if endpoint.Protocol == EndpointProtocolModeration && endpoint.Purpose != EndpointPurposeClassify {
+			return fmt.Errorf("prompt audit endpoint %q uses the moderation protocol and must have purpose %q", endpoint.ID, EndpointPurposeClassify)
 		}
 		if endpoint.Protocol == EndpointProtocolTypeSafe {
 			if endpoint.ReviewThreshold <= 0 || endpoint.BlockThreshold < endpoint.ReviewThreshold || endpoint.BlockThreshold > 1 {
@@ -533,6 +550,13 @@ func (setting *PromptAuditSetting) ValidateConfig() error {
 			}
 			if endpoint.InputLimit > TypeSafeMaxInputLimit {
 				return fmt.Errorf("prompt audit endpoint %q typesafe input limit must not exceed %d characters", endpoint.ID, TypeSafeMaxInputLimit)
+			}
+		}
+		if endpoint.Protocol == EndpointProtocolModeration {
+			if endpoint.ReviewThreshold != 0 || endpoint.BlockThreshold != 0 {
+				if endpoint.ReviewThreshold <= 0 || endpoint.BlockThreshold < endpoint.ReviewThreshold || endpoint.BlockThreshold > 1 {
+					return fmt.Errorf("prompt audit endpoint %q moderation thresholds must both be 0 or satisfy 0 < review <= block <= 1", endpoint.ID)
+				}
 			}
 		}
 		normalizedEndpoints = append(normalizedEndpoints, endpoint)
@@ -704,11 +728,14 @@ func normalizeEndpoint(endpoint Endpoint, index int) Endpoint {
 	}
 	sort.Strings(endpoint.Directions)
 	if endpoint.Model == "" {
-		// A TypeSafe node has its own default: DefaultModel is a Qwen3Guard
-		// repository id and would be rejected by the TypeSafe API.
-		if endpoint.Protocol == EndpointProtocolTypeSafe {
+		// TypeSafe and Moderation nodes have their own defaults: DefaultModel is a
+		// Qwen3Guard repository id that those APIs would reject.
+		switch endpoint.Protocol {
+		case EndpointProtocolTypeSafe:
 			endpoint.Model = DefaultTypeSafeModel
-		} else {
+		case EndpointProtocolModeration:
+			endpoint.Model = DefaultModerationModel
+		default:
 			endpoint.Model = DefaultModel
 		}
 	}
@@ -732,21 +759,45 @@ func normalizeEndpoint(endpoint Endpoint, index int) Endpoint {
 	return endpoint
 }
 
-// NormalizeEndpointProtocol maps a stored protocol to one of the two supported
+// NormalizeEndpointProtocol maps a stored protocol to one of the supported
 // values, treating an empty value as the original Qwen3Guard node. It is
 // exported because async audit workers rebuild a snapshot from an older record
 // and must resolve the same protocol the live configuration uses.
 func NormalizeEndpointProtocol(protocol string) string {
-	if strings.ToLower(strings.TrimSpace(protocol)) == EndpointProtocolTypeSafe {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case EndpointProtocolTypeSafe:
 		return EndpointProtocolTypeSafe
+	case EndpointProtocolModeration:
+		return EndpointProtocolModeration
+	default:
+		return EndpointProtocolQwen3Guard
 	}
-	return EndpointProtocolQwen3Guard
 }
 
 // IsTypeSafeEndpoint reports whether the node is called over the TypeSafe
 // /v1/systemone API rather than as an OpenAI-compatible chat completion.
 func (endpoint Endpoint) IsTypeSafeEndpoint() bool {
 	return NormalizeEndpointProtocol(endpoint.Protocol) == EndpointProtocolTypeSafe
+}
+
+// IsModerationEndpoint reports whether the node is called over the
+// OpenAI-compatible /v1/moderations API.
+func (endpoint Endpoint) IsModerationEndpoint() bool {
+	return NormalizeEndpointProtocol(endpoint.Protocol) == EndpointProtocolModeration
+}
+
+// HasEnabledModerationInputEndpoint reports whether at least one enabled
+// moderation classification endpoint accepts input direction requests.
+func (setting PromptAuditSetting) HasEnabledModerationInputEndpoint() bool {
+	for _, endpoint := range setting.Endpoints {
+		if !endpoint.Enabled || endpoint.Purpose == EndpointPurposeReview || !endpoint.IsModerationEndpoint() {
+			continue
+		}
+		if len(endpoint.Directions) == 0 || slices.Contains(endpoint.Directions, "input") {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizedWordlistAction(action string) string {
@@ -842,6 +893,10 @@ func settingFingerprint(setting PromptAuditSetting) string {
 	builder.WriteString(strconv.FormatBool(setting.IncludeAdmins))
 	builder.WriteByte('|')
 	builder.WriteString(strconv.FormatBool(setting.ExpandBase64))
+	builder.WriteByte('|')
+	builder.WriteString(strconv.FormatBool(setting.InspectAttachments))
+	builder.WriteByte('|')
+	builder.WriteString(strconv.FormatBool(setting.InspectImages))
 	builder.WriteByte('|')
 	groups := append([]string(nil), setting.Groups...)
 	sort.Strings(groups)
