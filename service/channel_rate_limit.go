@@ -331,6 +331,7 @@ func AppendChannelRateLimitAdminInfo(c *gin.Context, other *model.LogOther) {
 
 type ChannelRateLimitGuard struct {
 	channelID   int
+	scopeKey    string
 	userId      int
 	leaseID     string
 	requestID   string
@@ -372,13 +373,20 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 	if c == nil || channel == nil || channel.Id <= 0 {
 		return nil, true
 	}
+	rateLimits := channel.AggregateRateLimits
 	rpmLimit := configuredLimit(channel.RpmLimit)
 	concurrencyLimit := configuredLimit(channel.ConcurrencyLimit)
+	userRateLimits := channel.UserRateLimits
+	if rateLimits != nil {
+		rpmLimit = rateLimits.RPMLimit
+		concurrencyLimit = rateLimits.ConcurrencyLimit
+		userRateLimits = rateLimits.UserRateLimits
+	}
 	userId := c.GetInt("id")
 	userRPMLimit := 0
 	userConcurrencyLimit := 0
 	priority := 0
-	if override, ok := channel.UserRateLimits.ForUser(userId); ok {
+	if override, ok := userRateLimits.ForUser(userId); ok {
 		userRPMLimit = configuredLimit(override.RPMLimit)
 		userConcurrencyLimit = configuredLimit(override.ConcurrencyLimit)
 		priority = override.Priority
@@ -388,6 +396,7 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 	}
 
 	observation := channelRateLimitObservation(c)
+	scopeKey := channelRateLimitScopeKey(channel)
 	snapshot := channelRateLimitSnapshot{
 		ChannelID:            channel.Id,
 		UserId:               userId,
@@ -450,13 +459,23 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 				refreshWarned = true
 			}
 		}
+		currentRateLimits := currentChannel.AggregateRateLimits
+		currentRPMLimit := configuredLimit(currentChannel.RpmLimit)
 		currentConcurrencyLimit := configuredLimit(currentChannel.ConcurrencyLimit)
+		currentUserRateLimits := currentChannel.UserRateLimits
+		if currentRateLimits != nil {
+			currentRPMLimit = currentRateLimits.RPMLimit
+			currentConcurrencyLimit = currentRateLimits.ConcurrencyLimit
+			currentUserRateLimits = currentRateLimits.UserRateLimits
+		}
+		currentUserRPMLimit := 0
 		currentUserConcurrencyLimit := 0
-		if override, ok := currentChannel.UserRateLimits.ForUser(userId); ok {
+		if override, ok := currentUserRateLimits.ForUser(userId); ok {
+			currentUserRPMLimit = configuredLimit(override.RPMLimit)
 			currentUserConcurrencyLimit = configuredLimit(override.ConcurrencyLimit)
 		}
-		userConcurrencyLimits := make(map[int]int, len(currentChannel.UserRateLimits))
-		for _, override := range currentChannel.UserRateLimits {
+		userConcurrencyLimits := make(map[int]int, len(currentUserRateLimits))
+		for _, override := range currentUserRateLimits {
 			userConcurrencyLimits[override.UserId] = configuredLimit(override.ConcurrencyLimit)
 		}
 		userConcurrencyLimitsJSON, marshalErr := common.Marshal(userConcurrencyLimits)
@@ -465,12 +484,12 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 			return nil, true
 		}
 		ctx := c.Request.Context()
-		resultValue, err := client.Eval(ctx, channelAdmissionAcquireScript, channelRateLimitKeys(channel.Id, userId),
-			leaseID, rpmLimit, currentConcurrencyLimit, userRPMLimit, currentUserConcurrencyLimit,
+		resultValue, err := client.Eval(ctx, channelAdmissionAcquireScript, channelRateLimitKeysForChannel(channel, userId),
+			leaseID, currentRPMLimit, currentConcurrencyLimit, currentUserRPMLimit, currentUserConcurrencyLimit,
 			channelConcurrencyLeaseTTL.Milliseconds(), priority, userId,
 			policy.MaxWaitingTotal, policy.MaxWaitingPerUser, channelAdmissionWaitTTL.Milliseconds(),
 			policy.SoupMode, *policy.SoupAfterMs, policy.SoupIntervalMs, policy.SoupRatioPercent,
-			boolInt(options.NoWait), fmt.Sprintf("channel_rate_limit:{channel:%d}", channel.Id), channelAdmissionMetricsTTL.Milliseconds(), channelAdmissionMaximumPrunes, string(userConcurrencyLimitsJSON)).Result()
+			boolInt(options.NoWait), "channel_rate_limit:{"+scopeKey+"}", channelAdmissionMetricsTTL.Milliseconds(), channelAdmissionMaximumPrunes, string(userConcurrencyLimitsJSON)).Result()
 		result, validResult := resultValue.([]any)
 		if err != nil || !validResult || len(result) != 6 {
 			if ctx.Err() != nil {
@@ -501,6 +520,7 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 			}
 			guard := &ChannelRateLimitGuard{
 				channelID:   channel.Id,
+				scopeKey:    scopeKey,
 				userId:      userId,
 				requestID:   c.GetString(common.RequestIdKey),
 				leaseTTL:    channelConcurrencyLeaseTTL,
@@ -626,7 +646,7 @@ func removeChannelAdmissionWaiter(client *redis.Client, channel *model.Channel, 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = client.Eval(ctx, channelAdmissionRemoveWaiterScript, channelRateLimitKeys(channel.Id, userID), leaseID, member, reason, channelAdmissionMetricsTTL.Milliseconds()).Err()
+	_ = client.Eval(ctx, channelAdmissionRemoveWaiterScript, channelRateLimitKeysForChannel(channel, userID), leaseID, member, reason, channelAdmissionMetricsTTL.Milliseconds()).Err()
 }
 
 const channelAdmissionAcquireScript = `
@@ -914,7 +934,7 @@ func (g *ChannelRateLimitGuard) Release() {
 if tonumber(ARGV[2]) == 1 then redis.call('ZREM', KEYS[1], ARGV[1]) end
 if tonumber(ARGV[3]) == 1 then redis.call('ZREM', KEYS[2], ARGV[1]) end
 redis.call('HDEL', KEYS[3], ARGV[1])
-return 1`, channelRateLimitActiveKeys(g.channelID, g.userId), g.leaseID, boolInt(g.totalLease), boolInt(g.userLease)).Err(); err != nil {
+return 1`, channelRateLimitActiveKeysForScope(g.rateLimitScopeKey(), g.userId), g.leaseID, boolInt(g.totalLease), boolInt(g.userLease)).Err(); err != nil {
 			g.observation.noteRedisFailOpen("release")
 			common.SysError(fmt.Sprintf("failed to release channel concurrency lease: channel=%d user=%d request=%s error=%s", g.channelID, g.userId, g.requestID, err.Error()))
 			return
@@ -951,7 +971,7 @@ if tonumber(ARGV[4]) == 1 then
   redis.call('ZADD', KEYS[2], now_ms, ARGV[1])
   redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[2]) * 2)
 end
-return 1`, channelRateLimitActiveKeys(g.channelID, g.userId), g.leaseID, g.leaseTTL.Milliseconds(), boolInt(g.totalLease), boolInt(g.userLease)).Int()
+return 1`, channelRateLimitActiveKeysForScope(g.rateLimitScopeKey(), g.userId), g.leaseID, g.leaseTTL.Milliseconds(), boolInt(g.totalLease), boolInt(g.userLease)).Int()
 				cancel()
 				if err != nil || result != 1 {
 					g.observation.noteRedisFailOpen("renew")
@@ -993,7 +1013,18 @@ func NewChannelRateLimitError(c *gin.Context) *hosttypes.NewAPIError {
 }
 
 func channelRateLimitKeys(channelID, userId int) []string {
-	tag := fmt.Sprintf("{channel:%d}", channelID)
+	return channelRateLimitKeysForScope(channelRateLimitScopeKeyForID(channelID), userId)
+}
+
+func channelRateLimitKeysForChannel(channel *model.Channel, userId int) []string {
+	if channel == nil {
+		return nil
+	}
+	return channelRateLimitKeysForScope(channelRateLimitScopeKey(channel), userId)
+}
+
+func channelRateLimitKeysForScope(scopeKey string, userId int) []string {
+	tag := "{" + scopeKey + "}"
 	return []string{
 		"channel_rate_limit:" + tag + ":rpm",
 		"channel_rate_limit:" + tag + ":active",
@@ -1012,7 +1043,11 @@ func channelRateLimitKeys(channelID, userId int) []string {
 }
 
 func channelRateLimitActiveKeys(channelID, userId int) []string {
-	tag := fmt.Sprintf("{channel:%d}", channelID)
+	return channelRateLimitActiveKeysForScope(channelRateLimitScopeKeyForID(channelID), userId)
+}
+
+func channelRateLimitActiveKeysForScope(scopeKey string, userId int) []string {
+	tag := "{" + scopeKey + "}"
 	return []string{
 		"channel_rate_limit:" + tag + ":active",
 		fmt.Sprintf("channel_rate_limit:%s:active:user:%d", tag, userId),
@@ -1022,4 +1057,25 @@ func channelRateLimitActiveKeys(channelID, userId int) []string {
 
 func channelConcurrencyKey(channelID int) string {
 	return channelRateLimitActiveKeys(channelID, 0)[0]
+}
+
+func channelRateLimitScopeKey(channel *model.Channel) string {
+	if channel != nil && channel.AggregateId != nil && *channel.AggregateId > 0 {
+		return fmt.Sprintf("aggregate:%d", *channel.AggregateId)
+	}
+	if channel == nil {
+		return "channel:0"
+	}
+	return channelRateLimitScopeKeyForID(channel.Id)
+}
+
+func channelRateLimitScopeKeyForID(channelID int) string {
+	return fmt.Sprintf("channel:%d", channelID)
+}
+
+func (g *ChannelRateLimitGuard) rateLimitScopeKey() string {
+	if g.scopeKey != "" {
+		return g.scopeKey
+	}
+	return channelRateLimitScopeKeyForID(g.channelID)
 }

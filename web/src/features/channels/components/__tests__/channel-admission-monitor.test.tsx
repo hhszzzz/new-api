@@ -238,6 +238,64 @@ it('focuses the live panel and admissions chart on RPM for RPM-only channels', a
   queryClient.clear()
 })
 
+it('uses aggregate effective limits in the admission monitor for an aggregate child', async () => {
+  const child = {
+    id: 8,
+    aggregate_id: 4,
+    name: 'aggregate-child',
+    concurrency_limit: 12,
+    rpm_limit: 100,
+    priority: 0,
+    settings: '{}',
+    user_rate_limits: [{ user_id: 7, username: 'root', rpm_limit: 20 }],
+  } as unknown as Channel
+
+  vi.spyOn(channelApi, 'getChannelAdmissionStats').mockResolvedValue({
+    success: true,
+    data: {
+      channel_id: 8,
+      rate_limit_scope: 'aggregate',
+      rate_limit_scope_id: 4,
+      rpm_limit: 5,
+      concurrency_limit: 2,
+      user_rate_limits: [{ user_id: 7, username: 'root', rpm_limit: 1 }],
+      window_start_ms: 0,
+      window_end_ms: 0,
+      bucket_seconds: 60,
+      active: 2,
+      active_users: 1,
+      active_user_list: [],
+      rpm: 1,
+      rpm_users: [{ user_id: 7, username: 'root', count: 1 }],
+      waiting: 0,
+      oldest_wait_ms: 0,
+      wait_p50_ms: 0,
+      wait_p95_ms: 0,
+      grants: 1,
+      waited_grants: 0,
+      soup_grants: 0,
+      priority_grants: 0,
+      queue_full: 0,
+      timeouts: 0,
+      waiting_users: [],
+      waiting_requests: [],
+      minute_series: [],
+    },
+  })
+
+  const { queryClient } = await renderMonitor([child], 8, child)
+
+  expect(
+    await screen.findByText(
+      (_, element) => element?.textContent?.trim() === 'Concurrency 2'
+    )
+  ).toBeVisible()
+  expect(
+    screen.getByText((_, element) => element?.textContent?.trim() === 'RPM 5')
+  ).toBeVisible()
+  queryClient.clear()
+})
+
 it('prefers hydrated usernames from getChannel when the channel list omits them', async () => {
   const listChannel = {
     id: 4,

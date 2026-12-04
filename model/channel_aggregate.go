@@ -19,6 +19,15 @@ const (
 	ChannelAggregateBalanceModeShared = "shared"
 )
 
+// ChannelAggregateRateLimits is the effective, shared rate-limit policy for
+// all channels in one aggregate. Positive member limits use the strictest
+// value; the highest configured per-user priority is used for queue ordering.
+type ChannelAggregateRateLimits struct {
+	RPMLimit         int
+	ConcurrencyLimit int
+	UserRateLimits   ChannelUserRateLimits
+}
+
 type ChannelAggregate struct {
 	Id                  int    `json:"id"`
 	Name                string `json:"name" gorm:"type:varchar(191);not null;uniqueIndex"`
@@ -266,6 +275,7 @@ func clearChannelAggregateSnapshots(channel *Channel) {
 	channel.AggregateProxy = ""
 	channel.AggregateClientPolicy = ""
 	channel.AggregateHeaderOverride = ""
+	channel.AggregateRateLimits = nil
 }
 
 func applyChannelAggregateSnapshot(channel *Channel, aggregate ChannelAggregate) {
@@ -302,6 +312,72 @@ func HydrateChannelAggregateSnapshots(channels []*Channel) error {
 	if err := DB.Where("id IN ?", ids).Find(&aggregates).Error; err != nil {
 		return err
 	}
+	aggregateRateLimits := make(map[int]*ChannelAggregateRateLimits, len(ids))
+	for _, id := range ids {
+		aggregateRateLimits[id] = &ChannelAggregateRateLimits{
+			UserRateLimits: make(ChannelUserRateLimits, 0),
+		}
+	}
+	var members []Channel
+	if err := DB.Model(&Channel{}).
+		Select("aggregate_id, rpm_limit, concurrency_limit, user_rate_limits").
+		Where("aggregate_id IN ?", ids).
+		Find(&members).Error; err != nil {
+		return err
+	}
+	aggregateUserLimits := make(map[int]map[int]ChannelUserRateLimit, len(ids))
+	for _, id := range ids {
+		aggregateUserLimits[id] = make(map[int]ChannelUserRateLimit)
+	}
+	for index := range members {
+		member := &members[index]
+		if member.AggregateId == nil {
+			continue
+		}
+		aggregateID := *member.AggregateId
+		policy := aggregateRateLimits[aggregateID]
+		if policy == nil {
+			continue
+		}
+		if member.RpmLimit != nil && *member.RpmLimit > 0 && (policy.RPMLimit == 0 || *member.RpmLimit < policy.RPMLimit) {
+			policy.RPMLimit = *member.RpmLimit
+		}
+		if member.ConcurrencyLimit != nil && *member.ConcurrencyLimit > 0 && (policy.ConcurrencyLimit == 0 || *member.ConcurrencyLimit < policy.ConcurrencyLimit) {
+			policy.ConcurrencyLimit = *member.ConcurrencyLimit
+		}
+		for _, limit := range member.UserRateLimits {
+			limitsByUser := aggregateUserLimits[aggregateID]
+			merged, exists := limitsByUser[limit.UserId]
+			if !exists {
+				merged = ChannelUserRateLimit{UserId: limit.UserId, Priority: limit.Priority}
+			} else {
+				merged.Priority = max(merged.Priority, limit.Priority)
+			}
+			if limit.RPMLimit != nil && *limit.RPMLimit > 0 && (merged.RPMLimit == nil || *limit.RPMLimit < *merged.RPMLimit) {
+				merged.RPMLimit = common.GetPointer(*limit.RPMLimit)
+			}
+			if limit.ConcurrencyLimit != nil && *limit.ConcurrencyLimit > 0 && (merged.ConcurrencyLimit == nil || *limit.ConcurrencyLimit < *merged.ConcurrencyLimit) {
+				merged.ConcurrencyLimit = common.GetPointer(*limit.ConcurrencyLimit)
+			}
+			limitsByUser[limit.UserId] = merged
+		}
+	}
+	for aggregateID, limitsByUser := range aggregateUserLimits {
+		policy := aggregateRateLimits[aggregateID]
+		for _, limit := range limitsByUser {
+			policy.UserRateLimits = append(policy.UserRateLimits, limit)
+		}
+		slices.SortFunc(policy.UserRateLimits, func(left, right ChannelUserRateLimit) int {
+			switch {
+			case left.UserId < right.UserId:
+				return -1
+			case left.UserId > right.UserId:
+				return 1
+			default:
+				return 0
+			}
+		})
+	}
 	byId := make(map[int]ChannelAggregate, len(aggregates))
 	for _, aggregate := range aggregates {
 		byId[aggregate.Id] = aggregate
@@ -316,6 +392,7 @@ func HydrateChannelAggregateSnapshots(channels []*Channel) error {
 			continue
 		}
 		applyChannelAggregateSnapshot(channel, aggregate)
+		channel.AggregateRateLimits = aggregateRateLimits[aggregate.Id]
 	}
 	return nil
 }

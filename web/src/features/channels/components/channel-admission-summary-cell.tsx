@@ -128,7 +128,8 @@ export function ChannelAdmissionSummaryCell(props: { channel: Channel }) {
   const formatCount = (value: number | undefined) =>
     value === undefined ? '—' : formatCompactNumber(value, locale)
 
-  const concurrencyLimit = channel.concurrency_limit ?? 0
+  const concurrencyLimit =
+    stats?.concurrency_limit ?? channel.concurrency_limit ?? 0
   const active = stats?.active ?? 0
   const activeCount = hasStats ? formatCount(active) : '—'
   const activeText =
@@ -140,8 +141,8 @@ export function ChannelAdmissionSummaryCell(props: { channel: Channel }) {
   const activeUsers = stats?.active_user_list ?? []
   const activePreview = activeUsers.slice(0, 5)
 
-  const rpmLimit = channel.rpm_limit ?? 0
-  const userLimits = channel.user_rate_limits ?? []
+  const rpmLimit = stats?.rpm_limit ?? channel.rpm_limit ?? 0
+  const userLimits = stats?.user_rate_limits ?? channel.user_rate_limits ?? []
   const control = effectiveAdmissionControl(channel)
   const hasQueue = hasAdmissionQueue(channel)
   const rpm = stats?.rpm ?? 0

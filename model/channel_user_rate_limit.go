@@ -16,7 +16,7 @@ const maxChannelUserRateLimits = 500
 const maxChannelUserPriority = math.MaxInt32
 
 // ChannelUserRateLimit is a per-user override of the channel-wide request
-// limits. It applies only to the channel that owns it.
+// limits. Aggregate members combine positive overrides into one shared policy.
 type ChannelUserRateLimit struct {
 	UserId           int    `json:"user_id"`
 	Username         string `json:"username,omitempty" gorm:"-"`

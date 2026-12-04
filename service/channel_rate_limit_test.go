@@ -504,6 +504,66 @@ func TestQueuedChannelAdmissionUsesCurrentUserConcurrencyLimit(t *testing.T) {
 	occupant.Release()
 }
 
+func TestQueuedChannelAdmissionUsesCurrentAggregateRPMLimit(t *testing.T) {
+	env := useChannelRateLimitMiniRedis(t)
+	aggregateID := 6220
+	initialLimits := &model.ChannelAggregateRateLimits{
+		RPMLimit:         10,
+		ConcurrencyLimit: 1,
+	}
+	occupantChannel := &model.Channel{Id: 622, AggregateId: &aggregateID, AggregateRateLimits: initialLimits}
+	queuedChannel := &model.Channel{Id: 6221, AggregateId: &aggregateID, AggregateRateLimits: initialLimits}
+	occupant, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 742), occupantChannel)
+	require.True(t, allowed)
+	require.NotNil(t, occupant)
+
+	var currentChannelMu sync.RWMutex
+	currentChannel := queuedChannel
+	result := make(chan bool, 1)
+	go func() {
+		_, ok := AcquireChannelRateLimit(
+			channelRateLimitTestContextForUser(t.Context(), 743),
+			queuedChannel,
+			ChannelRateLimitOptions{
+				WaitTimeout: time.Second,
+				RefreshChannel: func() (*model.Channel, error) {
+					currentChannelMu.RLock()
+					defer currentChannelMu.RUnlock()
+					return currentChannel, nil
+				},
+			},
+		)
+		result <- ok
+	}()
+	queueKey := channelRateLimitKeysForChannel(queuedChannel, 0)[4]
+	require.Eventually(t, func() bool {
+		count, err := env.client.ZCard(t.Context(), queueKey).Result()
+		return err == nil && count == 1
+	}, time.Second, 5*time.Millisecond)
+
+	currentChannelMu.Lock()
+	currentChannel = &model.Channel{
+		Id:          queuedChannel.Id,
+		AggregateId: &aggregateID,
+		AggregateRateLimits: &model.ChannelAggregateRateLimits{
+			RPMLimit:         1,
+			ConcurrencyLimit: 1,
+		},
+	}
+	currentChannelMu.Unlock()
+	occupant.Release()
+
+	select {
+	case ok := <-result:
+		assert.False(t, ok, "the queued request must use the tightened aggregate RPM cap")
+	case <-time.After(time.Second):
+		t.Fatal("queued request did not recheck the aggregate RPM limit")
+	}
+	count, err := env.client.HGet(t.Context(), channelRateLimitKeysForChannel(queuedChannel, 0)[0], "count").Int()
+	require.NoError(t, err)
+	assert.Equal(t, 1, count, "a queued request rejected by the refreshed RPM limit must not consume RPM")
+}
+
 func TestChannelAdmissionPrunesExpiredQueueEntriesBeforeCapacityCheck(t *testing.T) {
 	env := useChannelRateLimitMiniRedis(t)
 	channel := &model.Channel{
@@ -634,6 +694,104 @@ func TestChannelRateLimitRPMUsesRedisMinuteAndIsolatesChannels(t *testing.T) {
 	assert.True(t, allowed, "the Redis-server minute boundary must restore RPM capacity")
 	require.NotNil(t, guard)
 	guard.Release()
+}
+
+func TestChannelAggregateRateLimitSharesRPMAndConcurrencyAcrossChildren(t *testing.T) {
+	env := useChannelRateLimitMiniRedis(t)
+	aggregateID := 860
+	policy := &model.ChannelAggregateRateLimits{
+		RPMLimit:         2,
+		ConcurrencyLimit: 1,
+		UserRateLimits:   model.ChannelUserRateLimits{},
+	}
+	firstChannel := &model.Channel{Id: 861, AggregateId: &aggregateID, AggregateRateLimits: policy}
+	secondChannel := &model.Channel{Id: 862, AggregateId: &aggregateID, AggregateRateLimits: policy}
+
+	first, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 81), firstChannel)
+	require.True(t, allowed)
+	require.NotNil(t, first)
+	blockedBySharedConcurrency, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 82), secondChannel)
+	assert.False(t, allowed)
+	assert.Nil(t, blockedBySharedConcurrency)
+	first.Release()
+
+	second, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 82), secondChannel)
+	require.True(t, allowed)
+	require.NotNil(t, second)
+	second.Release()
+	blockedBySharedRPM, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 83), firstChannel)
+	assert.False(t, allowed)
+	assert.Nil(t, blockedBySharedRPM)
+
+	firstKeys := channelRateLimitKeysForChannel(firstChannel, 81)
+	secondKeys := channelRateLimitKeysForChannel(secondChannel, 82)
+	assert.Equal(t, firstKeys[0], secondKeys[0])
+	for _, key := range firstKeys {
+		assert.Contains(t, key, "{aggregate:860}")
+	}
+	count, err := env.client.HGet(t.Context(), firstKeys[0], "count").Int()
+	require.NoError(t, err)
+	assert.Equal(t, 2, count, "only successful requests across both children consume aggregate RPM")
+
+	otherAggregateID := 863
+	otherAggregate := &model.Channel{Id: 864, AggregateId: &otherAggregateID, AggregateRateLimits: policy}
+	other, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 84), otherAggregate)
+	assert.True(t, allowed, "a different aggregate keeps an independent RPM pool")
+	require.NotNil(t, other)
+	other.Release()
+}
+
+func TestChannelAggregateUserRateLimitOverridesShareAcrossChildren(t *testing.T) {
+	useChannelRateLimitMiniRedis(t)
+	aggregateID := 870
+	policy := &model.ChannelAggregateRateLimits{
+		UserRateLimits: model.ChannelUserRateLimits{
+			{UserId: 71, RPMLimit: channelLimitInt(1), ConcurrencyLimit: channelLimitInt(1)},
+		},
+	}
+	firstChannel := &model.Channel{Id: 871, AggregateId: &aggregateID, AggregateRateLimits: policy}
+	secondChannel := &model.Channel{Id: 872, AggregateId: &aggregateID, AggregateRateLimits: policy}
+
+	first, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 71), firstChannel)
+	require.True(t, allowed)
+	require.NotNil(t, first)
+	blocked, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 71), secondChannel)
+	assert.False(t, allowed)
+	assert.Nil(t, blocked)
+	first.Release()
+
+	otherUser, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 72), secondChannel)
+	assert.True(t, allowed, "aggregate user limits must remain isolated by user")
+	assert.Nil(t, otherUser, "users without an aggregate override remain unrestricted")
+}
+
+func TestChannelAdmissionStatsUseAggregateScopeAndEffectiveLimits(t *testing.T) {
+	useChannelRateLimitMiniRedis(t)
+	aggregateID := 880
+	policy := &model.ChannelAggregateRateLimits{
+		RPMLimit:         5,
+		ConcurrencyLimit: 2,
+		UserRateLimits: model.ChannelUserRateLimits{
+			{UserId: 73, RPMLimit: channelLimitInt(1)},
+		},
+	}
+	firstChannel := &model.Channel{Id: 881, AggregateId: &aggregateID, AggregateRateLimits: policy}
+	secondChannel := &model.Channel{Id: 882, AggregateId: &aggregateID, AggregateRateLimits: policy}
+	guard, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 73), firstChannel)
+	require.True(t, allowed)
+	require.NotNil(t, guard)
+	defer guard.Release()
+
+	stats, err := GetChannelAdmissionStatsForChannel(t.Context(), secondChannel, time.Now().Add(-time.Minute), time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), stats.Active)
+	assert.Equal(t, int64(1), stats.RPM)
+	assert.Equal(t, "aggregate", stats.RateLimitScope)
+	assert.Equal(t, aggregateID, stats.RateLimitScopeID)
+	assert.Equal(t, 5, stats.RPMLimit)
+	assert.Equal(t, 2, stats.ConcurrencyLimit)
+	require.Len(t, stats.UserRateLimits, 1)
+	assert.Equal(t, 1, *stats.UserRateLimits[0].RPMLimit)
 }
 
 func TestChannelRateLimitConcurrencyRejectionDoesNotConsumeRPM(t *testing.T) {
@@ -768,14 +926,16 @@ func TestChannelRateLimitKeysShareRedisClusterHashTag(t *testing.T) {
 
 func TestChannelAdmissionQueueWaitUpdatesMinuteMetrics(t *testing.T) {
 	env := useChannelRateLimitMiniRedis(t)
-	channel := &model.Channel{
-		Id:               616,
-		ConcurrencyLimit: channelLimitInt(1),
+	aggregateID := 6170
+	policy := &model.ChannelAggregateRateLimits{
+		ConcurrencyLimit: 1,
 		UserRateLimits: model.ChannelUserRateLimits{
 			{UserId: 611, Priority: 3},
 		},
 	}
-	occupant, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 610), channel)
+	firstChannel := &model.Channel{Id: 616, AggregateId: &aggregateID, AggregateRateLimits: policy}
+	secondChannel := &model.Channel{Id: 617, AggregateId: &aggregateID, AggregateRateLimits: policy}
+	occupant, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 610), firstChannel)
 	require.True(t, allowed)
 	require.NotNil(t, occupant)
 
@@ -783,7 +943,7 @@ func TestChannelAdmissionQueueWaitUpdatesMinuteMetrics(t *testing.T) {
 	go func() {
 		guard, ok := AcquireChannelRateLimit(
 			channelRateLimitTestContextForUser(t.Context(), 611),
-			channel,
+			secondChannel,
 			ChannelRateLimitOptions{WaitTimeout: time.Second},
 		)
 		if ok {
@@ -791,7 +951,7 @@ func TestChannelAdmissionQueueWaitUpdatesMinuteMetrics(t *testing.T) {
 		}
 	}()
 	require.Eventually(t, func() bool {
-		count, err := env.client.ZCard(t.Context(), channelRateLimitKeys(channel.Id, 0)[4]).Result()
+		count, err := env.client.ZCard(t.Context(), channelRateLimitKeysForChannel(secondChannel, 0)[4]).Result()
 		return err == nil && count == 1
 	}, time.Second, 5*time.Millisecond)
 	occupant.Release()
@@ -804,7 +964,7 @@ func TestChannelAdmissionQueueWaitUpdatesMinuteMetrics(t *testing.T) {
 		t.Fatal("waiting request did not acquire the released channel slot")
 	}
 
-	stats, err := GetChannelAdmissionStats(t.Context(), channel.Id, time.Now().Add(-time.Minute), time.Now())
+	stats, err := GetChannelAdmissionStatsForChannel(t.Context(), secondChannel, time.Now().Add(-time.Minute), time.Now())
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), stats.Grants)
 	assert.Equal(t, int64(1), stats.PriorityGrants)

@@ -417,15 +417,15 @@ export function ChannelAdmissionMonitor(props: {
       label: `${selectedChannel.name} · #${selectedChannel.id}`,
     })
   }
-  const limit = selectedChannel?.concurrency_limit ?? 0
-  const rpmLimit = selectedChannel?.rpm_limit ?? 0
+  const limit =
+    live?.concurrency_limit ?? selectedChannel?.concurrency_limit ?? 0
+  const rpmLimit = live?.rpm_limit ?? selectedChannel?.rpm_limit ?? 0
   const rpm = live?.rpm ?? 0
   const rpmUsers = live?.rpm_users ?? []
+  const userRateLimits =
+    live?.user_rate_limits ?? selectedChannel?.user_rate_limits ?? []
   const userRpmLimits = new Map(
-    (selectedChannel?.user_rate_limits ?? []).map((entry) => [
-      entry.user_id,
-      entry.rpm_limit ?? 0,
-    ])
+    userRateLimits.map((entry) => [entry.user_id, entry.rpm_limit ?? 0])
   )
   const rpmConfigured =
     rpmLimit > 0 ||
@@ -448,12 +448,13 @@ export function ChannelAdmissionMonitor(props: {
     }
     for (const [userId, userLimit] of userRpmLimits) {
       if (userLimit > 0 && !rows.has(userId)) {
+        const userLimitEntry =
+          selectedChannel?.user_rate_limits?.find(
+            (entry) => entry.user_id === userId
+          ) ?? userRateLimits.find((entry) => entry.user_id === userId)
         rows.set(userId, {
           user_id: userId,
-          username:
-            (selectedChannel?.user_rate_limits ?? []).find(
-              (entry) => entry.user_id === userId
-            )?.username ?? undefined,
+          username: userLimitEntry?.username ?? undefined,
           count: 0,
         })
       }

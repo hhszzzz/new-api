@@ -2,13 +2,19 @@ package model
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -57,6 +63,178 @@ func TestPaginatedTopLevelChannelsKeepsAggregateChildrenOnOnePage(t *testing.T) 
 	assert.Equal(t, []int{1, 5, 3, 4}, []int{enabledOnly[0].Id, enabledOnly[1].Id, enabledOnly[2].Id, enabledOnly[3].Id})
 	for _, channel := range enabledOnly {
 		assert.Equal(t, common.ChannelStatusEnabled, channel.Status)
+	}
+}
+
+func TestChannelAggregateRateLimitsUseStrictestPositiveMemberLimits(t *testing.T) {
+	db := setupChannelAggregateTestDB(t)
+	aggregate := &ChannelAggregate{Name: "shared rate limit"}
+	require.NoError(t, SaveChannelAggregate(aggregate))
+	require.NoError(t, db.Create(&[]Channel{
+		{
+			Id:               901,
+			Name:             "rate-limited child",
+			Key:              "key-901",
+			AggregateId:      &aggregate.Id,
+			RpmLimit:         common.GetPointer(10),
+			ConcurrencyLimit: common.GetPointer(3),
+			UserRateLimits: ChannelUserRateLimits{
+				{UserId: 41, RPMLimit: common.GetPointer(4), ConcurrencyLimit: common.GetPointer(2), Priority: 2},
+				{UserId: 43, RPMLimit: common.GetPointer(7)},
+				{UserId: 44, Priority: -5},
+			},
+		},
+		{
+			Id:          902,
+			Name:        "tighter child",
+			Key:         "key-902",
+			AggregateId: &aggregate.Id,
+			RpmLimit:    common.GetPointer(5),
+			UserRateLimits: ChannelUserRateLimits{
+				{UserId: 41, RPMLimit: common.GetPointer(2), ConcurrencyLimit: common.GetPointer(4), Priority: 5},
+				{UserId: 44, Priority: -7},
+			},
+		},
+		{
+			Id:               903,
+			Name:             "concurrency child",
+			Key:              "key-903",
+			AggregateId:      &aggregate.Id,
+			ConcurrencyLimit: common.GetPointer(2),
+			UserRateLimits: ChannelUserRateLimits{
+				{UserId: 41, ConcurrencyLimit: common.GetPointer(1), Priority: 3},
+			},
+		},
+		{Id: 904, Name: "standalone", Key: "key-904"},
+	}).Error)
+
+	first, err := GetChannelById(901, true)
+	require.NoError(t, err)
+	second, err := GetChannelById(902, true)
+	require.NoError(t, err)
+	third, err := GetChannelById(903, true)
+	require.NoError(t, err)
+	standalone, err := GetChannelById(904, true)
+	require.NoError(t, err)
+
+	require.NotNil(t, first.AggregateRateLimits)
+	require.NotNil(t, second.AggregateRateLimits)
+	require.NotNil(t, third.AggregateRateLimits)
+	assert.Equal(t, 5, first.AggregateRateLimits.RPMLimit)
+	assert.Equal(t, 2, first.AggregateRateLimits.ConcurrencyLimit)
+	assert.Equal(t, *first.AggregateId, *second.AggregateId)
+	assert.Equal(t, first.AggregateRateLimits, second.AggregateRateLimits)
+	assert.Equal(t, first.AggregateRateLimits, third.AggregateRateLimits)
+
+	userLimit, ok := first.AggregateRateLimits.UserRateLimits.ForUser(41)
+	require.True(t, ok)
+	require.NotNil(t, userLimit.RPMLimit)
+	require.NotNil(t, userLimit.ConcurrencyLimit)
+	assert.Equal(t, 2, *userLimit.RPMLimit)
+	assert.Equal(t, 1, *userLimit.ConcurrencyLimit)
+	assert.Equal(t, 5, userLimit.Priority)
+	otherUserLimit, ok := first.AggregateRateLimits.UserRateLimits.ForUser(43)
+	require.True(t, ok)
+	assert.Equal(t, 7, *otherUserLimit.RPMLimit)
+	negativePriorityLimit, ok := first.AggregateRateLimits.UserRateLimits.ForUser(44)
+	require.True(t, ok)
+	assert.Equal(t, -5, negativePriorityLimit.Priority)
+	assert.Nil(t, standalone.AggregateRateLimits)
+}
+
+func TestChannelAggregateRateLimitHydrationAcrossDatabases(t *testing.T) {
+	tests := []struct {
+		name       string
+		dsnEnv     string
+		versionSQL string
+		open       func(*testing.T, string) (*gorm.DB, error)
+	}{
+		{
+			name:       "sqlite",
+			versionSQL: "SELECT sqlite_version()",
+			open: func(t *testing.T, _ string) (*gorm.DB, error) {
+				return gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-aggregate-rate-limits.db")), &gorm.Config{})
+			},
+		},
+		{
+			name:       "mysql",
+			dsnEnv:     "TEST_MYSQL_DSN",
+			versionSQL: "SELECT VERSION()",
+			open: func(_ *testing.T, dsn string) (*gorm.DB, error) {
+				return gorm.Open(mysql.Open(dsn), &gorm.Config{})
+			},
+		},
+		{
+			name:       "postgres",
+			dsnEnv:     "TEST_POSTGRES_DSN",
+			versionSQL: "SHOW server_version",
+			open: func(_ *testing.T, dsn string) (*gorm.DB, error) {
+				return gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dsn := ""
+			if test.dsnEnv != "" {
+				dsn = strings.TrimSpace(os.Getenv(test.dsnEnv))
+				if dsn == "" {
+					t.Skipf("%s is not configured", test.dsnEnv)
+				}
+			}
+			db, err := test.open(t, dsn)
+			require.NoError(t, err)
+			var version string
+			require.NoError(t, db.Raw(test.versionSQL).Scan(&version).Error)
+			t.Logf("%s database version: %s", test.name, version)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			require.NoError(t, db.AutoMigrate(&ChannelAggregate{}, &Channel{}))
+			previousDB := DB
+			DB = db
+			t.Cleanup(func() { DB = previousDB })
+
+			name := fmt.Sprintf("aggregate-rate-limit-%d", time.Now().UnixNano())
+			aggregate := &ChannelAggregate{Name: name}
+			require.NoError(t, db.Create(aggregate).Error)
+			firstID := int(time.Now().UnixNano()%1_000_000_000) + 1_000_000_000
+			t.Cleanup(func() {
+				require.NoError(t, db.Where("id IN ?", []int{firstID, firstID + 1}).Delete(&Channel{}).Error)
+				require.NoError(t, db.Delete(&ChannelAggregate{}, aggregate.Id).Error)
+			})
+			children := []Channel{
+				{
+					Id:               firstID,
+					Name:             "rate-limited child",
+					Key:              "aggregate-rate-limit-key-1",
+					AggregateId:      &aggregate.Id,
+					RpmLimit:         common.GetPointer(10),
+					ConcurrencyLimit: common.GetPointer(4),
+					UserRateLimits:   ChannelUserRateLimits{{UserId: 42, RPMLimit: common.GetPointer(6)}},
+				},
+				{
+					Id:               firstID + 1,
+					Name:             "tighter child",
+					Key:              "aggregate-rate-limit-key-2",
+					AggregateId:      &aggregate.Id,
+					RpmLimit:         common.GetPointer(5),
+					ConcurrencyLimit: common.GetPointer(2),
+					UserRateLimits:   ChannelUserRateLimits{{UserId: 42, RPMLimit: common.GetPointer(3)}},
+				},
+			}
+			require.NoError(t, db.Create(&children).Error)
+
+			loaded, err := GetChannelById(firstID, true)
+			require.NoError(t, err)
+			require.NotNil(t, loaded.AggregateRateLimits)
+			assert.Equal(t, 5, loaded.AggregateRateLimits.RPMLimit)
+			assert.Equal(t, 2, loaded.AggregateRateLimits.ConcurrencyLimit)
+			userLimit, ok := loaded.AggregateRateLimits.UserRateLimits.ForUser(42)
+			require.True(t, ok)
+			require.NotNil(t, userLimit.RPMLimit)
+			assert.Equal(t, 3, *userLimit.RPMLimit)
+		})
 	}
 }
 

@@ -62,31 +62,65 @@ type ChannelAdmissionRPMUser struct {
 }
 
 type ChannelAdmissionStats struct {
-	ChannelID       int                              `json:"channel_id"`
-	WindowStartMs   int64                            `json:"window_start_ms"`
-	WindowEndMs     int64                            `json:"window_end_ms"`
-	BucketSeconds   int64                            `json:"bucket_seconds"`
-	Active          int64                            `json:"active"`
-	ActiveUsers     int64                            `json:"active_users"`
-	ActiveUserList  []ChannelAdmissionActiveUser     `json:"active_user_list"`
-	RPM             int64                            `json:"rpm"`
-	RPMUsers        []ChannelAdmissionRPMUser        `json:"rpm_users"`
-	Waiting         int64                            `json:"waiting"`
-	OldestWaitMs    int64                            `json:"oldest_wait_ms"`
-	WaitP50Ms       int64                            `json:"wait_p50_ms"`
-	WaitP95Ms       int64                            `json:"wait_p95_ms"`
-	Grants          int64                            `json:"grants"`
-	WaitedGrants    int64                            `json:"waited_grants"`
-	SoupGrants      int64                            `json:"soup_grants"`
-	PriorityGrants  int64                            `json:"priority_grants"`
-	QueueFull       int64                            `json:"queue_full"`
-	Timeouts        int64                            `json:"timeouts"`
-	WaitingUsers    []ChannelAdmissionWaitingUser    `json:"waiting_users"`
-	WaitingRequests []ChannelAdmissionWaitingRequest `json:"waiting_requests"`
-	MinuteSeries    []ChannelAdmissionMetricPoint    `json:"minute_series"`
+	ChannelID        int                              `json:"channel_id"`
+	RateLimitScope   string                           `json:"rate_limit_scope,omitempty"`
+	RateLimitScopeID int                              `json:"rate_limit_scope_id,omitempty"`
+	RPMLimit         int                              `json:"rpm_limit,omitempty"`
+	ConcurrencyLimit int                              `json:"concurrency_limit,omitempty"`
+	UserRateLimits   model.ChannelUserRateLimits      `json:"user_rate_limits,omitempty"`
+	WindowStartMs    int64                            `json:"window_start_ms"`
+	WindowEndMs      int64                            `json:"window_end_ms"`
+	BucketSeconds    int64                            `json:"bucket_seconds"`
+	Active           int64                            `json:"active"`
+	ActiveUsers      int64                            `json:"active_users"`
+	ActiveUserList   []ChannelAdmissionActiveUser     `json:"active_user_list"`
+	RPM              int64                            `json:"rpm"`
+	RPMUsers         []ChannelAdmissionRPMUser        `json:"rpm_users"`
+	Waiting          int64                            `json:"waiting"`
+	OldestWaitMs     int64                            `json:"oldest_wait_ms"`
+	WaitP50Ms        int64                            `json:"wait_p50_ms"`
+	WaitP95Ms        int64                            `json:"wait_p95_ms"`
+	Grants           int64                            `json:"grants"`
+	WaitedGrants     int64                            `json:"waited_grants"`
+	SoupGrants       int64                            `json:"soup_grants"`
+	PriorityGrants   int64                            `json:"priority_grants"`
+	QueueFull        int64                            `json:"queue_full"`
+	Timeouts         int64                            `json:"timeouts"`
+	WaitingUsers     []ChannelAdmissionWaitingUser    `json:"waiting_users"`
+	WaitingRequests  []ChannelAdmissionWaitingRequest `json:"waiting_requests"`
+	MinuteSeries     []ChannelAdmissionMetricPoint    `json:"minute_series"`
 }
 
 func GetChannelAdmissionStats(ctx context.Context, channelID int, start, end time.Time) (*ChannelAdmissionStats, error) {
+	return getChannelAdmissionStats(ctx, channelID, channelRateLimitScopeKeyForID(channelID), start, end)
+}
+
+func GetChannelAdmissionStatsForChannel(ctx context.Context, channel *model.Channel, start, end time.Time) (*ChannelAdmissionStats, error) {
+	if channel == nil || channel.Id <= 0 {
+		return nil, fmt.Errorf("channel id must be positive")
+	}
+	stats, err := getChannelAdmissionStats(ctx, channel.Id, channelRateLimitScopeKey(channel), start, end)
+	if err != nil {
+		return nil, err
+	}
+	stats.RateLimitScope = "channel"
+	stats.RateLimitScopeID = channel.Id
+	stats.RPMLimit = configuredLimit(channel.RpmLimit)
+	stats.ConcurrencyLimit = configuredLimit(channel.ConcurrencyLimit)
+	stats.UserRateLimits = channel.UserRateLimits
+	if channel.AggregateId != nil && *channel.AggregateId > 0 {
+		stats.RateLimitScope = "aggregate"
+		stats.RateLimitScopeID = *channel.AggregateId
+	}
+	if channel.AggregateRateLimits != nil {
+		stats.RPMLimit = channel.AggregateRateLimits.RPMLimit
+		stats.ConcurrencyLimit = channel.AggregateRateLimits.ConcurrencyLimit
+		stats.UserRateLimits = channel.AggregateRateLimits.UserRateLimits
+	}
+	return stats, nil
+}
+
+func getChannelAdmissionStats(ctx context.Context, channelID int, scopeKey string, start, end time.Time) (*ChannelAdmissionStats, error) {
 	if channelID <= 0 {
 		return nil, fmt.Errorf("channel id must be positive")
 	}
@@ -106,7 +140,7 @@ func GetChannelAdmissionStats(ctx context.Context, channelID int, start, end tim
 	if !enabled {
 		return nil, fmt.Errorf("redis is unavailable")
 	}
-	keys := channelRateLimitKeys(channelID, 0)
+	keys := channelRateLimitKeysForScope(scopeKey, 0)
 	startMs, endMs := start.UnixMilli(), end.UnixMilli()
 	stats := &ChannelAdmissionStats{
 		ChannelID:       channelID,

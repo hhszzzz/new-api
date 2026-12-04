@@ -673,7 +673,12 @@ func GetChannelAdmissionStats(c *gin.Context) {
 	if startTimestamp > 0 {
 		start = time.Unix(startTimestamp, 0)
 	}
-	stats, err := service.GetChannelAdmissionStats(c.Request.Context(), channelID, start, end)
+	channel, err := model.CacheGetChannel(channelID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	stats, err := service.GetChannelAdmissionStatsForChannel(c.Request.Context(), channel, start, end)
 	if err != nil {
 		common.ApiError(c, err)
 		return

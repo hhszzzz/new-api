@@ -261,6 +261,11 @@ export interface ChannelAdmissionRPMUser {
 
 export interface ChannelAdmissionStats {
   channel_id: number
+  rate_limit_scope?: 'channel' | 'aggregate'
+  rate_limit_scope_id?: number
+  rpm_limit?: number
+  concurrency_limit?: number
+  user_rate_limits?: ChannelUserRateLimit[]
   window_start_ms: number
   window_end_ms: number
   bucket_seconds: number

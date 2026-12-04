@@ -249,6 +249,60 @@ it('shows RPM usage and user breakdown for RPM-only channels', async () => {
   queryClient.clear()
 })
 
+it('shows aggregate RPM and concurrency limits instead of one child channel limits', async () => {
+  vi.spyOn(channelApi, 'getChannelAdmissionStats').mockResolvedValue({
+    success: true,
+    data: {
+      channel_id: 13,
+      rate_limit_scope: 'aggregate',
+      rate_limit_scope_id: 8,
+      rpm_limit: 5,
+      concurrency_limit: 2,
+      user_rate_limits: [{ user_id: 7, rpm_limit: 1 }],
+      window_start_ms: 0,
+      window_end_ms: 0,
+      bucket_seconds: 60,
+      active: 2,
+      active_users: 1,
+      active_user_list: [],
+      rpm: 1,
+      rpm_users: [{ user_id: 7, count: 1 }],
+      waiting: 0,
+      oldest_wait_ms: 0,
+      wait_p50_ms: 0,
+      wait_p95_ms: 0,
+      grants: 1,
+      waited_grants: 0,
+      soup_grants: 0,
+      priority_grants: 0,
+      queue_full: 0,
+      timeouts: 0,
+      waiting_users: [],
+      waiting_requests: [],
+      minute_series: [],
+    },
+  })
+  const child = {
+    ...channel,
+    id: 13,
+    aggregate_id: 8,
+    concurrency_limit: 8,
+    rpm_limit: 60,
+    user_rate_limits: [{ user_id: 7, rpm_limit: 10 }],
+  } as unknown as Channel
+
+  const { queryClient } = await renderCell(child)
+  const summary = await screen.findByTestId('admission-summary')
+
+  await waitFor(() => {
+    expect(summary).toHaveTextContent('Concurrency')
+    expect(summary).toHaveTextContent('2/2')
+    expect(summary).toHaveTextContent('RPM')
+    expect(summary).toHaveTextContent('1/5')
+  })
+  queryClient.clear()
+})
+
 it('keeps the two-track structure when an RPM-only channel is idle', async () => {
   vi.spyOn(channelApi, 'getChannelAdmissionStats').mockResolvedValue({
     success: true,

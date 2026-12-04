@@ -74,16 +74,17 @@ type Channel struct {
 	OtherSettings string `json:"settings" gorm:"column:settings"` // 其他设置，存储azure版本等不需要检索的信息，详见dto.ChannelOtherSettings
 
 	// cache info
-	Keys                    []string             `json:"-" gorm:"-"`
-	AggregateName           string               `json:"aggregate_name,omitempty" gorm:"-"`
-	AggregateBaseURL        string               `json:"aggregate_base_url,omitempty" gorm:"-"`
-	AggregateRemark         string               `json:"aggregate_remark,omitempty" gorm:"-"`
-	AggregateBalanceMode    string               `json:"aggregate_balance_mode,omitempty" gorm:"-"`
-	AggregateProxy          string               `json:"aggregate_proxy,omitempty" gorm:"-"`
-	AggregateClientPolicy   string               `json:"aggregate_client_policy,omitempty" gorm:"-"`
-	AggregateHeaderOverride string               `json:"aggregate_header_override,omitempty" gorm:"-"`
-	EffectiveStatus         string               `json:"effective_status" gorm:"-"`
-	ScheduleState           ChannelScheduleState `json:"schedule_state" gorm:"-"`
+	Keys                    []string                    `json:"-" gorm:"-"`
+	AggregateName           string                      `json:"aggregate_name,omitempty" gorm:"-"`
+	AggregateBaseURL        string                      `json:"aggregate_base_url,omitempty" gorm:"-"`
+	AggregateRemark         string                      `json:"aggregate_remark,omitempty" gorm:"-"`
+	AggregateBalanceMode    string                      `json:"aggregate_balance_mode,omitempty" gorm:"-"`
+	AggregateProxy          string                      `json:"aggregate_proxy,omitempty" gorm:"-"`
+	AggregateClientPolicy   string                      `json:"aggregate_client_policy,omitempty" gorm:"-"`
+	AggregateHeaderOverride string                      `json:"aggregate_header_override,omitempty" gorm:"-"`
+	AggregateRateLimits     *ChannelAggregateRateLimits `json:"-" gorm:"-"`
+	EffectiveStatus         string                      `json:"effective_status" gorm:"-"`
+	ScheduleState           ChannelScheduleState        `json:"schedule_state" gorm:"-"`
 	// BalanceDetail is the last balance query in channel responses; see
 	// GetBalanceDetail.
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
