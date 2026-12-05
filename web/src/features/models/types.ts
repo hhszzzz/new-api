@@ -46,7 +46,7 @@ export interface Model {
   tags?: string
   vendor_id?: number
   endpoints?: string
-  context_limit?: number
+  context_limit?: number | null
   supported_endpoints?: string[]
   status: number
   sync_official: number

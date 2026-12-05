@@ -423,13 +423,30 @@ export function ChannelAdmissionMonitor(props: {
       label: `${selectedChannel.name} · #${selectedChannel.id}`,
     })
   }
-  const limit =
-    live?.concurrency_limit ?? selectedChannel?.concurrency_limit ?? 0
-  const rpmLimit = live?.rpm_limit ?? selectedChannel?.rpm_limit ?? 0
+  const limit = (() => {
+    const own =
+      live?.concurrency_limit ?? selectedChannel?.concurrency_limit ?? 0
+    if (own > 0) return own
+    return live?.aggregate_concurrency_limit ?? 0
+  })()
+  const rpmLimit = (() => {
+    const own = live?.rpm_limit ?? 0
+    if (own > 0) return own
+    const aggregate = live?.aggregate_rpm_limit ?? 0
+    if (aggregate > 0) return aggregate
+    return selectedChannel?.rpm_limit ?? 0
+  })()
   const rpm = live?.rpm ?? 0
   const rpmUsers = live?.rpm_users ?? []
-  const userRateLimits =
-    live?.user_rate_limits ?? selectedChannel?.user_rate_limits ?? []
+  // Prefer the channel's own per-user overrides; a member without any falls
+  // back to the aggregate overrides, then to the selected channel snapshot.
+  let userRateLimits = live?.user_rate_limits ?? []
+  if (userRateLimits.length === 0) {
+    userRateLimits = live?.aggregate_user_rate_limits ?? []
+  }
+  if (userRateLimits.length === 0) {
+    userRateLimits = selectedChannel?.user_rate_limits ?? []
+  }
   const userRpmLimits = new Map(
     userRateLimits.map((entry) => [entry.user_id, entry.rpm_limit ?? 0])
   )
@@ -1006,7 +1023,9 @@ export function ChannelAdmissionMonitor(props: {
                 <div className='border-border/60 text-muted-foreground mt-auto flex flex-col gap-1.5 border-t pt-3 text-xs'>
                   <div className='flex items-center justify-between gap-2'>
                     <span className='truncate'>{t('Concurrency limit')}</span>
-                    <span className='shrink-0 font-mono'>{t('Unlimited')}</span>
+                    <span className='shrink-0 font-mono'>
+                      {limit > 0 ? formatCount(limit) : t('Unlimited')}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -1025,7 +1044,7 @@ export function ChannelAdmissionMonitor(props: {
                   />
                   <MetricCell
                     label={t('Concurrency limit')}
-                    value={t('Unlimited')}
+                    value={limit > 0 ? formatCount(limit) : t('Unlimited')}
                   />
                   <MetricCell
                     label={t('Status')}

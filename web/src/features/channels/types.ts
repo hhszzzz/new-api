@@ -201,6 +201,9 @@ export const channelSchema = z.object({
   aggregate_base_url: z.string().optional(),
   aggregate_remark: z.string().optional(),
   aggregate_balance_mode: z.enum(['sum', 'shared']).optional(),
+  aggregate_rpm_limit: z.number().nullish(),
+  aggregate_concurrency_limit: z.number().nullish(),
+  aggregate_user_rate_limits: z.array(channelUserRateLimitSchema).nullish(),
   aggregate_proxy: z.string().optional(),
   aggregate_client_policy: z.string().optional(),
   aggregate_header_override: z.string().optional(),
@@ -266,6 +269,13 @@ export interface ChannelAdmissionStats {
   rpm_limit?: number
   concurrency_limit?: number
   user_rate_limits?: ChannelUserRateLimit[]
+  aggregate_rpm_limit?: number
+  aggregate_concurrency_limit?: number
+  aggregate_user_rate_limits?: ChannelUserRateLimit[]
+  child_tracked?: boolean
+  child_active?: number
+  child_rpm?: number
+  child_rpm_users?: ChannelAdmissionRPMUser[]
   window_start_ms: number
   window_end_ms: number
   bucket_seconds: number
@@ -299,6 +309,7 @@ export type ChannelAggregate = {
   balance_mode: ChannelAggregateBalanceMode
   rpm_limit: number | null
   concurrency_limit: number | null
+  user_rate_limits: ChannelUserRateLimit[]
   proxy: string
   client_policy: string
   header_override: string
@@ -320,7 +331,12 @@ export type ChannelAggregateInput = Pick<
   | 'client_policy'
   | 'header_override'
 > &
-  Partial<Pick<ChannelAggregate, 'rpm_limit' | 'concurrency_limit'>>
+  Partial<
+    Pick<
+      ChannelAggregate,
+      'rpm_limit' | 'concurrency_limit' | 'user_rate_limits'
+    >
+  >
 
 export type ChannelAggregateResponse = {
   success: boolean

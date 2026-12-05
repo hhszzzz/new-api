@@ -57,9 +57,9 @@ function ChannelCardComponent({
   const isTagRow = isTagAggregateRow(row.original)
   const isChannelAggregate = isChannelAggregateRow(row.original)
   const isSummaryRow = isTagRow || isChannelAggregate
-  const parentChannel = row.getParentRow()?.original
-  const showAdmissionMonitor =
-    !isTagRow && !(parentChannel && isChannelAggregateRow(parentChannel))
+  // Aggregate children keep their own monitor cell: the aggregate row shows the
+  // shared total while each child may also cap its own usage.
+  const showAdmissionMonitor = !isTagRow
   const cells = row.getAllCells()
 
   const renderCell = (id: string) => {

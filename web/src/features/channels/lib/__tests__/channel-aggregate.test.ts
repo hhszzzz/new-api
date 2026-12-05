@@ -81,6 +81,7 @@ describe('channel aggregate presentation tree', () => {
         balance_mode: 'sum',
         rpm_limit: null,
         concurrency_limit: null,
+        user_rate_limits: [],
         proxy: '',
         client_policy: '',
         header_override: '',
@@ -141,6 +142,66 @@ describe('channel aggregate presentation tree', () => {
     expect(isTagAggregateRow(aggregateRows[0])).toBe(false)
     expect(isTagAggregateRow(tagRows[0])).toBe(true)
     expect(isChannelAggregateRow(tagRows[0])).toBe(false)
+  })
+
+  test('carries the aggregate row limits on the parent and keeps child caps', () => {
+    const rows = aggregateChannelsByAggregate(
+      [
+        channel(1, {
+          aggregate_id: 8,
+          aggregate_name: 'Shared upstream',
+          rpm_limit: 2,
+        }),
+        channel(2, {
+          aggregate_id: 8,
+          aggregate_name: 'Shared upstream',
+        }),
+      ],
+      [
+        {
+          id: 8,
+          name: 'Shared upstream',
+          base_url: '',
+          remark: '',
+          balance_mode: 'sum',
+          rpm_limit: 5,
+          concurrency_limit: 3,
+          user_rate_limits: [{ user_id: 42, rpm_limit: 1 }],
+          proxy: '',
+          client_policy: '',
+          header_override: '',
+          created_at: 0,
+          updated_at: 0,
+          child_count: 2,
+          active_count: 2,
+          auto_disabled_count: 0,
+          manual_disabled_count: 0,
+        },
+      ]
+    )
+
+    expect(isChannelAggregateRow(rows[0])).toBe(true)
+    if (!isChannelAggregateRow(rows[0])) throw new Error('missing parent row')
+    expect(rows[0].aggregate_rpm_limit).toBe(5)
+    expect(rows[0].aggregate_concurrency_limit).toBe(3)
+    expect(rows[0].aggregate_user_rate_limits).toEqual([
+      { user_id: 42, rpm_limit: 1 },
+    ])
+    // Children keep their own caps untouched.
+    expect(rows[0].children[0].rpm_limit).toBe(2)
+    expect(rows[0].children[1].rpm_limit ?? 0).toBe(0)
+  })
+
+  test('falls back to no aggregate limits when the aggregate entity is unavailable', () => {
+    const rows = aggregateChannelsByAggregate([
+      channel(1, { aggregate_id: 8, aggregate_name: 'Shared upstream' }),
+    ])
+
+    expect(isChannelAggregateRow(rows[0])).toBe(true)
+    if (!isChannelAggregateRow(rows[0])) throw new Error('missing parent row')
+    expect(rows[0].aggregate_rpm_limit).toBeNull()
+    expect(rows[0].aggregate_concurrency_limit).toBeNull()
+    expect(rows[0].aggregate_user_rate_limits).toEqual([])
   })
 
   test('counts only effectively available children as active', () => {

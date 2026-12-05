@@ -171,11 +171,20 @@ func validatePositiveInt32Limit(name string, value *int) error {
 // IDs stored on a channel. It is only used by admin read/write responses and
 // never on the relay hot path.
 func HydrateChannelUserRateLimitUsernames(channel *Channel) {
-	if channel == nil || len(channel.UserRateLimits) == 0 {
+	if channel == nil {
 		return
 	}
-	ids := make([]int, 0, len(channel.UserRateLimits))
-	for _, limit := range channel.UserRateLimits {
+	HydrateUserRateLimitUsernames(channel.UserRateLimits)
+}
+
+// HydrateUserRateLimitUsernames resolves display names for an aggregate-level
+// per-user override list. It is only used by admin read/write responses.
+func HydrateUserRateLimitUsernames(limits ChannelUserRateLimits) {
+	if len(limits) == 0 {
+		return
+	}
+	ids := make([]int, 0, len(limits))
+	for _, limit := range limits {
 		ids = append(ids, limit.UserId)
 	}
 	var users []struct {
@@ -194,7 +203,7 @@ func HydrateChannelUserRateLimitUsernames(channel *Channel) {
 		}
 		usernames[user.Id] = user.Username
 	}
-	for index := range channel.UserRateLimits {
-		channel.UserRateLimits[index].Username = usernames[channel.UserRateLimits[index].UserId]
+	for index := range limits {
+		limits[index].Username = usernames[limits[index].UserId]
 	}
 }

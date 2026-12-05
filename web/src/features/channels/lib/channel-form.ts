@@ -171,7 +171,9 @@ function isOptionalSensitiveWordsReplace(value: string | undefined): boolean {
   }
 }
 
-function isOptionalSensitivePatternsReplace(value: string | undefined): boolean {
+function isOptionalSensitivePatternsReplace(
+  value: string | undefined
+): boolean {
   try {
     const parsed = parseOptionalJson(value)
     if (parsed === undefined) return true
@@ -283,8 +285,8 @@ export const channelFormSchema = z
       ),
     priority: z.number().optional(),
     weight: z.number().optional(),
-    rpm_limit: z.number().int().min(1).max(2_147_483_647).optional(),
-    concurrency_limit: z.number().int().min(1).max(2_147_483_647).optional(),
+    rpm_limit: z.number().int().min(1).max(2_147_483_647).nullish(),
+    concurrency_limit: z.number().int().min(1).max(2_147_483_647).nullish(),
     user_rate_limits: z
       .array(channelUserRateLimitSchema)
       .optional()
@@ -635,8 +637,8 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   model_mapping: '',
   priority: 0,
   weight: 0,
-  rpm_limit: undefined,
-  concurrency_limit: undefined,
+  rpm_limit: null,
+  concurrency_limit: null,
   user_rate_limits: [],
   test_model: '',
   auto_ban: 1,
@@ -861,10 +863,18 @@ export function transformChannelToFormDefaults(
       disableModelOnError = parsed.disable_model_on_error === true
       promptAuditExempt = parsed.prompt_audit_exempt === true
       if (isJsonObjectValue(parsed.sensitive_words_replace)) {
-        sensitiveWordsReplace = JSON.stringify(parsed.sensitive_words_replace, null, 2)
+        sensitiveWordsReplace = JSON.stringify(
+          parsed.sensitive_words_replace,
+          null,
+          2
+        )
       }
       if (Array.isArray(parsed.sensitive_patterns_replace)) {
-        sensitivePatternsReplace = JSON.stringify(parsed.sensitive_patterns_replace, null, 2)
+        sensitivePatternsReplace = JSON.stringify(
+          parsed.sensitive_patterns_replace,
+          null,
+          2
+        )
       }
       if (parsed.advanced_custom) {
         advancedCustom = stringifyAdvancedCustomConfig(parsed.advanced_custom)
@@ -940,8 +950,8 @@ export function transformChannelToFormDefaults(
     model_mapping: channel.model_mapping || '',
     priority: channel.priority || 0,
     weight: channel.weight || 0,
-    rpm_limit: channel.rpm_limit ?? undefined,
-    concurrency_limit: channel.concurrency_limit ?? undefined,
+    rpm_limit: channel.rpm_limit ?? null,
+    concurrency_limit: channel.concurrency_limit ?? null,
     user_rate_limits: channel.user_rate_limits ?? [],
     test_model: channel.test_model || '',
     auto_ban: channel.auto_ban ?? 1,
@@ -1339,15 +1349,25 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     delete settingsObj.context_limits
   }
 
-  const sensitiveWordsReplace = parseOptionalJson(formData.sensitive_words_replace)
-  if (isJsonObjectValue(sensitiveWordsReplace) && Object.keys(sensitiveWordsReplace).length > 0) {
+  const sensitiveWordsReplace = parseOptionalJson(
+    formData.sensitive_words_replace
+  )
+  if (
+    isJsonObjectValue(sensitiveWordsReplace) &&
+    Object.keys(sensitiveWordsReplace).length > 0
+  ) {
     settingsObj.sensitive_words_replace = sensitiveWordsReplace
   } else {
     delete settingsObj.sensitive_words_replace
   }
 
-  const sensitivePatternsReplace = parseOptionalJson(formData.sensitive_patterns_replace)
-  if (Array.isArray(sensitivePatternsReplace) && sensitivePatternsReplace.length > 0) {
+  const sensitivePatternsReplace = parseOptionalJson(
+    formData.sensitive_patterns_replace
+  )
+  if (
+    Array.isArray(sensitivePatternsReplace) &&
+    sensitivePatternsReplace.length > 0
+  ) {
     settingsObj.sensitive_patterns_replace = sensitivePatternsReplace
   } else {
     delete settingsObj.sensitive_patterns_replace

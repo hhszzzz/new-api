@@ -1060,15 +1060,18 @@ export function useChannelsColumns(
         accessorFn: () => null,
         cell: ({ row }) => {
           const channel = row.original
-          const parentChannel = row.getParentRow()?.original
-          if (
-            isTagAggregateRow(channel) ||
-            (parentChannel && isChannelAggregateRow(parentChannel))
-          ) {
+          if (isTagAggregateRow(channel)) {
             return null
           }
+          // A member without its own caps still participates in the aggregate
+          // total and queue, so it keeps a monitor showing the shared usage.
+          const parentChannel = row.getParentRow()?.original
           const hasMonitor =
-            isChannelAggregateRow(channel) || hasAdmissionMonitor(channel)
+            isChannelAggregateRow(channel) ||
+            (channel.aggregate_id ?? 0) > 0 ||
+            (parentChannel !== undefined &&
+              isChannelAggregateRow(parentChannel)) ||
+            hasAdmissionMonitor(channel)
           if (!hasMonitor) {
             return <span className='text-muted-foreground text-xs'>—</span>
           }

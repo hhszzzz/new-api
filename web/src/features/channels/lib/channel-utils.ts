@@ -682,10 +682,13 @@ export function isTagAggregateRow(
  * Aggregate channels by parent aggregate for the normal channel list. Rows
  * without an aggregate remain flat, while each parent gets one expandable
  * row. No scheduling semantics are changed: only the presentation tree is
- * synthesized here.
+ * synthesized here. When the aggregate entities are supplied, each row also
+ * carries the aggregate layer's own limits so the parent row can show the
+ * shared total independently of any child's caps.
  */
 export function aggregateChannelsByAggregate(
-  channels: Channel[]
+  channels: Channel[],
+  aggregates?: ChannelAggregate[]
 ): (Channel | ChannelAggregateRow)[] {
   const aggregateRows = new Map<number, ChannelAggregateRow>()
   const result: (Channel | ChannelAggregateRow)[] = []
@@ -699,6 +702,7 @@ export function aggregateChannelsByAggregate(
 
     let aggregateRow = aggregateRows.get(aggregateId)
     if (!aggregateRow) {
+      const aggregate = aggregates?.find((entry) => entry.id === aggregateId)
       aggregateRow = {
         ...channel,
         id: -aggregateId,
@@ -722,6 +726,9 @@ export function aggregateChannelsByAggregate(
         aggregate_base_url: channel.aggregate_base_url || '',
         aggregate_remark: channel.aggregate_remark || '',
         aggregate_balance_mode: channel.aggregate_balance_mode || 'sum',
+        aggregate_rpm_limit: aggregate?.rpm_limit ?? null,
+        aggregate_concurrency_limit: aggregate?.concurrency_limit ?? null,
+        aggregate_user_rate_limits: aggregate?.user_rate_limits ?? [],
         row_kind: 'channel_aggregate',
         children: [],
         active_count: 0,
@@ -760,7 +767,10 @@ export function aggregateChannelsByAggregate(
       aggregateRow.active_count += 1
       aggregateRow.status = 1
     } else {
-      if (channel.status === 3 || channel.effective_status === 'auto_disabled') {
+      if (
+        channel.status === 3 ||
+        channel.effective_status === 'auto_disabled'
+      ) {
         aggregateRow.auto_disabled_count += 1
       } else if (
         channel.status === 2 ||

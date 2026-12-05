@@ -260,9 +260,14 @@ it('uses aggregate effective limits in the admission monitor for an aggregate ch
       channel_id: 8,
       rate_limit_scope: 'aggregate',
       rate_limit_scope_id: 4,
-      rpm_limit: 5,
-      concurrency_limit: 2,
-      user_rate_limits: [{ user_id: 7, username: 'root', rpm_limit: 1 }],
+      rpm_limit: 0,
+      concurrency_limit: 0,
+      aggregate_rpm_limit: 5,
+      aggregate_concurrency_limit: 2,
+      aggregate_user_rate_limits: [
+        { user_id: 7, username: 'root', rpm_limit: 1 },
+      ],
+      user_rate_limits: [],
       window_start_ms: 0,
       window_end_ms: 0,
       bucket_seconds: 60,
@@ -302,10 +307,11 @@ it('uses aggregate effective limits in the admission monitor for an aggregate ch
   await userEvent
     .setup()
     .click(screen.getByRole('button', { name: /Admission settings/ }))
-  expect(screen.getByText('Concurrency limit').parentElement).toHaveTextContent(
-    '2'
+  // The shared aggregate limit drives the monitor even though the child has no
+  // own caps: the hero shows aggregate-active / aggregate-limit.
+  expect(screen.getByText('Concurrency').parentElement).toHaveTextContent(
+    '2 / 2'
   )
-  expect(screen.getByText('RPM limit').parentElement).toHaveTextContent('5')
   queryClient.clear()
 })
 

@@ -180,7 +180,7 @@ test('does not show an auto-disabled tooltip when no children are auto-disabled'
 })
 
 test.each([false, true])(
-  'shows one shared monitor on the aggregate row and suppresses repeated child monitors (card view: %s)',
+  'keeps a monitor on the aggregate row and on every child that has limits (card view: %s)',
   (card) => {
     const aggregate = channelAggregate(0)
     aggregate.children[1].rpm_limit = 30
@@ -192,13 +192,20 @@ test.each([false, true])(
         'Shared monitor for Shared pool'
       )
     ).toBeInTheDocument()
-    for (const child of aggregate.children) {
-      expect(
-        within(screen.getByTestId(`monitor-row-${child.id}`)).queryByText(
-          /Shared monitor for/
-        )
-      ).toBeNull()
-    }
+    // Aggregate children keep their own monitor cell so their own caps and
+    // shared usage stay visible.
+    expect(
+      within(screen.getByTestId('monitor-row-2')).getByText(
+        'Shared monitor for Channel 2'
+      )
+    ).toBeInTheDocument()
+    // A child without its own limits shares the aggregate total and still
+    // shows a monitor summarizing that shared usage.
+    expect(
+      within(screen.getByTestId('monitor-row-1')).getByText(
+        'Shared monitor for Channel 1'
+      )
+    ).toBeInTheDocument()
   }
 )
 

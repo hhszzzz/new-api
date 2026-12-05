@@ -62,39 +62,57 @@ type ChannelAdmissionRPMUser struct {
 }
 
 type ChannelAdmissionStats struct {
-	ChannelID        int                              `json:"channel_id"`
-	RateLimitScope   string                           `json:"rate_limit_scope,omitempty"`
-	RateLimitScopeID int                              `json:"rate_limit_scope_id,omitempty"`
-	RPMLimit         int                              `json:"rpm_limit,omitempty"`
-	ConcurrencyLimit int                              `json:"concurrency_limit,omitempty"`
-	UserRateLimits   model.ChannelUserRateLimits      `json:"user_rate_limits,omitempty"`
-	WindowStartMs    int64                            `json:"window_start_ms"`
-	WindowEndMs      int64                            `json:"window_end_ms"`
-	BucketSeconds    int64                            `json:"bucket_seconds"`
-	Active           int64                            `json:"active"`
-	ActiveUsers      int64                            `json:"active_users"`
-	ActiveUserList   []ChannelAdmissionActiveUser     `json:"active_user_list"`
-	RPM              int64                            `json:"rpm"`
-	RPMUsers         []ChannelAdmissionRPMUser        `json:"rpm_users"`
-	Waiting          int64                            `json:"waiting"`
-	OldestWaitMs     int64                            `json:"oldest_wait_ms"`
-	WaitP50Ms        int64                            `json:"wait_p50_ms"`
-	WaitP95Ms        int64                            `json:"wait_p95_ms"`
-	Grants           int64                            `json:"grants"`
-	WaitedGrants     int64                            `json:"waited_grants"`
-	SoupGrants       int64                            `json:"soup_grants"`
-	PriorityGrants   int64                            `json:"priority_grants"`
-	QueueFull        int64                            `json:"queue_full"`
-	Timeouts         int64                            `json:"timeouts"`
-	WaitingUsers     []ChannelAdmissionWaitingUser    `json:"waiting_users"`
-	WaitingRequests  []ChannelAdmissionWaitingRequest `json:"waiting_requests"`
-	MinuteSeries     []ChannelAdmissionMetricPoint    `json:"minute_series"`
+	ChannelID        int                         `json:"channel_id"`
+	RateLimitScope   string                      `json:"rate_limit_scope,omitempty"`
+	RateLimitScopeID int                         `json:"rate_limit_scope_id,omitempty"`
+	RPMLimit         int                         `json:"rpm_limit,omitempty"`
+	ConcurrencyLimit int                         `json:"concurrency_limit,omitempty"`
+	UserRateLimits   model.ChannelUserRateLimits `json:"user_rate_limits,omitempty"`
+	// AggregateRPMLimit and friends describe the shared aggregate layer. They
+	// are only populated for aggregate members; the counters above always
+	// describe the channel's own caps regardless of layer.
+	AggregateRPMLimit         int                         `json:"aggregate_rpm_limit,omitempty"`
+	AggregateConcurrencyLimit int                         `json:"aggregate_concurrency_limit,omitempty"`
+	AggregateUserRateLimits   model.ChannelUserRateLimits `json:"aggregate_user_rate_limits,omitempty"`
+	// Child counters are the member's own-usage view on top of the aggregate
+	// total. They are only read when the channel configures its own caps.
+	ChildTracked    bool                             `json:"child_tracked,omitempty"`
+	ChildActive     *int64                           `json:"child_active,omitempty"`
+	ChildRPM        *int64                           `json:"child_rpm,omitempty"`
+	ChildRPMUsers   []ChannelAdmissionRPMUser        `json:"child_rpm_users,omitempty"`
+	WindowStartMs   int64                            `json:"window_start_ms"`
+	WindowEndMs     int64                            `json:"window_end_ms"`
+	BucketSeconds   int64                            `json:"bucket_seconds"`
+	Active          int64                            `json:"active"`
+	ActiveUsers     int64                            `json:"active_users"`
+	ActiveUserList  []ChannelAdmissionActiveUser     `json:"active_user_list"`
+	RPM             int64                            `json:"rpm"`
+	RPMUsers        []ChannelAdmissionRPMUser        `json:"rpm_users"`
+	Waiting         int64                            `json:"waiting"`
+	OldestWaitMs    int64                            `json:"oldest_wait_ms"`
+	WaitP50Ms       int64                            `json:"wait_p50_ms"`
+	WaitP95Ms       int64                            `json:"wait_p95_ms"`
+	Grants          int64                            `json:"grants"`
+	WaitedGrants    int64                            `json:"waited_grants"`
+	SoupGrants      int64                            `json:"soup_grants"`
+	PriorityGrants  int64                            `json:"priority_grants"`
+	QueueFull       int64                            `json:"queue_full"`
+	Timeouts        int64                            `json:"timeouts"`
+	WaitingUsers    []ChannelAdmissionWaitingUser    `json:"waiting_users"`
+	WaitingRequests []ChannelAdmissionWaitingRequest `json:"waiting_requests"`
+	MinuteSeries    []ChannelAdmissionMetricPoint    `json:"minute_series"`
 }
 
 func GetChannelAdmissionStats(ctx context.Context, channelID int, start, end time.Time) (*ChannelAdmissionStats, error) {
 	return getChannelAdmissionStats(ctx, channelID, channelRateLimitScopeKeyForID(channelID), start, end)
 }
 
+// GetChannelAdmissionStatsForChannel reports the admission view for a channel.
+// The counters (active/rpm/waiting/series) always come from the scope that
+// actually tracks them: the aggregate for members, the channel itself when
+// standalone. RPM/Concurrency limits describe the channel's own caps, while
+// aggregate_* describes the shared aggregate layer; a member that configures
+// its own caps also gets child counters read from its nested keys.
 func GetChannelAdmissionStatsForChannel(ctx context.Context, channel *model.Channel, start, end time.Time) (*ChannelAdmissionStats, error) {
 	if channel == nil || channel.Id <= 0 {
 		return nil, fmt.Errorf("channel id must be positive")
@@ -108,16 +126,59 @@ func GetChannelAdmissionStatsForChannel(ctx context.Context, channel *model.Chan
 	stats.RPMLimit = configuredLimit(channel.RpmLimit)
 	stats.ConcurrencyLimit = configuredLimit(channel.ConcurrencyLimit)
 	stats.UserRateLimits = channel.UserRateLimits
-	if channel.AggregateId != nil && *channel.AggregateId > 0 {
+	isAggregateMember := channel.AggregateId != nil && *channel.AggregateId > 0
+	if isAggregateMember {
 		stats.RateLimitScope = "aggregate"
 		stats.RateLimitScopeID = *channel.AggregateId
 	}
-	if channel.AggregateRateLimits != nil {
-		stats.RPMLimit = channel.AggregateRateLimits.RPMLimit
-		stats.ConcurrencyLimit = channel.AggregateRateLimits.ConcurrencyLimit
-		stats.UserRateLimits = channel.AggregateRateLimits.UserRateLimits
+	if policy := channel.AggregateRateLimits; isAggregateMember && policy != nil {
+		stats.AggregateRPMLimit = policy.RPMLimit
+		stats.AggregateConcurrencyLimit = policy.ConcurrencyLimit
+		stats.AggregateUserRateLimits = policy.UserRateLimits
+	}
+	if isAggregateMember && channelHasOwnRateLimits(channel) {
+		if err := fillChannelAdmissionChildStats(ctx, channel, stats); err != nil {
+			return nil, err
+		}
 	}
 	return stats, nil
+}
+
+func channelHasOwnRateLimits(channel *model.Channel) bool {
+	if channel == nil {
+		return false
+	}
+	return configuredLimit(channel.RpmLimit) > 0 ||
+		configuredLimit(channel.ConcurrencyLimit) > 0 ||
+		len(channel.UserRateLimits) > 0
+}
+
+// fillChannelAdmissionChildStats reads the member's nested child counters: the
+// active/concurrency leases and RPM state that apply only to this channel on top
+// of the shared aggregate totals.
+func fillChannelAdmissionChildStats(ctx context.Context, channel *model.Channel, stats *ChannelAdmissionStats) error {
+	client, enabled := getChannelRateLimitRedisClient()
+	if !enabled {
+		return fmt.Errorf("redis is unavailable")
+	}
+	scopeKey := channelRateLimitScopeKey(channel)
+	childKeys := channelRateLimitChildKeysForScope(scopeKey, channel.Id, 0)
+	stats.ChildTracked = true
+	active, err := client.ZCard(ctx, childKeys[1]).Result()
+	if err != nil {
+		return err
+	}
+	stats.ChildActive = &active
+	childRPMStats := &ChannelAdmissionStats{}
+	if err := channelAdmissionRPMStats(ctx, client, childRPMStats, childKeys[0], childKeys[5]); err != nil {
+		return err
+	}
+	childRPM := childRPMStats.RPM
+	stats.ChildRPM = &childRPM
+	if len(childRPMStats.RPMUsers) > 0 {
+		stats.ChildRPMUsers = childRPMStats.RPMUsers
+	}
+	return nil
 }
 
 func getChannelAdmissionStats(ctx context.Context, channelID int, scopeKey string, start, end time.Time) (*ChannelAdmissionStats, error) {

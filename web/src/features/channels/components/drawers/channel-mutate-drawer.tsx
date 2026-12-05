@@ -5533,7 +5533,9 @@ export function ChannelMutateDrawer({
                           ? t(
                               'Merge parent headers as defaults; child keys override.'
                             )
-                          : t('Parent aggregate has no shared header override.')}
+                          : t(
+                              'Parent aggregate has no shared header override.'
+                            )}
                       </FormDescription>
                     </div>
                     <FormControl>
@@ -5689,7 +5691,7 @@ export function ChannelMutateDrawer({
                         onChange={(event) =>
                           field.onChange(
                             event.target.value === ''
-                              ? undefined
+                              ? null
                               : Number(event.target.value)
                           )
                         }
@@ -5721,7 +5723,7 @@ export function ChannelMutateDrawer({
                         onChange={(event) =>
                           field.onChange(
                             event.target.value === ''
-                              ? undefined
+                              ? null
                               : Number(event.target.value)
                           )
                         }

@@ -71,6 +71,7 @@ import type {
   ChannelAggregateBalanceMode,
   ChannelAggregateInput,
 } from '../../types'
+import { ChannelUserRateLimitEditor } from '../channel-user-rate-limit-editor'
 import { useChannels } from '../channels-provider'
 
 type Props = { open: boolean; onOpenChange: (open: boolean) => void }
@@ -88,6 +89,7 @@ const emptyForm: ChannelAggregateInput = {
   balance_mode: 'sum',
   rpm_limit: null,
   concurrency_limit: null,
+  user_rate_limits: [],
   proxy: '',
   client_policy: '',
   header_override: '',
@@ -190,6 +192,7 @@ export function ChannelAggregatesDialog(props: Props) {
       balance_mode: aggregate.balance_mode || 'sum',
       rpm_limit: aggregate.rpm_limit ?? null,
       concurrency_limit: aggregate.concurrency_limit ?? null,
+      user_rate_limits: aggregate.user_rate_limits ?? [],
       proxy: aggregate.proxy || '',
       client_policy: aggregate.client_policy || '',
       header_override: aggregate.header_override || '',
@@ -238,6 +241,29 @@ export function ChannelAggregatesDialog(props: Props) {
           )
         }
       }
+      for (const limit of form.user_rate_limits ?? []) {
+        for (const value of [limit.rpm_limit, limit.concurrency_limit]) {
+          if (
+            value != null &&
+            (!Number.isInteger(value) || value < 1 || value > 2147483647)
+          ) {
+            throw new Error(
+              t('Rate limits must be whole numbers between 1 and 2147483647')
+            )
+          }
+        }
+        if (
+          limit.rpm_limit == null &&
+          limit.concurrency_limit == null &&
+          (limit.priority ?? 0) === 0
+        ) {
+          throw new Error(
+            t(
+              'Each user override needs RPM, concurrency, or a non-zero priority'
+            )
+          )
+        }
+      }
       const payload: ChannelAggregateInput = {
         name: form.name.trim(),
         base_url: form.base_url.trim(),
@@ -245,6 +271,7 @@ export function ChannelAggregatesDialog(props: Props) {
         balance_mode: form.balance_mode || 'sum',
         rpm_limit: form.rpm_limit ?? null,
         concurrency_limit: form.concurrency_limit ?? null,
+        user_rate_limits: form.user_rate_limits ?? [],
         proxy: form.proxy.trim(),
         client_policy: form.client_policy.trim(),
         header_override: headerOverride,
@@ -680,7 +707,7 @@ export function ChannelAggregatesDialog(props: Props) {
               <TabsContent value='limits' className='mt-3 space-y-4'>
                 <p className='text-muted-foreground text-xs'>
                   {t(
-                    'The strictest positive value across the aggregate and its child channels applies. Leave blank to use child-channel limits.'
+                    'The aggregate limit is the group total and is set independently of child channels. A child can also set its own limit, which applies on top of this total; leave blank for no aggregate total.'
                   )}
                 </p>
                 <div className='grid gap-3 sm:grid-cols-2'>
@@ -729,6 +756,22 @@ export function ChannelAggregatesDialog(props: Props) {
                       }}
                     />
                   </div>
+                </div>
+                <div className='space-y-1.5'>
+                  <Label>{t('Aggregate per-user limits')}</Label>
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'These overrides apply across every channel in the aggregate. A child channel can add its own per-user limits for that channel only.'
+                    )}
+                  </p>
+                  <ChannelUserRateLimitEditor
+                    value={form.user_rate_limits ?? []}
+                    onChange={(limits) =>
+                      setForm((cur) => ({ ...cur, user_rate_limits: limits }))
+                    }
+                    disabled={!canEditSensitive}
+                    scope='aggregate'
+                  />
                 </div>
               </TabsContent>
 

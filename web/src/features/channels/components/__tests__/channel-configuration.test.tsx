@@ -1748,12 +1748,10 @@ test('sensitive prompt replacement rules load and save with request processing',
       ],
     }),
   }
-  const put = vi
-    .spyOn(api, 'put')
-    .mockImplementation(async (_url, payload) => {
-      editingChannel = { ...editingChannel, ...(payload as Partial<Channel>) }
-      return { data: { success: true } }
-    })
+  const put = vi.spyOn(api, 'put').mockImplementation(async (_url, payload) => {
+    editingChannel = { ...editingChannel, ...(payload as Partial<Channel>) }
+    return { data: { success: true } }
+  })
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
@@ -3904,3 +3902,37 @@ test.each([true, false])(
     }
   }
 )
+
+test('clearing a saved channel request limit keeps the field empty and saves null', async () => {
+  editingChannel = {
+    ...editingChannel,
+    rpm_limit: 30,
+    concurrency_limit: 8,
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+
+  const rpmInput = screen.getByRole('spinbutton', {
+    name: 'Requests per minute',
+  })
+  expect(rpmInput).toHaveValue(30)
+  await user.clear(rpmInput)
+  // The cleared input must stay empty instead of snapping back to the saved
+  // value (react-hook-form falls back to default values on undefined).
+  expect(rpmInput).toHaveValue(null)
+  expect(rpmInput).toHaveAttribute('placeholder', 'Unlimited')
+
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as {
+    rpm_limit: number | null
+    concurrency_limit: number | null
+  }
+  expect(payload.rpm_limit).toBeNull()
+  expect(payload.concurrency_limit).toBe(8)
+})

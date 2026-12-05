@@ -84,12 +84,16 @@ func TestPaginatedTopLevelChannelsKeepsAggregateChildrenOnOnePage(t *testing.T) 
 	}
 }
 
-func TestChannelAggregateRateLimitsUseStrictestPositiveMemberLimits(t *testing.T) {
+func TestChannelAggregateRateLimitsComeFromTheAggregateRowOnly(t *testing.T) {
 	db := setupChannelAggregateTestDB(t)
 	aggregate := &ChannelAggregate{
 		Name:             "shared rate limit",
 		RPMLimit:         common.GetPointer(4),
 		ConcurrencyLimit: common.GetPointer(3),
+		UserRateLimits: ChannelUserRateLimits{
+			{UserId: 41, RPMLimit: common.GetPointer(6), ConcurrencyLimit: common.GetPointer(5), Priority: 1},
+			{UserId: 45, Priority: -2},
+		},
 	}
 	require.NoError(t, SaveChannelAggregate(aggregate))
 	require.NoError(t, db.Create(&[]Channel{
@@ -139,37 +143,57 @@ func TestChannelAggregateRateLimitsUseStrictestPositiveMemberLimits(t *testing.T
 	standalone, err := GetChannelById(904, true)
 	require.NoError(t, err)
 
+	// The aggregate layer is the aggregate row's own total; child limits never
+	// tighten it and never leak into it.
 	require.NotNil(t, first.AggregateRateLimits)
 	require.NotNil(t, second.AggregateRateLimits)
 	require.NotNil(t, third.AggregateRateLimits)
 	assert.Equal(t, 4, first.AggregateRateLimits.RPMLimit)
-	assert.Equal(t, 2, first.AggregateRateLimits.ConcurrencyLimit)
+	assert.Equal(t, 3, first.AggregateRateLimits.ConcurrencyLimit)
 	assert.Equal(t, *first.AggregateId, *second.AggregateId)
 	assert.Equal(t, first.AggregateRateLimits, second.AggregateRateLimits)
 	assert.Equal(t, first.AggregateRateLimits, third.AggregateRateLimits)
 
-	userLimit, ok := first.AggregateRateLimits.UserRateLimits.ForUser(41)
+	aggregateUserLimit, ok := first.AggregateRateLimits.UserRateLimits.ForUser(41)
 	require.True(t, ok)
-	require.NotNil(t, userLimit.RPMLimit)
-	require.NotNil(t, userLimit.ConcurrencyLimit)
-	assert.Equal(t, 2, *userLimit.RPMLimit)
-	assert.Equal(t, 1, *userLimit.ConcurrencyLimit)
-	assert.Equal(t, 5, userLimit.Priority)
-	otherUserLimit, ok := first.AggregateRateLimits.UserRateLimits.ForUser(43)
+	require.NotNil(t, aggregateUserLimit.RPMLimit)
+	require.NotNil(t, aggregateUserLimit.ConcurrencyLimit)
+	assert.Equal(t, 6, *aggregateUserLimit.RPMLimit)
+	assert.Equal(t, 5, *aggregateUserLimit.ConcurrencyLimit)
+	assert.Equal(t, 1, aggregateUserLimit.Priority)
+	_, ok = first.AggregateRateLimits.UserRateLimits.ForUser(43)
+	assert.False(t, ok, "child-only user overrides must not leak into the aggregate layer")
+	negativePriorityLimit, ok := first.AggregateRateLimits.UserRateLimits.ForUser(45)
 	require.True(t, ok)
-	assert.Equal(t, 7, *otherUserLimit.RPMLimit)
-	negativePriorityLimit, ok := first.AggregateRateLimits.UserRateLimits.ForUser(44)
-	require.True(t, ok)
-	assert.Equal(t, -5, negativePriorityLimit.Priority)
+	assert.Equal(t, -2, negativePriorityLimit.Priority)
 	assert.Nil(t, standalone.AggregateRateLimits)
 
+	// Child channels keep their own limits: the aggregate layer never replaces
+	// or folds them.
+	require.NotNil(t, first.RpmLimit)
+	assert.Equal(t, 10, *first.RpmLimit)
+	require.NotNil(t, first.ConcurrencyLimit)
+	assert.Equal(t, 3, *first.ConcurrencyLimit)
+	childUserLimit, ok := first.UserRateLimits.ForUser(41)
+	require.True(t, ok)
+	require.NotNil(t, childUserLimit.RPMLimit)
+	assert.Equal(t, 4, *childUserLimit.RPMLimit)
+	require.NotNil(t, second.RpmLimit)
+	assert.Equal(t, 5, *second.RpmLimit)
+
+	// Clearing the aggregate row clears the aggregate layer even when children
+	// still carry their own limits.
 	aggregate.RPMLimit = nil
 	aggregate.ConcurrencyLimit = nil
+	aggregate.UserRateLimits = nil
 	require.NoError(t, SaveChannelAggregate(aggregate))
 	channels := []*Channel{first, second, third}
 	require.NoError(t, HydrateChannelAggregateSnapshots(channels))
-	assert.Equal(t, 5, first.AggregateRateLimits.RPMLimit)
-	assert.Equal(t, 2, first.AggregateRateLimits.ConcurrencyLimit)
+	assert.Zero(t, first.AggregateRateLimits.RPMLimit)
+	assert.Zero(t, first.AggregateRateLimits.ConcurrencyLimit)
+	assert.Empty(t, first.AggregateRateLimits.UserRateLimits)
+	require.NotNil(t, first.RpmLimit)
+	assert.Equal(t, 10, *first.RpmLimit)
 }
 
 func TestChannelAggregateRateLimitsRequirePositiveInt32Values(t *testing.T) {
@@ -265,16 +289,26 @@ func TestChannelAggregateRateLimitHydrationAcrossDatabases(t *testing.T) {
 			require.NoError(t, freshDB.AutoMigrate(&ChannelAggregate{}))
 			require.True(t, freshDB.Migrator().HasColumn(&ChannelAggregate{}, "RPMLimit"))
 			require.True(t, freshDB.Migrator().HasColumn(&ChannelAggregate{}, "ConcurrencyLimit"))
+			require.True(t, freshDB.Migrator().HasColumn(&ChannelAggregate{}, "UserRateLimits"))
 			freshAggregate := &ChannelAggregate{
 				Name:             fmt.Sprintf("fresh aggregate %d", time.Now().UnixNano()),
 				RPMLimit:         common.GetPointer(30),
 				ConcurrencyLimit: common.GetPointer(4),
+				UserRateLimits: ChannelUserRateLimits{
+					{UserId: 71, RPMLimit: common.GetPointer(9), Priority: 4},
+					{UserId: 72, ConcurrencyLimit: common.GetPointer(2)},
+				},
 			}
 			require.NoError(t, freshDB.Create(freshAggregate).Error)
 			var loadedFreshAggregate ChannelAggregate
 			require.NoError(t, freshDB.First(&loadedFreshAggregate, "id = ?", freshAggregate.Id).Error)
 			assert.Equal(t, freshAggregate.RPMLimit, loadedFreshAggregate.RPMLimit)
 			assert.Equal(t, freshAggregate.ConcurrencyLimit, loadedFreshAggregate.ConcurrencyLimit)
+			require.True(t, freshAggregate.UserRateLimits.Equal(loadedFreshAggregate.UserRateLimits))
+			loadedUserLimit, ok := loadedFreshAggregate.UserRateLimits.ForUser(71)
+			require.True(t, ok)
+			require.NotNil(t, loadedUserLimit.RPMLimit)
+			assert.Equal(t, 9, *loadedUserLimit.RPMLimit)
 
 			migrationTable := fmt.Sprintf("agg_lim_%s_%d", test.name, time.Now().UnixNano())
 			t.Cleanup(func() {
@@ -300,6 +334,7 @@ func TestChannelAggregateRateLimitHydrationAcrossDatabases(t *testing.T) {
 			assert.Empty(t, migrationRecorder.schemaMutations(), "repeated startup must not change the aggregate schema")
 			require.True(t, migrationDB.Migrator().HasColumn(&ChannelAggregate{}, "RPMLimit"))
 			require.True(t, migrationDB.Migrator().HasColumn(&ChannelAggregate{}, "ConcurrencyLimit"))
+			require.True(t, migrationDB.Migrator().HasColumn(&ChannelAggregate{}, "UserRateLimits"))
 			var migratedAggregate ChannelAggregate
 			require.NoError(t, migrationDB.First(&migratedAggregate, "id = ?", legacyAggregate.Id).Error)
 			assert.Equal(t, legacyAggregate.Name, migratedAggregate.Name)
@@ -313,6 +348,7 @@ func TestChannelAggregateRateLimitHydrationAcrossDatabases(t *testing.T) {
 			assert.Equal(t, legacyAggregate.UpdatedAt, migratedAggregate.UpdatedAt)
 			assert.Nil(t, migratedAggregate.RPMLimit)
 			assert.Nil(t, migratedAggregate.ConcurrencyLimit)
+			assert.Empty(t, migratedAggregate.UserRateLimits)
 			assert.Error(t, migrationDB.Exec(
 				"INSERT INTO "+migrationTable+" (name) VALUES (?)",
 				legacyAggregate.Name,
@@ -329,25 +365,35 @@ func TestChannelAggregateRateLimitHydrationAcrossDatabases(t *testing.T) {
 				Name:             name,
 				RPMLimit:         common.GetPointer(8),
 				ConcurrencyLimit: common.GetPointer(1),
+				UserRateLimits: ChannelUserRateLimits{
+					{UserId: 42, RPMLimit: common.GetPointer(4), Priority: 2},
+				},
 			}
 			require.NoError(t, db.Create(aggregate).Error)
 			aggregate.RPMLimit = nil
 			aggregate.ConcurrencyLimit = nil
+			aggregate.UserRateLimits = nil
 			aggregate.Name = name + " legacy update"
-			require.NoError(t, UpdateChannelAggregate(aggregate, false, false))
+			require.NoError(t, UpdateChannelAggregate(aggregate, false, false, false))
 			var preservedAggregate ChannelAggregate
 			require.NoError(t, db.First(&preservedAggregate, "id = ?", aggregate.Id).Error)
 			require.NotNil(t, preservedAggregate.RPMLimit)
 			require.NotNil(t, preservedAggregate.ConcurrencyLimit)
 			assert.Equal(t, 8, *preservedAggregate.RPMLimit)
 			assert.Equal(t, 1, *preservedAggregate.ConcurrencyLimit)
+			preservedUserLimit, ok := preservedAggregate.UserRateLimits.ForUser(42)
+			require.True(t, ok)
+			require.NotNil(t, preservedUserLimit.RPMLimit)
+			assert.Equal(t, 4, *preservedUserLimit.RPMLimit)
 			aggregate.RPMLimit = common.GetPointer(12)
-			require.NoError(t, UpdateChannelAggregate(aggregate, true, false))
+			require.NoError(t, UpdateChannelAggregate(aggregate, true, false, false))
 			require.NoError(t, db.First(&preservedAggregate, "id = ?", aggregate.Id).Error)
 			require.NotNil(t, preservedAggregate.RPMLimit)
 			require.NotNil(t, preservedAggregate.ConcurrencyLimit)
 			assert.Equal(t, 12, *preservedAggregate.RPMLimit)
 			assert.Equal(t, 1, *preservedAggregate.ConcurrencyLimit)
+			_, ok = preservedAggregate.UserRateLimits.ForUser(42)
+			require.True(t, ok, "omitting user_rate_limits must preserve the column")
 			firstID := int(time.Now().UnixNano()%1_000_000_000) + 1_000_000_000
 			t.Cleanup(func() {
 				require.NoError(t, db.Where("id IN ?", []int{firstID, firstID + 1}).Delete(&Channel{}).Error)
@@ -378,12 +424,29 @@ func TestChannelAggregateRateLimitHydrationAcrossDatabases(t *testing.T) {
 			loaded, err := GetChannelById(firstID, true)
 			require.NoError(t, err)
 			require.NotNil(t, loaded.AggregateRateLimits)
-			assert.Equal(t, 5, loaded.AggregateRateLimits.RPMLimit)
+			// The aggregate layer is the aggregate row (12/1), not the strictest
+			// child value (5/2), and the children keep their own caps.
+			assert.Equal(t, 12, loaded.AggregateRateLimits.RPMLimit)
 			assert.Equal(t, 1, loaded.AggregateRateLimits.ConcurrencyLimit)
-			userLimit, ok := loaded.AggregateRateLimits.UserRateLimits.ForUser(42)
+			aggregateUserLimit, ok := loaded.AggregateRateLimits.UserRateLimits.ForUser(42)
 			require.True(t, ok)
-			require.NotNil(t, userLimit.RPMLimit)
-			assert.Equal(t, 3, *userLimit.RPMLimit)
+			require.NotNil(t, aggregateUserLimit.RPMLimit)
+			assert.Equal(t, 4, *aggregateUserLimit.RPMLimit)
+			require.NotNil(t, loaded.RpmLimit)
+			assert.Equal(t, 10, *loaded.RpmLimit)
+			childUserLimit, ok := loaded.UserRateLimits.ForUser(42)
+			require.True(t, ok)
+			require.NotNil(t, childUserLimit.RPMLimit)
+			assert.Equal(t, 6, *childUserLimit.RPMLimit)
+
+			// An explicit nil user_rate_limits update clears the aggregate column
+			// on every engine while leaving the other limit columns alone.
+			aggregate.UserRateLimits = nil
+			require.NoError(t, UpdateChannelAggregate(aggregate, false, false, true))
+			require.NoError(t, db.First(&preservedAggregate, "id = ?", aggregate.Id).Error)
+			assert.Empty(t, preservedAggregate.UserRateLimits)
+			require.NotNil(t, preservedAggregate.RPMLimit)
+			assert.Equal(t, 12, *preservedAggregate.RPMLimit)
 		})
 	}
 }

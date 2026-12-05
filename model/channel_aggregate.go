@@ -21,10 +21,11 @@ const (
 	ChannelAggregateBalanceModeShared = "shared"
 )
 
-// ChannelAggregateRateLimits is the effective, shared rate-limit policy for
-// all channels in one aggregate. Positive aggregate and member limits use the
-// strictest value; the highest configured per-user priority is used for queue
-// ordering.
+// ChannelAggregateRateLimits is the aggregate-level rate-limit policy shared by
+// every channel in the aggregate. It is built from the aggregate row only: the
+// aggregate limit is an independent total, never derived from child limits. A
+// child channel may additionally configure its own limits, which apply on top
+// of this total (see AcquireChannelRateLimit).
 type ChannelAggregateRateLimits struct {
 	RPMLimit         int
 	ConcurrencyLimit int
@@ -32,22 +33,23 @@ type ChannelAggregateRateLimits struct {
 }
 
 type ChannelAggregate struct {
-	Id                  int    `json:"id"`
-	Name                string `json:"name" gorm:"type:varchar(191);not null;uniqueIndex"`
-	BaseURL             string `json:"base_url" gorm:"column:base_url;type:text"`
-	Remark              string `json:"remark" gorm:"type:varchar(255)"`
-	BalanceMode         string `json:"balance_mode" gorm:"type:varchar(16)"`
-	RPMLimit            *int   `json:"rpm_limit" gorm:"column:rpm_limit"`
-	ConcurrencyLimit    *int   `json:"concurrency_limit" gorm:"column:concurrency_limit"`
-	Proxy               string `json:"proxy" gorm:"type:text"`
-	ClientPolicy        string `json:"client_policy" gorm:"type:text"`
-	HeaderOverride      string `json:"header_override" gorm:"type:text"`
-	CreatedAt           int64  `json:"created_at" gorm:"bigint"`
-	UpdatedAt           int64  `json:"updated_at" gorm:"bigint"`
-	ChildCount          int64  `json:"child_count" gorm:"-"`
-	ActiveCount         int64  `json:"active_count" gorm:"-"`
-	AutoDisabledCount   int64  `json:"auto_disabled_count" gorm:"-"`
-	ManualDisabledCount int64  `json:"manual_disabled_count" gorm:"-"`
+	Id                  int                   `json:"id"`
+	Name                string                `json:"name" gorm:"type:varchar(191);not null;uniqueIndex"`
+	BaseURL             string                `json:"base_url" gorm:"column:base_url;type:text"`
+	Remark              string                `json:"remark" gorm:"type:varchar(255)"`
+	BalanceMode         string                `json:"balance_mode" gorm:"type:varchar(16)"`
+	RPMLimit            *int                  `json:"rpm_limit" gorm:"column:rpm_limit"`
+	ConcurrencyLimit    *int                  `json:"concurrency_limit" gorm:"column:concurrency_limit"`
+	UserRateLimits      ChannelUserRateLimits `json:"user_rate_limits" gorm:"column:user_rate_limits;type:text"`
+	Proxy               string                `json:"proxy" gorm:"type:text"`
+	ClientPolicy        string                `json:"client_policy" gorm:"type:text"`
+	HeaderOverride      string                `json:"header_override" gorm:"type:text"`
+	CreatedAt           int64                 `json:"created_at" gorm:"bigint"`
+	UpdatedAt           int64                 `json:"updated_at" gorm:"bigint"`
+	ChildCount          int64                 `json:"child_count" gorm:"-"`
+	ActiveCount         int64                 `json:"active_count" gorm:"-"`
+	AutoDisabledCount   int64                 `json:"auto_disabled_count" gorm:"-"`
+	ManualDisabledCount int64                 `json:"manual_disabled_count" gorm:"-"`
 }
 
 func NormalizeChannelAggregateBalanceMode(mode string) string {
@@ -86,6 +88,11 @@ func normalizeChannelAggregate(aggregate *ChannelAggregate) error {
 			"Max":  math.MaxInt32,
 		})
 	}
+	normalizedUserLimits, err := aggregate.UserRateLimits.normalized()
+	if err != nil {
+		return err
+	}
+	aggregate.UserRateLimits = normalizedUserLimits
 
 	if aggregate.Name == "" {
 		return common.NewMessage("Channel aggregate name is required")
@@ -147,19 +154,19 @@ func normalizeChannelAggregate(aggregate *ChannelAggregate) error {
 }
 
 func SaveChannelAggregate(aggregate *ChannelAggregate) error {
-	return saveChannelAggregate(aggregate, true, true)
+	return saveChannelAggregate(aggregate, true, true, true)
 }
 
 // UpdateChannelAggregate saves an existing aggregate and updates each rate-limit
 // column only when its corresponding flag is true.
-func UpdateChannelAggregate(aggregate *ChannelAggregate, updateRPMLimit bool, updateConcurrencyLimit bool) error {
+func UpdateChannelAggregate(aggregate *ChannelAggregate, updateRPMLimit bool, updateConcurrencyLimit bool, updateUserRateLimits bool) error {
 	if aggregate == nil || aggregate.Id <= 0 {
 		return common.NewMessage("Invalid channel aggregate ID")
 	}
-	return saveChannelAggregate(aggregate, updateRPMLimit, updateConcurrencyLimit)
+	return saveChannelAggregate(aggregate, updateRPMLimit, updateConcurrencyLimit, updateUserRateLimits)
 }
 
-func saveChannelAggregate(aggregate *ChannelAggregate, updateRPMLimit bool, updateConcurrencyLimit bool) error {
+func saveChannelAggregate(aggregate *ChannelAggregate, updateRPMLimit bool, updateConcurrencyLimit bool, updateUserRateLimits bool) error {
 	if err := normalizeChannelAggregate(aggregate); err != nil {
 		return err
 	}
@@ -193,6 +200,9 @@ func saveChannelAggregate(aggregate *ChannelAggregate, updateRPMLimit bool, upda
 		}
 		if updateConcurrencyLimit {
 			updates["concurrency_limit"] = aggregate.ConcurrencyLimit
+		}
+		if updateUserRateLimits {
+			updates["user_rate_limits"] = aggregate.UserRateLimits
 		}
 		return tx.Model(&ChannelAggregate{}).Where("id = ?", aggregate.Id).Updates(updates).Error
 	})
@@ -360,61 +370,17 @@ func HydrateChannelAggregateSnapshots(channels []*Channel) error {
 		if policy == nil {
 			continue
 		}
+		// The aggregate row is the aggregate layer total; child channels keep
+		// their own limits and are never folded into it.
 		if aggregate.RPMLimit != nil && *aggregate.RPMLimit > 0 {
 			policy.RPMLimit = *aggregate.RPMLimit
 		}
 		if aggregate.ConcurrencyLimit != nil && *aggregate.ConcurrencyLimit > 0 {
 			policy.ConcurrencyLimit = *aggregate.ConcurrencyLimit
 		}
-	}
-	var members []Channel
-	if err := DB.Model(&Channel{}).
-		Select("aggregate_id, rpm_limit, concurrency_limit, user_rate_limits").
-		Where("aggregate_id IN ?", ids).
-		Find(&members).Error; err != nil {
-		return err
-	}
-	aggregateUserLimits := make(map[int]map[int]ChannelUserRateLimit, len(ids))
-	for _, id := range ids {
-		aggregateUserLimits[id] = make(map[int]ChannelUserRateLimit)
-	}
-	for index := range members {
-		member := &members[index]
-		if member.AggregateId == nil {
-			continue
-		}
-		aggregateID := *member.AggregateId
-		policy := aggregateRateLimits[aggregateID]
-		if policy == nil {
-			continue
-		}
-		if member.RpmLimit != nil && *member.RpmLimit > 0 && (policy.RPMLimit == 0 || *member.RpmLimit < policy.RPMLimit) {
-			policy.RPMLimit = *member.RpmLimit
-		}
-		if member.ConcurrencyLimit != nil && *member.ConcurrencyLimit > 0 && (policy.ConcurrencyLimit == 0 || *member.ConcurrencyLimit < policy.ConcurrencyLimit) {
-			policy.ConcurrencyLimit = *member.ConcurrencyLimit
-		}
-		for _, limit := range member.UserRateLimits {
-			limitsByUser := aggregateUserLimits[aggregateID]
-			merged, exists := limitsByUser[limit.UserId]
-			if !exists {
-				merged = ChannelUserRateLimit{UserId: limit.UserId, Priority: limit.Priority}
-			} else {
-				merged.Priority = max(merged.Priority, limit.Priority)
-			}
-			if limit.RPMLimit != nil && *limit.RPMLimit > 0 && (merged.RPMLimit == nil || *limit.RPMLimit < *merged.RPMLimit) {
-				merged.RPMLimit = common.GetPointer(*limit.RPMLimit)
-			}
-			if limit.ConcurrencyLimit != nil && *limit.ConcurrencyLimit > 0 && (merged.ConcurrencyLimit == nil || *limit.ConcurrencyLimit < *merged.ConcurrencyLimit) {
-				merged.ConcurrencyLimit = common.GetPointer(*limit.ConcurrencyLimit)
-			}
-			limitsByUser[limit.UserId] = merged
-		}
-	}
-	for aggregateID, limitsByUser := range aggregateUserLimits {
-		policy := aggregateRateLimits[aggregateID]
-		for _, limit := range limitsByUser {
-			policy.UserRateLimits = append(policy.UserRateLimits, limit)
+		policy.UserRateLimits = slices.Clone(aggregate.UserRateLimits)
+		if policy.UserRateLimits == nil {
+			policy.UserRateLimits = make(ChannelUserRateLimits, 0)
 		}
 		slices.SortFunc(policy.UserRateLimits, func(left, right ChannelUserRateLimit) int {
 			switch {

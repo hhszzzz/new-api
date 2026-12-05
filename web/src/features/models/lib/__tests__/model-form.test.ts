@@ -46,7 +46,9 @@ describe('model form context_limit field', () => {
     expect(values.context_limit).toBe(272000)
 
     const unset = transformModelToFormDefaults(makeModel({}))
-    expect(unset.context_limit).toBeUndefined()
+    // Unset hydrates to null so clearing the field does not snap back to the
+    // saved value through react-hook-form's default-value fallback.
+    expect(unset.context_limit).toBeNull()
   })
 
   test('writes the context limit back into the mutation payload', () => {
@@ -57,9 +59,9 @@ describe('model form context_limit field', () => {
 
     const cleared = transformFormDataToModelPayload({
       ...values,
-      context_limit: undefined,
+      context_limit: null,
     })
-    expect(cleared.context_limit).toBeUndefined()
+    expect(cleared.context_limit).toBeNull()
   })
 
   test('accepts positive integers and rejects non-positive limits', () => {

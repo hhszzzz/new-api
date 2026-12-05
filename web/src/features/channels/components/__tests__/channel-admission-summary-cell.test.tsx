@@ -262,13 +262,15 @@ it('shows RPM usage and user breakdown for RPM-only channels', async () => {
   queryClient.clear()
 })
 
-it('shows aggregate RPM and concurrency limits instead of one child channel limits', async () => {
+it('shows the aggregate total for a child that has no own limits', async () => {
   vi.spyOn(channelApi, 'getChannelAdmissionStats').mockResolvedValue({
     success: true,
     data: {
       channel_id: 13,
       rate_limit_scope: 'aggregate',
       rate_limit_scope_id: 8,
+      aggregate_rpm_limit: 5,
+      aggregate_concurrency_limit: 2,
       rpm_limit: 5,
       concurrency_limit: 2,
       user_rate_limits: [{ user_id: 7, rpm_limit: 1 }],
@@ -319,6 +321,68 @@ it('shows aggregate RPM and concurrency limits instead of one child channel limi
   queryClient.clear()
 })
 
+it('shows a child own caps and its child counters on top of the aggregate', async () => {
+  vi.spyOn(channelApi, 'getChannelAdmissionStats').mockResolvedValue({
+    success: true,
+    data: {
+      channel_id: 13,
+      rate_limit_scope: 'aggregate',
+      rate_limit_scope_id: 8,
+      rpm_limit: 3,
+      concurrency_limit: 1,
+      user_rate_limits: [],
+      aggregate_rpm_limit: 5,
+      aggregate_concurrency_limit: 2,
+      aggregate_user_rate_limits: [],
+      child_tracked: true,
+      child_active: 1,
+      child_rpm: 2,
+      child_rpm_users: [{ user_id: 7, count: 2 }],
+      window_start_ms: 0,
+      window_end_ms: 0,
+      bucket_seconds: 60,
+      active: 2,
+      active_users: 1,
+      active_user_list: [],
+      rpm: 4,
+      rpm_users: [],
+      waiting: 1,
+      oldest_wait_ms: 0,
+      wait_p50_ms: 0,
+      wait_p95_ms: 0,
+      grants: 4,
+      waited_grants: 1,
+      soup_grants: 0,
+      priority_grants: 0,
+      queue_full: 0,
+      timeouts: 0,
+      waiting_users: [],
+      waiting_requests: [],
+      minute_series: [],
+    },
+  })
+  const child = {
+    ...channel,
+    id: 13,
+    aggregate_id: 8,
+    rpm_limit: 3,
+    concurrency_limit: 1,
+    user_rate_limits: [],
+  } as unknown as Channel
+
+  const { queryClient } = await renderCell(child)
+  const summary = await screen.findByTestId('admission-summary')
+
+  await waitFor(() => {
+    // Own concurrency cap (1) and own child usage (1), not the aggregate total (2).
+    expect(summary).toHaveTextContent('1/1')
+    // Own RPM cap (3) and own child RPM (2), not the aggregate counters (4/5).
+    expect(summary).toHaveTextContent('2/3')
+  })
+  expect(summary).not.toHaveTextContent('2/2')
+  queryClient.clear()
+})
+
 it('shows one shared aggregate summary using a real child channel for its stats link', async () => {
   vi.spyOn(channelApi, 'getChannelAdmissionStats').mockResolvedValue({
     success: true,
@@ -365,9 +429,12 @@ it('shows one shared aggregate summary using a real child channel for its stats 
     id: -9,
     name: 'Shared pool',
     aggregate_name: 'Shared pool',
+    aggregate_rpm_limit: 5,
+    aggregate_concurrency_limit: 2,
+    aggregate_user_rate_limits: [],
     children: [child],
     row_kind: 'channel_aggregate',
-  } as ChannelAggregateRow
+  } as unknown as ChannelAggregateRow
 
   const { router, queryClient } = await renderCell(
     aggregate as unknown as Channel
@@ -396,8 +463,10 @@ it('shows one shared aggregate summary using a real child channel for its stats 
     )
   expect(await screen.findByText('Detailed monitor')).toBeVisible()
   expect(router.state.location.search).toEqual({ channel_id: 20 })
+  // The aggregate row and its first child share one cache entry keyed by the
+  // channel used to fetch the aggregate-scope counters.
   expect(
-    queryClient.getQueryData(['channel-admission-summary', 'aggregate', 9])
+    queryClient.getQueryData(['channel-admission-summary', 'channel', 20])
   ).toBeDefined()
   queryClient.clear()
 })

@@ -45,7 +45,7 @@ const createRateLimitDialogSchema = (t: (key: string) => string) => {
     .int(t('Must be an integer'))
     .min(1, t('Must be at least 1'))
     .max(MAX_RATE_LIMIT, t('Must be at most 2,147,483,647'))
-    .optional()
+    .nullish()
 
   return z
     .object({
@@ -97,13 +97,13 @@ export type RateLimitEntryData = {
   requestCountEnabled: boolean
   maxRequests: number
   maxSuccess: number
-  memberRpmLimit?: number
-  memberConcurrencyLimit?: number
-  memberStreamTpsLimit?: number
-  memberFirstTokenDelayMs?: number
-  sharedRpmLimit?: number
-  sharedConcurrencyLimit?: number
-  sharedStreamTpsLimit?: number
+  memberRpmLimit?: number | null
+  memberConcurrencyLimit?: number | null
+  memberStreamTpsLimit?: number | null
+  memberFirstTokenDelayMs?: number | null
+  sharedRpmLimit?: number | null
+  sharedConcurrencyLimit?: number | null
+  sharedStreamTpsLimit?: number | null
 }
 
 type RateLimitDialogFormValues = RateLimitEntryData
@@ -170,7 +170,7 @@ function LimitFields({
                     onChange={(event) =>
                       field.onChange(
                         event.target.value === ''
-                          ? undefined
+                          ? null
                           : Number(event.target.value)
                       )
                     }

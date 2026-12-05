@@ -108,6 +108,7 @@ describe('channel aggregate rate limits editor', () => {
           balance_mode: 'sum',
           rpm_limit: 18,
           concurrency_limit: 5,
+          user_rate_limits: [{ user_id: 42, rpm_limit: 4, priority: 1 }],
           proxy: '',
           client_policy: '',
           header_override: '',
@@ -155,10 +156,39 @@ describe('channel aggregate rate limits editor', () => {
         balance_mode: 'sum',
         rpm_limit: null,
         concurrency_limit: 5,
+        user_rate_limits: [{ user_id: 42, rpm_limit: 4, priority: 1 }],
         proxy: '',
         client_policy: '',
         header_override: '',
       })
+    })
+  })
+
+  test('shows the independent aggregate total copy and round-trips per-user limits', async () => {
+    const user = userEvent.setup()
+    renderDialog()
+
+    await user.click(await screen.findByText('Shared account'))
+    await user.click(screen.getByRole('tab', { name: 'Rate Limits' }))
+
+    expect(
+      screen.getByText(
+        'The aggregate limit is the group total and is set independently of child channels. A child can also set its own limit, which applies on top of this total; leave blank for no aggregate total.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.getByDisplayValue('4')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Save aggregate' }))
+
+    await waitFor(() => {
+      expect(updateChannelAggregateMock).toHaveBeenCalledWith(
+        7,
+        expect.objectContaining({
+          rpm_limit: 18,
+          concurrency_limit: 5,
+          user_rate_limits: [{ user_id: 42, rpm_limit: 4, priority: 1 }],
+        })
+      )
     })
   })
 

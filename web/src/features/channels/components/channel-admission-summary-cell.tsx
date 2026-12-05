@@ -118,13 +118,13 @@ export function ChannelAdmissionSummaryCell(props: {
   const statsChannelId = aggregateSummary
     ? (channel.children[0]?.id ?? 0)
     : channel.id
-  const statsQueryKey = aggregateScope
-    ? ([
-        'channel-admission-summary',
-        'aggregate',
-        channel.aggregate_id,
-      ] as const)
-    : (['channel-admission-summary', 'channel', channel.id] as const)
+  // The aggregate row and its first child read the same aggregate-scope
+  // counters, so they share one cache entry keyed by the channel used to fetch.
+  const statsQueryKey = [
+    'channel-admission-summary',
+    'channel',
+    statsChannelId,
+  ] as const
   const statsQuery = useQuery({
     queryKey: statsQueryKey,
     queryFn: async () => {
@@ -148,9 +148,63 @@ export function ChannelAdmissionSummaryCell(props: {
   const formatCount = (value: number | undefined) =>
     value === undefined ? '—' : formatCompactNumber(value, locale)
 
-  const concurrencyLimit =
-    stats?.concurrency_limit ?? channel.concurrency_limit ?? 0
-  const active = stats?.active ?? 0
+  // The summary row shows the aggregate layer; a child with its own caps shows
+  // its own limits and its own child counters. A child without caps shares the
+  // aggregate total.
+  const ownRpmLimit = channel.rpm_limit ?? 0
+  const ownConcurrencyLimit = channel.concurrency_limit ?? 0
+  const ownUserLimits = channel.user_rate_limits ?? []
+  const hasOwnCaps =
+    ownRpmLimit > 0 ||
+    ownConcurrencyLimit > 0 ||
+    ownUserLimits.some(
+      (limit) =>
+        (limit.rpm_limit ?? 0) > 0 || (limit.concurrency_limit ?? 0) > 0
+    )
+  const useOwnCaps = !aggregateSummary && hasOwnCaps
+  const sharedWithAggregate = aggregateScope && !aggregateSummary && !hasOwnCaps
+  const aggregateRpmLimit =
+    channel.aggregate_rpm_limit ?? stats?.aggregate_rpm_limit ?? 0
+  const aggregateConcurrencyLimit =
+    channel.aggregate_concurrency_limit ??
+    stats?.aggregate_concurrency_limit ??
+    0
+  const aggregateUserLimits =
+    channel.aggregate_user_rate_limits ??
+    stats?.aggregate_user_rate_limits ??
+    []
+
+  let concurrencyLimit: number
+  let rpmLimit: number
+  let userLimits: typeof ownUserLimits
+  if (aggregateSummary || (sharedWithAggregate && aggregateScope)) {
+    concurrencyLimit =
+      aggregateConcurrencyLimit || (stats?.concurrency_limit ?? 0)
+    rpmLimit = aggregateRpmLimit || (stats?.rpm_limit ?? 0) || ownRpmLimit
+    userLimits = aggregateUserLimits.length
+      ? aggregateUserLimits
+      : (stats?.user_rate_limits ?? [])
+  } else if (useOwnCaps) {
+    concurrencyLimit =
+      ownConcurrencyLimit ||
+      (stats?.concurrency_limit ?? 0) ||
+      aggregateConcurrencyLimit
+    rpmLimit = ownRpmLimit || (stats?.rpm_limit ?? 0) || aggregateRpmLimit
+    userLimits = ownUserLimits.length
+      ? ownUserLimits
+      : (stats?.user_rate_limits ?? [])
+  } else {
+    concurrencyLimit =
+      stats?.concurrency_limit ?? channel.concurrency_limit ?? 0
+    rpmLimit = stats?.rpm_limit ?? channel.rpm_limit ?? 0
+    userLimits = stats?.user_rate_limits ?? channel.user_rate_limits ?? []
+  }
+  // A member with its own caps sees its own counters; everyone else sees the
+  // shared aggregate counters that the stats endpoint already returns.
+  const childTracked = useOwnCaps && stats?.child_tracked === true
+  const active = childTracked
+    ? (stats?.child_active ?? 0)
+    : (stats?.active ?? 0)
   const activeCount = hasStats ? formatCount(active) : '—'
   const activeText =
     concurrencyLimit > 0
@@ -158,11 +212,8 @@ export function ChannelAdmissionSummaryCell(props: {
       : activeCount
   const waiting = stats?.waiting ?? 0
   const waitingText = hasStats ? formatCount(waiting) : '—'
-  const activeUsers = stats?.active_user_list ?? []
+  const activeUsers = childTracked ? [] : (stats?.active_user_list ?? [])
   const activePreview = activeUsers.slice(0, 5)
-
-  const rpmLimit = stats?.rpm_limit ?? channel.rpm_limit ?? 0
-  const userLimits = stats?.user_rate_limits ?? channel.user_rate_limits ?? []
   const control = effectiveAdmissionControl(channel)
   let hasQueue = hasAdmissionQueue(channel)
   if (aggregateSummary) {
@@ -174,8 +225,14 @@ export function ChannelAdmissionSummaryCell(props: {
   const summaryLabel = aggregateScope
     ? `${t('Admission Monitor')} · ${t('Aggregate')}`
     : t('Admission Monitor')
-  const rpm = stats?.rpm ?? 0
-  const rpmUsers = stats?.rpm_users ?? []
+  const rpm = (childTracked ? stats?.child_rpm : stats?.rpm) ?? 0
+  // A member with its own caps shows its own per-user RPM counters; other rows
+  // show the shared counters returned for their scope.
+  const rpmUsers = [
+    ...(childTracked
+      ? (stats?.child_rpm_users ?? [])
+      : (stats?.rpm_users ?? [])),
+  ]
   const userRpmLimits = new Map(
     userLimits.map((entry) => [entry.user_id, entry.rpm_limit ?? 0])
   )
@@ -457,6 +514,20 @@ export function ChannelAdmissionSummaryCell(props: {
             {rpmBlocked && (
               <div className='text-destructive font-medium'>
                 {t('RPM limit reached')}
+              </div>
+            )}
+            {sharedWithAggregate && (
+              <div className='text-muted-foreground'>
+                {t(
+                  'This channel has no own limits; it shares the aggregate total and its queue.'
+                )}
+              </div>
+            )}
+            {useOwnCaps && (
+              <div className='text-muted-foreground'>
+                {t(
+                  'Its own caps apply on top of the aggregate total, and its usage counts there too.'
+                )}
               </div>
             )}
             {!aggregateScope && (

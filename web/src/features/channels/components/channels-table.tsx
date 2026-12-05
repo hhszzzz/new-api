@@ -391,11 +391,11 @@ export function ChannelsTable() {
     }
 
     if (!enableTagMode && rawChannels.length > 0) {
-      return aggregateChannelsByAggregate(rawChannels)
+      return aggregateChannelsByAggregate(rawChannels, aggregatesData?.data)
     }
 
     return rawChannels
-  }, [data, enableTagMode])
+  }, [data, enableTagMode, aggregatesData?.data])
 
   const totalCount = data?.data?.total || 0
   const typeCounts = data?.data?.type_counts

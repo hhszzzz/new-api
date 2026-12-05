@@ -105,28 +105,48 @@ export function hasAdmissionMonitor(
 }
 
 export function hasAdmissionStatsQueue(
-  stats: Pick<ChannelAdmissionStats, 'concurrency_limit' | 'user_rate_limits'>
+  stats: Pick<
+    ChannelAdmissionStats,
+    | 'concurrency_limit'
+    | 'user_rate_limits'
+    | 'aggregate_concurrency_limit'
+    | 'aggregate_user_rate_limits'
+  >
 ): boolean {
-  if ((stats.concurrency_limit ?? 0) > 0) {
+  if (
+    (stats.concurrency_limit ?? 0) > 0 ||
+    (stats.aggregate_concurrency_limit ?? 0) > 0
+  ) {
     return true
   }
-  return (stats.user_rate_limits ?? []).some(
-    (limit) => (limit.concurrency_limit ?? 0) > 0
-  )
+  return [
+    ...(stats.user_rate_limits ?? []),
+    ...(stats.aggregate_user_rate_limits ?? []),
+  ].some((limit) => (limit.concurrency_limit ?? 0) > 0)
 }
 
 export function hasAdmissionStatsMonitor(
   stats: Pick<
     ChannelAdmissionStats,
-    'concurrency_limit' | 'user_rate_limits' | 'rpm_limit'
+    | 'concurrency_limit'
+    | 'user_rate_limits'
+    | 'rpm_limit'
+    | 'aggregate_concurrency_limit'
+    | 'aggregate_user_rate_limits'
+    | 'aggregate_rpm_limit'
   >
 ): boolean {
-  if (hasAdmissionStatsQueue(stats) || (stats.rpm_limit ?? 0) > 0) {
+  if (
+    hasAdmissionStatsQueue(stats) ||
+    (stats.rpm_limit ?? 0) > 0 ||
+    (stats.aggregate_rpm_limit ?? 0) > 0
+  ) {
     return true
   }
-  return (stats.user_rate_limits ?? []).some(
-    (limit) => (limit.rpm_limit ?? 0) > 0
-  )
+  return [
+    ...(stats.user_rate_limits ?? []),
+    ...(stats.aggregate_user_rate_limits ?? []),
+  ].some((limit) => (limit.rpm_limit ?? 0) > 0)
 }
 
 export function hasCustomizedAdmissionControl(

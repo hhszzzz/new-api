@@ -460,7 +460,7 @@ export function ModelMutateDrawer(props: {
                                 onChange={(event) => {
                                   const value = event.target.valueAsNumber
                                   field.onChange(
-                                    Number.isNaN(value) ? undefined : value
+                                    Number.isNaN(value) ? null : value
                                   )
                                 }}
                               />

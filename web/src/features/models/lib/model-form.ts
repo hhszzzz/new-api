@@ -40,7 +40,7 @@ export const modelFormSchema = z.object({
     .number()
     .int()
     .positive('Context limit must be a positive integer')
-    .optional(),
+    .nullish(),
   name_rule: z.number().min(0).max(3).default(0),
   status: z.boolean().default(true),
   sync_official: z.boolean().default(true),
@@ -57,6 +57,7 @@ export const MODEL_FORM_DEFAULT_VALUES: ModelFormValues = {
   tags: [],
   vendor_id: 0,
   endpoints: '',
+  context_limit: null,
   name_rule: 0,
   status: true,
   sync_official: true,
@@ -97,7 +98,7 @@ export function transformModelToFormDefaults(model: Model): ModelFormValues {
     tags: parseTagsFromUtils(model.tags),
     vendor_id: model.vendor_id ?? 0,
     endpoints: model.endpoints || '',
-    context_limit: model.context_limit,
+    context_limit: model.context_limit ?? null,
     name_rule: model.name_rule || 0,
     status: model.status === 1,
     sync_official: model.sync_official === 1,

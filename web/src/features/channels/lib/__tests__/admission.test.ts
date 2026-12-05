@@ -111,6 +111,48 @@ describe('effective admission statistics limits', () => {
     expect(hasAdmissionStatsQueue(stats)).toBe(false)
     expect(hasAdmissionStatsMonitor(stats)).toBe(true)
   })
+
+  test('recognizes a member whose limits live only on the aggregate layer', () => {
+    const aggregateOnly = {
+      concurrency_limit: 0,
+      rpm_limit: 0,
+      user_rate_limits: [],
+      aggregate_concurrency_limit: 2,
+      aggregate_rpm_limit: 5,
+      aggregate_user_rate_limits: [],
+    }
+
+    expect(hasAdmissionStatsQueue(aggregateOnly)).toBe(true)
+    expect(hasAdmissionStatsMonitor(aggregateOnly)).toBe(true)
+  })
+
+  test('keeps an RPM-only aggregate out of the queue view', () => {
+    const aggregateRpmOnly = {
+      concurrency_limit: 0,
+      rpm_limit: 0,
+      user_rate_limits: [],
+      aggregate_concurrency_limit: 0,
+      aggregate_rpm_limit: 60,
+      aggregate_user_rate_limits: [],
+    }
+
+    expect(hasAdmissionStatsQueue(aggregateRpmOnly)).toBe(false)
+    expect(hasAdmissionStatsMonitor(aggregateRpmOnly)).toBe(true)
+  })
+
+  test('counts aggregate per-user concurrency overrides as queue demand', () => {
+    const aggregateUserConcurrency = {
+      concurrency_limit: 0,
+      rpm_limit: 0,
+      user_rate_limits: [],
+      aggregate_concurrency_limit: 0,
+      aggregate_rpm_limit: 0,
+      aggregate_user_rate_limits: [{ user_id: 3, concurrency_limit: 1 }],
+    }
+
+    expect(hasAdmissionStatsQueue(aggregateUserConcurrency)).toBe(true)
+    expect(hasAdmissionStatsMonitor(aggregateUserConcurrency)).toBe(true)
+  })
 })
 
 describe('effectiveAdmissionControl', () => {

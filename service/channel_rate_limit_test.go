@@ -564,6 +564,73 @@ func TestQueuedChannelAdmissionUsesCurrentAggregateRPMLimit(t *testing.T) {
 	assert.Equal(t, 1, count, "a queued request rejected by the refreshed RPM limit must not consume RPM")
 }
 
+func TestQueuedChannelAdmissionAppliesTightenedOwnLimitWhileWaiting(t *testing.T) {
+	env := useChannelRateLimitMiniRedis(t)
+	aggregateID := 6230
+	aggregatePolicy := &model.ChannelAggregateRateLimits{ConcurrencyLimit: 2}
+	queuedChannel := &model.Channel{
+		Id:                  623,
+		AggregateId:         &aggregateID,
+		AggregateRateLimits: aggregatePolicy,
+		ConcurrencyLimit:    channelLimitInt(1),
+	}
+	// Occupy the child's own single slot; the aggregate total still has room.
+	occupant, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 744), queuedChannel)
+	require.True(t, allowed)
+	require.NotNil(t, occupant)
+
+	var currentChannelMu sync.RWMutex
+	currentChannel := queuedChannel
+	guardResult := make(chan *ChannelRateLimitGuard, 1)
+	go func() {
+		guard, ok := AcquireChannelRateLimit(
+			channelRateLimitTestContextForUser(t.Context(), 745),
+			queuedChannel,
+			ChannelRateLimitOptions{
+				WaitTimeout: 500 * time.Millisecond,
+				RefreshChannel: func() (*model.Channel, error) {
+					currentChannelMu.RLock()
+					defer currentChannelMu.RUnlock()
+					return currentChannel, nil
+				},
+			},
+		)
+		if ok {
+			guardResult <- guard
+		} else {
+			guardResult <- nil
+		}
+	}()
+	queueKey := channelRateLimitKeysForChannel(queuedChannel, 0)[4]
+	require.Eventually(t, func() bool {
+		count, err := env.client.ZCard(t.Context(), queueKey).Result()
+		return err == nil && count == 1
+	}, time.Second, 5*time.Millisecond)
+
+	// While queued, the operator detaches the child from its aggregate. The
+	// waiter must abandon the old aggregate queue and continue under its own
+	// channel scope instead of being audited against the wrong pool.
+	detached := &model.Channel{Id: queuedChannel.Id, ConcurrencyLimit: channelLimitInt(1)}
+	currentChannelMu.Lock()
+	currentChannel = detached
+	currentChannelMu.Unlock()
+
+	occupant.Release()
+	select {
+	case guard := <-guardResult:
+		require.NotNil(t, guard, "detached request must acquire the freed channel slot")
+		guard.Release()
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued request did not re-queue under the new scope")
+	}
+	aggregateQueue, err := env.client.ZCard(t.Context(), queueKey).Result()
+	require.NoError(t, err)
+	assert.Zero(t, aggregateQueue, "the old aggregate queue entry must be removed")
+	detachedQueue, err := env.client.ZCard(t.Context(), channelRateLimitKeys(detached.Id, 0)[4]).Result()
+	require.NoError(t, err)
+	assert.Zero(t, detachedQueue)
+}
+
 func TestChannelAdmissionPrunesExpiredQueueEntriesBeforeCapacityCheck(t *testing.T) {
 	env := useChannelRateLimitMiniRedis(t)
 	channel := &model.Channel{
@@ -765,6 +832,98 @@ func TestChannelAggregateUserRateLimitOverridesShareAcrossChildren(t *testing.T)
 	assert.Nil(t, otherUser, "users without an aggregate override remain unrestricted")
 }
 
+func TestChannelOwnRateLimitAppliesOnTopOfAggregateTotal(t *testing.T) {
+	env := useChannelRateLimitMiniRedis(t)
+	aggregateID := 950
+	policy := &model.ChannelAggregateRateLimits{
+		RPMLimit:         5,
+		ConcurrencyLimit: 3,
+	}
+	child := &model.Channel{
+		Id:                  951,
+		AggregateId:         &aggregateID,
+		AggregateRateLimits: policy,
+		RpmLimit:            channelLimitInt(2),
+		ConcurrencyLimit:    channelLimitInt(1),
+	}
+	sibling := &model.Channel{Id: 952, AggregateId: &aggregateID, AggregateRateLimits: policy}
+
+	first, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 61), child)
+	require.True(t, allowed)
+	require.NotNil(t, first)
+	// The child's own concurrency cap is exhausted even though the aggregate
+	// total still has room.
+	blockedByChild, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 61), child)
+	assert.False(t, allowed)
+	assert.Nil(t, blockedByChild)
+	// Another child of the same aggregate can still use the shared total.
+	siblingGuard, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 61), sibling)
+	assert.True(t, allowed)
+	require.NotNil(t, siblingGuard)
+	siblingGuard.Release()
+
+	// The child's own RPM cap also applies, and both layers' counters agree.
+	childKeys := channelRateLimitChildKeysForScope(channelRateLimitScopeKey(child), child.Id, 61)
+	childRPM, err := env.client.HGet(t.Context(), childKeys[0], "count").Int()
+	require.NoError(t, err)
+	assert.Equal(t, 1, childRPM)
+	aggregateKeys := channelRateLimitKeysForScope(channelRateLimitScopeKey(child), 0)
+	aggregateRPM, err := env.client.HGet(t.Context(), aggregateKeys[0], "count").Int()
+	require.NoError(t, err)
+	assert.Equal(t, 2, aggregateRPM, "both the child and the sibling consume the aggregate total")
+
+	second, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 62), child)
+	assert.False(t, allowed, "the child's second request exceeds its own RPM of 2")
+	assert.Nil(t, second)
+	first.Release()
+}
+
+func TestChannelAggregateLayerBlocksEvenWhenChildHasHeadroom(t *testing.T) {
+	useChannelRateLimitMiniRedis(t)
+	aggregateID := 960
+	policy := &model.ChannelAggregateRateLimits{RPMLimit: 1}
+	child := &model.Channel{
+		Id:                  961,
+		AggregateId:         &aggregateID,
+		AggregateRateLimits: policy,
+		RpmLimit:            channelLimitInt(10),
+	}
+	first, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 63), child)
+	require.True(t, allowed)
+	require.NotNil(t, first)
+	assert.Empty(t, first.leaseID, "an RPM-only policy holds no concurrency lease")
+	first.Release()
+	blocked, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 63), child)
+	assert.False(t, allowed, "the aggregate total of 1 must block even with child headroom")
+	assert.Nil(t, blocked)
+}
+
+func TestChannelOwnUserRateLimitOnlyAppliesToThatChild(t *testing.T) {
+	useChannelRateLimitMiniRedis(t)
+	aggregateID := 970
+	policy := &model.ChannelAggregateRateLimits{}
+	first := &model.Channel{
+		Id:                  971,
+		AggregateId:         &aggregateID,
+		AggregateRateLimits: policy,
+		UserRateLimits:      model.ChannelUserRateLimits{{UserId: 65, RPMLimit: channelLimitInt(1)}},
+	}
+	second := &model.Channel{Id: 972, AggregateId: &aggregateID, AggregateRateLimits: policy}
+
+	guard, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 65), first)
+	require.True(t, allowed)
+	require.NotNil(t, guard)
+	blockedOnSameChild, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 65), first)
+	assert.False(t, allowed, "a child-level user override caps that child")
+	assert.Nil(t, blockedOnSameChild)
+	// The same user on a sibling child is unaffected: child overrides are not
+	// shared across the aggregate.
+	otherChild, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 65), second)
+	assert.True(t, allowed)
+	assert.Nil(t, otherChild, "no shared user limit means no lease is held")
+	guard.Release()
+}
+
 func TestChannelAdmissionStatsUseAggregateScopeAndEffectiveLimits(t *testing.T) {
 	useChannelRateLimitMiniRedis(t)
 	aggregateID := 880
@@ -786,12 +945,67 @@ func TestChannelAdmissionStatsUseAggregateScopeAndEffectiveLimits(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), stats.Active)
 	assert.Equal(t, int64(1), stats.RPM)
+	// rate_limit_scope names where the counters come from (the aggregate) while
+	// aggregate_* carries the aggregate layer and the plain limit fields stay
+	// empty because this member configures no own caps.
 	assert.Equal(t, "aggregate", stats.RateLimitScope)
 	assert.Equal(t, aggregateID, stats.RateLimitScopeID)
-	assert.Equal(t, 5, stats.RPMLimit)
+	assert.Zero(t, stats.RPMLimit)
+	assert.Zero(t, stats.ConcurrencyLimit)
+	assert.Empty(t, stats.UserRateLimits)
+	assert.Equal(t, 5, stats.AggregateRPMLimit)
+	assert.Equal(t, 2, stats.AggregateConcurrencyLimit)
+	require.Len(t, stats.AggregateUserRateLimits, 1)
+	assert.Equal(t, 1, *stats.AggregateUserRateLimits[0].RPMLimit)
+	assert.False(t, stats.ChildTracked)
+	assert.Nil(t, stats.ChildActive)
+	assert.Nil(t, stats.ChildRPM)
+}
+
+func TestChannelAdmissionStatsReportOwnCapsAndChildCounters(t *testing.T) {
+	useChannelRateLimitMiniRedis(t)
+	aggregateID := 890
+	policy := &model.ChannelAggregateRateLimits{
+		RPMLimit:         9,
+		ConcurrencyLimit: 4,
+		UserRateLimits:   model.ChannelUserRateLimits{{UserId: 91, RPMLimit: channelLimitInt(3)}},
+	}
+	child := &model.Channel{
+		Id:                  891,
+		AggregateId:         &aggregateID,
+		AggregateRateLimits: policy,
+		RpmLimit:            channelLimitInt(6),
+		ConcurrencyLimit:    channelLimitInt(2),
+		UserRateLimits:      model.ChannelUserRateLimits{{UserId: 91, RPMLimit: channelLimitInt(1)}},
+	}
+	guard, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), 91), child)
+	require.True(t, allowed)
+	require.NotNil(t, guard)
+	defer guard.Release()
+
+	stats, err := GetChannelAdmissionStatsForChannel(t.Context(), child, time.Now().Add(-time.Minute), time.Now())
+	require.NoError(t, err)
+	// Aggregate-scope counters still drive the shared view.
+	assert.Equal(t, int64(1), stats.Active)
+	assert.Equal(t, int64(1), stats.RPM)
+	// Own limits are the channel's caps; aggregate limits sit beside them.
+	assert.Equal(t, 6, stats.RPMLimit)
 	assert.Equal(t, 2, stats.ConcurrencyLimit)
 	require.Len(t, stats.UserRateLimits, 1)
 	assert.Equal(t, 1, *stats.UserRateLimits[0].RPMLimit)
+	assert.Equal(t, 9, stats.AggregateRPMLimit)
+	assert.Equal(t, 4, stats.AggregateConcurrencyLimit)
+	require.Len(t, stats.AggregateUserRateLimits, 1)
+	assert.Equal(t, 3, *stats.AggregateUserRateLimits[0].RPMLimit)
+	// The child layer tracked this request on its own keys.
+	assert.True(t, stats.ChildTracked)
+	require.NotNil(t, stats.ChildActive)
+	assert.Equal(t, int64(1), *stats.ChildActive)
+	require.NotNil(t, stats.ChildRPM)
+	assert.Equal(t, int64(1), *stats.ChildRPM)
+	require.Len(t, stats.ChildRPMUsers, 1)
+	assert.Equal(t, 91, stats.ChildRPMUsers[0].UserID)
+	assert.Equal(t, int64(1), stats.ChildRPMUsers[0].Count)
 }
 
 func TestChannelRateLimitConcurrencyRejectionDoesNotConsumeRPM(t *testing.T) {
@@ -922,6 +1136,25 @@ func TestChannelRateLimitKeysShareRedisClusterHashTag(t *testing.T) {
 	assert.Contains(t, keys[8], ":metrics:values")
 	assert.Contains(t, keys[11], ":waiting:sequence")
 	assert.Contains(t, keys[12], ":rpm:users")
+}
+
+func TestChannelRateLimitAcquireKeysIncludeNestedChildKeysInOneHashTag(t *testing.T) {
+	aggregateID := 940
+	channel := &model.Channel{Id: 941, AggregateId: &aggregateID}
+	keys := channelRateLimitKeysForAcquire(channel, 7)
+	require.Len(t, keys, 19, "the 13 primary keys plus 6 nested child keys")
+	for _, key := range keys {
+		assert.Contains(t, key, "{aggregate:940}", "every key must hash to the same cluster slot")
+	}
+	for index, key := range keys[13:] {
+		assert.Contains(t, key, ":channel:941:", "child keys are scoped to the member channel, index %d", index)
+	}
+	// A standalone channel still lists all 19 keys so the script can index them.
+	standaloneKeys := channelRateLimitKeysForAcquire(&model.Channel{Id: 942}, 7)
+	require.Len(t, standaloneKeys, 19)
+	for _, key := range standaloneKeys {
+		assert.Contains(t, key, "{channel:942}")
+	}
 }
 
 func TestChannelAdmissionQueueWaitUpdatesMinuteMetrics(t *testing.T) {
@@ -1135,8 +1368,15 @@ func TestChannelAdmissionStatsReportsLiveQueueUsers(t *testing.T) {
 func TestChannelAdmissionObservationUsesAdminLogJSON(t *testing.T) {
 	c := newUserRateLimitTestContext(t.Context())
 	observation := channelRateLimitObservation(c)
-	observation.noteSnapshot(channelRateLimitSnapshot{ChannelID: 622, ConcurrencyLimit: 2, Priority: 5})
+	observation.noteSnapshot(channelRateLimitSnapshot{
+		ChannelID:          622,
+		ChannelConcurrency: 2,
+		ChannelPriority:    5,
+		AggregateRPMLimit:  9,
+		AggregatePriority:  1,
+	})
 	observation.noteRejected(622, 740, "concurrency", "queue_timeout")
+	observation.noteRejectedInScope(622, 741, "concurrency", "total", "channel")
 	observation.noteQueueWait(2 * time.Second)
 	observation.noteSoupGrant()
 
@@ -1157,4 +1397,29 @@ func TestChannelAdmissionObservationUsesAdminLogJSON(t *testing.T) {
 	assert.Equal(t, float64(2_000), admission["average_wait_ms"])
 	assert.Equal(t, float64(1), admission["soup_grants"])
 	assert.Equal(t, float64(1), admission["timeouts"])
+
+	channels, ok := rateLimits["channels"].([]any)
+	require.True(t, ok)
+	require.Len(t, channels, 1)
+	entry, ok := channels[0].(map[string]any)
+	require.True(t, ok)
+	// Legacy keys describe the channel's own caps; aggregate_* describes the
+	// shared layer beside them.
+	assert.Equal(t, float64(2), entry["concurrency_limit"])
+	assert.Equal(t, float64(2), entry["channel_concurrency_limit"])
+	assert.Equal(t, float64(9), entry["aggregate_rpm_limit"])
+	assert.Equal(t, float64(1), entry["aggregate_priority"])
+
+	skipped, ok := rateLimits["skipped_candidates"].([]any)
+	require.True(t, ok)
+	require.Len(t, skipped, 2)
+	scopes := make(map[string]bool, len(skipped))
+	for _, raw := range skipped {
+		record, ok := raw.(map[string]any)
+		require.True(t, ok)
+		if scope, exists := record["scope"].(string); exists {
+			scopes[scope] = true
+		}
+	}
+	assert.True(t, scopes["channel"], "a child-layer rejection carries its scope")
 }

@@ -44,6 +44,9 @@ import type { ChannelUserRateLimit } from '../types'
 interface ChannelUserRateLimitEditorProps {
   value: ChannelUserRateLimit[]
   onChange: (value: ChannelUserRateLimit[]) => void
+  disabled?: boolean
+  /** Where these overrides apply; defaults to a single channel. */
+  scope?: 'channel' | 'aggregate'
 }
 
 export function ChannelUserRateLimitEditor(
@@ -63,6 +66,15 @@ export function ChannelUserRateLimitEditor(
   })
 
   const selectedIds = new Set(props.value.map((limit) => limit.user_id))
+  const disabled = props.disabled === true
+  let scopeDescription = t(
+    'Overrides apply only to this channel. Users without an override still use the channel-wide limits.'
+  )
+  if (props.scope === 'aggregate') {
+    scopeDescription = t(
+      'Overrides apply to every channel in this aggregate. Users without an override still use the aggregate limits.'
+    )
+  }
   const results = (data?.data?.items ?? []).filter(
     (user) =>
       !selectedIds.has(user.id) &&
@@ -108,15 +120,16 @@ export function ChannelUserRateLimitEditor(
   return (
     <div className='space-y-3'>
       <div className='flex flex-wrap items-center justify-between gap-2'>
-        <p className='text-muted-foreground text-xs'>
-          {t(
-            'Overrides apply only to this channel. Users without an override still use the channel-wide limits.'
-          )}
-        </p>
+        <p className='text-muted-foreground text-xs'>{scopeDescription}</p>
         <Popover open={open} onOpenChange={setOpen}>
           <PopoverTrigger
             render={
-              <Button type='button' variant='outline' size='sm'>
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                disabled={disabled}
+              >
                 <Plus className='mr-1 size-4' />
                 {t('Add user')}
               </Button>
@@ -198,6 +211,7 @@ export function ChannelUserRateLimitEditor(
                   min={1}
                   max={2_147_483_647}
                   step={1}
+                  disabled={disabled}
                   value={limit.rpm_limit ?? ''}
                   placeholder={t('Unlimited')}
                   onChange={(event) =>
@@ -218,6 +232,7 @@ export function ChannelUserRateLimitEditor(
                   min={1}
                   max={2_147_483_647}
                   step={1}
+                  disabled={disabled}
                   value={limit.concurrency_limit ?? ''}
                   placeholder={t('Unlimited')}
                   onChange={(event) =>
@@ -242,6 +257,7 @@ export function ChannelUserRateLimitEditor(
                   min={-2_147_483_647}
                   max={2_147_483_647}
                   step={1}
+                  disabled={disabled}
                   value={limit.priority ?? ''}
                   placeholder='0'
                   onChange={(event) =>
@@ -253,6 +269,7 @@ export function ChannelUserRateLimitEditor(
                 type='button'
                 variant='ghost'
                 size='icon'
+                disabled={disabled}
                 aria-label={t('Remove')}
                 onClick={() =>
                   props.onChange(

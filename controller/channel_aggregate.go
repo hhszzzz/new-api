@@ -20,6 +20,9 @@ func GetChannelAggregates(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	for _, aggregate := range aggregates {
+		model.HydrateUserRateLimitUsernames(aggregate.UserRateLimits)
+	}
 	if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
 		for _, aggregate := range aggregates {
 			aggregate.BaseURL = ""
@@ -100,7 +103,7 @@ func UpdateChannelAggregate(c *gin.Context) {
 		return
 	}
 	aggregate := &request.ChannelAggregate
-	if !request.RPMLimit.Present || !request.ConcurrencyLimit.Present {
+	if !request.RPMLimit.Present || !request.ConcurrencyLimit.Present || !request.UserRateLimits.Present {
 		existing, err := model.GetChannelAggregateById(id)
 		if err != nil {
 			common.ApiError(c, err)
@@ -112,6 +115,9 @@ func UpdateChannelAggregate(c *gin.Context) {
 		if !request.ConcurrencyLimit.Present {
 			aggregate.ConcurrencyLimit = existing.ConcurrencyLimit
 		}
+		if !request.UserRateLimits.Present {
+			aggregate.UserRateLimits = existing.UserRateLimits
+		}
 	}
 	if request.RPMLimit.Present {
 		aggregate.RPMLimit = request.RPMLimit.Value
@@ -119,8 +125,11 @@ func UpdateChannelAggregate(c *gin.Context) {
 	if request.ConcurrencyLimit.Present {
 		aggregate.ConcurrencyLimit = request.ConcurrencyLimit.Value
 	}
+	if request.UserRateLimits.Present {
+		aggregate.UserRateLimits = request.UserRateLimits.Value
+	}
 	aggregate.Id = id
-	if err := model.UpdateChannelAggregate(aggregate, request.RPMLimit.Present, request.ConcurrencyLimit.Present); err != nil {
+	if err := model.UpdateChannelAggregate(aggregate, request.RPMLimit.Present, request.ConcurrencyLimit.Present, request.UserRateLimits.Present); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -135,8 +144,9 @@ func UpdateChannelAggregate(c *gin.Context) {
 
 type channelAggregateUpdateRequest struct {
 	model.ChannelAggregate
-	RPMLimit         optionalAggregateLimit `json:"rpm_limit"`
-	ConcurrencyLimit optionalAggregateLimit `json:"concurrency_limit"`
+	RPMLimit         optionalAggregateLimit          `json:"rpm_limit"`
+	ConcurrencyLimit optionalAggregateLimit          `json:"concurrency_limit"`
+	UserRateLimits   optionalAggregateUserRateLimits `json:"user_rate_limits"`
 }
 
 type optionalAggregateLimit struct {
@@ -155,6 +165,25 @@ func (limit *optionalAggregateLimit) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	limit.Value = &value
+	return nil
+}
+
+type optionalAggregateUserRateLimits struct {
+	Value   model.ChannelUserRateLimits
+	Present bool
+}
+
+func (limits *optionalAggregateUserRateLimits) UnmarshalJSON(data []byte) error {
+	limits.Present = true
+	if strings.TrimSpace(string(data)) == "null" {
+		limits.Value = nil
+		return nil
+	}
+	var value model.ChannelUserRateLimits
+	if err := common.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	limits.Value = value
 	return nil
 }
 

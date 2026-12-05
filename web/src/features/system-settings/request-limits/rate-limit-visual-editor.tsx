@@ -54,7 +54,7 @@ function parseJsonObject<T extends object>(value: string): T {
 }
 
 function configuredLimit(value: number | null | undefined) {
-  return typeof value === 'number' ? value : undefined
+  return typeof value === 'number' ? value : null
 }
 
 function hasConfiguredLimits(limits: GroupRateLimitValues) {
@@ -67,16 +67,16 @@ function hasConfiguredLimits(limits: GroupRateLimitValues) {
 }
 
 function limitsFromEntry(
-  rpm: number | undefined,
-  concurrency: number | undefined,
-  streamTps: number | undefined,
-  firstTokenDelay?: number
+  rpm: number | null | undefined,
+  concurrency: number | null | undefined,
+  streamTps: number | null | undefined,
+  firstTokenDelay?: number | null
 ): GroupRateLimitValues {
   const limits: GroupRateLimitValues = {}
-  if (rpm !== undefined) limits.rpm_limit = rpm
-  if (concurrency !== undefined) limits.concurrency_limit = concurrency
-  if (streamTps !== undefined) limits.stream_tps_limit = streamTps
-  if (firstTokenDelay !== undefined) {
+  if (rpm != null) limits.rpm_limit = rpm
+  if (concurrency != null) limits.concurrency_limit = concurrency
+  if (streamTps != null) limits.stream_tps_limit = streamTps
+  if (firstTokenDelay != null) {
     limits.first_token_delay_ms = firstTokenDelay
   }
   return limits
