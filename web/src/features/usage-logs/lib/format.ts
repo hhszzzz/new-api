@@ -259,6 +259,34 @@ export function parseLogOther(other: string): LogOtherData | null {
   }
 }
 
+/**
+ * Input tokens that were not served from the prompt cache.
+ *
+ * Providers report prompt tokens under two semantics: OpenAI folds cache reads
+ * and cache writes into `prompt_tokens`, while Anthropic reports `input_tokens`
+ * without them. Subtracting the cache components from the logged prompt only
+ * when they are actually part of it (prompt >= cache read + cache write) yields
+ * the same non-cached input for both dialects, so the usage log never shows
+ * input that appears to contain the cache.
+ */
+export function uncachedInputTokens(
+  promptTokens: number,
+  cacheReadTokens: number,
+  cacheWriteTokens: number
+): number {
+  const prompt = Number.isFinite(promptTokens) ? promptTokens : 0
+  const cacheRead = Number.isFinite(cacheReadTokens)
+    ? Math.max(cacheReadTokens, 0)
+    : 0
+  const cacheWrite = Number.isFinite(cacheWriteTokens)
+    ? Math.max(cacheWriteTokens, 0)
+    : 0
+  const cacheTotal = cacheRead + cacheWrite
+  if (prompt <= 0) return 0
+  if (cacheTotal <= 0 || cacheTotal > prompt) return prompt
+  return prompt - cacheTotal
+}
+
 export function getReasoningEffortVariant(
   effort: string | undefined
 ): StatusBadgeProps['variant'] {

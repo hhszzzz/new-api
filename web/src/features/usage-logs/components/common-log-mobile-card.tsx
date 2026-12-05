@@ -32,7 +32,12 @@ import dayjs from '@/lib/dayjs'
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 
 import type { UsageLog } from '../data/schema'
-import { logTokenName, parseLogOther, resolveLogTransport } from '../lib/format'
+import {
+  logTokenName,
+  parseLogOther,
+  resolveLogTransport,
+  uncachedInputTokens,
+} from '../lib/format'
 import { formatModelName } from '../lib/model-route'
 import {
   getLogTypeConfig,
@@ -313,7 +318,11 @@ export function CommonLogMobileCard<TData>(props: {
           <span>
             {t('Input')}{' '}
             <span className='text-foreground tabular-nums'>
-              {log.prompt_tokens.toLocaleString()}
+              {uncachedInputTokens(
+                log.prompt_tokens,
+                cacheRead,
+                cacheWrite
+              ).toLocaleString()}
             </span>
           </span>
           <span>

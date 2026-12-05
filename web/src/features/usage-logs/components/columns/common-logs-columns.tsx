@@ -67,6 +67,7 @@ import {
   renderAuditContent,
   renderLogContent,
   logTokenName,
+  uncachedInputTokens,
 } from '../../lib/format'
 import { formatModelName } from '../../lib/model-route'
 import {
@@ -891,8 +892,12 @@ export function useCommonLogsColumns(
           return (
             <div className='flex flex-col gap-0.5'>
               <span className='font-mono text-xs font-medium tabular-nums'>
-                {promptTokens.toLocaleString()} /{' '}
-                {completionTokens.toLocaleString()}
+                {uncachedInputTokens(
+                  promptTokens,
+                  cacheReadTokens,
+                  cacheWriteTokens
+                ).toLocaleString()}{' '}
+                / {completionTokens.toLocaleString()}
               </span>
               {(cacheReadTokens > 0 || cacheWriteTokens > 0) && (
                 <div className='flex items-center gap-1 text-[11px]'>

@@ -208,22 +208,26 @@ export function ResponseModelDetails(props: {
   const mismatch = isResponseModelMismatch(props.observation)
 
   return (
-    <div className='min-w-0 space-y-2'>
-      {mismatch && (
-        <StatusBadge
-          icon={AlertTriangle}
-          label={t('Response model: {{model}}', {
-            model: props.observation.returned_model,
-          })}
-          variant='warning'
-          copyable={false}
-          className='h-auto whitespace-normal'
-        />
-      )}
+    <div className='min-w-0'>
       <div
         data-slot='response-model-grid'
         className='grid min-w-0 grid-cols-[max-content_minmax(0,1fr)] items-start gap-x-3 gap-y-2 text-xs sm:grid-cols-[max-content_max-content]'
       >
+        {mismatch && (
+          <>
+            <span className='flex text-amber-600 dark:text-amber-400'>
+              <AlertTriangle
+                className='mt-px size-3.5 shrink-0'
+                aria-hidden='true'
+              />
+            </span>
+            <span className='line-clamp-2 min-w-0 [overflow-wrap:anywhere] text-amber-600 dark:text-amber-400'>
+              {t('Response model: {{model}}', {
+                model: props.observation.returned_model,
+              })}
+            </span>
+          </>
+        )}
         <span className='text-muted-foreground whitespace-nowrap'>
           {t('Request Model')}
         </span>

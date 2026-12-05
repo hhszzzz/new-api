@@ -19,7 +19,12 @@ For commercial licensing, please contact support@quantumnous.com
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 
 import type { UsageLog } from '../data/schema'
-import { logTokenName, parseLogOther, renderLogContent } from './format'
+import {
+  logTokenName,
+  parseLogOther,
+  renderLogContent,
+  uncachedInputTokens,
+} from './format'
 import {
   getLogTypeConfig,
   isDisplayableLogType,
@@ -73,9 +78,7 @@ export function getLogCsvRow(
       other?.admin_info?.surface_channel_name ||
       other?.admin_info?.aggregate_name ||
       log.channel_name
-    channel = surfaceName
-      ? `#${log.channel} ${surfaceName}`
-      : `#${log.channel}`
+    channel = surfaceName ? `#${log.channel} ${surfaceName}` : `#${log.channel}`
   }
   return [
     formatTimestampToDate(log.created_at),
@@ -86,7 +89,15 @@ export function getLogCsvRow(
     log.model_name ?? '',
     ...(isAdmin ? [channel] : []),
     usage ? t(log.is_stream ? 'Yes' : 'No') : '',
-    usage ? String(log.prompt_tokens ?? 0) : '',
+    usage
+      ? String(
+          uncachedInputTokens(
+            log.prompt_tokens ?? 0,
+            other?.cache_tokens ?? 0,
+            cacheWrite
+          )
+        )
+      : '',
     usage ? String(log.completion_tokens ?? 0) : '',
     usage ? String(other?.cache_tokens ?? 0) : '',
     usage ? String(cacheWrite) : '',

@@ -158,9 +158,17 @@ test('splits OpenAI cache writes into 30-minute and 12-hour rows with their pric
     },
     4000
   )
-  expect(screen.getByText('500').previousElementSibling).toHaveTextContent(
-    'Cache Write (30m)'
+  // Input shows 4000 - 2000 read - 1500 write; the cache rows keep their own
+  // counts, so 500 now appears only as the 30-minute write.
+  const tokenRows = within(
+    screen.getByText('Token Breakdown').parentElement as HTMLElement
   )
+  expect(
+    tokenRows.getByText('Input Tokens').nextElementSibling
+  ).toHaveTextContent('500')
+  expect(
+    tokenRows.getByText('Cache Write (30m)').nextElementSibling
+  ).toHaveTextContent('500')
   expect(screen.getByText('1,000').previousElementSibling).toHaveTextContent(
     'Cache Write (12h)'
   )
@@ -301,14 +309,60 @@ describe('usage facts billing details', () => {
     expect(billable.getByText('Image In').nextElementSibling).toHaveTextContent(
       '400'
     )
+    // Input Tokens shows the non-cached part of the cache-inclusive prompt:
+    // 1000 prompt - 300 cache read, so it never overlaps the cache rows.
     expect(
       screen.getByText('Input Tokens').nextElementSibling
-    ).toHaveTextContent('1,000')
+    ).toHaveTextContent('700')
     expect(
       screen
         .getAllByText('Cache Read')
         .some((label) => label.nextElementSibling?.textContent === '300')
     ).toBe(true)
+  })
+
+  test('keeps an Anthropic prompt that already excludes the cache', () => {
+    queryClients.push(
+      renderDetails(
+        {
+          // An Anthropic log reports input_tokens without its cache read.
+          cache_tokens: 94592,
+        },
+        16492
+      )
+    )
+
+    // A cache-exclusive prompt is smaller than its cache read, so it stays.
+    expect(
+      screen.getByText('Input Tokens').nextElementSibling
+    ).toHaveTextContent('16,492')
+  })
+
+  test('aligns the response model warning inside the model grid', () => {
+    queryClients.push(
+      renderDetails(
+        {
+          response_model: {
+            requested_model: 'deepseek-v4.1-flash-1017',
+            upstream_model: 'deepseek/deepseek-v4.1-flash',
+            returned_model: 'deepseek-v4.1-flash-dedicated',
+          },
+        },
+        0,
+        true
+      )
+    )
+
+    const warning = screen.getByText(
+      'Response model: deepseek-v4.1-flash-dedicated'
+    )
+    // The warning is a grid cell of the model rows, not a pill above them.
+    expect(warning.closest('[data-slot="response-model-grid"]')).not.toBeNull()
+    expect(warning.closest('[data-slot="status-badge"]')).toBeNull()
+    const grid = warning.closest('[data-slot="response-model-grid"]')
+    expect(
+      within(grid as HTMLElement).getByText('Response Model')
+    ).toBeVisible()
   })
 
   beforeAll(() => {

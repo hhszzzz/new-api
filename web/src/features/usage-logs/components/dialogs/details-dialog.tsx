@@ -92,6 +92,7 @@ import {
   getReasoningEffortAutoSkipLabel,
   renderAuditContent,
   logTokenName,
+  uncachedInputTokens,
 } from '../../lib/format'
 import { buildQuotaAuditOperation } from '../../lib/quota-audit-operation'
 import {
@@ -473,7 +474,16 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
 
   const rows: Array<{ label: string; value: string }> = []
 
-  rows.push({ label: t('Input Tokens'), value: promptTokens.toLocaleString() })
+  // Providers report prompt tokens either including the cache (OpenAI) or
+  // excluding it (Anthropic). Show the part that actually missed the cache so
+  // the input row never reads as if it contained the cache rows below it.
+  const inputTokens = uncachedInputTokens(
+    promptTokens,
+    cacheRead,
+    cacheWrite > 0 ? cacheWrite : cacheWrite5m + cacheWrite1h
+  )
+
+  rows.push({ label: t('Input Tokens'), value: inputTokens.toLocaleString() })
   rows.push({
     label: t('Output Tokens'),
     value: completionTokens.toLocaleString(),
