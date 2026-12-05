@@ -31,6 +31,8 @@ import {
   formatUserAdmissionLimit,
   hasAdmissionMonitor,
   hasAdmissionQueue,
+  hasAdmissionStatsMonitor,
+  hasAdmissionStatsQueue,
   hasCustomizedAdmissionControl,
   newlyAdmittedUserIds,
   parseAdmissionLiveRefreshSeconds,
@@ -84,6 +86,30 @@ describe('hasAdmissionMonitor', () => {
       )
     ).toBe(true)
     expect(hasAdmissionMonitor(channelWith({ settings: '{}' }))).toBe(false)
+  })
+})
+
+describe('effective admission statistics limits', () => {
+  test('enables aggregate monitoring from effective response limits', () => {
+    const stats = {
+      concurrency_limit: 2,
+      rpm_limit: 5,
+      user_rate_limits: [],
+    }
+
+    expect(hasAdmissionStatsQueue(stats)).toBe(true)
+    expect(hasAdmissionStatsMonitor(stats)).toBe(true)
+  })
+
+  test('keeps RPM-only aggregate statistics out of the queue view', () => {
+    const stats = {
+      concurrency_limit: 0,
+      rpm_limit: 60,
+      user_rate_limits: [],
+    }
+
+    expect(hasAdmissionStatsQueue(stats)).toBe(false)
+    expect(hasAdmissionStatsMonitor(stats)).toBe(true)
   })
 })
 

@@ -297,6 +297,8 @@ export type ChannelAggregate = {
   base_url: string
   remark: string
   balance_mode: ChannelAggregateBalanceMode
+  rpm_limit: number | null
+  concurrency_limit: number | null
   proxy: string
   client_policy: string
   header_override: string
@@ -317,7 +319,8 @@ export type ChannelAggregateInput = Pick<
   | 'proxy'
   | 'client_policy'
   | 'header_override'
->
+> &
+  Partial<Pick<ChannelAggregate, 'rpm_limit' | 'concurrency_limit'>>
 
 export type ChannelAggregateResponse = {
   success: boolean

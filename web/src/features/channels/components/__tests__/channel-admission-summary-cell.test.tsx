@@ -32,6 +32,7 @@ import { I18nextProvider } from 'react-i18next'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import * as channelApi from '../../api'
+import type { ChannelAggregateRow } from '../../lib/channel-utils'
 import type { Channel } from '../../types'
 import { ChannelAdmissionSummaryCell } from '../channel-admission-summary-cell'
 
@@ -108,6 +109,9 @@ it('shows a compact summary and opens the selected channel detail', async () => 
       bucket_seconds: 60,
       active: 2,
       active_users: 2,
+      concurrency_limit: 2,
+      rpm_limit: 0,
+      user_rate_limits: [],
       active_user_list: [
         { user_id: 1, username: 'hhs', priority: 1, count: 2 },
       ],
@@ -162,6 +166,15 @@ it('shows a compact summary and opens the selected channel detail', async () => 
   const { router, queryClient } = await renderCell()
 
   const summary = await screen.findByTestId('admission-summary')
+  await waitFor(() =>
+    expect(channelApi.getChannelAdmissionStats).toHaveBeenCalledWith(
+      12,
+      expect.objectContaining({
+        start_timestamp: expect.any(Number),
+        end_timestamp: expect.any(Number),
+      })
+    )
+  )
   await waitFor(() => {
     expect(summary).toHaveTextContent('Concurrency')
     expect(summary).toHaveTextContent('2/2')
@@ -286,9 +299,9 @@ it('shows aggregate RPM and concurrency limits instead of one child channel limi
     ...channel,
     id: 13,
     aggregate_id: 8,
-    concurrency_limit: 8,
-    rpm_limit: 60,
-    user_rate_limits: [{ user_id: 7, rpm_limit: 10 }],
+    concurrency_limit: 0,
+    rpm_limit: 0,
+    user_rate_limits: [],
   } as unknown as Channel
 
   const { queryClient } = await renderCell(child)
@@ -300,6 +313,92 @@ it('shows aggregate RPM and concurrency limits instead of one child channel limi
     expect(summary).toHaveTextContent('RPM')
     expect(summary).toHaveTextContent('1/5')
   })
+  expect(
+    screen.getByRole('button', { name: /Admission Monitor · Aggregate/ })
+  ).toBeVisible()
+  queryClient.clear()
+})
+
+it('shows one shared aggregate summary using a real child channel for its stats link', async () => {
+  vi.spyOn(channelApi, 'getChannelAdmissionStats').mockResolvedValue({
+    success: true,
+    data: {
+      channel_id: 20,
+      rate_limit_scope: 'aggregate',
+      rate_limit_scope_id: 9,
+      rpm_limit: 5,
+      concurrency_limit: 2,
+      user_rate_limits: [],
+      window_start_ms: 0,
+      window_end_ms: 0,
+      bucket_seconds: 60,
+      active: 2,
+      active_users: 1,
+      active_user_list: [],
+      rpm: 3,
+      rpm_users: [],
+      waiting: 1,
+      oldest_wait_ms: 100,
+      wait_p50_ms: 100,
+      wait_p95_ms: 100,
+      grants: 3,
+      waited_grants: 1,
+      soup_grants: 0,
+      priority_grants: 0,
+      queue_full: 0,
+      timeouts: 0,
+      waiting_users: [],
+      waiting_requests: [],
+      minute_series: [],
+    },
+  })
+  const child = {
+    ...channel,
+    id: 20,
+    aggregate_id: 9,
+    concurrency_limit: 0,
+    rpm_limit: 0,
+    user_rate_limits: [],
+  } as unknown as Channel
+  const aggregate = {
+    ...child,
+    id: -9,
+    name: 'Shared pool',
+    aggregate_name: 'Shared pool',
+    children: [child],
+    row_kind: 'channel_aggregate',
+  } as ChannelAggregateRow
+
+  const { router, queryClient } = await renderCell(
+    aggregate as unknown as Channel
+  )
+  const summary = await screen.findByTestId('admission-summary')
+  await waitFor(() => {
+    expect(summary).toHaveTextContent('Concurrency')
+    expect(summary).toHaveTextContent('2/2')
+    expect(summary).toHaveTextContent('Queued 1')
+    expect(summary).toHaveTextContent('3/5')
+  })
+  expect(
+    screen.getByRole('button', { name: /Admission Monitor · Aggregate/ })
+  ).toBeVisible()
+  expect(channelApi.getChannelAdmissionStats).toHaveBeenCalledWith(
+    20,
+    expect.objectContaining({
+      start_timestamp: expect.any(Number),
+      end_timestamp: expect.any(Number),
+    })
+  )
+  await userEvent
+    .setup()
+    .click(
+      screen.getByRole('button', { name: /Admission Monitor · Aggregate/ })
+    )
+  expect(await screen.findByText('Detailed monitor')).toBeVisible()
+  expect(router.state.location.search).toEqual({ channel_id: 20 })
+  expect(
+    queryClient.getQueryData(['channel-admission-summary', 'aggregate', 9])
+  ).toBeDefined()
   queryClient.clear()
 })
 

@@ -86,6 +86,8 @@ const emptyForm: ChannelAggregateInput = {
   base_url: '',
   remark: '',
   balance_mode: 'sum',
+  rpm_limit: null,
+  concurrency_limit: null,
   proxy: '',
   client_policy: '',
   header_override: '',
@@ -186,6 +188,8 @@ export function ChannelAggregatesDialog(props: Props) {
       base_url: aggregate.base_url,
       remark: aggregate.remark,
       balance_mode: aggregate.balance_mode || 'sum',
+      rpm_limit: aggregate.rpm_limit ?? null,
+      concurrency_limit: aggregate.concurrency_limit ?? null,
       proxy: aggregate.proxy || '',
       client_policy: aggregate.client_policy || '',
       header_override: aggregate.header_override || '',
@@ -224,11 +228,23 @@ export function ChannelAggregatesDialog(props: Props) {
           throw new Error(t('Header override must be a valid JSON object'))
         }
       }
+      for (const value of [form.rpm_limit, form.concurrency_limit]) {
+        if (
+          value != null &&
+          (!Number.isInteger(value) || value < 1 || value > 2147483647)
+        ) {
+          throw new Error(
+            t('Rate limits must be whole numbers between 1 and 2147483647')
+          )
+        }
+      }
       const payload: ChannelAggregateInput = {
         name: form.name.trim(),
         base_url: form.base_url.trim(),
         remark: form.remark.trim(),
         balance_mode: form.balance_mode || 'sum',
+        rpm_limit: form.rpm_limit ?? null,
+        concurrency_limit: form.concurrency_limit ?? null,
         proxy: form.proxy.trim(),
         client_policy: form.client_policy.trim(),
         header_override: headerOverride,
@@ -562,8 +578,9 @@ export function ChannelAggregatesDialog(props: Props) {
             </div>
 
             <Tabs value={activeTab} onValueChange={setActiveTab}>
-              <TabsList>
+              <TabsList className='h-auto w-full flex-wrap'>
                 <TabsTrigger value='general'>{t('General')}</TabsTrigger>
+                <TabsTrigger value='limits'>{t('Rate Limits')}</TabsTrigger>
                 <TabsTrigger value='policy'>
                   {t('Policy & Headers')}
                 </TabsTrigger>
@@ -657,6 +674,61 @@ export function ChannelAggregatesDialog(props: Props) {
                       setForm((cur) => ({ ...cur, remark: e.target.value }))
                     }
                   />
+                </div>
+              </TabsContent>
+
+              <TabsContent value='limits' className='mt-3 space-y-4'>
+                <p className='text-muted-foreground text-xs'>
+                  {t(
+                    'The strictest positive value across the aggregate and its child channels applies. Leave blank to use child-channel limits.'
+                  )}
+                </p>
+                <div className='grid gap-3 sm:grid-cols-2'>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='aggregate-rpm-limit'>
+                      {t('Aggregate RPM limit')}
+                    </Label>
+                    <Input
+                      id='aggregate-rpm-limit'
+                      disabled={!canEditSensitive}
+                      type='number'
+                      min={1}
+                      max={2147483647}
+                      step={1}
+                      value={form.rpm_limit ?? ''}
+                      placeholder={t('Unlimited')}
+                      onChange={(event) => {
+                        const value = event.currentTarget.value
+                        setForm((cur) => ({
+                          ...cur,
+                          rpm_limit: value === '' ? null : Number(value),
+                        }))
+                      }}
+                    />
+                  </div>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='aggregate-concurrency-limit'>
+                      {t('Aggregate concurrency limit')}
+                    </Label>
+                    <Input
+                      id='aggregate-concurrency-limit'
+                      disabled={!canEditSensitive}
+                      type='number'
+                      min={1}
+                      max={2147483647}
+                      step={1}
+                      value={form.concurrency_limit ?? ''}
+                      placeholder={t('Unlimited')}
+                      onChange={(event) => {
+                        const value = event.currentTarget.value
+                        setForm((cur) => ({
+                          ...cur,
+                          concurrency_limit:
+                            value === '' ? null : Number(value),
+                        }))
+                      }}
+                    />
+                  </div>
                 </div>
               </TabsContent>
 

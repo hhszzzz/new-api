@@ -22,6 +22,7 @@ import type {
   Channel,
   ChannelAdmissionActiveUser,
   ChannelAdmissionRPMUser,
+  ChannelAdmissionStats,
   ChannelUserRateLimit,
 } from '../types'
 import { parseChannelOtherSettings } from './channel-utils'
@@ -99,6 +100,31 @@ export function hasAdmissionMonitor(
     return true
   }
   return (channel.user_rate_limits ?? []).some(
+    (limit) => (limit.rpm_limit ?? 0) > 0
+  )
+}
+
+export function hasAdmissionStatsQueue(
+  stats: Pick<ChannelAdmissionStats, 'concurrency_limit' | 'user_rate_limits'>
+): boolean {
+  if ((stats.concurrency_limit ?? 0) > 0) {
+    return true
+  }
+  return (stats.user_rate_limits ?? []).some(
+    (limit) => (limit.concurrency_limit ?? 0) > 0
+  )
+}
+
+export function hasAdmissionStatsMonitor(
+  stats: Pick<
+    ChannelAdmissionStats,
+    'concurrency_limit' | 'user_rate_limits' | 'rpm_limit'
+  >
+): boolean {
+  if (hasAdmissionStatsQueue(stats) || (stats.rpm_limit ?? 0) > 0) {
+    return true
+  }
+  return (stats.user_rate_limits ?? []).some(
     (limit) => (limit.rpm_limit ?? 0) > 0
   )
 }

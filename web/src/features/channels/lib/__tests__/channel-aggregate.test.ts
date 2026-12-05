@@ -79,6 +79,8 @@ describe('channel aggregate presentation tree', () => {
         base_url: 'https://shared.example/v1',
         remark: '',
         balance_mode: 'sum',
+        rpm_limit: null,
+        concurrency_limit: null,
         proxy: '',
         client_policy: '',
         header_override: '',

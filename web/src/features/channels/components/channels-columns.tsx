@@ -1060,10 +1060,16 @@ export function useChannelsColumns(
         accessorFn: () => null,
         cell: ({ row }) => {
           const channel = row.original
-          if (isTagAggregateRow(channel) || isChannelAggregateRow(channel)) {
+          const parentChannel = row.getParentRow()?.original
+          if (
+            isTagAggregateRow(channel) ||
+            (parentChannel && isChannelAggregateRow(parentChannel))
+          ) {
             return null
           }
-          if (!hasAdmissionMonitor(channel)) {
+          const hasMonitor =
+            isChannelAggregateRow(channel) || hasAdmissionMonitor(channel)
+          if (!hasMonitor) {
             return <span className='text-muted-foreground text-xs'>—</span>
           }
 

@@ -41,7 +41,12 @@ import {
   effectiveAdmissionControl,
   formatAdmissionWaitMs,
   hasAdmissionQueue,
+  hasAdmissionStatsQueue,
 } from '../lib/admission'
+import {
+  isChannelAggregateRow,
+  type ChannelAggregateRow,
+} from '../lib/channel-utils'
 import type { Channel } from '../types'
 
 const MAX_SEGMENTED_SLOTS = 8
@@ -103,21 +108,36 @@ function AdmissionSlotGauge(props: {
   )
 }
 
-export function ChannelAdmissionSummaryCell(props: { channel: Channel }) {
+export function ChannelAdmissionSummaryCell(props: {
+  channel: Channel | ChannelAggregateRow
+}) {
   const { t, i18n } = useTranslation()
   const channel = props.channel
+  const aggregateSummary = isChannelAggregateRow(channel)
+  const aggregateScope = (channel.aggregate_id ?? 0) > 0
+  const statsChannelId = aggregateSummary
+    ? (channel.children[0]?.id ?? 0)
+    : channel.id
+  const statsQueryKey = aggregateScope
+    ? ([
+        'channel-admission-summary',
+        'aggregate',
+        channel.aggregate_id,
+      ] as const)
+    : (['channel-admission-summary', 'channel', channel.id] as const)
   const statsQuery = useQuery({
-    queryKey: ['channel-admission-summary', channel.id],
+    queryKey: statsQueryKey,
     queryFn: async () => {
       const end = Math.floor(Date.now() / 1000)
       const start = end - 60 * 60
       return requireServerSuccess(
-        await getChannelAdmissionStats(channel.id, {
+        await getChannelAdmissionStats(statsChannelId, {
           start_timestamp: start,
           end_timestamp: end,
         })
       ).data
     },
+    enabled: statsChannelId > 0,
     staleTime: 15_000,
     refetchInterval: 30_000,
     meta: { errorToast: false },
@@ -144,7 +164,16 @@ export function ChannelAdmissionSummaryCell(props: { channel: Channel }) {
   const rpmLimit = stats?.rpm_limit ?? channel.rpm_limit ?? 0
   const userLimits = stats?.user_rate_limits ?? channel.user_rate_limits ?? []
   const control = effectiveAdmissionControl(channel)
-  const hasQueue = hasAdmissionQueue(channel)
+  let hasQueue = hasAdmissionQueue(channel)
+  if (aggregateSummary) {
+    hasQueue = channel.children.some(hasAdmissionQueue)
+  }
+  if (stats) {
+    hasQueue = hasAdmissionStatsQueue(stats)
+  }
+  const summaryLabel = aggregateScope
+    ? `${t('Admission Monitor')} · ${t('Aggregate')}`
+    : t('Admission Monitor')
   const rpm = stats?.rpm ?? 0
   const rpmUsers = stats?.rpm_users ?? []
   const userRpmLimits = new Map(
@@ -398,13 +427,13 @@ export function ChannelAdmissionSummaryCell(props: { channel: Channel }) {
             variant='ghost'
             size='sm'
             className='border-border/60 bg-muted/25 hover:border-border hover:bg-muted/60 h-auto w-full max-w-full justify-start rounded-lg border px-2.5 py-1.5 text-left whitespace-normal transition-colors'
-            aria-label={`${t('Admission Monitor')}: ${hasQueue ? `${t('Concurrency')} ${activeText}, ${t('Queued')} ${waitingText}` : `${t('RPM')} ${rpmDisplay}`}`}
-            title={t('Admission Monitor')}
+            aria-label={`${summaryLabel}: ${hasQueue ? `${t('Concurrency')} ${activeText}, ${t('Queued')} ${waitingText}` : `${t('RPM')} ${rpmDisplay}`}`}
+            title={summaryLabel}
             onClick={(event) => event.stopPropagation()}
             render={
               <Link
                 to='/channels/admission'
-                search={{ channel_id: channel.id }}
+                search={{ channel_id: statsChannelId }}
               />
             }
           >
@@ -430,13 +459,17 @@ export function ChannelAdmissionSummaryCell(props: { channel: Channel }) {
                 {t('RPM limit reached')}
               </div>
             )}
-            <div>
-              {t('Wait timeout')}:{' '}
-              {formatAdmissionWaitMs(control.wait_timeout_ms)}
-            </div>
-            <div>
-              {t('Lower-priority release')}: {soupSummary}
-            </div>
+            {!aggregateScope && (
+              <>
+                <div>
+                  {t('Wait timeout')}:{' '}
+                  {formatAdmissionWaitMs(control.wait_timeout_ms)}
+                </div>
+                <div>
+                  {t('Lower-priority release')}: {soupSummary}
+                </div>
+              </>
+            )}
             {activePreview.length > 0 && (
               <>
                 <Separator />

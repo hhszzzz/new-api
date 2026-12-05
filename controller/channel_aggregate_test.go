@@ -114,11 +114,13 @@ func TestChannelAggregateReadRedactsSensitiveConfiguration(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.ChannelAggregate{}, &model.Channel{}, &model.Log{}))
 	aggregate := &model.ChannelAggregate{
-		Name:           "private aggregate",
-		BaseURL:        "https://base-user:base-pass@upstream.example/v1",
-		Proxy:          "http://proxy-user:proxy-pass@proxy.example:8080",
-		ClientPolicy:   `{"mode":"allow","clients":["agy_cli"]}`,
-		HeaderOverride: `{"Authorization":"Bearer aggregate-secret"}`,
+		Name:             "private aggregate",
+		BaseURL:          "https://base-user:base-pass@upstream.example/v1",
+		RPMLimit:         common.GetPointer(12),
+		ConcurrencyLimit: common.GetPointer(3),
+		Proxy:            "http://proxy-user:proxy-pass@proxy.example:8080",
+		ClientPolicy:     `{"mode":"allow","clients":["agy_cli"]}`,
+		HeaderOverride:   `{"Authorization":"Bearer aggregate-secret"}`,
 	}
 	require.NoError(t, model.SaveChannelAggregate(aggregate))
 	settingBytes, err := common.Marshal(map[string]any{"proxy": "http://child-user:child-pass@proxy.example:8080"})
@@ -155,6 +157,10 @@ func TestChannelAggregateReadRedactsSensitiveConfiguration(t *testing.T) {
 	assert.Empty(t, aggregateResponse.Data[0].Proxy)
 	assert.Empty(t, aggregateResponse.Data[0].ClientPolicy)
 	assert.Empty(t, aggregateResponse.Data[0].HeaderOverride)
+	require.NotNil(t, aggregateResponse.Data[0].RPMLimit)
+	require.NotNil(t, aggregateResponse.Data[0].ConcurrencyLimit)
+	assert.Equal(t, 12, *aggregateResponse.Data[0].RPMLimit)
+	assert.Equal(t, 3, *aggregateResponse.Data[0].ConcurrencyLimit)
 
 	readOnlyRecorder = httptest.NewRecorder()
 	readOnlyContext, _ = gin.CreateTestContext(readOnlyRecorder)
@@ -190,6 +196,77 @@ func TestChannelAggregateReadRedactsSensitiveConfiguration(t *testing.T) {
 	require.NoError(t, common.Unmarshal(rootRecorder.Body.Bytes(), &aggregateResponse))
 	require.Len(t, aggregateResponse.Data, 1)
 	assert.Equal(t, "http://proxy-user:proxy-pass@proxy.example:8080", aggregateResponse.Data[0].Proxy)
+}
+
+func TestUpdateChannelAggregatePreservesOmittedLimitsAndClearsExplicitNull(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.ChannelAggregate{}, &model.Log{}, &model.SystemTask{}))
+	aggregate := &model.ChannelAggregate{
+		Name:             "aggregate with limits",
+		RPMLimit:         common.GetPointer(40),
+		ConcurrencyLimit: common.GetPointer(6),
+	}
+	require.NoError(t, model.SaveChannelAggregate(aggregate))
+
+	legacyBody, err := common.Marshal(map[string]any{
+		"name":            "updated by older client",
+		"base_url":        "",
+		"remark":          "",
+		"balance_mode":    "sum",
+		"proxy":           "",
+		"client_policy":   "",
+		"header_override": "",
+	})
+	require.NoError(t, err)
+	legacyRecorder := httptest.NewRecorder()
+	legacyContext, _ := gin.CreateTestContext(legacyRecorder)
+	legacyContext.Set("id", 42)
+	legacyContext.Set("role", common.RoleRootUser)
+	legacyContext.Params = gin.Params{{Key: "id", Value: strconv.Itoa(aggregate.Id)}}
+	legacyContext.Request = httptest.NewRequest(
+		http.MethodPut,
+		"/api/channel/aggregates/"+strconv.Itoa(aggregate.Id),
+		bytes.NewReader(legacyBody),
+	)
+	UpdateChannelAggregate(legacyContext)
+
+	var updated model.ChannelAggregate
+	require.NoError(t, db.First(&updated, "id = ?", aggregate.Id).Error)
+	assert.Equal(t, "updated by older client", updated.Name)
+	require.NotNil(t, updated.RPMLimit)
+	require.NotNil(t, updated.ConcurrencyLimit)
+	assert.Equal(t, 40, *updated.RPMLimit)
+	assert.Equal(t, 6, *updated.ConcurrencyLimit)
+
+	clearBody, err := common.Marshal(map[string]any{
+		"name":              "updated by current client",
+		"base_url":          "",
+		"remark":            "",
+		"balance_mode":      "sum",
+		"rpm_limit":         nil,
+		"concurrency_limit": 9,
+		"proxy":             "",
+		"client_policy":     "",
+		"header_override":   "",
+	})
+	require.NoError(t, err)
+	clearRecorder := httptest.NewRecorder()
+	clearContext, _ := gin.CreateTestContext(clearRecorder)
+	clearContext.Set("id", 42)
+	clearContext.Set("role", common.RoleRootUser)
+	clearContext.Params = gin.Params{{Key: "id", Value: strconv.Itoa(aggregate.Id)}}
+	clearContext.Request = httptest.NewRequest(
+		http.MethodPut,
+		"/api/channel/aggregates/"+strconv.Itoa(aggregate.Id),
+		bytes.NewReader(clearBody),
+	)
+	UpdateChannelAggregate(clearContext)
+
+	require.NoError(t, db.First(&updated, "id = ?", aggregate.Id).Error)
+	assert.Equal(t, "updated by current client", updated.Name)
+	assert.Nil(t, updated.RPMLimit)
+	require.NotNil(t, updated.ConcurrencyLimit)
+	assert.Equal(t, 9, *updated.ConcurrencyLimit)
 }
 
 func TestMaterializeAggregateSettingsOnChannelEditDetach(t *testing.T) {

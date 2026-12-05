@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,23 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+type channelAggregateBeforeRateLimits struct {
+	Id             int    `json:"id"`
+	Name           string `json:"name" gorm:"type:varchar(191);not null;uniqueIndex"`
+	BaseURL        string `json:"base_url" gorm:"column:base_url;type:text"`
+	Remark         string `json:"remark" gorm:"type:varchar(255)"`
+	BalanceMode    string `json:"balance_mode" gorm:"type:varchar(16)"`
+	Proxy          string `json:"proxy" gorm:"type:text"`
+	ClientPolicy   string `json:"client_policy" gorm:"type:text"`
+	HeaderOverride string `json:"header_override" gorm:"type:text"`
+	CreatedAt      int64  `json:"created_at" gorm:"bigint"`
+	UpdatedAt      int64  `json:"updated_at" gorm:"bigint"`
+}
+
+func (channelAggregateBeforeRateLimits) TableName() string {
+	return "channel_aggregate_before_rate_limits"
+}
 
 func TestPaginatedTopLevelChannelsKeepsAggregateChildrenOnOnePage(t *testing.T) {
 	db := setupChannelAggregateTestDB(t)
@@ -68,7 +86,11 @@ func TestPaginatedTopLevelChannelsKeepsAggregateChildrenOnOnePage(t *testing.T) 
 
 func TestChannelAggregateRateLimitsUseStrictestPositiveMemberLimits(t *testing.T) {
 	db := setupChannelAggregateTestDB(t)
-	aggregate := &ChannelAggregate{Name: "shared rate limit"}
+	aggregate := &ChannelAggregate{
+		Name:             "shared rate limit",
+		RPMLimit:         common.GetPointer(4),
+		ConcurrencyLimit: common.GetPointer(3),
+	}
 	require.NoError(t, SaveChannelAggregate(aggregate))
 	require.NoError(t, db.Create(&[]Channel{
 		{
@@ -120,7 +142,7 @@ func TestChannelAggregateRateLimitsUseStrictestPositiveMemberLimits(t *testing.T
 	require.NotNil(t, first.AggregateRateLimits)
 	require.NotNil(t, second.AggregateRateLimits)
 	require.NotNil(t, third.AggregateRateLimits)
-	assert.Equal(t, 5, first.AggregateRateLimits.RPMLimit)
+	assert.Equal(t, 4, first.AggregateRateLimits.RPMLimit)
 	assert.Equal(t, 2, first.AggregateRateLimits.ConcurrencyLimit)
 	assert.Equal(t, *first.AggregateId, *second.AggregateId)
 	assert.Equal(t, first.AggregateRateLimits, second.AggregateRateLimits)
@@ -140,6 +162,50 @@ func TestChannelAggregateRateLimitsUseStrictestPositiveMemberLimits(t *testing.T
 	require.True(t, ok)
 	assert.Equal(t, -5, negativePriorityLimit.Priority)
 	assert.Nil(t, standalone.AggregateRateLimits)
+
+	aggregate.RPMLimit = nil
+	aggregate.ConcurrencyLimit = nil
+	require.NoError(t, SaveChannelAggregate(aggregate))
+	channels := []*Channel{first, second, third}
+	require.NoError(t, HydrateChannelAggregateSnapshots(channels))
+	assert.Equal(t, 5, first.AggregateRateLimits.RPMLimit)
+	assert.Equal(t, 2, first.AggregateRateLimits.ConcurrencyLimit)
+}
+
+func TestChannelAggregateRateLimitsRequirePositiveInt32Values(t *testing.T) {
+	maxValue := int(math.MaxInt32)
+	valid := &ChannelAggregate{
+		Name:             "maximum aggregate limits",
+		RPMLimit:         &maxValue,
+		ConcurrencyLimit: &maxValue,
+	}
+	require.NoError(t, normalizeChannelAggregate(valid))
+
+	zero := 0
+	negative := -1
+	tooLarge := int(math.MaxInt32) + 1
+	tests := []struct {
+		name       string
+		rpm        *int
+		concurrent *int
+	}{
+		{name: "zero rpm", rpm: &zero},
+		{name: "negative rpm", rpm: &negative},
+		{name: "rpm above int32", rpm: &tooLarge},
+		{name: "zero concurrency", concurrent: &zero},
+		{name: "negative concurrency", concurrent: &negative},
+		{name: "concurrency above int32", concurrent: &tooLarge},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			aggregate := &ChannelAggregate{
+				Name:             "invalid aggregate limits",
+				RPMLimit:         test.rpm,
+				ConcurrencyLimit: test.concurrent,
+			}
+			require.Error(t, normalizeChannelAggregate(aggregate))
+		})
+	}
 }
 
 func TestChannelAggregateRateLimitHydrationAcrossDatabases(t *testing.T) {
@@ -190,14 +256,98 @@ func TestChannelAggregateRateLimitHydrationAcrossDatabases(t *testing.T) {
 			sqlDB, err := db.DB()
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+
+			freshTable := fmt.Sprintf("agg_fresh_%s_%d", test.name, time.Now().UnixNano())
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(freshTable))
+			})
+			freshDB := db.Table(freshTable)
+			require.NoError(t, freshDB.AutoMigrate(&ChannelAggregate{}))
+			require.True(t, freshDB.Migrator().HasColumn(&ChannelAggregate{}, "RPMLimit"))
+			require.True(t, freshDB.Migrator().HasColumn(&ChannelAggregate{}, "ConcurrencyLimit"))
+			freshAggregate := &ChannelAggregate{
+				Name:             fmt.Sprintf("fresh aggregate %d", time.Now().UnixNano()),
+				RPMLimit:         common.GetPointer(30),
+				ConcurrencyLimit: common.GetPointer(4),
+			}
+			require.NoError(t, freshDB.Create(freshAggregate).Error)
+			var loadedFreshAggregate ChannelAggregate
+			require.NoError(t, freshDB.First(&loadedFreshAggregate, "id = ?", freshAggregate.Id).Error)
+			assert.Equal(t, freshAggregate.RPMLimit, loadedFreshAggregate.RPMLimit)
+			assert.Equal(t, freshAggregate.ConcurrencyLimit, loadedFreshAggregate.ConcurrencyLimit)
+
+			migrationTable := fmt.Sprintf("agg_lim_%s_%d", test.name, time.Now().UnixNano())
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(migrationTable))
+			})
+			migrationDB := db.Table(migrationTable)
+			require.NoError(t, migrationDB.AutoMigrate(&channelAggregateBeforeRateLimits{}))
+			legacyAggregate := channelAggregateBeforeRateLimits{
+				Name:           fmt.Sprintf("legacy aggregate %d", time.Now().UnixNano()),
+				BaseURL:        "https://legacy.example/v1",
+				Remark:         "preserve aggregate remark",
+				BalanceMode:    ChannelAggregateBalanceModeShared,
+				Proxy:          "http://127.0.0.1:7890",
+				ClientPolicy:   `{"mode":"deny","clients":["legacy-client"]}`,
+				HeaderOverride: `{"X-Legacy-Header":"preserve"}`,
+				CreatedAt:      1700000000,
+				UpdatedAt:      1700000001,
+			}
+			require.NoError(t, migrationDB.Create(&legacyAggregate).Error)
+			require.NoError(t, migrationDB.AutoMigrate(&ChannelAggregate{}))
+			migrationRecorder := &migrationSQLRecorder{}
+			require.NoError(t, migrationDB.Session(&gorm.Session{Logger: migrationRecorder}).AutoMigrate(&ChannelAggregate{}))
+			assert.Empty(t, migrationRecorder.schemaMutations(), "repeated startup must not change the aggregate schema")
+			require.True(t, migrationDB.Migrator().HasColumn(&ChannelAggregate{}, "RPMLimit"))
+			require.True(t, migrationDB.Migrator().HasColumn(&ChannelAggregate{}, "ConcurrencyLimit"))
+			var migratedAggregate ChannelAggregate
+			require.NoError(t, migrationDB.First(&migratedAggregate, "id = ?", legacyAggregate.Id).Error)
+			assert.Equal(t, legacyAggregate.Name, migratedAggregate.Name)
+			assert.Equal(t, legacyAggregate.BaseURL, migratedAggregate.BaseURL)
+			assert.Equal(t, legacyAggregate.Remark, migratedAggregate.Remark)
+			assert.Equal(t, legacyAggregate.BalanceMode, migratedAggregate.BalanceMode)
+			assert.Equal(t, legacyAggregate.Proxy, migratedAggregate.Proxy)
+			assert.Equal(t, legacyAggregate.ClientPolicy, migratedAggregate.ClientPolicy)
+			assert.Equal(t, legacyAggregate.HeaderOverride, migratedAggregate.HeaderOverride)
+			assert.Equal(t, legacyAggregate.CreatedAt, migratedAggregate.CreatedAt)
+			assert.Equal(t, legacyAggregate.UpdatedAt, migratedAggregate.UpdatedAt)
+			assert.Nil(t, migratedAggregate.RPMLimit)
+			assert.Nil(t, migratedAggregate.ConcurrencyLimit)
+			assert.Error(t, migrationDB.Exec(
+				"INSERT INTO "+migrationTable+" (name) VALUES (?)",
+				legacyAggregate.Name,
+			).Error)
+			require.NoError(t, db.Migrator().DropTable(migrationTable))
+
 			require.NoError(t, db.AutoMigrate(&ChannelAggregate{}, &Channel{}))
 			previousDB := DB
 			DB = db
 			t.Cleanup(func() { DB = previousDB })
 
 			name := fmt.Sprintf("aggregate-rate-limit-%d", time.Now().UnixNano())
-			aggregate := &ChannelAggregate{Name: name}
+			aggregate := &ChannelAggregate{
+				Name:             name,
+				RPMLimit:         common.GetPointer(8),
+				ConcurrencyLimit: common.GetPointer(1),
+			}
 			require.NoError(t, db.Create(aggregate).Error)
+			aggregate.RPMLimit = nil
+			aggregate.ConcurrencyLimit = nil
+			aggregate.Name = name + " legacy update"
+			require.NoError(t, UpdateChannelAggregate(aggregate, false, false))
+			var preservedAggregate ChannelAggregate
+			require.NoError(t, db.First(&preservedAggregate, "id = ?", aggregate.Id).Error)
+			require.NotNil(t, preservedAggregate.RPMLimit)
+			require.NotNil(t, preservedAggregate.ConcurrencyLimit)
+			assert.Equal(t, 8, *preservedAggregate.RPMLimit)
+			assert.Equal(t, 1, *preservedAggregate.ConcurrencyLimit)
+			aggregate.RPMLimit = common.GetPointer(12)
+			require.NoError(t, UpdateChannelAggregate(aggregate, true, false))
+			require.NoError(t, db.First(&preservedAggregate, "id = ?", aggregate.Id).Error)
+			require.NotNil(t, preservedAggregate.RPMLimit)
+			require.NotNil(t, preservedAggregate.ConcurrencyLimit)
+			assert.Equal(t, 12, *preservedAggregate.RPMLimit)
+			assert.Equal(t, 1, *preservedAggregate.ConcurrencyLimit)
 			firstID := int(time.Now().UnixNano()%1_000_000_000) + 1_000_000_000
 			t.Cleanup(func() {
 				require.NoError(t, db.Where("id IN ?", []int{firstID, firstID + 1}).Delete(&Channel{}).Error)
@@ -229,7 +379,7 @@ func TestChannelAggregateRateLimitHydrationAcrossDatabases(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, loaded.AggregateRateLimits)
 			assert.Equal(t, 5, loaded.AggregateRateLimits.RPMLimit)
-			assert.Equal(t, 2, loaded.AggregateRateLimits.ConcurrencyLimit)
+			assert.Equal(t, 1, loaded.AggregateRateLimits.ConcurrencyLimit)
 			userLimit, ok := loaded.AggregateRateLimits.UserRateLimits.ForUser(42)
 			require.True(t, ok)
 			require.NotNil(t, userLimit.RPMLimit)

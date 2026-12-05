@@ -57,6 +57,9 @@ function ChannelCardComponent({
   const isTagRow = isTagAggregateRow(row.original)
   const isChannelAggregate = isChannelAggregateRow(row.original)
   const isSummaryRow = isTagRow || isChannelAggregate
+  const parentChannel = row.getParentRow()?.original
+  const showAdmissionMonitor =
+    !isTagRow && !(parentChannel && isChannelAggregateRow(parentChannel))
   const cells = row.getAllCells()
 
   const renderCell = (id: string) => {
@@ -180,7 +183,7 @@ function ChannelCardComponent({
             <span className='text-muted-foreground text-sm'>-</span>
           )}
         </div>
-        {!isSummaryRow && admissionMonitorCell && (
+        {showAdmissionMonitor && admissionMonitorCell && (
           <div className='flex min-w-0 items-center border-t pt-2'>
             {admissionMonitorCell}
           </div>

@@ -74,6 +74,8 @@ import {
   formatAdmissionWaitMs,
   hasAdmissionMonitor,
   hasAdmissionQueue,
+  hasAdmissionStatsMonitor,
+  hasAdmissionStatsQueue,
   newlyAdmittedUserIds,
   parseAdmissionLiveRefreshSeconds,
 } from '../lib/admission'
@@ -85,6 +87,10 @@ import { ChannelAdmissionTrendChart } from './channel-admission-trend-chart'
 const EMPTY_CHANNELS: Channel[] = []
 const DEFAULT_CHANNEL_ID = 0
 const LIVE_REFRESH_STORAGE_KEY = 'channels:admission:live-refresh'
+
+function hasAdmissionMonitorScope(channel: Channel): boolean {
+  return hasAdmissionMonitor(channel) || (channel.aggregate_id ?? 0) > 0
+}
 
 function readLiveRefreshSeconds(): number {
   if (typeof window === 'undefined') {
@@ -187,8 +193,8 @@ export function ChannelAdmissionMonitor(props: {
   const channels = channelsQuery.data ?? EMPTY_CHANNELS
   const sortedChannels = useMemo(() => {
     return [...channels].sort((left, right) => {
-      const leftQueued = hasAdmissionMonitor(left) ? 0 : 1
-      const rightQueued = hasAdmissionMonitor(right) ? 0 : 1
+      const leftQueued = hasAdmissionMonitorScope(left) ? 0 : 1
+      const rightQueued = hasAdmissionMonitorScope(right) ? 0 : 1
       if (leftQueued !== rightQueued) {
         return leftQueued - rightQueued
       }
@@ -196,7 +202,7 @@ export function ChannelAdmissionMonitor(props: {
     })
   }, [channels])
   const fallbackChannelId =
-    sortedChannels.find((channel) => hasAdmissionMonitor(channel))?.id ??
+    sortedChannels.find(hasAdmissionMonitorScope)?.id ??
     sortedChannels[0]?.id ??
     DEFAULT_CHANNEL_ID
   const channelId = props.initialChannelId ?? fallbackChannelId
@@ -206,6 +212,9 @@ export function ChannelAdmissionMonitor(props: {
     enabled: channelId > 0,
     staleTime: 60_000,
   })
+  const selectedChannel =
+    selectedChannelQuery.data ??
+    sortedChannels.find((channel) => channel.id === channelId)
   const liveQuery = useQuery({
     queryKey: ['channel-admission-live', channelId],
     queryFn: async () => {
@@ -401,9 +410,6 @@ export function ChannelAdmissionMonitor(props: {
       animation.addEventListener('cancel', removeGhost, { once: true })
     }
   }, [admittedPills])
-  const selectedChannel =
-    selectedChannelQuery.data ??
-    sortedChannels.find((channel) => channel.id === channelId)
   const channelOptions = sortedChannels.map((channel) => ({
     value: String(channel.id),
     label: `${channel.name} · #${channel.id}`,
@@ -477,10 +483,14 @@ export function ChannelAdmissionMonitor(props: {
       }
     }
   }
-  const hasQueue = selectedChannel ? hasAdmissionQueue(selectedChannel) : true
-  const monitorEnabled = selectedChannel
+  let hasQueue = selectedChannel ? hasAdmissionQueue(selectedChannel) : true
+  let monitorEnabled = selectedChannel
     ? hasAdmissionMonitor(selectedChannel)
     : true
+  if (live) {
+    hasQueue = hasAdmissionStatsQueue(live)
+    monitorEnabled = hasAdmissionStatsMonitor(live)
+  }
   const admissionControl = selectedChannel
     ? effectiveAdmissionControl(selectedChannel)
     : undefined
@@ -653,6 +663,9 @@ export function ChannelAdmissionMonitor(props: {
               <Activity />
             </IconBadge>
             <h2 className='text-sm font-semibold'>{t('Live')}</h2>
+            {live?.rate_limit_scope === 'aggregate' && (
+              <Badge variant='secondary'>{t('Aggregate')}</Badge>
+            )}
             {showLiveStatusBadge && (
               <Badge variant='outline' className='gap-1.5 font-normal'>
                 <span
@@ -1186,7 +1199,16 @@ export function ChannelAdmissionMonitor(props: {
           />
         )}
 
-        <ChannelAdmissionSettingsPanel channel={selectedChannel} />
+        <ChannelAdmissionSettingsPanel
+          channel={{
+            ...selectedChannel,
+            rpm_limit: live?.rpm_limit ?? selectedChannel.rpm_limit,
+            concurrency_limit:
+              live?.concurrency_limit ?? selectedChannel.concurrency_limit,
+            user_rate_limits:
+              live?.user_rate_limits ?? selectedChannel.user_rate_limits,
+          }}
+        />
       </>
     )
   }

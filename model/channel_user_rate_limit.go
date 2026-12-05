@@ -143,10 +143,10 @@ func (limits ChannelUserRateLimits) normalized() (ChannelUserRateLimits, error) 
 		if limit.Priority < -maxChannelUserPriority || limit.Priority > maxChannelUserPriority {
 			return nil, fmt.Errorf("priority must be between %d and %d", -maxChannelUserPriority, maxChannelUserPriority)
 		}
-		if err := validateChannelUserLimit("rpm_limit", limit.RPMLimit); err != nil {
+		if err := validatePositiveInt32Limit("rpm_limit", limit.RPMLimit); err != nil {
 			return nil, err
 		}
-		if err := validateChannelUserLimit("concurrency_limit", limit.ConcurrencyLimit); err != nil {
+		if err := validatePositiveInt32Limit("concurrency_limit", limit.ConcurrencyLimit); err != nil {
 			return nil, err
 		}
 		// Usernames are display-only and resolved from the users table when a
@@ -157,7 +157,7 @@ func (limits ChannelUserRateLimits) normalized() (ChannelUserRateLimits, error) 
 	return normalized, nil
 }
 
-func validateChannelUserLimit(name string, value *int) error {
+func validatePositiveInt32Limit(name string, value *int) error {
 	if value == nil {
 		return nil
 	}

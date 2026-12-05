@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -93,13 +94,33 @@ func UpdateChannelAggregate(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	aggregate := &model.ChannelAggregate{}
-	if err := common.DecodeJson(c.Request.Body, aggregate); err != nil {
+	request := &channelAggregateUpdateRequest{}
+	if err := common.DecodeJson(c.Request.Body, request); err != nil {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
+	aggregate := &request.ChannelAggregate
+	if !request.RPMLimit.Present || !request.ConcurrencyLimit.Present {
+		existing, err := model.GetChannelAggregateById(id)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if !request.RPMLimit.Present {
+			aggregate.RPMLimit = existing.RPMLimit
+		}
+		if !request.ConcurrencyLimit.Present {
+			aggregate.ConcurrencyLimit = existing.ConcurrencyLimit
+		}
+	}
+	if request.RPMLimit.Present {
+		aggregate.RPMLimit = request.RPMLimit.Value
+	}
+	if request.ConcurrencyLimit.Present {
+		aggregate.ConcurrencyLimit = request.ConcurrencyLimit.Value
+	}
 	aggregate.Id = id
-	if err := model.SaveChannelAggregate(aggregate); err != nil {
+	if err := model.UpdateChannelAggregate(aggregate, request.RPMLimit.Present, request.ConcurrencyLimit.Present); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -110,6 +131,31 @@ func UpdateChannelAggregate(c *gin.Context) {
 		"name": aggregate.Name,
 	})
 	common.ApiSuccess(c, aggregate)
+}
+
+type channelAggregateUpdateRequest struct {
+	model.ChannelAggregate
+	RPMLimit         optionalAggregateLimit `json:"rpm_limit"`
+	ConcurrencyLimit optionalAggregateLimit `json:"concurrency_limit"`
+}
+
+type optionalAggregateLimit struct {
+	Value   *int
+	Present bool
+}
+
+func (limit *optionalAggregateLimit) UnmarshalJSON(data []byte) error {
+	limit.Present = true
+	if strings.TrimSpace(string(data)) == "null" {
+		limit.Value = nil
+		return nil
+	}
+	var value int
+	if err := common.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	limit.Value = &value
+	return nil
 }
 
 type mergeChannelsIntoAggregateRequest struct {

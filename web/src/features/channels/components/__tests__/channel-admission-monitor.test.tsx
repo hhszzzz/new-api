@@ -26,6 +26,7 @@ import {
   RouterProvider,
 } from '@tanstack/react-router'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
 import type { ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
@@ -132,6 +133,9 @@ it('shows concurrency hero, per-request active user pills, queue, and RPM users 
       window_start_ms: 0,
       window_end_ms: 0,
       bucket_seconds: 60,
+      concurrency_limit: 2,
+      rpm_limit: 5,
+      user_rate_limits: [{ user_id: 1, username: 'root', rpm_limit: 10 }],
       active: 2,
       active_users: 2,
       active_user_list: [
@@ -243,11 +247,11 @@ it('uses aggregate effective limits in the admission monitor for an aggregate ch
     id: 8,
     aggregate_id: 4,
     name: 'aggregate-child',
-    concurrency_limit: 12,
-    rpm_limit: 100,
+    concurrency_limit: 0,
+    rpm_limit: 0,
     priority: 0,
     settings: '{}',
-    user_rate_limits: [{ user_id: 7, username: 'root', rpm_limit: 20 }],
+    user_rate_limits: [],
   } as unknown as Channel
 
   vi.spyOn(channelApi, 'getChannelAdmissionStats').mockResolvedValue({
@@ -293,6 +297,15 @@ it('uses aggregate effective limits in the admission monitor for an aggregate ch
   expect(
     screen.getByText((_, element) => element?.textContent?.trim() === 'RPM 5')
   ).toBeVisible()
+  expect(screen.getByText('Aggregate', { exact: true })).toBeVisible()
+  expect(screen.queryByText('Admission queue is inactive')).toBeNull()
+  await userEvent
+    .setup()
+    .click(screen.getByRole('button', { name: /Admission settings/ }))
+  expect(screen.getByText('Concurrency limit').parentElement).toHaveTextContent(
+    '2'
+  )
+  expect(screen.getByText('RPM limit').parentElement).toHaveTextContent('5')
   queryClient.clear()
 })
 

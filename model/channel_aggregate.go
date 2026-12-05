@@ -3,12 +3,14 @@ package model
 import (
 	"errors"
 	"maps"
+	"math"
 	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	hostdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/samber/lo"
 	"gorm.io/gorm"
@@ -20,8 +22,9 @@ const (
 )
 
 // ChannelAggregateRateLimits is the effective, shared rate-limit policy for
-// all channels in one aggregate. Positive member limits use the strictest
-// value; the highest configured per-user priority is used for queue ordering.
+// all channels in one aggregate. Positive aggregate and member limits use the
+// strictest value; the highest configured per-user priority is used for queue
+// ordering.
 type ChannelAggregateRateLimits struct {
 	RPMLimit         int
 	ConcurrencyLimit int
@@ -34,6 +37,8 @@ type ChannelAggregate struct {
 	BaseURL             string `json:"base_url" gorm:"column:base_url;type:text"`
 	Remark              string `json:"remark" gorm:"type:varchar(255)"`
 	BalanceMode         string `json:"balance_mode" gorm:"type:varchar(16)"`
+	RPMLimit            *int   `json:"rpm_limit" gorm:"column:rpm_limit"`
+	ConcurrencyLimit    *int   `json:"concurrency_limit" gorm:"column:concurrency_limit"`
 	Proxy               string `json:"proxy" gorm:"type:text"`
 	ClientPolicy        string `json:"client_policy" gorm:"type:text"`
 	HeaderOverride      string `json:"header_override" gorm:"type:text"`
@@ -69,6 +74,18 @@ func normalizeChannelAggregate(aggregate *ChannelAggregate) error {
 	aggregate.Proxy = strings.TrimSpace(aggregate.Proxy)
 	aggregate.ClientPolicy = strings.TrimSpace(aggregate.ClientPolicy)
 	aggregate.HeaderOverride = strings.TrimSpace(aggregate.HeaderOverride)
+	if err := validatePositiveInt32Limit("rpm_limit", aggregate.RPMLimit); err != nil {
+		return i18n.NewError(i18n.MsgChannelLimitOutOfRange, map[string]any{
+			"Name": "rpm_limit",
+			"Max":  math.MaxInt32,
+		})
+	}
+	if err := validatePositiveInt32Limit("concurrency_limit", aggregate.ConcurrencyLimit); err != nil {
+		return i18n.NewError(i18n.MsgChannelLimitOutOfRange, map[string]any{
+			"Name": "concurrency_limit",
+			"Max":  math.MaxInt32,
+		})
+	}
 
 	if aggregate.Name == "" {
 		return common.NewMessage("Channel aggregate name is required")
@@ -130,6 +147,19 @@ func normalizeChannelAggregate(aggregate *ChannelAggregate) error {
 }
 
 func SaveChannelAggregate(aggregate *ChannelAggregate) error {
+	return saveChannelAggregate(aggregate, true, true)
+}
+
+// UpdateChannelAggregate saves an existing aggregate and updates each rate-limit
+// column only when its corresponding flag is true.
+func UpdateChannelAggregate(aggregate *ChannelAggregate, updateRPMLimit bool, updateConcurrencyLimit bool) error {
+	if aggregate == nil || aggregate.Id <= 0 {
+		return common.NewMessage("Invalid channel aggregate ID")
+	}
+	return saveChannelAggregate(aggregate, updateRPMLimit, updateConcurrencyLimit)
+}
+
+func saveChannelAggregate(aggregate *ChannelAggregate, updateRPMLimit bool, updateConcurrencyLimit bool) error {
 	if err := normalizeChannelAggregate(aggregate); err != nil {
 		return err
 	}
@@ -148,7 +178,7 @@ func SaveChannelAggregate(aggregate *ChannelAggregate) error {
 		if err := lockForUpdate(tx).Select("id").First(&existing, "id = ?", aggregate.Id).Error; err != nil {
 			return err
 		}
-		return tx.Model(&ChannelAggregate{}).Where("id = ?", aggregate.Id).Updates(map[string]any{
+		updates := map[string]any{
 			"name":            aggregate.Name,
 			"base_url":        aggregate.BaseURL,
 			"remark":          aggregate.Remark,
@@ -157,7 +187,14 @@ func SaveChannelAggregate(aggregate *ChannelAggregate) error {
 			"client_policy":   aggregate.ClientPolicy,
 			"header_override": aggregate.HeaderOverride,
 			"updated_at":      aggregate.UpdatedAt,
-		}).Error
+		}
+		if updateRPMLimit {
+			updates["rpm_limit"] = aggregate.RPMLimit
+		}
+		if updateConcurrencyLimit {
+			updates["concurrency_limit"] = aggregate.ConcurrencyLimit
+		}
+		return tx.Model(&ChannelAggregate{}).Where("id = ?", aggregate.Id).Updates(updates).Error
 	})
 	if err != nil {
 		return err
@@ -316,6 +353,18 @@ func HydrateChannelAggregateSnapshots(channels []*Channel) error {
 	for _, id := range ids {
 		aggregateRateLimits[id] = &ChannelAggregateRateLimits{
 			UserRateLimits: make(ChannelUserRateLimits, 0),
+		}
+	}
+	for _, aggregate := range aggregates {
+		policy := aggregateRateLimits[aggregate.Id]
+		if policy == nil {
+			continue
+		}
+		if aggregate.RPMLimit != nil && *aggregate.RPMLimit > 0 {
+			policy.RPMLimit = *aggregate.RPMLimit
+		}
+		if aggregate.ConcurrencyLimit != nil && *aggregate.ConcurrencyLimit > 0 {
+			policy.ConcurrencyLimit = *aggregate.ConcurrencyLimit
 		}
 	}
 	var members []Channel

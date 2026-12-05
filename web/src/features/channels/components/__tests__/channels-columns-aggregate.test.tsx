@@ -26,6 +26,7 @@ import { expect, test, vi } from 'vitest'
 
 import type { ChannelAggregateRow } from '../../lib/channel-utils'
 import type { Channel } from '../../types'
+import { ChannelCard } from '../channel-card'
 import { useChannelsColumns } from '../channels-columns'
 
 vi.mock('react-i18next', () => ({
@@ -43,6 +44,12 @@ vi.mock('@/lib/lobe-icon', () => ({ getLobeIcon: () => null }))
 
 vi.mock('../channels-provider', () => ({
   useChannels: () => ({ sensitiveVisible: true }),
+}))
+
+vi.mock('../channel-admission-summary-cell', () => ({
+  ChannelAdmissionSummaryCell: (props: { channel: Channel }) => (
+    <span>Shared monitor for {props.channel.name}</span>
+  ),
 }))
 
 function channelAggregate(autoDisabledCount: number): ChannelAggregateRow {
@@ -101,6 +108,43 @@ function renderAggregate(channel: ChannelAggregateRow) {
   )
 }
 
+function MonitorRows(props: { channels: Channel[]; card?: boolean }) {
+  const columns = useChannelsColumns({ enableSelection: false }).filter(
+    (column) => column.id === 'admission-monitor'
+  )
+  // eslint-disable-next-line react/incompatible-library -- This table exercises monitor visibility for actual parent and child rows.
+  const table = useReactTable({
+    data: props.channels,
+    columns,
+    getSubRows: (channel) => (channel as ChannelAggregateRow).children,
+    getCoreRowModel: getCoreRowModel(),
+  })
+
+  return table.getRowModel().flatRows.map((row) => {
+    const cell = row.getAllCells()[0]
+    return (
+      <div key={row.id} data-testid={`monitor-row-${row.original.id}`}>
+        {props.card ? (
+          <ChannelCard row={row} isSelected={false} />
+        ) : (
+          flexRender(cell.column.columnDef.cell, cell.getContext())
+        )}
+      </div>
+    )
+  })
+}
+
+function renderMonitors(channels: Channel[], card = false) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MonitorRows channels={channels} card={card} />
+    </QueryClientProvider>
+  )
+}
+
 test('shows the child count beside the aggregate type in a neutral color', () => {
   renderAggregate(channelAggregate(1))
 
@@ -133,4 +177,52 @@ test('does not show an auto-disabled tooltip when no children are auto-disabled'
   await user.hover(screen.getByText('3 channels'))
 
   expect(screen.queryByRole('tooltip')).toBeNull()
+})
+
+test.each([false, true])(
+  'shows one shared monitor on the aggregate row and suppresses repeated child monitors (card view: %s)',
+  (card) => {
+    const aggregate = channelAggregate(0)
+    aggregate.children[1].rpm_limit = 30
+
+    renderMonitors([aggregate], card)
+
+    expect(
+      within(screen.getByTestId('monitor-row--8')).getByText(
+        'Shared monitor for Shared pool'
+      )
+    ).toBeInTheDocument()
+    for (const child of aggregate.children) {
+      expect(
+        within(screen.getByTestId(`monitor-row-${child.id}`)).queryByText(
+          /Shared monitor for/
+        )
+      ).toBeNull()
+    }
+  }
+)
+
+test('keeps monitors for flat channels while excluding tag aggregates', () => {
+  const aggregate = channelAggregate(0)
+  const channel = { ...aggregate.children[0], rpm_limit: 30 }
+  const tagRow = {
+    ...channel,
+    id: -10,
+    tag: 'Tagged channels',
+    children: [{ ...channel, id: 11 }],
+  } as Channel
+
+  renderMonitors([channel, tagRow])
+
+  expect(
+    within(screen.getByTestId(`monitor-row-${channel.id}`)).getByText(
+      `Shared monitor for ${channel.name}`
+    )
+  ).toBeInTheDocument()
+  expect(screen.getByTestId('monitor-row--10')).toBeEmptyDOMElement()
+  expect(
+    within(screen.getByTestId('monitor-row-11')).getByText(
+      `Shared monitor for ${channel.name}`
+    )
+  ).toBeInTheDocument()
 })
