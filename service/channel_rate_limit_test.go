@@ -878,6 +878,35 @@ func TestChannelOwnRateLimitAppliesOnTopOfAggregateTotal(t *testing.T) {
 	first.Release()
 }
 
+func TestAggregateChildUserConcurrencyLeaseIsReleased(t *testing.T) {
+	useChannelRateLimitMiniRedis(t)
+	aggregateID := 955
+	userID := 64
+	child := &model.Channel{
+		Id:                  956,
+		AggregateId:         &aggregateID,
+		AggregateRateLimits: &model.ChannelAggregateRateLimits{},
+		UserRateLimits: model.ChannelUserRateLimits{
+			{UserId: userID, ConcurrencyLimit: channelLimitInt(1)},
+		},
+	}
+
+	first, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), userID), child)
+	require.True(t, allowed)
+	require.NotNil(t, first)
+
+	blocked, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), userID), child)
+	assert.False(t, allowed, "the child per-user concurrency cap must block a second active request")
+	assert.Nil(t, blocked)
+
+	first.Release()
+
+	afterRelease, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForUser(t.Context(), userID), child)
+	assert.True(t, allowed, "release must restore the user's child concurrency slot")
+	require.NotNil(t, afterRelease)
+	afterRelease.Release()
+}
+
 func TestChannelAggregateLayerBlocksEvenWhenChildHasHeadroom(t *testing.T) {
 	useChannelRateLimitMiniRedis(t)
 	aggregateID := 960
@@ -1093,32 +1122,50 @@ func TestChannelRateLimitReclaimsExpiredLeaseAndFailsOpen(t *testing.T) {
 	assert.True(t, observation.redisFailOpen["acquire"])
 }
 
-func TestChannelConcurrencyLeaseRenewsWithServerTime(t *testing.T) {
+func TestAggregateChildUserConcurrencyLeaseRenewsWithServerTime(t *testing.T) {
 	env := useChannelRateLimitMiniRedis(t)
 	channelID := 506
+	userID := 65
+	aggregateID := 507
 	leaseID := "renew-me"
 	now, err := env.client.Time(t.Context()).Result()
 	require.NoError(t, err)
-	require.NoError(t, env.client.ZAdd(t.Context(), channelConcurrencyKey(channelID), &redis.Z{Score: float64(now.UnixMilli()), Member: leaseID}).Err())
+	channel := &model.Channel{Id: channelID, AggregateId: &aggregateID}
+	childKeys := channelRateLimitChildKeysForScope(channelRateLimitScopeKey(channel), channelID, userID)
+	for _, key := range []string{childKeys[1], childKeys[3]} {
+		require.NoError(t, env.client.ZAdd(t.Context(), key, &redis.Z{Score: float64(now.UnixMilli()), Member: leaseID}).Err())
+	}
 	observation := &ChannelRateLimitObservation{}
 	guard := &ChannelRateLimitGuard{
-		channelID:   channelID,
-		leaseID:     leaseID,
-		requestID:   "test",
-		leaseTTL:    100 * time.Millisecond,
-		renewEvery:  5 * time.Millisecond,
-		totalLease:  true,
-		observation: observation,
-		stop:        make(chan struct{}),
-		done:        make(chan struct{}),
+		channelID:        channelID,
+		scopeKey:         channelRateLimitScopeKey(channel),
+		userId:           userID,
+		leaseID:          leaseID,
+		requestID:        "test",
+		leaseTTL:         100 * time.Millisecond,
+		renewEvery:       5 * time.Millisecond,
+		childActiveLease: true,
+		childUserLease:   true,
+		observation:      observation,
+		stop:             make(chan struct{}),
+		done:             make(chan struct{}),
 	}
-	initialScore, err := env.client.ZScore(t.Context(), channelConcurrencyKey(channelID), leaseID).Result()
-	require.NoError(t, err)
+	initialScores := make([]float64, 0, 2)
+	for _, key := range []string{childKeys[1], childKeys[3]} {
+		score, scoreErr := env.client.ZScore(t.Context(), key, leaseID).Result()
+		require.NoError(t, scoreErr)
+		initialScores = append(initialScores, score)
+	}
 	env.server.SetTime(now.Add(20 * time.Millisecond))
 	guard.startRenewal(newUserRateLimitTestContext(context.Background()))
 	require.Eventually(t, func() bool {
-		score, scoreErr := env.client.ZScore(t.Context(), channelConcurrencyKey(channelID), leaseID).Result()
-		return scoreErr == nil && score > initialScore
+		for index, key := range []string{childKeys[1], childKeys[3]} {
+			score, scoreErr := env.client.ZScore(t.Context(), key, leaseID).Result()
+			if scoreErr != nil || score <= initialScores[index] {
+				return false
+			}
+		}
+		return true
 	}, 100*time.Millisecond, time.Millisecond)
 	guard.Release()
 	assert.Positive(t, observation.leaseRenewed)

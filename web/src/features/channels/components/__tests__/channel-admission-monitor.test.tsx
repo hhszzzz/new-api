@@ -247,11 +247,11 @@ it('uses aggregate effective limits in the admission monitor for an aggregate ch
     id: 8,
     aggregate_id: 4,
     name: 'aggregate-child',
-    concurrency_limit: 0,
-    rpm_limit: 0,
+    concurrency_limit: 1,
+    rpm_limit: 3,
     priority: 0,
     settings: '{}',
-    user_rate_limits: [],
+    user_rate_limits: [{ user_id: 7, rpm_limit: 2 }],
   } as unknown as Channel
 
   vi.spyOn(channelApi, 'getChannelAdmissionStats').mockResolvedValue({
@@ -260,14 +260,18 @@ it('uses aggregate effective limits in the admission monitor for an aggregate ch
       channel_id: 8,
       rate_limit_scope: 'aggregate',
       rate_limit_scope_id: 4,
-      rpm_limit: 0,
-      concurrency_limit: 0,
+      rpm_limit: 3,
+      concurrency_limit: 1,
       aggregate_rpm_limit: 5,
       aggregate_concurrency_limit: 2,
       aggregate_user_rate_limits: [
         { user_id: 7, username: 'root', rpm_limit: 1 },
       ],
-      user_rate_limits: [],
+      user_rate_limits: [{ user_id: 7, rpm_limit: 2 }],
+      child_tracked: true,
+      child_active: 1,
+      child_rpm: 2,
+      child_rpm_users: [{ user_id: 7, count: 2 }],
       window_start_ms: 0,
       window_end_ms: 0,
       bucket_seconds: 60,
@@ -307,8 +311,8 @@ it('uses aggregate effective limits in the admission monitor for an aggregate ch
   await userEvent
     .setup()
     .click(screen.getByRole('button', { name: /Admission settings/ }))
-  // The shared aggregate limit drives the monitor even though the child has no
-  // own caps: the hero shows aggregate-active / aggregate-limit.
+  // This detailed view reads aggregate-scope counters, so it must use the
+  // aggregate cap even when the selected child has tighter own caps.
   expect(screen.getByText('Concurrency').parentElement).toHaveTextContent(
     '2 / 2'
   )

@@ -373,14 +373,14 @@ type ChannelRateLimitGuard struct {
 	renewEvery time.Duration
 	totalLease bool
 	userLease  bool
-	// childTotal / childUser mark that the aggregate member's own limits also
-	// leased a slot under this channel's nested key set.
-	childTotal  bool
-	childUser   bool
-	observation *ChannelRateLimitObservation
-	stop        chan struct{}
-	done        chan struct{}
-	releaseOnce sync.Once
+	// childActiveLease tracks the nested channel active set, which is written
+	// for either a child-wide cap or a child per-user concurrency cap.
+	childActiveLease bool
+	childUserLease   bool
+	observation      *ChannelRateLimitObservation
+	stop             chan struct{}
+	done             chan struct{}
+	releaseOnce      sync.Once
 }
 
 type ChannelRateLimitOptions struct {
@@ -593,19 +593,19 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 		switch channelAdmissionResultInt(result, 0) {
 		case 1:
 			guard := &ChannelRateLimitGuard{
-				channelID:   channel.Id,
-				scopeKey:    currentScopeKey,
-				userId:      userId,
-				requestID:   c.GetString(common.RequestIdKey),
-				leaseTTL:    channelConcurrencyLeaseTTL,
-				renewEvery:  channelConcurrencyRenewEvery,
-				totalLease:  currentAggregateLayer.ConcurrencyLimit > 0 || currentAggregateLayer.UserConcurrencyLimit > 0,
-				userLease:   currentAggregateLayer.UserConcurrencyLimit > 0,
-				childTotal:  currentOwnLayer.ConcurrencyLimit > 0,
-				childUser:   currentOwnLayer.UserConcurrencyLimit > 0,
-				observation: observation,
+				channelID:        channel.Id,
+				scopeKey:         currentScopeKey,
+				userId:           userId,
+				requestID:        c.GetString(common.RequestIdKey),
+				leaseTTL:         channelConcurrencyLeaseTTL,
+				renewEvery:       channelConcurrencyRenewEvery,
+				totalLease:       currentAggregateLayer.ConcurrencyLimit > 0 || currentAggregateLayer.UserConcurrencyLimit > 0,
+				userLease:        currentAggregateLayer.UserConcurrencyLimit > 0,
+				childActiveLease: currentOwnLayer.ConcurrencyLimit > 0 || currentOwnLayer.UserConcurrencyLimit > 0,
+				childUserLease:   currentOwnLayer.UserConcurrencyLimit > 0,
+				observation:      observation,
 			}
-			if guard.totalLease || guard.childTotal {
+			if guard.totalLease || guard.childActiveLease {
 				guard.leaseID = leaseID
 				guard.stop = make(chan struct{})
 				guard.done = make(chan struct{})
@@ -1145,7 +1145,7 @@ redis.call('HDEL', KEYS[3], ARGV[1])
 if tonumber(ARGV[4]) == 1 then redis.call('ZREM', KEYS[4], ARGV[1]) end
 if tonumber(ARGV[5]) == 1 then redis.call('ZREM', KEYS[5], ARGV[1]) end
 redis.call('HDEL', KEYS[6], ARGV[1])
-return 1`, channelRateLimitReleaseKeysForGuard(g), g.leaseID, boolInt(g.totalLease), boolInt(g.userLease), boolInt(g.childTotal), boolInt(g.childUser)).Err(); err != nil {
+return 1`, channelRateLimitReleaseKeysForGuard(g), g.leaseID, boolInt(g.totalLease), boolInt(g.userLease), boolInt(g.childActiveLease), boolInt(g.childUserLease)).Err(); err != nil {
 			g.observation.noteRedisFailOpen("release")
 			common.SysError(fmt.Sprintf("failed to release channel concurrency lease: channel=%d user=%d request=%s error=%s", g.channelID, g.userId, g.requestID, err.Error()))
 			return
@@ -1192,7 +1192,7 @@ if tonumber(ARGV[6]) == 1 then
   redis.call('ZADD', KEYS[5], now_ms, ARGV[1])
   redis.call('PEXPIRE', KEYS[5], tonumber(ARGV[2]) * 2)
 end
-return 1`, channelRateLimitReleaseKeysForGuard(g), g.leaseID, g.leaseTTL.Milliseconds(), boolInt(g.totalLease), boolInt(g.userLease), boolInt(g.childTotal), boolInt(g.childUser)).Int()
+return 1`, channelRateLimitReleaseKeysForGuard(g), g.leaseID, g.leaseTTL.Milliseconds(), boolInt(g.totalLease), boolInt(g.userLease), boolInt(g.childActiveLease), boolInt(g.childUserLease)).Int()
 				cancel()
 				if err != nil || result != 1 {
 					g.observation.noteRedisFailOpen("renew")

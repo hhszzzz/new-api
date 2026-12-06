@@ -151,6 +151,8 @@ describe('channel aggregate presentation tree', () => {
           aggregate_id: 8,
           aggregate_name: 'Shared upstream',
           rpm_limit: 2,
+          concurrency_limit: 1,
+          user_rate_limits: [{ user_id: 42, rpm_limit: 1 }],
         }),
         channel(2, {
           aggregate_id: 8,
@@ -187,8 +189,17 @@ describe('channel aggregate presentation tree', () => {
     expect(rows[0].aggregate_user_rate_limits).toEqual([
       { user_id: 42, rpm_limit: 1 },
     ])
+    // The parent represents only aggregate-owned limits, never the first
+    // child's limits copied by the presentation-row base object.
+    expect(rows[0].rpm_limit).toBeNull()
+    expect(rows[0].concurrency_limit).toBeNull()
+    expect(rows[0].user_rate_limits).toEqual([])
     // Children keep their own caps untouched.
     expect(rows[0].children[0].rpm_limit).toBe(2)
+    expect(rows[0].children[0].concurrency_limit).toBe(1)
+    expect(rows[0].children[0].user_rate_limits).toEqual([
+      { user_id: 42, rpm_limit: 1 },
+    ])
     expect(rows[0].children[1].rpm_limit ?? 0).toBe(0)
   })
 

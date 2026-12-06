@@ -423,30 +423,20 @@ export function ChannelAdmissionMonitor(props: {
       label: `${selectedChannel.name} · #${selectedChannel.id}`,
     })
   }
-  const limit = (() => {
-    const own =
-      live?.concurrency_limit ?? selectedChannel?.concurrency_limit ?? 0
-    if (own > 0) return own
-    return live?.aggregate_concurrency_limit ?? 0
-  })()
-  const rpmLimit = (() => {
-    const own = live?.rpm_limit ?? 0
-    if (own > 0) return own
-    const aggregate = live?.aggregate_rpm_limit ?? 0
-    if (aggregate > 0) return aggregate
-    return selectedChannel?.rpm_limit ?? 0
-  })()
+  const aggregateScope = live?.rate_limit_scope === 'aggregate'
+  const limit = aggregateScope
+    ? (live?.aggregate_concurrency_limit ?? 0)
+    : (live?.concurrency_limit ?? selectedChannel?.concurrency_limit ?? 0)
+  const rpmLimit = aggregateScope
+    ? (live?.aggregate_rpm_limit ?? 0)
+    : (live?.rpm_limit ?? selectedChannel?.rpm_limit ?? 0)
   const rpm = live?.rpm ?? 0
   const rpmUsers = live?.rpm_users ?? []
-  // Prefer the channel's own per-user overrides; a member without any falls
-  // back to the aggregate overrides, then to the selected channel snapshot.
-  let userRateLimits = live?.user_rate_limits ?? []
-  if (userRateLimits.length === 0) {
-    userRateLimits = live?.aggregate_user_rate_limits ?? []
-  }
-  if (userRateLimits.length === 0) {
-    userRateLimits = selectedChannel?.user_rate_limits ?? []
-  }
+  // These live counters are scoped to one pool. Use limits from that same
+  // layer so aggregate activity is never compared with a child-only cap.
+  const userRateLimits = aggregateScope
+    ? (live?.aggregate_user_rate_limits ?? [])
+    : (live?.user_rate_limits ?? selectedChannel?.user_rate_limits ?? [])
   const userRpmLimits = new Map(
     userRateLimits.map((entry) => [entry.user_id, entry.rpm_limit ?? 0])
   )
