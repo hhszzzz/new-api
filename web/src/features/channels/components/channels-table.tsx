@@ -71,6 +71,7 @@ import {
   isTagAggregateRow,
   getChannelTypeIcon,
   getChannelTypeLabel,
+  hasAdmissionMonitor,
   isChannelEffectivelyEnabled,
 } from '../lib'
 import type { Channel, ChannelBatchFilter, ChannelSortBy } from '../types'
@@ -277,6 +278,15 @@ export function ChannelsTable() {
     queryKey: channelsQueryKeys.aggregates(),
     queryFn: async () => requireServerSuccess(await getChannelAggregates()),
   })
+  const aggregatesWithAdmissionLimits = useMemo(
+    () =>
+      new Set(
+        (aggregatesData?.data ?? [])
+          .filter((aggregate) => hasAdmissionMonitor(aggregate))
+          .map((aggregate) => aggregate.id)
+      ),
+    [aggregatesData?.data]
+  )
 
   const groupOptions = useMemo(
     () =>
@@ -475,6 +485,7 @@ export function ChannelsTable() {
   // Reuse the same handle cell in the table and channel cards.
   const baseColumns = useChannelsColumns({
     enableSelection: batchMode,
+    aggregatesWithAdmissionLimits,
     onBatchEditAggregate: (ids) => {
       setAggregateBatchEditIds(ids)
       setShowAggregateBatchEdit(true)

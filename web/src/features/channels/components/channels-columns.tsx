@@ -786,6 +786,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
 export function useChannelsColumns(
   options: {
     enableSelection?: boolean
+    aggregatesWithAdmissionLimits?: ReadonlySet<number>
     onBatchEditAggregate?: (ids: number[]) => void
     onAggregateFilter?: (aggregateId: number) => void
   } = {}
@@ -793,6 +794,7 @@ export function useChannelsColumns(
   const { t, i18n } = useTranslation()
   const { sensitiveVisible } = useChannels()
   const enableSelection = options.enableSelection ?? true
+  const aggregatesWithAdmissionLimits = options.aggregatesWithAdmissionLimits
   const onBatchEditAggregate = options.onBatchEditAggregate
   const onAggregateFilter = options.onAggregateFilter
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
@@ -1063,15 +1065,31 @@ export function useChannelsColumns(
           if (isTagAggregateRow(channel)) {
             return null
           }
-          // A member without its own caps still participates in the aggregate
-          // total and queue, so it keeps a monitor showing the shared usage.
           const parentChannel = row.getParentRow()?.original
+          let aggregate: ChannelAggregateRow | undefined
+          if (isChannelAggregateRow(channel)) {
+            aggregate = channel
+          } else if (
+            parentChannel !== undefined &&
+            isChannelAggregateRow(parentChannel)
+          ) {
+            aggregate = parentChannel
+          }
+          const hasAggregateLimits = aggregate
+            ? hasAdmissionMonitor({
+                rpm_limit: aggregate.aggregate_rpm_limit ?? 0,
+                concurrency_limit: aggregate.aggregate_concurrency_limit ?? 0,
+                user_rate_limits: aggregate.aggregate_user_rate_limits ?? [],
+              })
+            : (aggregatesWithAdmissionLimits?.has(channel.aggregate_id ?? 0) ??
+              false)
+          // Aggregate membership alone is not a reason to show a monitor.
+          // Members still show their own monitor when they have their own caps;
+          // otherwise they share the monitor only if the aggregate has limits.
           const hasMonitor =
-            isChannelAggregateRow(channel) ||
-            (channel.aggregate_id ?? 0) > 0 ||
-            (parentChannel !== undefined &&
-              isChannelAggregateRow(parentChannel)) ||
-            hasAdmissionMonitor(channel)
+            (isChannelAggregateRow(channel) && hasAggregateLimits) ||
+            (!isChannelAggregateRow(channel) &&
+              (hasAdmissionMonitor(channel) || hasAggregateLimits))
           if (!hasMonitor) {
             return <span className='text-muted-foreground text-xs'>—</span>
           }
@@ -1711,6 +1729,7 @@ export function useChannelsColumns(
       sensitiveVisible,
       onAggregateFilter,
       onBatchEditAggregate,
+      aggregatesWithAdmissionLimits,
     ]
   )
 }

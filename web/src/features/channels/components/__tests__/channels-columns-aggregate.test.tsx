@@ -69,6 +69,9 @@ function channelAggregate(autoDisabledCount: number): ChannelAggregateRow {
     key: 'aggregate:8',
     aggregate_id: 8,
     aggregate_name: 'Shared pool',
+    aggregate_rpm_limit: null,
+    aggregate_concurrency_limit: null,
+    aggregate_user_rate_limits: [],
     children,
     active_count: 2,
     auto_disabled_count: autoDisabledCount,
@@ -108,10 +111,15 @@ function renderAggregate(channel: ChannelAggregateRow) {
   )
 }
 
-function MonitorRows(props: { channels: Channel[]; card?: boolean }) {
-  const columns = useChannelsColumns({ enableSelection: false }).filter(
-    (column) => column.id === 'admission-monitor'
-  )
+function MonitorRows(props: {
+  channels: Channel[]
+  card?: boolean
+  aggregatesWithAdmissionLimits?: ReadonlySet<number>
+}) {
+  const columns = useChannelsColumns({
+    enableSelection: false,
+    aggregatesWithAdmissionLimits: props.aggregatesWithAdmissionLimits,
+  }).filter((column) => column.id === 'admission-monitor')
   // eslint-disable-next-line react/incompatible-library -- This table exercises monitor visibility for actual parent and child rows.
   const table = useReactTable({
     data: props.channels,
@@ -134,13 +142,21 @@ function MonitorRows(props: { channels: Channel[]; card?: boolean }) {
   })
 }
 
-function renderMonitors(channels: Channel[], card = false) {
+function renderMonitors(
+  channels: Channel[],
+  card = false,
+  aggregatesWithAdmissionLimits?: ReadonlySet<number>
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   return render(
     <QueryClientProvider client={queryClient}>
-      <MonitorRows channels={channels} card={card} />
+      <MonitorRows
+        channels={channels}
+        card={card}
+        aggregatesWithAdmissionLimits={aggregatesWithAdmissionLimits}
+      />
     </QueryClientProvider>
   )
 }
@@ -180,10 +196,36 @@ test('does not show an auto-disabled tooltip when no children are auto-disabled'
 })
 
 test.each([false, true])(
-  'keeps a monitor on the aggregate row and on every child that has limits (card view: %s)',
+  'hides aggregate-shared monitors without aggregate limits while keeping a child monitor for its own limit (card view: %s)',
   (card) => {
     const aggregate = channelAggregate(0)
     aggregate.children[1].rpm_limit = 30
+
+    renderMonitors([aggregate], card)
+
+    expect(
+      within(screen.getByTestId('monitor-row--8')).queryByText(
+        'Shared monitor for Shared pool'
+      )
+    ).toBeNull()
+    expect(
+      within(screen.getByTestId('monitor-row-2')).getByText(
+        'Shared monitor for Channel 2'
+      )
+    ).toBeInTheDocument()
+    expect(
+      within(screen.getByTestId('monitor-row-1')).queryByText(
+        'Shared monitor for Channel 1'
+      )
+    ).toBeNull()
+  }
+)
+
+test.each([false, true])(
+  'shows the aggregate monitor and shared child monitors when the aggregate has its own limit (card view: %s)',
+  (card) => {
+    const aggregate = channelAggregate(0)
+    aggregate.aggregate_concurrency_limit = 4
 
     renderMonitors([aggregate], card)
 
@@ -192,15 +234,6 @@ test.each([false, true])(
         'Shared monitor for Shared pool'
       )
     ).toBeInTheDocument()
-    // Aggregate children keep their own monitor cell so their own caps and
-    // shared usage stay visible.
-    expect(
-      within(screen.getByTestId('monitor-row-2')).getByText(
-        'Shared monitor for Channel 2'
-      )
-    ).toBeInTheDocument()
-    // A child without its own limits shares the aggregate total and still
-    // shows a monitor summarizing that shared usage.
     expect(
       within(screen.getByTestId('monitor-row-1')).getByText(
         'Shared monitor for Channel 1'
@@ -230,6 +263,32 @@ test('keeps monitors for flat channels while excluding tag aggregates', () => {
   expect(
     within(screen.getByTestId('monitor-row-11')).getByText(
       `Shared monitor for ${channel.name}`
+    )
+  ).toBeInTheDocument()
+})
+
+test('shows an aggregate member in tag mode when its aggregate has limits', () => {
+  const member = {
+    id: 21,
+    name: 'Aggregate member',
+    key: 'member-key',
+    type: 1,
+    status: 1,
+    settings: '{}',
+    aggregate_id: 8,
+  } as Channel
+  const tagRow = {
+    ...member,
+    id: -10,
+    tag: 'Tagged channels',
+    children: [member],
+  } as Channel
+
+  renderMonitors([tagRow], false, new Set([8]))
+
+  expect(
+    within(screen.getByTestId('monitor-row-21')).getByText(
+      'Shared monitor for Aggregate member'
     )
   ).toBeInTheDocument()
 })
