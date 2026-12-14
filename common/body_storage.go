@@ -182,15 +182,16 @@ func newDiskStorage(data []byte, cachePath string) (*diskStorage, error) {
 	}, nil
 }
 
-func newDiskStorageFromReader(reader io.Reader, maxBytes int64, cachePath string) (*diskStorage, error) {
+func newDiskStorageFromReaderWithPrefix(prefix []byte, reader io.Reader, maxBytes int64) (*diskStorage, error) {
 	// 使用统一的缓存目录管理
 	filePath, file, err := CreateDiskCacheFile(DiskCacheTypeBody)
 	if err != nil {
 		return nil, err
 	}
 
-	// 从 reader 读取并写入文件
-	written, err := io.Copy(file, io.LimitReader(reader, maxBytes+1))
+	// Write any prefix already buffered while checking whether an unknown-length
+	// body crosses the disk-cache threshold, then continue streaming from reader.
+	written, err := io.Copy(file, io.LimitReader(io.MultiReader(bytes.NewReader(prefix), reader), maxBytes+1))
 	if err != nil {
 		file.Close()
 		os.Remove(filePath)
@@ -339,7 +340,7 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 		contentLength > 0 &&
 		contentLength >= threshold &&
 		IsDiskCacheAvailable(contentLength) {
-		storage, err := newDiskStorageFromReader(reader, maxBytes, GetDiskCachePath())
+		storage, err := newDiskStorageFromReaderWithPrefix(nil, reader, maxBytes)
 		if err != nil {
 			if IsRequestBodyTooLargeError(err) {
 				return nil, err
@@ -350,6 +351,84 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 		}
 		IncrementDiskCacheHits()
 		return storage, nil
+	}
+
+	// Chunked requests have no Content-Length, so the known-length fast path
+	// above cannot decide whether to spool them. Keep only the configured
+	// threshold in memory, then move the prefix to disk and stream up to the
+	// remaining disk-cache budget. If a valid request outgrows the remaining
+	// disk budget while staying within maxBytes, reclaim the partial cache file
+	// and finish buffering in memory so disk usage never exceeds its cap.
+	if contentLength <= 0 && threshold >= 0 && threshold < maxBytes && IsDiskCacheEnabled() {
+		if diskBudget := RemainingDiskCacheBytes(); diskBudget > threshold {
+			prefix, err := io.ReadAll(io.LimitReader(reader, threshold+1))
+			if err != nil {
+				return nil, err
+			}
+			if int64(len(prefix)) <= threshold {
+				storage, err := CreateBodyStorage(prefix)
+				if err != nil {
+					return nil, err
+				}
+				if !storage.IsDisk() {
+					IncrementMemoryCacheHits()
+				} else {
+					IncrementDiskCacheHits()
+				}
+				return storage, nil
+			}
+			spoolLimit := min(maxBytes, diskBudget)
+			filePath, file, err := CreateDiskCacheFile(DiskCacheTypeBody)
+			if err != nil {
+				return nil, fmt.Errorf("disk storage creation failed: %w", err)
+			}
+			written, err := io.Copy(file, io.LimitReader(io.MultiReader(bytes.NewReader(prefix), reader), spoolLimit+1))
+			if err != nil {
+				file.Close()
+				os.Remove(filePath)
+				return nil, fmt.Errorf("disk storage creation failed: %w", err)
+			}
+			if written <= spoolLimit {
+				if _, err := file.Seek(0, io.SeekStart); err != nil {
+					file.Close()
+					os.Remove(filePath)
+					return nil, fmt.Errorf("disk storage creation failed: %w", err)
+				}
+				IncrementDiskFiles(written)
+				IncrementDiskCacheHits()
+				return &diskStorage{
+					file:     file,
+					filePath: filePath,
+					size:     written,
+				}, nil
+			}
+			if written > maxBytes {
+				file.Close()
+				os.Remove(filePath)
+				return nil, ErrRequestBodyTooLarge
+			}
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				file.Close()
+				os.Remove(filePath)
+				return nil, fmt.Errorf("disk storage creation failed: %w", err)
+			}
+			spooled := make([]byte, written)
+			_, readErr := io.ReadFull(file, spooled)
+			file.Close()
+			os.Remove(filePath)
+			if readErr != nil {
+				return nil, fmt.Errorf("disk storage creation failed: %w", readErr)
+			}
+			rest, err := io.ReadAll(io.LimitReader(reader, maxBytes-written+1))
+			if err != nil {
+				return nil, err
+			}
+			if written+int64(len(rest)) > maxBytes {
+				return nil, ErrRequestBodyTooLarge
+			}
+			IncrementMemoryCacheHits()
+			return newMemoryStorage(append(spooled, rest...)), nil
+		}
 	}
 
 	// 使用内存读取

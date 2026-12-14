@@ -166,6 +166,16 @@ func SyncDiskCacheStats() {
 	atomic.StoreInt64(&diskCacheStats.CurrentDiskUsageBytes, totalSize)
 }
 
+// RemainingDiskCacheBytes 返回当前剩余可用的磁盘缓存配额（字节）
+func RemainingDiskCacheBytes() int64 {
+	if !IsDiskCacheEnabled() {
+		return 0
+	}
+	maxBytes := GetDiskCacheMaxSizeBytes()
+	currentUsage := atomic.LoadInt64(&diskCacheStats.CurrentDiskUsageBytes)
+	return max(maxBytes-currentUsage, 0)
+}
+
 // IsDiskCacheAvailable 检查是否可以创建新的磁盘缓存
 func IsDiskCacheAvailable(requestSize int64) bool {
 	if !IsDiskCacheEnabled() {
