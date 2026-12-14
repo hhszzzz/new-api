@@ -180,26 +180,31 @@ export function PromptAuditStorage() {
     {
       id: 'files',
       header: t('Remote volumes'),
-      cell: (row) => (
-        <div className='space-y-1 py-2'>
-          {row.volumes.map((volume) => (
-            <div className='flex items-center gap-2' key={volume.name}>
-              <span
-                className='max-w-xs truncate font-mono text-xs'
-                title={volume.remote_path}
-              >
-                {volume.name}
-              </span>
-              <CopyButton
-                value={volume.remote_path}
-                size='sm'
-                variant='ghost'
-                tooltip={t('Copy')}
-              />
-            </div>
-          ))}
-        </div>
-      ),
+      cell: (row) =>
+        row.volumes?.length ? (
+          <div className='space-y-1 py-2'>
+            {row.volumes.map((volume) => (
+              <div className='flex items-center gap-2' key={volume.name}>
+                <span
+                  className='max-w-xs truncate font-mono text-xs'
+                  title={volume.remote_path}
+                >
+                  {volume.name}
+                </span>
+                <CopyButton
+                  value={volume.remote_path}
+                  size='sm'
+                  variant='ghost'
+                  tooltip={t('Copy')}
+                />
+              </div>
+            ))}
+          </div>
+        ) : (
+          <span className='text-muted-foreground text-xs'>
+            {t('Awaiting verification')}
+          </span>
+        ),
     },
   ]
   const recordColumns: StaticDataTableColumn<PromptAuditEvent>[] = [

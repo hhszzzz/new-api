@@ -426,7 +426,7 @@ export interface PromptAuditArchive {
     bytes: number
     sha256: string
     remote_path: string
-  }>
+  }> | null
 }
 
 export interface PromptAuditArchiveImport {

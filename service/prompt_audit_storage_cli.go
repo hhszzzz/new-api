@@ -105,8 +105,13 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 		archives, err = model.ListPromptAuditArchives(db)
 		items := make([]map[string]any, 0, len(archives))
 		for _, archive := range archives {
-			var volumes []model.PromptAuditArchiveVolume
+			// Keep an empty manifest an empty list, matching the HTTP list, so CLI
+			// consumers never iterate a nil slice.
+			volumes := make([]model.PromptAuditArchiveVolume, 0)
 			_ = common.UnmarshalJsonStr(string(archive.Volumes), &volumes)
+			if volumes == nil {
+				volumes = make([]model.PromptAuditArchiveVolume, 0)
+			}
 			items = append(items, map[string]any{"archive": archive, "volumes": volumes})
 		}
 		result = items
@@ -115,8 +120,11 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 		archives, err = model.PromptAuditArchivesNeededForExport(db)
 		items := make([]map[string]any, 0, len(archives))
 		for _, archive := range archives {
-			var volumes []model.PromptAuditArchiveVolume
+			volumes := make([]model.PromptAuditArchiveVolume, 0)
 			_ = common.UnmarshalJsonStr(string(archive.Volumes), &volumes)
+			if volumes == nil {
+				volumes = make([]model.PromptAuditArchiveVolume, 0)
+			}
 			items = append(items, map[string]any{"archive": archive, "volumes": volumes})
 		}
 		result = items

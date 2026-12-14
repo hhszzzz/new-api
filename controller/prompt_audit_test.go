@@ -540,3 +540,53 @@ func TestPromptAuditQuestionReadValidationAndMetadata(t *testing.T) {
 	assert.False(t, records.Data.HasSession)
 	assert.Empty(t, records.Data.Items)
 }
+
+// TestListPromptAuditArchivesKeepsEmptyVolumesIterable covers the storage
+// screen: an archive that is exported but not yet verified has an empty
+// volumes column, and the list must report it as [] rather than null so
+// clients can iterate it without a nil check.
+func TestListPromptAuditArchivesKeepsEmptyVolumesIterable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousDB := model.DB
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, database.AutoMigrate(&model.PromptAuditArchive{}))
+	model.DB = database
+	t.Cleanup(func() {
+		model.DB = previousDB
+		_ = sqlDB.Close()
+	})
+
+	require.NoError(t, database.Create(&model.PromptAuditArchive{
+		ID: strings.Repeat("a", 32), SourceID: strings.Repeat("b", 32), Day: "2026-11-23",
+		Sequence: 1, Status: "ready", CreatedAt: 1796647340,
+	}).Error)
+	require.NoError(t, database.Create(&model.PromptAuditArchive{
+		ID: strings.Repeat("c", 32), SourceID: strings.Repeat("b", 32), Day: "2026-11-24",
+		Sequence: 2, Status: "ready", Volumes: "null", CreatedAt: 1796733740,
+	}).Error)
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/prompt-audit/archives", nil)
+	ListPromptAuditArchives(context)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var response struct {
+		Success bool `json:"success"`
+		Data    []struct {
+			Volumes []model.PromptAuditArchiveVolume `json:"volumes"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success)
+	require.Len(t, response.Data, 2)
+	for _, item := range response.Data {
+		require.NotNil(t, item.Volumes)
+		require.Empty(t, item.Volumes)
+	}
+	require.NotContains(t, recorder.Body.String(), `"volumes":null`)
+	require.Contains(t, recorder.Body.String(), `"volumes":[]`)
+}

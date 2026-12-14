@@ -31,8 +31,14 @@ func ListPromptAuditArchives(c *gin.Context) {
 	archives, err := model.ListPromptAuditArchives(model.DB)
 	items := make([]gin.H, 0, len(archives))
 	for _, archive := range archives {
-		var volumes []model.PromptAuditArchiveVolume
+		// A day package carries its volume manifest only once the catalog stamps
+		// it verified; an empty column must serialize as [] rather than null so
+		// list consumers can iterate it without a nil check.
+		volumes := make([]model.PromptAuditArchiveVolume, 0)
 		_ = common.UnmarshalJsonStr(string(archive.Volumes), &volumes)
+		if volumes == nil {
+			volumes = make([]model.PromptAuditArchiveVolume, 0)
+		}
 		items = append(items, gin.H{"archive": archive, "volumes": volumes})
 	}
 	respondPromptAuditRead(c, items, err)
