@@ -490,6 +490,74 @@ func appendLogDiagnostics(c *gin.Context, channelId int, isStream bool, other ma
 	return other
 }
 
+// responsesRequestBodySizeDiagnostics records field sizes without retaining
+// request values. It is only used for the upstream buffering-capacity error.
+func responsesRequestBodySizeDiagnostics(c *gin.Context, content string) map[string]any {
+	if c == nil || c.Request == nil || c.Request.URL == nil || !strings.HasPrefix(c.Request.URL.Path, "/v1/responses") ||
+		!strings.Contains(content, "Request body buffering capacity is exhausted") {
+		return nil
+	}
+	value, exists := c.Get(common.KeyBodyStorage)
+	if !exists {
+		return nil
+	}
+	storage, ok := value.(common.BodyStorage)
+	if !ok || storage == nil {
+		return nil
+	}
+
+	fields := []string{
+		"input", "tools", "instructions", "metadata", "client_metadata", "include",
+		"context_management", "conversation", "prompt", "text", "moderation", "tool_choice",
+	}
+	results, err := common.ReadBodyJSONFields(storage, fields...)
+	if err != nil {
+		return nil
+	}
+	fieldBytes := make(map[string]int64, len(fields))
+	for index, result := range results {
+		if result.Exists() {
+			fieldBytes[fields[index]] = int64(len(result.Raw))
+		}
+	}
+
+	mediaFieldBytes := map[string]int64{}
+	reader, err := storage.NewReader()
+	if err != nil {
+		return map[string]any{"body_bytes": storage.Size(), "top_level_field_bytes": fieldBytes}
+	}
+	walkErr := common.WalkJsonStrings(reader, func(path []string, fieldValue string) error {
+		if len(path) < 2 || path[0] != "input" {
+			return nil
+		}
+		leaf := strings.ToLower(path[len(path)-1])
+		switch leaf {
+		case "image", "image_url", "file_data", "file_url", "input_audio", "audio", "audio_url", "video", "video_url":
+			mediaFieldBytes[leaf] += int64(len(fieldValue))
+		case "url", "data":
+			parent := strings.ToLower(path[len(path)-2])
+			switch parent {
+			case "image", "image_url", "file", "input_file", "input_audio", "audio", "audio_url", "video", "video_url", "inline_data":
+				mediaFieldBytes[parent] += int64(len(fieldValue))
+			case "content", "output":
+				if leaf == "data" {
+					mediaFieldBytes["data"] += int64(len(fieldValue))
+				}
+			}
+		}
+		return nil
+	})
+	_ = reader.Close()
+	if walkErr != nil {
+		mediaFieldBytes = nil
+	}
+	return map[string]any{
+		"body_bytes":              storage.Size(),
+		"top_level_field_bytes":   fieldBytes,
+		"input_media_value_bytes": mediaFieldBytes,
+	}
+}
+
 // logIPForStorage applies the global diagnostic switch. The historical
 // per-user flag remains in the compatibility schema but no longer controls
 // request or error log collection.
@@ -1190,6 +1258,11 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
 	otherMap := appendLogDiagnostics(c, channelId, isStream, other.Snapshot())
+	if bodyDiagnostics := responsesRequestBodySizeDiagnostics(c, content); bodyDiagnostics != nil {
+		if diagnostics, ok := otherMap["diagnostics"].(map[string]any); ok {
+			diagnostics["request_body_size_breakdown"] = bodyDiagnostics
+		}
+	}
 	otherStr := common.MapToJsonStr(withRequestedModelNameScope(otherMap, modelName))
 	log := &Log{
 		UserId:            userId,

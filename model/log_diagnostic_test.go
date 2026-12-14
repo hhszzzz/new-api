@@ -114,6 +114,47 @@ func TestAppendLogDiagnosticsRecordsRequestTransport(t *testing.T) {
 	}
 }
 
+func TestResponsesRequestBodySizeDiagnosticsStoresSizesButNoValues(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := "do-not-store-this-prompt"
+	imageValue := "data:image/png;base64," + strings.Repeat("A", 32)
+	audioValue := strings.Repeat("B", 48)
+	body := []byte(fmt.Sprintf(
+		`{"model":"gpt","input":[{"type":"message","content":[{"type":"input_image","image_url":{"url":%q,"detail":"high"}},{"type":"input_audio","input_audio":{"data":%q,"format":"wav"}},{"type":"input_text","text":%q}],"payload":{"data":{"note":"plain-business-field"}}}],"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"metadata":{"tag":%q}}`,
+		imageValue, audioValue, secret, strings.Repeat("m", 32),
+	))
+	storage, err := common.CreateBodyStorage(body)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(body)))
+	context.Set(common.KeyBodyStorage, storage)
+	diagnostics := responsesRequestBodySizeDiagnostics(context, "Request body buffering capacity is exhausted; retry later")
+	require.NotNil(t, diagnostics)
+	assert.EqualValues(t, len(body), diagnostics["body_bytes"])
+
+	fieldBytes, ok := diagnostics["top_level_field_bytes"].(map[string]int64)
+	require.True(t, ok)
+	assert.Positive(t, fieldBytes["input"])
+	assert.Positive(t, fieldBytes["tools"])
+	assert.Positive(t, fieldBytes["metadata"])
+
+	mediaBytes, ok := diagnostics["input_media_value_bytes"].(map[string]int64)
+	require.True(t, ok)
+	assert.EqualValues(t, len(imageValue), mediaBytes["image_url"])
+	assert.EqualValues(t, len(audioValue), mediaBytes["input_audio"])
+	assert.NotContains(t, mediaBytes, "data")
+	encoded, err := common.Marshal(diagnostics)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), secret)
+	assert.NotContains(t, string(encoded), "base64")
+
+	assert.Nil(t, responsesRequestBodySizeDiagnostics(context, "different upstream error"))
+	context.Request.URL.Path = "/v1/chat/completions"
+	assert.Nil(t, responsesRequestBodySizeDiagnostics(context, "Request body buffering capacity is exhausted"))
+}
+
 func TestAppendLogDiagnosticsUsesAggregateOnlyForSingleAggregateRoutePool(t *testing.T) {
 	db := setupChannelAggregateTestDB(t)
 	originalMemoryCacheEnabled := common.MemoryCacheEnabled
