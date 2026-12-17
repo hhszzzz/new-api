@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -257,9 +258,10 @@ func GetLogsStat(c *gin.Context) {
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"quota": stat.Quota,
-			"rpm":   stat.Rpm,
-			"tpm":   stat.Tpm,
+			"quota":       stat.Quota,
+			"rpm":         stat.Rpm,
+			"tpm":         stat.Tpm,
+			"concurrency": middleware.GetStats().ActiveConnections,
 		},
 	})
 	return
@@ -307,13 +309,19 @@ func GetLogsSelfStat(c *gin.Context) {
 		return
 	}
 	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, tokenName)
+	activeConnections, concurrencyErr := service.GetUserActiveConcurrency(userId)
+	var concurrency any
+	if concurrencyErr == nil {
+		concurrency = activeConnections
+	}
 	c.JSON(200, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"quota": quotaNum.Quota,
-			"rpm":   quotaNum.Rpm,
-			"tpm":   quotaNum.Tpm,
+			"quota":       quotaNum.Quota,
+			"rpm":         quotaNum.Rpm,
+			"tpm":         quotaNum.Tpm,
+			"concurrency": concurrency,
 			//"token": tokenNum,
 		},
 	})

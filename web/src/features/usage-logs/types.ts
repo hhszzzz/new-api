@@ -470,6 +470,7 @@ export interface LogStatistics {
   quota: number
   rpm: number
   tpm: number
+  concurrency?: number | null
 }
 
 // ============================================================================

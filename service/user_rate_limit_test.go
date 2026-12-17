@@ -112,6 +112,24 @@ func TestUserRateLimitPolicyMergesUserMemberAndSharedLimits(t *testing.T) {
 	assert.Zero(t, defaultPolicy.SharedRPMLimit, "groups without a policy remain unrestricted")
 }
 
+func TestBeginUserRequestRateLimitTracksPersonalConcurrencyWithoutALimit(t *testing.T) {
+	useUserRateLimitMiniRedis(t)
+	ctx := newUserRateLimitTestContext(context.Background())
+	guard, apiErr := BeginUserRequestRateLimit(ctx, UserRateLimitPolicy{UserID: 987}, "model", UserConcurrencyWaitOptions{})
+	require.Nil(t, apiErr)
+	require.NotNil(t, guard)
+	require.NotNil(t, guard.Lease)
+
+	active, err := GetUserActiveConcurrency(987)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, active)
+
+	guard.Release()
+	active, err = GetUserActiveConcurrency(987)
+	require.NoError(t, err)
+	assert.Zero(t, active)
+}
+
 func TestUserRateLimitPolicyUsesTokenGroupAndIndependentSwitches(t *testing.T) {
 	useGroupRateLimitSetting(t, group_rate_limit_setting.Setting{
 		MemberEnabled:     true,

@@ -86,6 +86,21 @@ func (policy UserRateLimitPolicy) HasConcurrencyLimit() bool {
 	return policy.ConcurrencyLimit > 0 || policy.SharedConcurrencyLimit > 0
 }
 
+func GetUserActiveConcurrency(userID int) (int64, error) {
+	if userID <= 0 {
+		return 0, errors.New("invalid user id")
+	}
+	client, enabled := getUserRateLimitRedisClient()
+	if !enabled {
+		return 0, errors.New("concurrency tracking is unavailable")
+	}
+	return client.Eval(context.Background(), `
+local now = redis.call('TIME')
+local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms - tonumber(ARGV[1]))
+return redis.call('ZCARD', KEYS[1])`, []string{userConcurrencyActiveKey(userID)}, userConcurrencyLeaseTTL.Milliseconds()).Int64()
+}
+
 type UserRateLimitObservation struct {
 	mu sync.Mutex
 
@@ -492,10 +507,8 @@ func (l *UserConcurrencyLease) Release() {
 			return
 		}
 		if err := client.Eval(ctx, `
-	if tonumber(ARGV[2]) == 1 then
-	  redis.call('ZREM', KEYS[1], ARGV[1])
-	  redis.call('ZREM', KEYS[2], ARGV[1])
-	end
+		redis.call('ZREM', KEYS[1], ARGV[1])
+		if tonumber(ARGV[2]) == 1 then redis.call('ZREM', KEYS[2], ARGV[1]) end
 	if tonumber(ARGV[3]) == 1 then
 	  redis.call('ZREM', KEYS[3], ARGV[1])
 	  redis.call('ZREM', KEYS[4], ARGV[1])
@@ -525,14 +538,12 @@ func (l *UserConcurrencyLease) startRenewal(c *gin.Context, observation *UserRat
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				result, err := client.Eval(ctx, `
-	if tonumber(ARGV[3]) == 1 and not redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 0 end
+		if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 0 end
 	if tonumber(ARGV[4]) == 1 and not redis.call('ZSCORE', KEYS[3], ARGV[1]) then return 0 end
 	local now = redis.call('TIME')
 	local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
-	if tonumber(ARGV[3]) == 1 then
-	  redis.call('ZADD', KEYS[1], now_ms, ARGV[1])
-	  redis.call('PEXPIRE', KEYS[1], ARGV[2])
-	end
+		redis.call('ZADD', KEYS[1], now_ms, ARGV[1])
+		redis.call('PEXPIRE', KEYS[1], ARGV[2])
 	if tonumber(ARGV[4]) == 1 then
 	  redis.call('ZADD', KEYS[3], now_ms, ARGV[1])
 	  redis.call('PEXPIRE', KEYS[3], ARGV[2])
@@ -626,13 +637,11 @@ func BeginUserRequestRateLimit(c *gin.Context, policy UserRateLimitPolicy, model
 		}
 	}
 	guard := &UserRequestRateGuard{Policy: policy}
-	if policy.HasConcurrencyLimit() {
-		lease, apiErr := acquireRequestConcurrency(c, policy, options, observation, defaultUserConcurrencyConfig())
-		if apiErr != nil {
-			return nil, apiErr
-		}
-		guard.Lease = lease
+	lease, apiErr := acquireRequestConcurrency(c, policy, options, observation, defaultUserConcurrencyConfig())
+	if apiErr != nil {
+		return nil, apiErr
 	}
+	guard.Lease = lease
 	if policy.StreamTPSLimit > 0 || policy.SharedStreamTPSLimit > 0 || policy.FirstTokenDelayMs > 0 {
 		guard.Pacer = newRequestStreamPacer(c, policy, modelName, observation)
 	}
@@ -798,7 +807,7 @@ func acquireUserConcurrency(c *gin.Context, userID, limit int, options UserConcu
 }
 
 func acquireRequestConcurrency(c *gin.Context, policy UserRateLimitPolicy, options UserConcurrencyWaitOptions, observation *UserRateLimitObservation, config userConcurrencyConfig) (*UserConcurrencyLease, *hosttypes.NewAPIError) {
-	if !policy.HasConcurrencyLimit() {
+	if policy.UserID <= 0 {
 		return nil, nil
 	}
 	client, enabled := getUserRateLimitRedisClient()
@@ -841,15 +850,13 @@ func acquireRequestConcurrency(c *gin.Context, policy UserRateLimitPolicy, optio
 	local wait_ttl = tonumber(ARGV[5])
 	local user_enabled = user_limit > 0
 	local group_enabled = group_limit > 0
-	if user_enabled then
-	  redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms - lease_ttl)
-	  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now_ms - wait_ttl)
-	end
+	redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms - lease_ttl)
+	if user_enabled then redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now_ms - wait_ttl) end
 	if group_enabled then
 	  redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now_ms - lease_ttl)
 	  redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', now_ms - wait_ttl)
 	end
-	local user_active = (not user_enabled) or redis.call('ZSCORE', KEYS[1], ARGV[1])
+	local user_active = redis.call('ZSCORE', KEYS[1], ARGV[1])
 	local group_active = (not group_enabled) or redis.call('ZSCORE', KEYS[3], ARGV[1])
 	if user_active and group_active then return {1, 0, 0} end
 	if user_enabled and user_active then redis.call('ZREM', KEYS[1], ARGV[1]) end
@@ -857,11 +864,9 @@ func acquireRequestConcurrency(c *gin.Context, policy UserRateLimitPolicy, optio
 	local user_blocked = user_enabled and redis.call('ZCARD', KEYS[1]) >= user_limit
 	local group_blocked = group_enabled and redis.call('ZCARD', KEYS[3]) >= group_limit
 	if not user_blocked and not group_blocked then
-	  if user_enabled then
-	    redis.call('ZADD', KEYS[1], now_ms, ARGV[1])
-	    redis.call('ZREM', KEYS[2], ARGV[1])
-	    redis.call('PEXPIRE', KEYS[1], lease_ttl * 2)
-	  end
+	  redis.call('ZADD', KEYS[1], now_ms, ARGV[1])
+	  if user_enabled then redis.call('ZREM', KEYS[2], ARGV[1]) end
+	  redis.call('PEXPIRE', KEYS[1], lease_ttl * 2)
 	  if group_enabled then
 	    redis.call('ZADD', KEYS[3], now_ms, ARGV[1])
 	    redis.call('ZREM', KEYS[4], ARGV[1])
