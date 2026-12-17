@@ -9578,6 +9578,7 @@
     "Upstream protocol selection": "上游協定選擇",
     "Upstream protocols": "上游協定",
     "Upstream protocols must not contain duplicates": "上游協議不可重複",
+    "Upstream quota exhausted": "上游配額已耗盡",
     "Upstream ratios fetched successfully": "上游比率獲取成功",
     "Upstream receives": "上游收到",
     "Upstream request": "上游請求",

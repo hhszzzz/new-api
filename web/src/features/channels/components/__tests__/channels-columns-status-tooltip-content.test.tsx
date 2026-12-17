@@ -20,6 +20,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   flexRender,
   getCoreRowModel,
+  getFilteredRowModel,
   useReactTable,
 } from '@tanstack/react-table'
 import { render, screen } from '@testing-library/react'
@@ -43,6 +44,26 @@ function ExampleAutoDisabledStatusCell(props: { channel: Channel }) {
     .find((item) => item.column.id === 'status')
 
   return cell ? flexRender(cell.column.columnDef.cell, cell.getContext()) : null
+}
+
+function ExampleFilteredStatusRows(props: {
+  channels: Channel[]
+  statusFilter: 'enabled' | 'disabled'
+}) {
+  // eslint-disable-next-line react/incompatible-library -- This table verifies client-side status filter behavior.
+  const table = useReactTable({
+    data: props.channels,
+    columns: useChannelsColumns({ enableSelection: false }),
+    state: {
+      columnFilters: [{ id: 'status', value: [props.statusFilter] }],
+    },
+    getCoreRowModel: getCoreRowModel(),
+    getFilteredRowModel: getFilteredRowModel(),
+  })
+
+  return table
+    .getFilteredRowModel()
+    .rows.map((row) => <div key={row.id}>{row.original.name}</div>)
 }
 
 test('keeps the long string inside the status tooltip is wrapped when show', async () => {
@@ -75,4 +96,88 @@ test('keeps the long string inside the status tooltip is wrapped when show', asy
   expect(await screen.findByText(reason, { exact: false })).toHaveClass(
     'wrap-anywhere'
   )
+})
+
+test('shows quota cooldown scope and recovery time in the status tooltip', async () => {
+  const channelItem = channelSchema.parse({
+    id: 2,
+    type: 1,
+    key: 'test-key',
+    name: 'Quota-Cooldown-Channel',
+    status: 1,
+    effective_status: 'quota_cooldown',
+    disable_reasons: [
+      {
+        source: 'quota_cooldown',
+        scope: 'model',
+        model: 'provider-model',
+        until: 1_797_480_000,
+        reason: 'Upstream quota exhausted',
+      },
+    ],
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance_updated_time: 0,
+  })
+  const queryClient = new QueryClient()
+  const user = userEvent.setup()
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <ChannelsProvider>
+        <ExampleAutoDisabledStatusCell channel={channelItem} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  await user.hover(screen.getByText('Quota Cooldown'))
+  expect(await screen.findByText(/provider-model/)).toBeInTheDocument()
+  expect(screen.getByText(/Upstream quota exhausted/)).toBeInTheDocument()
+  expect(screen.getByText(/Next status change:/)).toBeInTheDocument()
+})
+
+test('filters fully cooled channels as disabled and partial cooldowns as enabled', () => {
+  const channels = [
+    { name: 'Enabled-Channel', effective_status: 'enabled' },
+    { name: 'Quota-Cooldown-Channel', effective_status: 'quota_cooldown' },
+    {
+      name: 'Partial-Cooldown-Channel',
+      effective_status: 'partial_quota_cooldown',
+    },
+  ].map((item, index) =>
+    channelSchema.parse({
+      id: index + 10,
+      type: 1,
+      key: `filter-key-${index}`,
+      name: item.name,
+      status: 1,
+      effective_status: item.effective_status,
+      created_time: 1,
+      test_time: 0,
+      response_time: 0,
+      balance_updated_time: 0,
+    })
+  )
+  const queryClient = new QueryClient()
+  const providers = (statusFilter: 'enabled' | 'disabled') => (
+    <QueryClientProvider client={queryClient}>
+      <ChannelsProvider>
+        <ExampleFilteredStatusRows
+          channels={channels}
+          statusFilter={statusFilter}
+        />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  const { rerender } = render(providers('disabled'))
+
+  expect(screen.getByText('Quota-Cooldown-Channel')).toBeInTheDocument()
+  expect(screen.queryByText('Enabled-Channel')).not.toBeInTheDocument()
+  expect(screen.queryByText('Partial-Cooldown-Channel')).not.toBeInTheDocument()
+
+  rerender(providers('enabled'))
+  expect(screen.getByText('Enabled-Channel')).toBeInTheDocument()
+  expect(screen.getByText('Partial-Cooldown-Channel')).toBeInTheDocument()
+  expect(screen.queryByText('Quota-Cooldown-Channel')).not.toBeInTheDocument()
 })

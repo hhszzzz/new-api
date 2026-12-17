@@ -160,7 +160,7 @@ export function getMultiKeyStatusBadge(status: number) {
  * Check if channel is enabled
  */
 export function isChannelEnabled(channel: Channel): boolean {
-  return channel.status === 1
+  return isChannelEffectivelyEnabled(channel)
 }
 
 /**
@@ -772,7 +772,8 @@ export function aggregateChannelsByAggregate(
     } else {
       if (
         channel.status === 3 ||
-        channel.effective_status === 'auto_disabled'
+        channel.effective_status === 'auto_disabled' ||
+        channel.effective_status === 'quota_cooldown'
       ) {
         aggregateRow.auto_disabled_count += 1
       } else if (

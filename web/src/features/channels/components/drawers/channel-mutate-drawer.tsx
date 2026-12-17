@@ -5599,6 +5599,182 @@ export function ChannelMutateDrawer({
               />
             </div>
             <fieldset
+              disabled={sensitiveLocked || isSubmitting}
+              className='space-y-4 rounded-lg border p-4 disabled:opacity-60'
+            >
+              <CardHeading
+                title={t('Quota cooldown')}
+                icon={<CalendarClock className='size-4' />}
+              />
+              <FormField
+                control={form.control}
+                name='quota_cooldown_enabled'
+                render={({ field }) => (
+                  <FormItem className='flex items-center justify-between'>
+                    <div className='space-y-0.5'>
+                      <FormLabel>
+                        {t('Cool down on hard quota limits')}
+                      </FormLabel>
+                      <FormDescription>
+                        {t(
+                          'Pause this channel after an explicit upstream quota exhaustion. Ordinary rate limits do not trigger cooldown.'
+                        )}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value}
+                        onCheckedChange={field.onChange}
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              {form.watch('quota_cooldown_enabled') && (
+                <>
+                  <FormField
+                    control={form.control}
+                    name='quota_cooldown_mode'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Cooldown mode')}</FormLabel>
+                        <FormControl>
+                          <Select
+                            value={field.value}
+                            onValueChange={field.onChange}
+                          >
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value='fixed'>
+                                {t('Fixed duration')}
+                              </SelectItem>
+                              <SelectItem value='daily_reset'>
+                                {t('Daily reset time')}
+                              </SelectItem>
+                              <SelectItem value='upstream_reset'>
+                                {t('Upstream reset time')}
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
+                  {form.watch('quota_cooldown_mode') === 'fixed' ? (
+                    <FormField
+                      control={form.control}
+                      name='quota_cooldown_duration_seconds'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>
+                            {t('Cooldown duration (seconds)')}
+                          </FormLabel>
+                          <FormControl>
+                            <Input
+                              type='number'
+                              min={60}
+                              max={2_592_000}
+                              step={60}
+                              value={field.value}
+                              onChange={(event) =>
+                                field.onChange(Number(event.target.value))
+                              }
+                            />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  ) : null}
+                  {form.watch('quota_cooldown_mode') === 'daily_reset' ? (
+                    <div className='grid gap-4 sm:grid-cols-2'>
+                      <FormField
+                        control={form.control}
+                        name='quota_cooldown_daily_reset_time'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{t('Daily reset time')}</FormLabel>
+                            <FormControl>
+                              <Input type='time' {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={form.control}
+                        name='quota_cooldown_timezone'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{t('Time zone')}</FormLabel>
+                            <FormControl>
+                              <Input placeholder='UTC' {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                    </div>
+                  ) : null}
+                  {form.watch('quota_cooldown_mode') !== 'fixed' && (
+                    <FormField
+                      control={form.control}
+                      name='quota_cooldown_fallback_duration_seconds'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>
+                            {t('Fallback cooldown (seconds)')}
+                          </FormLabel>
+                          <FormControl>
+                            <Input
+                              type='number'
+                              min={60}
+                              max={2_592_000}
+                              step={60}
+                              value={field.value}
+                              onChange={(event) =>
+                                field.onChange(Number(event.target.value))
+                              }
+                            />
+                          </FormControl>
+                          <FormDescription>
+                            {t(
+                              'Used when the upstream reset time is unavailable or invalid.'
+                            )}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  )}
+                  <FormField
+                    control={form.control}
+                    name='quota_cooldown_match_phrases'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Additional quota phrases')}</FormLabel>
+                        <FormControl>
+                          <Textarea
+                            value={field.value}
+                            onChange={field.onChange}
+                            rows={3}
+                          />
+                        </FormControl>
+                        <FormDescription>
+                          {t(
+                            'One phrase per line. These phrases are checked only on upstream 403, 429, or 402 errors.'
+                          )}
+                        </FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                </>
+              )}
+            </fieldset>
+            <fieldset
               disabled={sensitiveLocked}
               className='space-y-4 rounded-lg border p-4 disabled:opacity-60'
             >

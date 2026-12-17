@@ -154,7 +154,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     e?.stopPropagation()
     setIsTogglingStatus(true)
     try {
-      await handleToggleChannelStatus(channel.id, channel.status, queryClient)
+      await handleToggleChannelStatus(channel.id, isEnabled, queryClient)
     } finally {
       setIsTogglingStatus(false)
     }

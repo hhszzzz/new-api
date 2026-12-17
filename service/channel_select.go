@@ -171,11 +171,12 @@ func (p *RetryParam) effectiveCandidateFilter() model.ChannelCandidateFilter {
 		return nil
 	}
 	filters := GetChannelConstraints(p.Ctx).Filters
-	if len(p.excludedChannelIds) == 0 && p.CandidateFilter == nil && len(filters) == 0 {
-		return nil
-	}
 	return func(channel *model.Channel) bool {
 		if channel == nil {
+			return false
+		}
+		now := time.Now()
+		if channel.HasActiveQuotaCooldownAt(now) && (channel.IsQuotaCoolingForModel("", p.ModelName, now) || !channel.HasQuotaCredentialForModel("", p.ModelName, now)) {
 			return false
 		}
 		if _, excluded := p.excludedChannelIds[channel.Id]; excluded {

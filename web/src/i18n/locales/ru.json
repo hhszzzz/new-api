@@ -9578,6 +9578,7 @@
     "Upstream protocol selection": "Выбор протокола провайдера",
     "Upstream protocols": "Протоколы провайдера",
     "Upstream protocols must not contain duplicates": "Вышестоящие протоколы не должны повторяться",
+    "Upstream quota exhausted": "Квота поставщика исчерпана",
     "Upstream ratios fetched successfully": "Коэффициенты upstream успешно получены",
     "Upstream receives": "Провайдер получает",
     "Upstream request": "Запрос поставщику",

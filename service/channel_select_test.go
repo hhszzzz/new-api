@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -86,6 +87,32 @@ func TestAutoGroupSelectionWithoutClassifierPreservesGroupOrder(t *testing.T) {
 	require.NotNil(t, selected)
 	assert.Equal(t, 311, selected.Id)
 	assert.Equal(t, "default", group)
+}
+
+func TestChannelSelectionSkipsQuotaCooledModelWithoutMiddlewareFilter(t *testing.T) {
+	setupAutoGroupSelectionTest(t)
+	createAutoGroupSelectionChannel(t, 313, "default", "quota-cooled-model")
+	createAutoGroupSelectionChannel(t, 314, "default", "quota-cooled-model")
+	cooling, err := model.GetChannelById(313, true)
+	require.NoError(t, err)
+	info := cooling.GetOtherInfo()
+	info["quota_cooldowns"] = []hostdto.ChannelQuotaCooldownState{{
+		Scope: hostdto.ChannelQuotaCooldownScopeModel,
+		Group: "default",
+		Model: "quota-cooled-model",
+		Until: time.Now().Add(time.Hour).Unix(),
+	}}
+	cooling.SetOtherInfo(info)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", cooling.Id).Update("other_info", cooling.OtherInfo).Error)
+	model.InitChannelCache()
+
+	ctx := autoGroupSelectionContext()
+	channel, _, selectErr := SelectChannelForRequest(ctx, "quota-cooled-model", &RetryParam{
+		Ctx: ctx, TokenGroup: "default", ModelName: "quota-cooled-model", Retry: common.GetPointer(0),
+	})
+	require.Nil(t, selectErr)
+	require.NotNil(t, channel)
+	assert.Equal(t, 314, channel.Id)
 }
 
 func TestAutoGroupNativePreselectionPreservesCrossGroupRetry(t *testing.T) {

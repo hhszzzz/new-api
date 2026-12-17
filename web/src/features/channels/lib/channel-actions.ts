@@ -177,11 +177,11 @@ export async function handleDisableChannel(
  */
 export async function handleToggleChannelStatus(
   id: number,
-  currentStatus: number,
+  currentlyEnabled: boolean,
   queryClient?: QueryClient,
   onSuccess?: () => void
 ): Promise<void> {
-  if (currentStatus === CHANNEL_STATUS.ENABLED) {
+  if (currentlyEnabled) {
     await handleDisableChannel(id, queryClient, onSuccess)
   } else {
     await handleEnableChannel(id, queryClient, onSuccess)

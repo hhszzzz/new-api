@@ -9578,6 +9578,7 @@
     "Upstream protocol selection": "上流プロトコルの選択",
     "Upstream protocols": "上流プロトコル",
     "Upstream protocols must not contain duplicates": "上流プロトコルを重複させることはできません",
+    "Upstream quota exhausted": "上流のクォータを使い切りました",
     "Upstream ratios fetched successfully": "アップストリーム比率が正常に取得されました",
     "Upstream receives": "上流が受信",
     "Upstream request": "上流リクエスト",

@@ -1769,6 +1769,11 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if _, scheduleProvided := requestData["schedule"]; scheduleProvided {
+		if _, clearErr := model.ClearChannelScheduleOverride(channel.Id); clearErr != nil {
+			common.SysLog(common.LogText("failed to clear manual schedule override: channel_id=%d, error=%v", channel.Id, clearErr))
+		}
+	}
 	if keyRequested {
 		keyAfter = channel.Key
 		keyChanged = keyBefore != keyAfter
@@ -1865,7 +1870,16 @@ func UpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	changed := model.UpdateChannelStatus(id, "", req.Status, "manual operation")
+	var changed bool
+	if req.Status == common.ChannelStatusEnabled {
+		changed, err = model.ResetChannelDisableState(id, time.Now())
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	} else {
+		changed = model.UpdateChannelStatus(id, "", req.Status, "manual operation")
+	}
 	if changed {
 		model.InitChannelCache()
 		if req.Status != common.ChannelStatusEnabled {
@@ -1892,7 +1906,18 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	}
 	changedIDs := make([]int, 0, len(req.Ids))
 	for _, id := range req.Ids {
-		if model.UpdateChannelStatus(id, "", req.Status, "manual batch operation") {
+		var changed bool
+		if req.Status == common.ChannelStatusEnabled {
+			var resetErr error
+			changed, resetErr = model.ResetChannelDisableState(id, time.Now())
+			if resetErr != nil {
+				common.ApiError(c, resetErr)
+				return
+			}
+		} else {
+			changed = model.UpdateChannelStatus(id, "", req.Status, "manual batch operation")
+		}
+		if changed {
 			changedIDs = append(changedIDs, id)
 		}
 	}

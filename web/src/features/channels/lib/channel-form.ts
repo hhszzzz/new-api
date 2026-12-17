@@ -384,6 +384,17 @@ export const channelFormSchema = z
     admission_soup_interval_ms: z.number().int().min(1_000).max(600_000),
     admission_soup_ratio_percent: z.number().int().min(1).max(50),
     admission_retry_after_seconds: z.number().int().min(1).max(300),
+    quota_cooldown_enabled: z.boolean(),
+    quota_cooldown_mode: z.enum(['fixed', 'daily_reset', 'upstream_reset']),
+    quota_cooldown_duration_seconds: z.number().int().min(60).max(2_592_000),
+    quota_cooldown_daily_reset_time: z.string(),
+    quota_cooldown_timezone: z.string().min(1).max(128),
+    quota_cooldown_fallback_duration_seconds: z
+      .number()
+      .int()
+      .min(60)
+      .max(2_592_000),
+    quota_cooldown_match_phrases: z.string(),
     // Multi-key options (not sent to backend directly)
     multi_key_mode: z.enum(['single', 'batch', 'multi_to_single']).optional(),
     multi_key_type: z.enum(['random', 'polling']).optional(),
@@ -441,6 +452,58 @@ export const channelFormSchema = z
       .optional(),
   })
   .superRefine((data, ctx) => {
+    if (data.quota_cooldown_enabled) {
+      if (
+        data.quota_cooldown_mode === 'daily_reset' &&
+        !/^([01]\d|2[0-3]):[0-5]\d$/.test(data.quota_cooldown_daily_reset_time)
+      ) {
+        addRequiredIssue(
+          ctx,
+          'quota_cooldown_daily_reset_time',
+          'Use HH:mm for the daily reset time'
+        )
+      }
+      if (
+        data.quota_cooldown_mode !== 'fixed' &&
+        data.quota_cooldown_fallback_duration_seconds < 60
+      ) {
+        addRequiredIssue(
+          ctx,
+          'quota_cooldown_fallback_duration_seconds',
+          'Fallback duration must be at least 60 seconds'
+        )
+      }
+      const quotaPhrases = data.quota_cooldown_match_phrases
+        .split('\n')
+        .map((phrase) => phrase.trim())
+        .filter(Boolean)
+      if (quotaPhrases.length > 50) {
+        addRequiredIssue(
+          ctx,
+          'quota_cooldown_match_phrases',
+          'No more than 50 quota phrases'
+        )
+      }
+      if (quotaPhrases.some((phrase) => [...phrase].length > 256)) {
+        addRequiredIssue(
+          ctx,
+          'quota_cooldown_match_phrases',
+          'Quota phrases must not exceed 256 characters'
+        )
+      }
+      const normalizedQuotaPhrases = quotaPhrases.map((phrase) =>
+        phrase.toLocaleLowerCase()
+      )
+      if (
+        new Set(normalizedQuotaPhrases).size !== normalizedQuotaPhrases.length
+      ) {
+        addRequiredIssue(
+          ctx,
+          'quota_cooldown_match_phrases',
+          'Quota phrases must be unique'
+        )
+      }
+    }
     if (
       data.admission_max_waiting_per_user > data.admission_max_waiting_total
     ) {
@@ -678,6 +741,13 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   admission_soup_interval_ms: 15_000,
   admission_soup_ratio_percent: 20,
   admission_retry_after_seconds: 30,
+  quota_cooldown_enabled: false,
+  quota_cooldown_mode: 'upstream_reset',
+  quota_cooldown_duration_seconds: 86_400,
+  quota_cooldown_daily_reset_time: '00:00',
+  quota_cooldown_timezone: 'UTC',
+  quota_cooldown_fallback_duration_seconds: 86_400,
+  quota_cooldown_match_phrases: '',
   multi_key_mode: 'single',
   multi_key_type: 'random',
   batch_add_set_key_prefix_2_name: false,
@@ -822,6 +892,7 @@ export function transformChannelToFormDefaults(
   let sensitiveWordsReplace = ''
   let sensitivePatternsReplace = ''
   let admissionControl: Record<string, unknown> = {}
+  let quotaCooldown: Record<string, unknown> = {}
   let pluginConfig: Record<string, unknown> = {}
   let pluginRoutes: Record<string, boolean> = {}
 
@@ -895,6 +966,13 @@ export function transformChannelToFormDefaults(
         !Array.isArray(parsed.admission_control)
       ) {
         admissionControl = parsed.admission_control
+      }
+      if (
+        parsed.quota_cooldown &&
+        typeof parsed.quota_cooldown === 'object' &&
+        !Array.isArray(parsed.quota_cooldown)
+      ) {
+        quotaCooldown = parsed.quota_cooldown
       }
       const protocolCapabilities = parsed.protocol_capabilities
       if (
@@ -1052,6 +1130,32 @@ export function transformChannelToFormDefaults(
       typeof admissionControl.retry_after_seconds === 'number'
         ? admissionControl.retry_after_seconds
         : 30,
+    quota_cooldown_enabled: quotaCooldown.enabled === true,
+    quota_cooldown_mode:
+      quotaCooldown.mode === 'fixed' || quotaCooldown.mode === 'daily_reset'
+        ? quotaCooldown.mode
+        : 'upstream_reset',
+    quota_cooldown_duration_seconds:
+      typeof quotaCooldown.duration_seconds === 'number'
+        ? quotaCooldown.duration_seconds
+        : 86_400,
+    quota_cooldown_daily_reset_time:
+      typeof quotaCooldown.daily_reset_time === 'string'
+        ? quotaCooldown.daily_reset_time
+        : '00:00',
+    quota_cooldown_timezone:
+      typeof quotaCooldown.timezone === 'string'
+        ? quotaCooldown.timezone
+        : 'UTC',
+    quota_cooldown_fallback_duration_seconds:
+      typeof quotaCooldown.fallback_duration_seconds === 'number'
+        ? quotaCooldown.fallback_duration_seconds
+        : 86_400,
+    quota_cooldown_match_phrases: Array.isArray(quotaCooldown.match_phrases)
+      ? quotaCooldown.match_phrases
+          .filter((phrase): phrase is string => typeof phrase === 'string')
+          .join('\n')
+      : '',
     plugin_config: pluginConfig,
     plugin_routes: pluginRoutes,
     plugin_config_draft: null,
@@ -1383,6 +1487,37 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     soup_interval_ms: formData.admission_soup_interval_ms,
     soup_ratio_percent: formData.admission_soup_ratio_percent,
     retry_after_seconds: formData.admission_retry_after_seconds,
+  }
+  if (formData.quota_cooldown_enabled) {
+    const seenQuotaPhrases = new Set<string>()
+    const quotaPhrases = formData.quota_cooldown_match_phrases
+      .split('\n')
+      .map((phrase) => phrase.trim())
+      .filter((phrase) => {
+        if (!phrase) return false
+        const normalized = phrase.toLowerCase()
+        if (seenQuotaPhrases.has(normalized)) return false
+        seenQuotaPhrases.add(normalized)
+        return true
+      })
+    const quotaCooldown: Record<string, unknown> = {
+      enabled: true,
+      mode: formData.quota_cooldown_mode,
+      match_phrases: quotaPhrases,
+    }
+    if (formData.quota_cooldown_mode === 'fixed') {
+      quotaCooldown.duration_seconds = formData.quota_cooldown_duration_seconds
+    } else {
+      quotaCooldown.fallback_duration_seconds =
+        formData.quota_cooldown_fallback_duration_seconds
+    }
+    if (formData.quota_cooldown_mode === 'daily_reset') {
+      quotaCooldown.daily_reset_time = formData.quota_cooldown_daily_reset_time
+      quotaCooldown.timezone = formData.quota_cooldown_timezone.trim()
+    }
+    settingsObj.quota_cooldown = quotaCooldown
+  } else {
+    delete settingsObj.quota_cooldown
   }
   // Only set values are kept; the plugin's defaults apply to the rest.
   if (

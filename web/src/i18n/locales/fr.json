@@ -9578,6 +9578,7 @@
     "Upstream protocol selection": "Sélection du protocole en amont",
     "Upstream protocols": "Protocoles en amont",
     "Upstream protocols must not contain duplicates": "Les protocoles amont ne doivent pas contenir de doublons",
+    "Upstream quota exhausted": "Quota amont épuisé",
     "Upstream ratios fetched successfully": "Ratios en amont récupérés avec succès",
     "Upstream receives": "Reçu en amont",
     "Upstream request": "Requête au fournisseur",

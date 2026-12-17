@@ -88,6 +88,8 @@ export const channelEffectiveStatusSchema = z.enum([
   'manual_disabled',
   'auto_disabled',
   'scheduled_disabled',
+  'quota_cooldown',
+  'partial_quota_cooldown',
   'unknown',
 ])
 
@@ -105,6 +107,15 @@ export const channelScheduleStateSchema = z.object({
     'outside_weekly_window',
   ]),
   next_transition_at: z.number().int().positive().nullish(),
+  manual_override: z.boolean().optional(),
+})
+
+export const channelDisableReasonSchema = z.object({
+  source: z.string(),
+  scope: z.string(),
+  model: z.string().optional(),
+  until: z.number().int().positive().optional(),
+  reason: z.string().optional(),
 })
 
 export type ChannelScheduleState = z.infer<typeof channelScheduleStateSchema>
@@ -192,6 +203,7 @@ export const channelSchema = z.object({
   }),
   effective_status: channelEffectiveStatusSchema.optional(),
   schedule_state: channelScheduleStateSchema.optional(),
+  disable_reasons: z.array(channelDisableReasonSchema).optional(),
   aggregate_id: z.number().nullish(),
   inherit_aggregate_base_url: z.boolean().default(false),
   inherit_aggregate_proxy: z.boolean().default(false).optional(),
@@ -429,6 +441,7 @@ export interface ChannelOtherSettings {
   protocol_capabilities?: ProtocolCapabilities
   protocol_policy?: ProtocolPolicy
   admission_control?: ChannelAdmissionControlSettings
+  quota_cooldown?: ChannelQuotaCooldownSettings
   disable_model_on_error?: boolean
   prompt_audit_exempt?: boolean
   sensitive_words_replace?: Record<string, string>
@@ -457,6 +470,18 @@ export interface ChannelAdmissionControlSettings {
   soup_ratio_percent?: number
   retry_after_seconds?: number
 }
+
+export interface ChannelQuotaCooldownSettings {
+  enabled: boolean
+  mode: 'fixed' | 'daily_reset' | 'upstream_reset'
+  duration_seconds?: number
+  daily_reset_time?: string
+  timezone?: string
+  fallback_duration_seconds?: number
+  match_phrases?: string[]
+}
+
+export type ChannelDisableReason = z.infer<typeof channelDisableReasonSchema>
 
 /** Per-model context window declaration on a channel. First matching rule wins. */
 export interface ChannelContextLimitRule {

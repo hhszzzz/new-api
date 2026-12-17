@@ -119,5 +119,6 @@ export function getChannelEffectiveStatus(
 export function isChannelEffectivelyEnabled(
   channel: Pick<Channel, 'status' | 'effective_status'>
 ): boolean {
-  return getChannelEffectiveStatus(channel) === 'enabled'
+  const status = getChannelEffectiveStatus(channel)
+  return status === 'enabled' || status === 'partial_quota_cooldown'
 }

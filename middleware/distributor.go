@@ -1032,7 +1032,8 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyChannelModelMapping, channel.GetModelMapping())
 	common.SetContextKey(c, constant.ContextKeyChannelStatusCodeMapping, channel.GetStatusCodeMapping())
 
-	key, index, newAPIError := channel.GetNextEnabledKey()
+	selectedGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	key, index, newAPIError := channel.GetNextEnabledKeyForModel(selectedGroup, modelName, time.Now())
 	if newAPIError != nil {
 		return newAPIError
 	}

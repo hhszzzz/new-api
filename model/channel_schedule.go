@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	hostdto "github.com/QuantumNous/new-api/dto"
 )
 
 const ChannelScheduleTimezone = "Asia/Shanghai"
@@ -19,6 +20,8 @@ const (
 	ChannelEffectiveStatusManualDisabled    = "manual_disabled"
 	ChannelEffectiveStatusAutoDisabled      = "auto_disabled"
 	ChannelEffectiveStatusScheduledDisabled = "scheduled_disabled"
+	ChannelEffectiveStatusQuotaCooldown     = "quota_cooldown"
+	ChannelEffectiveStatusPartialCooldown   = "partial_quota_cooldown"
 )
 
 const (
@@ -60,6 +63,7 @@ type ChannelScheduleState struct {
 	Available        bool   `json:"available"`
 	Reason           string `json:"reason"`
 	NextTransitionAt *int64 `json:"next_transition_at,omitempty"`
+	ManualOverride   bool   `json:"manual_override,omitempty"`
 }
 
 func (schedule ChannelSchedule) Value() (driver.Value, error) {
@@ -315,7 +319,13 @@ func (schedule ChannelSchedule) addWeeklyTransitionCandidates(anchor time.Time, 
 }
 
 func (channel *Channel) IsSchedulableAt(now time.Time) bool {
-	return channel != nil && channel.Status == common.ChannelStatusEnabled && channel.Schedule.IsAvailableAt(now)
+	if channel == nil || channel.Status != common.ChannelStatusEnabled || channel.IsQuotaCoolingAt(now) {
+		return false
+	}
+	if overridden, _ := channel.manualScheduleOverride(now); overridden {
+		return true
+	}
+	return channel.Schedule.IsAvailableAt(now)
 }
 
 func (channel *Channel) PopulateScheduleStateAt(now time.Time) {
@@ -323,18 +333,52 @@ func (channel *Channel) PopulateScheduleStateAt(now time.Time) {
 		return
 	}
 	channel.ScheduleState = channel.Schedule.StateAt(now)
+	if overridden, until := channel.manualScheduleOverride(now); overridden {
+		channel.ScheduleState.Available = true
+		channel.ScheduleState.Reason = ChannelScheduleReasonNone
+		channel.ScheduleState.ManualOverride = true
+		channel.ScheduleState.NextTransitionAt = nil
+		if until > 0 {
+			channel.ScheduleState.NextTransitionAt = &until
+		}
+	}
+	channel.DisableReasons = channel.DisableReasons[:0]
 	switch channel.Status {
 	case common.ChannelStatusManuallyDisabled:
 		channel.EffectiveStatus = ChannelEffectiveStatusManualDisabled
+		info := channel.GetOtherInfo()
+		reason, _ := info["status_reason"].(string)
+		channel.DisableReasons = append(channel.DisableReasons, hostdto.ChannelDisableReason{Source: "manual", Scope: hostdto.ChannelQuotaCooldownScopeChannel, Reason: reason})
 	case common.ChannelStatusAutoDisabled:
 		channel.EffectiveStatus = ChannelEffectiveStatusAutoDisabled
+		info := channel.GetOtherInfo()
+		reason, _ := info["status_reason"].(string)
+		until, _ := info["status_until"].(float64)
+		channel.DisableReasons = append(channel.DisableReasons, hostdto.ChannelDisableReason{Source: "automatic", Scope: hostdto.ChannelQuotaCooldownScopeChannel, Until: int64(until), Reason: reason})
 	case common.ChannelStatusEnabled:
-		if channel.ScheduleState.Available {
-			channel.EffectiveStatus = ChannelEffectiveStatusEnabled
-		} else {
+		if channel.IsQuotaCoolingAt(now) {
+			channel.EffectiveStatus = ChannelEffectiveStatusQuotaCooldown
+		} else if !channel.ScheduleState.Available {
 			channel.EffectiveStatus = ChannelEffectiveStatusScheduledDisabled
+		} else if channel.HasPartialQuotaCooldown(now) {
+			channel.EffectiveStatus = ChannelEffectiveStatusPartialCooldown
+		} else {
+			channel.EffectiveStatus = ChannelEffectiveStatusEnabled
 		}
 	default:
 		channel.EffectiveStatus = ChannelEffectiveStatusUnknown
 	}
+	if !channel.ScheduleState.Available {
+		channel.DisableReasons = append(channel.DisableReasons, hostdto.ChannelDisableReason{
+			Source: "schedule", Scope: hostdto.ChannelQuotaCooldownScopeChannel, Until: valueOrZero(channel.ScheduleState.NextTransitionAt), Reason: channel.ScheduleState.Reason,
+		})
+	}
+	channel.DisableReasons = append(channel.DisableReasons, channel.QuotaCooldownDisableReasons(now)...)
+}
+
+func valueOrZero(value *int64) int64 {
+	if value == nil {
+		return 0
+	}
+	return *value
 }

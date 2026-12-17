@@ -360,3 +360,149 @@ describe('channel admission control settings', () => {
     expect(defaults.admission_max_waiting_total).toBe(20)
   })
 })
+
+describe('channel quota cooldown settings', () => {
+  test('writes the upstream reset policy and normalized phrases', () => {
+    const payload = transformFormDataToUpdatePayload(
+      {
+        ...CHANNEL_FORM_DEFAULT_VALUES,
+        quota_cooldown_enabled: true,
+        quota_cooldown_mode: 'upstream_reset',
+        quota_cooldown_fallback_duration_seconds: 900,
+        quota_cooldown_match_phrases:
+          ' SandBase daily limit reached \n\nSandBase daily limit reached ',
+        settings: '{"other_flag":true}',
+      },
+      5
+    )
+
+    expect(settingsFrom(payload)).toMatchObject({
+      other_flag: true,
+      quota_cooldown: {
+        enabled: true,
+        mode: 'upstream_reset',
+        fallback_duration_seconds: 900,
+        match_phrases: ['SandBase daily limit reached'],
+      },
+    })
+  })
+
+  test('writes daily time zone and fixed duration settings', () => {
+    const daily = transformFormDataToUpdatePayload(
+      {
+        ...CHANNEL_FORM_DEFAULT_VALUES,
+        quota_cooldown_enabled: true,
+        quota_cooldown_mode: 'daily_reset',
+        quota_cooldown_daily_reset_time: '08:00',
+        quota_cooldown_timezone: 'Asia/Shanghai',
+        quota_cooldown_fallback_duration_seconds: 3600,
+      },
+      5
+    )
+    expect(settingsFrom(daily).quota_cooldown).toMatchObject({
+      mode: 'daily_reset',
+      daily_reset_time: '08:00',
+      timezone: 'Asia/Shanghai',
+      fallback_duration_seconds: 3600,
+    })
+
+    const fixed = transformFormDataToUpdatePayload(
+      {
+        ...CHANNEL_FORM_DEFAULT_VALUES,
+        quota_cooldown_enabled: true,
+        quota_cooldown_mode: 'fixed',
+        quota_cooldown_duration_seconds: 1200,
+      },
+      5
+    )
+    expect(settingsFrom(fixed).quota_cooldown).toMatchObject({
+      mode: 'fixed',
+      duration_seconds: 1200,
+    })
+    expect(settingsFrom(fixed).quota_cooldown).not.toHaveProperty(
+      'fallback_duration_seconds'
+    )
+  })
+
+  test('removes stored cooldown settings when disabled', () => {
+    const payload = transformFormDataToUpdatePayload(
+      {
+        ...CHANNEL_FORM_DEFAULT_VALUES,
+        quota_cooldown_enabled: false,
+        settings:
+          '{"other_flag":true,"quota_cooldown":{"enabled":true,"mode":"fixed","duration_seconds":600}}',
+      },
+      5
+    )
+    const settings = settingsFrom(payload)
+    expect(settings.other_flag).toBe(true)
+    expect(settings).not.toHaveProperty('quota_cooldown')
+  })
+
+  test('hydrates channel cooldown settings and defaults disabled channels', () => {
+    const configured = transformChannelToFormDefaults({
+      id: 1,
+      type: 1,
+      name: 'channel',
+      channel_info: {},
+      settings:
+        '{"quota_cooldown":{"enabled":true,"mode":"daily_reset","daily_reset_time":"08:00","timezone":"Asia/Shanghai","fallback_duration_seconds":3600,"match_phrases":["daily cap"]}}',
+    } as Channel)
+    expect(configured.quota_cooldown_enabled).toBe(true)
+    expect(configured.quota_cooldown_mode).toBe('daily_reset')
+    expect(configured.quota_cooldown_timezone).toBe('Asia/Shanghai')
+    expect(configured.quota_cooldown_match_phrases).toBe('daily cap')
+
+    const defaults = transformChannelToFormDefaults({
+      id: 2,
+      type: 1,
+      name: 'channel',
+      channel_info: {},
+      settings: '{}',
+    } as Channel)
+    expect(defaults.quota_cooldown_enabled).toBe(false)
+    expect(defaults.quota_cooldown_timezone).toBe('UTC')
+  })
+
+  test('rejects invalid daily reset times and short fallback periods', async () => {
+    const { channelFormSchema } = await import('../channel-form')
+    const base = {
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      name: 'channel',
+      models: 'model-a',
+      quota_cooldown_enabled: true,
+    }
+    expect(
+      channelFormSchema.safeParse({
+        ...base,
+        quota_cooldown_mode: 'daily_reset',
+        quota_cooldown_daily_reset_time: '24:00',
+      }).success
+    ).toBe(false)
+    expect(
+      channelFormSchema.safeParse({
+        ...base,
+        quota_cooldown_mode: 'upstream_reset',
+        quota_cooldown_fallback_duration_seconds: 30,
+      }).success
+    ).toBe(false)
+  })
+
+  test('counts Unicode characters in quota match phrases', async () => {
+    const { channelFormSchema } = await import('../channel-form')
+    const base = {
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      name: 'channel',
+      models: 'model-a',
+      quota_cooldown_enabled: true,
+      quota_cooldown_match_phrases: '配额'.repeat(128),
+    }
+    expect(channelFormSchema.safeParse(base).success).toBe(true)
+    expect(
+      channelFormSchema.safeParse({
+        ...base,
+        quota_cooldown_match_phrases: '配额'.repeat(129),
+      }).success
+    ).toBe(false)
+  })
+})

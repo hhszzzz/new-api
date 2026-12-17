@@ -10,6 +10,7 @@ import (
 	hostdto "github.com/QuantumNous/new-api/dto"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"math/rand"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -74,17 +75,18 @@ type Channel struct {
 	OtherSettings string `json:"settings" gorm:"column:settings"` // 其他设置，存储azure版本等不需要检索的信息，详见dto.ChannelOtherSettings
 
 	// cache info
-	Keys                    []string                    `json:"-" gorm:"-"`
-	AggregateName           string                      `json:"aggregate_name,omitempty" gorm:"-"`
-	AggregateBaseURL        string                      `json:"aggregate_base_url,omitempty" gorm:"-"`
-	AggregateRemark         string                      `json:"aggregate_remark,omitempty" gorm:"-"`
-	AggregateBalanceMode    string                      `json:"aggregate_balance_mode,omitempty" gorm:"-"`
-	AggregateProxy          string                      `json:"aggregate_proxy,omitempty" gorm:"-"`
-	AggregateClientPolicy   string                      `json:"aggregate_client_policy,omitempty" gorm:"-"`
-	AggregateHeaderOverride string                      `json:"aggregate_header_override,omitempty" gorm:"-"`
-	AggregateRateLimits     *ChannelAggregateRateLimits `json:"-" gorm:"-"`
-	EffectiveStatus         string                      `json:"effective_status" gorm:"-"`
-	ScheduleState           ChannelScheduleState        `json:"schedule_state" gorm:"-"`
+	Keys                    []string                       `json:"-" gorm:"-"`
+	AggregateName           string                         `json:"aggregate_name,omitempty" gorm:"-"`
+	AggregateBaseURL        string                         `json:"aggregate_base_url,omitempty" gorm:"-"`
+	AggregateRemark         string                         `json:"aggregate_remark,omitempty" gorm:"-"`
+	AggregateBalanceMode    string                         `json:"aggregate_balance_mode,omitempty" gorm:"-"`
+	AggregateProxy          string                         `json:"aggregate_proxy,omitempty" gorm:"-"`
+	AggregateClientPolicy   string                         `json:"aggregate_client_policy,omitempty" gorm:"-"`
+	AggregateHeaderOverride string                         `json:"aggregate_header_override,omitempty" gorm:"-"`
+	AggregateRateLimits     *ChannelAggregateRateLimits    `json:"-" gorm:"-"`
+	EffectiveStatus         string                         `json:"effective_status" gorm:"-"`
+	ScheduleState           ChannelScheduleState           `json:"schedule_state" gorm:"-"`
+	DisableReasons          []hostdto.ChannelDisableReason `json:"disable_reasons,omitempty" gorm:"-"`
 	// BalanceDetail is the last balance query in channel responses; see
 	// GetBalanceDetail.
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
@@ -251,8 +253,20 @@ func (channel *Channel) GetKeys() []string {
 }
 
 func (channel *Channel) GetNextEnabledKey() (string, int, *hosttypes.NewAPIError) {
+	return channel.GetNextEnabledKeyForModel("", "", time.Now())
+}
+
+// GetNextEnabledKeyForModel chooses only credentials that are enabled and not
+// cooling down for this request's model/group.
+func (channel *Channel) GetNextEnabledKeyForModel(group string, modelName string, now time.Time) (string, int, *hosttypes.NewAPIError) {
 	// If not in multi-key mode, return the original key string directly.
 	if !channel.ChannelInfo.IsMultiKey {
+		if channel.IsCredentialQuotaCooling(group, modelName, channel.Key, now) {
+			return "", 0, hosttypes.NewErrorWithStatusCode(
+				errors.New("channel credential is cooling down after quota exhaustion"),
+				hosttypes.ErrorCodeRateLimitExceeded, http.StatusTooManyRequests, hosttypes.ErrOptionWithSkipRetry(),
+			)
+		}
 		return channel.Key, 0, nil
 	}
 
@@ -281,15 +295,31 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *hosttypes.NewAPIError
 
 	// Collect indexes of enabled keys
 	enabledIdx := make([]int, 0, len(keys))
+	statusEnabledKeyFound := false
+	quotaCoolingKeyFound := false
 	for i := range keys {
-		if getStatus(i) == common.ChannelStatusEnabled {
-			enabledIdx = append(enabledIdx, i)
+		if getStatus(i) != common.ChannelStatusEnabled {
+			continue
 		}
+		statusEnabledKeyFound = true
+		if channel.IsCredentialQuotaCooling(group, modelName, keys[i], now) {
+			quotaCoolingKeyFound = true
+			continue
+		}
+		enabledIdx = append(enabledIdx, i)
 	}
 	// If no specific status list or none enabled, return an explicit error so caller can
 	// properly handle a channel with no available keys (e.g. mark channel disabled).
 	// Returning the first key here caused requests to keep using an already-disabled key.
 	if len(enabledIdx) == 0 {
+		if statusEnabledKeyFound && quotaCoolingKeyFound {
+			return "", 0, hosttypes.NewErrorWithStatusCode(
+				errors.New("channel credential is cooling down after quota exhaustion"),
+				hosttypes.ErrorCodeRateLimitExceeded,
+				http.StatusTooManyRequests,
+				hosttypes.ErrOptionWithSkipRetry(),
+			)
+		}
 		return "", 0, hosttypes.NewError(errors.New("no enabled keys"), hosttypes.ErrorCodeChannelNoAvailableKey)
 	}
 
@@ -322,7 +352,7 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *hosttypes.NewAPIError
 		}
 		for i := range keys {
 			idx := (start + i) % len(keys)
-			if getStatus(idx) == common.ChannelStatusEnabled {
+			if getStatus(idx) == common.ChannelStatusEnabled && !channel.IsCredentialQuotaCooling(group, modelName, keys[idx], now) {
 				// update polling index for next call (point to the next position)
 				channel.ChannelInfo.MultiKeyPollingIndex = (idx + 1) % len(keys)
 				return keys[idx], idx, nil
@@ -1582,14 +1612,19 @@ func channelPluginHasHook(ch *Channel, hook string) bool {
 }
 
 func EnableChannelByTag(tag string) error {
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusEnabled).Error
-	if err != nil {
+	var channelIDs []int
+	if err := DB.Model(&Channel{}).Where("tag = ?", tag).Pluck("id", &channelIDs).Error; err != nil {
 		return err
 	}
+	now := time.Now()
+	for _, channelID := range channelIDs {
+		if _, err := ResetChannelDisableState(channelID, now); err != nil {
+			return err
+		}
+	}
 	InvalidatePricingCache()
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, true)
-	return err
+	BumpSyncTopic(SyncTopicChannels)
+	return nil
 }
 
 func DisableChannelByTag(tag string) error {
@@ -1874,6 +1909,9 @@ func (channel *Channel) ValidateSettings() error {
 		return err
 	}
 	if err := channelOtherSettings.ValidateAdmissionControl(); err != nil {
+		return err
+	}
+	if err := channelOtherSettings.QuotaCooldown.Validate(); err != nil {
 		return err
 	}
 	if err := channelOtherSettings.ValidateSensitivePromptReplacements(); err != nil {

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
@@ -156,6 +158,7 @@ type ChannelOtherSettings struct {
 	ProtocolPolicy       *ProtocolPolicy          `json:"protocol_policy,omitempty"`
 	ClientPolicy         ClientAccessPolicy       `json:"client_policy,omitempty"`
 	AdmissionControl     *ChannelAdmissionControl `json:"admission_control,omitempty"`
+	QuotaCooldown        *ChannelQuotaCooldown    `json:"quota_cooldown,omitempty"`
 	// DisableModelOnError narrows automatic disabling from the whole channel to
 	// the (group, model) that actually failed. Default false keeps the legacy
 	// channel-level behavior.
@@ -183,6 +186,118 @@ type ChannelOtherSettings struct {
 	// off, keyed by route (see pluginkit.RelayRouteKey). Only entries that
 	// differ from the route's default are kept.
 	PluginRoutes map[string]bool `json:"plugin_routes,omitempty"`
+}
+
+const (
+	ChannelQuotaCooldownModeFixed    = "fixed"
+	ChannelQuotaCooldownModeDaily    = "daily_reset"
+	ChannelQuotaCooldownModeUpstream = "upstream_reset"
+
+	ChannelQuotaCooldownScopeChannel         = "channel"
+	ChannelQuotaCooldownScopeModel           = "model"
+	ChannelQuotaCooldownScopeCredential      = "credential"
+	ChannelQuotaCooldownScopeModelCredential = "model_credential"
+)
+
+// ChannelQuotaCooldown controls channel-local handling of explicit upstream
+// quota exhaustion. A missing setting leaves quota cooldown disabled.
+type ChannelQuotaCooldown struct {
+	Enabled                 bool     `json:"enabled"`
+	Mode                    string   `json:"mode,omitempty"`
+	DurationSeconds         int      `json:"duration_seconds,omitempty"`
+	DailyResetTime          string   `json:"daily_reset_time,omitempty"`
+	Timezone                string   `json:"timezone,omitempty"`
+	FallbackDurationSeconds int      `json:"fallback_duration_seconds,omitempty"`
+	MatchPhrases            []string `json:"match_phrases,omitempty"`
+}
+
+const (
+	minChannelQuotaCooldownSeconds = 60
+	maxChannelQuotaCooldownSeconds = 30 * 24 * 60 * 60
+	maxChannelQuotaCooldownPhrases = 50
+	maxChannelQuotaPhraseLength    = 256
+)
+
+func (settings *ChannelQuotaCooldown) Validate() error {
+	if settings == nil || !settings.Enabled {
+		return nil
+	}
+	switch settings.Mode {
+	case ChannelQuotaCooldownModeFixed:
+		if settings.DurationSeconds < minChannelQuotaCooldownSeconds || settings.DurationSeconds > maxChannelQuotaCooldownSeconds {
+			return fmt.Errorf("quota_cooldown.duration_seconds must be between %d and %d", minChannelQuotaCooldownSeconds, maxChannelQuotaCooldownSeconds)
+		}
+	case ChannelQuotaCooldownModeDaily:
+		if _, err := parseChannelQuotaResetClock(settings.DailyResetTime); err != nil {
+			return fmt.Errorf("quota_cooldown.daily_reset_time: %w", err)
+		}
+		if _, err := time.LoadLocation(settings.Timezone); err != nil {
+			return fmt.Errorf("quota_cooldown.timezone is invalid")
+		}
+		if err := validateChannelQuotaFallback(settings.FallbackDurationSeconds); err != nil {
+			return err
+		}
+	case ChannelQuotaCooldownModeUpstream:
+		if err := validateChannelQuotaFallback(settings.FallbackDurationSeconds); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("quota_cooldown.mode must be fixed, daily_reset, or upstream_reset")
+	}
+	if len(settings.MatchPhrases) > maxChannelQuotaCooldownPhrases {
+		return fmt.Errorf("quota_cooldown.match_phrases must not exceed %d entries", maxChannelQuotaCooldownPhrases)
+	}
+	seen := make(map[string]struct{}, len(settings.MatchPhrases))
+	for i, phrase := range settings.MatchPhrases {
+		phrase = strings.TrimSpace(phrase)
+		if phrase == "" || utf8.RuneCountInString(phrase) > maxChannelQuotaPhraseLength {
+			return fmt.Errorf("quota_cooldown.match_phrases[%d] must be between 1 and %d characters", i, maxChannelQuotaPhraseLength)
+		}
+		key := strings.ToLower(phrase)
+		if _, duplicate := seen[key]; duplicate {
+			return fmt.Errorf("quota_cooldown.match_phrases contains a duplicate")
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+func validateChannelQuotaFallback(seconds int) error {
+	if seconds < minChannelQuotaCooldownSeconds || seconds > maxChannelQuotaCooldownSeconds {
+		return fmt.Errorf("quota_cooldown.fallback_duration_seconds must be between %d and %d", minChannelQuotaCooldownSeconds, maxChannelQuotaCooldownSeconds)
+	}
+	return nil
+}
+
+func parseChannelQuotaResetClock(value string) (time.Duration, error) {
+	parsed, err := time.Parse("15:04", strings.TrimSpace(value))
+	if err != nil {
+		return 0, fmt.Errorf("time must use HH:mm format")
+	}
+	return time.Duration(parsed.Hour())*time.Hour + time.Duration(parsed.Minute())*time.Minute, nil
+}
+
+// ChannelQuotaCooldownState records one active, secret-free quota exclusion.
+// CredentialFingerprint is a one-way hash, never a raw provider key.
+type ChannelQuotaCooldownState struct {
+	Scope                 string `json:"scope"`
+	Group                 string `json:"group,omitempty"`
+	Model                 string `json:"model,omitempty"`
+	UpstreamModel         string `json:"upstream_model,omitempty"`
+	CredentialFingerprint string `json:"credential_fingerprint,omitempty"`
+	Until                 int64  `json:"until"`
+	Reason                string `json:"reason,omitempty"`
+	CreatedAt             int64  `json:"created_at"`
+}
+
+// ChannelDisableReason is the administrator-visible explanation for a
+// currently unavailable channel or a partial model/credential cooldown.
+type ChannelDisableReason struct {
+	Source string `json:"source"`
+	Scope  string `json:"scope"`
+	Model  string `json:"model,omitempty"`
+	Until  int64  `json:"until,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // SensitivePromptPatternReplacement replaces matches in upstream system

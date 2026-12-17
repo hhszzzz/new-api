@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -157,6 +158,49 @@ func TestConcurrentChannelStateUpdatesPreserveBothValuesOnSQLDialects(t *testing
 				require.NoError(t, err)
 			}
 
+			quotaChannel := Channel{Key: "quota-key", Status: common.ChannelStatusEnabled, Group: "default", Models: "m1"}
+			require.NoError(t, db.Create(&quotaChannel).Error)
+			until := time.Now().Add(time.Hour).Unix()
+			for _, state := range []hostdto.ChannelQuotaCooldownState{
+				{Scope: hostdto.ChannelQuotaCooldownScopeChannel, Until: until, Reason: "Upstream quota exhausted"},
+				{Scope: hostdto.ChannelQuotaCooldownScopeModel, Group: "default", Model: "m1", Until: until, Reason: "Upstream quota exhausted"},
+			} {
+				changed, err := AddChannelQuotaCooldown(quotaChannel.Id, state)
+				require.NoError(t, err)
+				assert.True(t, changed)
+			}
+			shorterCooldown, err := AddChannelQuotaCooldown(quotaChannel.Id, hostdto.ChannelQuotaCooldownState{
+				Scope: hostdto.ChannelQuotaCooldownScopeModel, Group: "default", Model: "m1",
+				Until: time.Now().Add(30 * time.Minute).Unix(), Reason: "shorter retry window",
+			})
+			require.NoError(t, err)
+			assert.False(t, shorterCooldown, "an identical cooldown must not be rewritten or shortened")
+			var quotaStored Channel
+			require.NoError(t, db.First(&quotaStored, quotaChannel.Id).Error)
+			assert.True(t, quotaStored.IsQuotaCoolingAt(time.Now()))
+			assert.True(t, quotaStored.IsQuotaCoolingForModel("default", "m1", time.Now()))
+			require.Len(t, quotaStored.QuotaCooldowns(), 2)
+			pruned, err := PruneExpiredChannelQuotaCooldowns(quotaChannel.Id, time.Unix(until+1, 0))
+			require.NoError(t, err)
+			assert.True(t, pruned)
+			quotaStored = Channel{}
+			require.NoError(t, db.First(&quotaStored, quotaChannel.Id).Error)
+			assert.Empty(t, quotaStored.QuotaCooldowns(), "expiry pruning removes only the cooldown records")
+			assert.Equal(t, common.ChannelStatusEnabled, quotaStored.Status, "expiry pruning leaves channel status enabled")
+			for _, state := range []hostdto.ChannelQuotaCooldownState{
+				{Scope: hostdto.ChannelQuotaCooldownScopeChannel, Until: time.Now().Add(time.Hour).Unix(), Reason: "Upstream quota exhausted"},
+				{Scope: hostdto.ChannelQuotaCooldownScopeModel, Group: "default", Model: "m1", Until: time.Now().Add(time.Hour).Unix(), Reason: "Upstream quota exhausted"},
+			} {
+				_, err := AddChannelQuotaCooldown(quotaChannel.Id, state)
+				require.NoError(t, err)
+			}
+			cleared, err := ClearChannelQuotaCooldowns(quotaChannel.Id)
+			require.NoError(t, err)
+			assert.True(t, cleared)
+			quotaStored = Channel{}
+			require.NoError(t, db.First(&quotaStored, quotaChannel.Id).Error)
+			assert.Empty(t, quotaStored.QuotaCooldowns())
+
 			deleting := Channel{Key: "credential-line", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled}
 			require.NoError(t, db.Create(&deleting).Error)
 			deleted, count, err := BatchDeleteChannelsWithSnapshots([]int{deleting.Id})
@@ -231,6 +275,111 @@ func TestUpdateChannelStatusPersistsMultiKeyState(t *testing.T) {
 	require.NoError(t, DB.First(&stored, channel.Id).Error)
 	assert.Equal(t, common.ChannelStatusAutoDisabled, stored.ChannelInfo.MultiKeyStatusList[0])
 	assert.Equal(t, "provider rejected key", stored.ChannelInfo.MultiKeyDisabledReason[0])
+}
+
+func TestResetChannelDisableStateClearsCurrentReasonsAndTemporarilyOverridesSchedule(t *testing.T) {
+	setupChannelStatusTest(t)
+	now := time.Now()
+	startsAt := now.Add(time.Hour).Unix()
+	channel := Channel{
+		Name: "reset-disable-state", Key: "key-a\nkey-b", Status: common.ChannelStatusManuallyDisabled,
+		Group: "g1", Models: "m1", Schedule: ChannelSchedule{StartsAt: &startsAt},
+		ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling,
+			MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled}},
+	}
+	channel.SetOtherInfo(map[string]any{"status_reason": "manual operation"})
+	require.NoError(t, DB.Create(&channel).Error)
+	require.NoError(t, DB.Create(&Ability{Group: "g1", Model: "m1", ChannelId: channel.Id, Enabled: true}).Error)
+	require.NoError(t, SetChannelModelDisabled(channel.Id, hostdto.DisabledModelEntry{
+		Group: "g1", Model: "m1", Source: hostdto.DisabledModelSourceManual,
+	}, true))
+	require.NoError(t, func() error {
+		_, err := AddChannelQuotaCooldown(channel.Id, hostdto.ChannelQuotaCooldownState{
+			Scope: hostdto.ChannelQuotaCooldownScopeModel, Group: "g1", Model: "m1", Until: now.Add(time.Hour).Unix(),
+		})
+		return err
+	}())
+
+	changed, err := ResetChannelDisableState(channel.Id, now)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	stored, err := GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+	assert.Nil(t, stored.ChannelInfo.MultiKeyStatusList)
+	assert.Empty(t, stored.GetDisabledModels())
+	assert.Empty(t, stored.QuotaCooldowns())
+	assert.Equal(t, startsAt, *stored.Schedule.StartsAt, "manual enable preserves the configured schedule")
+	assert.True(t, stored.IsSchedulableAt(now), "manual enable clears the current scheduled disable")
+	assert.False(t, stored.Schedule.IsAvailableAt(now), "the configured start time remains in effect after its transition")
+	var enabledAbility Ability
+	require.NoError(t, DB.Where("channel_id = ? AND model = ?", channel.Id, "m1").First(&enabledAbility).Error)
+	assert.True(t, enabledAbility.Enabled)
+}
+
+func TestGetNextEnabledKeyForModelSkipsCredentialQuotaCooldowns(t *testing.T) {
+	setupChannelStatusTest(t)
+	channel := Channel{
+		Name: "credential-quota-cooldown", Key: "key-cooling\nkey-ready", Status: common.ChannelStatusEnabled,
+		Group: "g1", Models: "m1", ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling},
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+	now := time.Now()
+	_, err := AddChannelQuotaCooldown(channel.Id, hostdto.ChannelQuotaCooldownState{
+		Scope: hostdto.ChannelQuotaCooldownScopeCredential, Group: "g1",
+		CredentialFingerprint: ChannelCredentialFingerprint("key-cooling"), Until: now.Add(time.Hour).Unix(),
+	})
+	require.NoError(t, err)
+	storedChannel, err := GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	channel = *storedChannel
+	assert.Len(t, channel.QuotaCooldowns(), 1)
+	assert.True(t, channel.IsCredentialQuotaCooling("g1", "m1", "key-cooling", now))
+
+	key, index, apiErr := channel.GetNextEnabledKeyForModel("g1", "m1", now)
+	require.Nil(t, apiErr)
+	assert.Equal(t, "key-ready", key)
+	assert.Equal(t, 1, index)
+
+	_, err = AddChannelQuotaCooldown(channel.Id, hostdto.ChannelQuotaCooldownState{
+		Scope: hostdto.ChannelQuotaCooldownScopeCredential, Group: "g1",
+		CredentialFingerprint: ChannelCredentialFingerprint("key-ready"), Until: now.Add(time.Hour).Unix(),
+	})
+	require.NoError(t, err)
+	storedChannel, err = GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	channel = *storedChannel
+	_, _, apiErr = channel.GetNextEnabledKeyForModel("g1", "m1", now)
+	require.Error(t, apiErr)
+	assert.Equal(t, hosttypes.ErrorCodeRateLimitExceeded, apiErr.GetErrorCode())
+
+	stored, err := GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.NotContains(t, stored.OtherInfo, "key-cooling")
+	assert.NotContains(t, stored.OtherInfo, "key-ready")
+}
+
+func TestModelQuotaCooldownCoversAliasesOfTheSameUpstreamModel(t *testing.T) {
+	setupChannelStatusTest(t)
+	mapping := `{"public-alias-a":"provider-model","public-alias-b":"provider-model"}`
+	channel := Channel{
+		Name: "model-alias-quota-cooldown", Key: "quota-key", Status: common.ChannelStatusEnabled,
+		Group: "g1", Models: "public-alias-a,public-alias-b", ModelMapping: &mapping,
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+	now := time.Now()
+	_, err := AddChannelQuotaCooldown(channel.Id, hostdto.ChannelQuotaCooldownState{
+		Scope: hostdto.ChannelQuotaCooldownScopeModel, Group: "g1", Model: "public-alias-a",
+		UpstreamModel: "provider-model", Until: now.Add(time.Hour).Unix(),
+	})
+	require.NoError(t, err)
+
+	stored, err := GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.True(t, stored.IsQuotaCoolingForModel("g1", "public-alias-b", now))
+	_, _, apiErr := stored.GetNextEnabledKeyForModel("g1", "public-alias-b", now)
+	require.Error(t, apiErr)
+	assert.Equal(t, hosttypes.ErrorCodeRateLimitExceeded, apiErr.GetErrorCode())
 }
 
 func TestSetChannelModelDisabledScopesToOneGroup(t *testing.T) {

@@ -286,6 +286,14 @@ export const CHANNEL_EFFECTIVE_STATUS_CONFIG = {
     variant: 'info' as const,
     label: 'Scheduled Disabled',
   },
+  quota_cooldown: {
+    variant: 'warning' as const,
+    label: 'Quota Cooldown',
+  },
+  partial_quota_cooldown: {
+    variant: 'info' as const,
+    label: 'Partial Quota Cooldown',
+  },
 }
 
 // ============================================================================

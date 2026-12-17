@@ -9578,6 +9578,7 @@
     "Upstream protocol selection": "Upstream protocol selection",
     "Upstream protocols": "Upstream protocols",
     "Upstream protocols must not contain duplicates": "Upstream protocols must not contain duplicates",
+    "Upstream quota exhausted": "Upstream quota exhausted",
     "Upstream ratios fetched successfully": "Upstream ratios fetched successfully",
     "Upstream receives": "Upstream receives",
     "Upstream request": "Upstream request",

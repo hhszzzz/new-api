@@ -645,6 +645,9 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	if c != nil {
+		c.Set("upstream_quota_reset_headers", map[string]string{})
+	}
 	service.CommitPromptAuditStored(c)
 	resp, err := relayClient.Do(req)
 	if err != nil {
@@ -660,6 +663,21 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 	if resp == nil {
 		return nil, errors.New("resp is nil")
+	}
+	if c != nil {
+		resetHeaders := map[string]string{}
+		for _, header := range []string{
+			"X-RateLimit-Reset-Requests",
+			"Anthropic-Ratelimit-Requests-Reset",
+			"X-RateLimit-Reset",
+			"RateLimit-Reset",
+			"Retry-After",
+		} {
+			if value := resp.Header.Get(header); value != "" {
+				resetHeaders[strings.ToLower(header)] = value
+			}
+		}
+		c.Set("upstream_quota_reset_headers", resetHeaders)
 	}
 	if common2.DebugEnabled {
 		policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)

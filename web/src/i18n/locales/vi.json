@@ -9578,6 +9578,7 @@
     "Upstream protocol selection": "Chọn giao thức của nhà cung cấp",
     "Upstream protocols": "Giao thức của nhà cung cấp",
     "Upstream protocols must not contain duplicates": "Giao thức thượng nguồn không được trùng lặp",
+    "Upstream quota exhausted": "Hạn mức của nhà cung cấp đã hết",
     "Upstream ratios fetched successfully": "Đã lấy tỷ lệ upstream thành công",
     "Upstream receives": "Nhà cung cấp nhận",
     "Upstream request": "Yêu cầu đến nhà cung cấp",

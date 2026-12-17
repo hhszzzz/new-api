@@ -1012,6 +1012,9 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 	if !keyEnabled {
 		return types.NewErrorWithStatusCode(errors.New("the upstream connection credential is no longer enabled"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}
+	if channel.IsCredentialQuotaCooling(s.lockedGroup, s.lockedModel, s.lockedKey, time.Now()) {
+		return types.NewErrorWithStatusCode(errors.New("the upstream connection credential is cooling down after quota exhaustion"), types.ErrorCodeRateLimitExceeded, http.StatusTooManyRequests, types.ErrOptionWithSkipRetry())
+	}
 	// Changes that alter the physical upstream connection require a new
 	// handshake. Request-level settings can be refreshed without rotating keys.
 	if channel.GetBaseURL() != s.lockedContext[appconstant.ContextKeyChannelBaseUrl] ||

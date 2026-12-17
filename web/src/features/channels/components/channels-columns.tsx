@@ -71,12 +71,12 @@ import {
 } from '../hooks/use-task-plugin-option'
 import {
   formatRelativeTime,
-  formatShanghaiTimestamp,
   formatResponseTime,
   getBalanceVariant,
   getChannelTypeIcon,
   getChannelTypeLabel,
   getChannelEffectiveStatus,
+  isChannelEffectivelyEnabled,
   getResponseTimeConfig,
   isMultiKeyChannel,
   parseModelsList,
@@ -1317,13 +1317,13 @@ export function useChannelsColumns(
         cell: ({ row }) => {
           const isTagRow = isTagAggregateRow(row.original)
           const isChannelAggregate = isChannelAggregateRow(row.original)
-          const status = row.getValue('status') as number
           const channel = row.original as Channel
 
           // Tag row: show aggregated status
           if (isTagRow) {
-            const childrenCount = (row.original as TagRow).children?.length || 0
-            const hasEnabled = status === 1
+            const tagRow = row.original as TagRow
+            const childrenCount = tagRow.children?.length || 0
+            const hasEnabled = tagRow.children.some(isChannelEffectivelyEnabled)
 
             if (hasEnabled) {
               return (
@@ -1352,7 +1352,7 @@ export function useChannelsColumns(
             const aggRow = channel as ChannelAggregateRow
             const activeCount = aggRow.active_count
             const totalCount = aggRow.children?.length || 0
-            const hasEnabled = status === 1
+            const hasEnabled = activeCount > 0
             return (
               <StatusBadge
                 label={t(
@@ -1386,11 +1386,36 @@ export function useChannelsColumns(
               ? `${t(config.label)} (${enabledCount}/${keySize})`
               : t(config.label)
 
-          let statusReason = ''
+          const disableReasons = channel.disable_reasons ?? []
+          let statusReason = disableReasons
+            .map((reason) => {
+              if (reason.source === 'schedule') {
+                return t(
+                  SCHEDULE_REASON_LABELS[
+                    reason.reason as keyof typeof SCHEDULE_REASON_LABELS
+                  ] ?? 'Scheduled Disabled'
+                )
+              }
+              if (reason.source === 'quota_cooldown') {
+                const modelLabel = reason.model ? ` (${reason.model})` : ''
+                const reasonLabel = reason.reason ? t(reason.reason) : ''
+                return `${t('Quota cooldown')}${modelLabel}${reasonLabel ? `: ${reasonLabel}` : ''}`
+              }
+              if (reason.source === 'manual') {
+                return reason.reason
+                  ? `${t('Manually disabled')}: ${reason.reason}`
+                  : t('Manually disabled')
+              }
+              if (reason.source === 'automatic') {
+                return reason.reason
+                  ? `${t('Automatically disabled')}: ${reason.reason}`
+                  : t('Automatically disabled')
+              }
+              return reason.reason || t('Channel disabled')
+            })
+            .join(' · ')
           let statusTime = ''
-          let statusTimeLabel = t('Time:')
-
-          if (effectiveStatus === 'auto_disabled') {
+          if (disableReasons.length === 0 && effectiveStatus === 'auto_disabled') {
             try {
               const otherInfo = channel.other_info
                 ? JSON.parse(channel.other_info)
@@ -1404,16 +1429,15 @@ export function useChannelsColumns(
             } catch {
               /* empty */
             }
-          } else if (effectiveStatus === 'scheduled_disabled') {
-            const scheduleState = channel.schedule_state
-            if (scheduleState) {
-              statusReason = t(SCHEDULE_REASON_LABELS[scheduleState.reason])
-              statusTime = formatShanghaiTimestamp(
-                scheduleState.next_transition_at,
-                locale
-              )
-              statusTimeLabel = t('Next status change:')
-            }
+          }
+          const nextTransition = disableReasons
+            .map((reason) => reason.until)
+            .filter(
+              (until): until is number => typeof until === 'number' && until > 0
+            )
+            .sort((a, b) => a - b)[0]
+          if (nextTransition) {
+            statusTime = formatTimestampToDate(nextTransition)
           }
 
           if (statusReason || statusTime) {
@@ -1437,7 +1461,7 @@ export function useChannelsColumns(
                       )}
                       {statusTime && (
                         <div>
-                          {statusTimeLabel} {statusTime}
+                          {t('Next status change:')} {statusTime}
                         </div>
                       )}
                     </div>
@@ -1456,16 +1480,23 @@ export function useChannelsColumns(
             />
           )
         },
-        filterFn: (row, id, value) => {
+        filterFn: (row, _id, value) => {
           if (!value || value.length === 0 || value.includes('all')) {
             return true
           }
-          const status = row.getValue(id) as number
+          let enabled: boolean
+          if (isTagAggregateRow(row.original)) {
+            enabled = row.original.children.some(isChannelEffectivelyEnabled)
+          } else if (isChannelAggregateRow(row.original)) {
+            enabled = row.original.active_count > 0
+          } else {
+            enabled = isChannelEffectivelyEnabled(row.original as Channel)
+          }
           if (value.includes('enabled')) {
-            return status === 1
+            return enabled
           }
           if (value.includes('disabled')) {
-            return status !== 1
+            return !enabled
           }
           return false
         },

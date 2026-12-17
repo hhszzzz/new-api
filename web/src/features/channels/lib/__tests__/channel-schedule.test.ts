@@ -22,6 +22,7 @@ import {
   createEmptyChannelSchedule,
   formatShanghaiTimestamp,
   getChannelEffectiveStatus,
+  isChannelEffectivelyEnabled,
   normalizeChannelSchedule,
   shanghaiDateTimeLocalToUnix,
   unixToShanghaiDateTimeLocal,
@@ -72,5 +73,32 @@ describe('channel schedule time conversion', () => {
     expect(
       getChannelEffectiveStatus({ status: 3, effective_status: undefined })
     ).toBe('auto_disabled')
+  })
+
+  test('uses server-derived quota cooldown availability states', () => {
+    expect(
+      getChannelEffectiveStatus({
+        status: 1,
+        effective_status: 'quota_cooldown',
+      })
+    ).toBe('quota_cooldown')
+    expect(
+      getChannelEffectiveStatus({
+        status: 1,
+        effective_status: 'partial_quota_cooldown',
+      })
+    ).toBe('partial_quota_cooldown')
+    expect(
+      isChannelEffectivelyEnabled({
+        status: 1,
+        effective_status: 'quota_cooldown',
+      })
+    ).toBe(false)
+    expect(
+      isChannelEffectivelyEnabled({
+        status: 1,
+        effective_status: 'partial_quota_cooldown',
+      })
+    ).toBe(true)
   })
 })
