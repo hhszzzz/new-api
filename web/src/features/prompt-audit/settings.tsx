@@ -29,7 +29,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { RequestProcessingBreadcrumb } from '@/features/request-processing/builtin-items'
+import { RequestProcessingBreadcrumb } from '@/features/request-plugins/components/request-processing-breadcrumb'
 import {
   SettingsPageFooterStartPortal,
   SettingsPageFormActions,
