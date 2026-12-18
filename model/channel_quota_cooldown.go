@@ -155,8 +155,10 @@ func (channel *Channel) HasQuotaCredentialForModel(group string, modelName strin
 		return false
 	}
 	for i, key := range keys {
-		if channel.ChannelInfo.IsMultiKey && channel.ChannelInfo.MultiKeyStatusList != nil && channel.ChannelInfo.MultiKeyStatusList[i] != common.ChannelStatusEnabled {
-			continue
+		if channel.ChannelInfo.IsMultiKey && channel.ChannelInfo.MultiKeyStatusList != nil {
+			if status, exists := channel.ChannelInfo.MultiKeyStatusList[i]; exists && status != common.ChannelStatusEnabled {
+				continue
+			}
 		}
 		if !channel.IsCredentialQuotaCooling(group, modelName, key, now) {
 			return true

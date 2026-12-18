@@ -359,6 +359,20 @@ func TestGetNextEnabledKeyForModelSkipsCredentialQuotaCooldowns(t *testing.T) {
 	assert.NotContains(t, stored.OtherInfo, "key-ready")
 }
 
+func TestHasQuotaCredentialForModelTreatsMissingMultiKeyStatusAsEnabled(t *testing.T) {
+	channel := Channel{
+		Key:    "needs-login\nready",
+		Status: common.ChannelStatusEnabled,
+		ChannelInfo: ChannelInfo{
+			IsMultiKey:         true,
+			MultiKeySize:       2,
+			MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled},
+		},
+	}
+
+	assert.True(t, channel.HasQuotaCredentialForModel("default", "gpt-4o-mini", time.Now()))
+}
+
 func TestModelQuotaCooldownCoversAliasesOfTheSameUpstreamModel(t *testing.T) {
 	setupChannelStatusTest(t)
 	mapping := `{"public-alias-a":"provider-model","public-alias-b":"provider-model"}`
