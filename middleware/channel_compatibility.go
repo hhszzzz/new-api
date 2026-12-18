@@ -6,7 +6,6 @@ import (
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -56,10 +55,6 @@ func BuildChannelCandidateFilter(c *gin.Context, modelName string, groups ...str
 			if resolvedGroup := requestPluginGroup(c); resolvedGroup != "" && resolvedGroup != "auto" {
 				candidateGroup = resolvedGroup
 			}
-		}
-		now := time.Now()
-		if channel.IsQuotaCoolingForModel(candidateGroup, modelName, now) || !channel.HasQuotaCredentialForModel(candidateGroup, modelName, now) {
-			return false
 		}
 		if !requestplugin.NativeCandidate(c, channel, pluginFormat, modelName, "", features, candidateGroup) {
 			return false
