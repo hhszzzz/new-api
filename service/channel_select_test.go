@@ -40,6 +40,35 @@ func TestRetryParamEnforcesChannelClientPolicyWithoutCallerFilter(t *testing.T) 
 	assert.Equal(t, "builtin:codex", common.GetContextKeyString(context, constant.ContextKeyClientDetectionRule))
 }
 
+func TestRetryParamUsesPluginScopedClientPolicyFilters(t *testing.T) {
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", http.NoBody)
+	context.Request.Header.Set("User-Agent", "codex_cli_rs/1.0")
+	channel := &model.Channel{Id: 2}
+	channel.SetOtherSettings(hostdto.ChannelOtherSettings{
+		ClientPolicy: hostdto.ClientAccessPolicy{
+			Mode:    "deny",
+			Clients: []string{clientpolicy.ClientCodex},
+		},
+	})
+	param := &RetryParam{
+		Ctx:        context,
+		TokenGroup: "team",
+		ClientGroupFilter: func(group string) bool {
+			return group == "team"
+		},
+		ClientChannelFilter: func(group string, candidate *model.Channel) bool {
+			return group == "team" && candidate.Id == channel.Id
+		},
+	}
+
+	assert.True(t, param.allowsClientGroup("team"))
+	assert.False(t, param.allowsClientGroup("other"))
+	assert.True(t, param.AllowsChannel(channel), "the plugin-scoped filter controls this channel even when the legacy policy rejects it")
+	param.ClientChannelFilter = func(string, *model.Channel) bool { return false }
+	assert.False(t, param.AllowsChannel(channel))
+}
+
 func TestAutoGroupSelectionIgnoresProtocolClassAtEqualPriority(t *testing.T) {
 	setupAutoGroupSelectionTest(t)
 	createAutoGroupSelectionChannel(t, 301, "default", "auto-protocol-model")

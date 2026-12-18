@@ -93,11 +93,33 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
     ADMIN_PERMISSION_ACTIONS.MANAGE
   )
   const canManageRequestPlugins = user?.role === ROLE.SUPER_ADMIN
-  const requestProcessingConfigUrls = [
-    ...(canManageRequestPlugins ? ['/request-processing'] : []),
-    ...(canManagePromptAudit ? ['/request-processing/prompt-audit'] : []),
+  const promptAuditUrls = [
+    '/prompt-audit',
+    '/prompt-audit/settings',
+    '/prompt-audit/wordlists',
+    '/prompt-audit/storage',
+  ]
+  const distributionRiskItems = [
+    ...(canReadDistributionRisk
+      ? [
+          {
+            title: t('Risk logs'),
+            url: '/distribution-risk',
+            configUrls: ['/distribution-risk'],
+          },
+        ]
+      : []),
     ...(canManageDistributionRisk
-      ? ['/request-processing/risk-detection']
+      ? [
+          {
+            title: t('Risk detection settings'),
+            url: '/distribution-risk/settings',
+            configUrls: [
+              '/distribution-risk/settings',
+              '/system-settings/security/distribution-risk',
+            ],
+          },
+        ]
       : []),
   ]
 
@@ -143,26 +165,6 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/usage-logs/common',
             icon: FileText,
           },
-          ...(canReadDistributionRisk
-            ? [
-                {
-                  title: t('Risk logs'),
-                  url: '/distribution-risk',
-                  icon: ShieldAlert,
-                },
-              ]
-            : []),
-          ...(canReadPromptAudit
-            ? [
-                {
-                  title: t('Prompt logs'),
-                  url: '/prompt-audit',
-                  activeUrls: ['/prompt-audit', '/prompt-audit/storage'],
-                  configUrls: ['/prompt-audit', '/prompt-audit/storage'],
-                  icon: ScanSearch,
-                },
-              ]
-            : []),
           {
             title: t('Audit Logs'),
             url: '/usage-logs/audit',
@@ -253,21 +255,40 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             icon: PlugZap,
             requiredRole: ROLE.SUPER_ADMIN,
           },
-          ...(requestProcessingConfigUrls.length > 0
+          ...(canManageRequestPlugins
             ? [
                 {
-                  title: t('Request processing'),
+                  title: t('Request plugins'),
                   url: '/request-processing',
                   icon: Workflow,
+                  requiredRole: ROLE.SUPER_ADMIN,
+                },
+              ]
+            : []),
+          ...(canReadPromptAudit || canManagePromptAudit
+            ? [
+                {
+                  title: t('Prompt audit'),
+                  url: canReadPromptAudit
+                    ? '/prompt-audit'
+                    : '/prompt-audit/settings',
+                  activeUrls: promptAuditUrls,
+                  configUrls: promptAuditUrls,
+                  icon: ScanSearch,
+                },
+              ]
+            : []),
+          ...(distributionRiskItems.length > 0
+            ? [
+                {
+                  title: t('Distribution risk'),
+                  icon: ShieldAlert,
                   activeUrls: [
-                    '/request-processing',
-                    '/request-processing/protocols',
-                    '/request-processing/client-policy',
-                    '/request-processing/prompt-audit',
-                    '/request-processing/wordlists',
-                    '/request-processing/risk-detection',
+                    '/distribution-risk',
+                    '/distribution-risk/settings',
+                    '/system-settings/security/distribution-risk',
                   ],
-                  configUrls: requestProcessingConfigUrls,
+                  items: distributionRiskItems,
                 },
               ]
             : []),

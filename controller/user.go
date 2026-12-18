@@ -760,7 +760,9 @@ func GetUserModels(c *gin.Context) {
 	}
 	var models []string
 	if client := strings.TrimSpace(c.Query("client")); client != "" {
-		models = service.GetGroupsEnabledModelsForClient(groupsToQuery, client)
+		models = service.GetGroupsEnabledModelsForClient(groupsToQuery, client, func(group, modelName string, channel *model.Channel) bool {
+			return middleware.RequestPluginChannelAllowsClient(c, channel, group, modelName, client)
+		})
 	} else {
 		models = service.GetGroupsEnabledModels(groupsToQuery)
 	}

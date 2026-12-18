@@ -1,3 +1,4 @@
+import type { TaskPluginOption } from '@/features/channels/api'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -31,6 +32,28 @@ export const REQUEST_PLUGIN_STAGE_LABELS: Record<string, string> = {
   egress: 'Final check',
   reply: 'Reply check',
   report: 'After the request',
+  candidate: 'During channel selection',
+  relay: 'After channel selection',
+  prompt_input: 'Prompt input inspection',
+  prompt_output: 'Prompt output inspection',
+  prompt_record: 'Prompt audit record',
+}
+
+const REQUEST_PLUGIN_DRY_RUN_HOOKS = new Set([
+  'ingress',
+  'request',
+  'outbound',
+  'egress',
+  'reply',
+])
+
+/** Whether the request plugin dry run can exercise any of a plugin's hooks. */
+export function requestPluginCanDryRun(plugin: TaskPluginOption | undefined) {
+  return Boolean(
+    plugin?.transform_hooks?.some((hook) =>
+      REQUEST_PLUGIN_DRY_RUN_HOOKS.has(hook)
+    )
+  )
 }
 
 /** Reasoning efforts by name, weakest first; "none" turns thinking off. */

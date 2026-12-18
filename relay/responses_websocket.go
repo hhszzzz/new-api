@@ -358,8 +358,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	common.SetContextKey(c, appconstant.ContextKeyPromptAuditChecked, true)
 	outputAuditSetting := prompt_audit_setting.GetSetting()
 	outputAuditSetting.OutputMaxBytes = outputAuditSetting.OutputCaptureLimit()
+	outputAuditRecording := service.PromptAuditRecordAllEnabled(c, modelName)
 	outputAuditMode := outputAuditSetting.OutputMode
-	if !service.PromptAuditAppliesToRequest(c, outputAuditSetting, outputAuditMode) {
+	if !service.PromptAuditAppliesToReply(c, outputAuditSetting) {
 		outputAuditMode = prompt_audit_setting.ModeOff
 	}
 	var outputAuditFrames *promptOutputCapture
@@ -376,7 +377,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		outputDeliveryStatus = "not_delivered"
 	}
 	defer func() {
-		if outputAuditRecorded || !outputAuditSetting.RecordAll {
+		if outputAuditRecorded || !outputAuditRecording {
 			return
 		}
 		outputText, err := outputAuditCollector.String()
@@ -777,7 +778,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			} else {
 				protocolstate.ObserveResponsesStream(c, &event.ResponsesStreamResponse)
 			}
-			if (outputAuditMode != prompt_audit_setting.ModeOff || outputAuditSetting.RecordAll) && strings.HasPrefix(event.Type, "response.") {
+			if (outputAuditMode != prompt_audit_setting.ModeOff || outputAuditRecording) && strings.HasPrefix(event.Type, "response.") {
 				outputAuditCollector.CollectFrame(incoming.body)
 				if outputAuditFrames != nil && socket == nil {
 					if err := rateGuard.Pace(c.Request.Context(), incoming.body); err != nil {

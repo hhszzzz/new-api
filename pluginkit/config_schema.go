@@ -194,6 +194,9 @@ func (p *LoadedPlugin) ValidateConfig(config json.RawMessage) (json.RawMessage, 
 			return nil, err
 		}
 	}
+	if native, ok := p.Native.(NativeRequestPluginHandler); ok {
+		return native.ValidateConfig(validated)
+	}
 	if !p.Engine.HasExport("validateConfig") {
 		return validated, nil
 	}

@@ -564,6 +564,9 @@ func TestBuiltInPluginRoutesAreServedBesideHostRoutes(t *testing.T) {
 	SetTaskRouter(outer)
 	registry := jsplugin.NewRegistry()
 	for _, plugin := range builtIns {
+		if plugin.IsNative() {
+			continue
+		}
 		source, err := plugins.Source(plugin.Meta.Key)
 		require.NoError(t, err)
 		_, err = registry.RegisterFactory(source, jsplugin.Options{Key: plugin.Meta.Key})
@@ -580,6 +583,9 @@ func TestBuiltInPluginRoutesAreServedBesideHostRoutes(t *testing.T) {
 	require.Empty(t, registry.RoutingErrors())
 	require.Empty(t, registry.Generation().SkippedRoutes())
 	for _, plugin := range builtIns {
+		if plugin.IsNative() {
+			continue
+		}
 		_, active := registry.Get(plugin.Meta.Key)
 		assert.True(t, active, plugin.Meta.Key)
 	}

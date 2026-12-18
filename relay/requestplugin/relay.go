@@ -40,6 +40,20 @@ func planOf(c *gin.Context) *Plan {
 	return plan
 }
 
+func planFor(c *gin.Context) *Plan {
+	if plan := planOf(c); plan != nil {
+		return plan
+	}
+	if c == nil {
+		return NewPlan()
+	}
+	plan := NewPlan(c)
+	if c != nil && plan != nil {
+		c.Set(planContextKey, plan)
+	}
+	return plan
+}
+
 // Ingress takes the execution plan of a relay request and runs the ingress
 // stage on the stored client body, before the body is parsed. Patched bytes
 // replace the stored body, so parsing, the billing estimate, retries and the
@@ -53,7 +67,7 @@ func Ingress(c *gin.Context, format relaytypes.RelayFormat) ([]relaycommon.Reque
 }
 
 func IngressWithChange(c *gin.Context, format relaytypes.RelayFormat) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
-	plan := NewPlan()
+	plan := planFor(c)
 	if plan == nil {
 		return false, nil, nil, nil
 	}
@@ -69,7 +83,7 @@ func IngressWithChange(c *gin.Context, format relaytypes.RelayFormat) (bool, []r
 // again. It returns the audit steps and the public record for
 // RelayInfo.SetRequestPluginIngress.
 func SubmitIngress(c *gin.Context, format relaytypes.RelayFormat, model string) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
-	plan := NewPlan()
+	plan := planFor(c)
 	if plan == nil {
 		return false, nil, nil, nil
 	}

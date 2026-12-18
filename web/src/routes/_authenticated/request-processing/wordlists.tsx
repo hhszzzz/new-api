@@ -16,37 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { createFileRoute, redirect } from '@tanstack/react-router'
+import { createFileRoute } from '@tanstack/react-router'
 
-import { RequestProcessing } from '@/features/request-processing'
-import {
-  ADMIN_PERMISSION_ACTIONS,
-  ADMIN_PERMISSION_RESOURCES,
-  hasPermission,
-} from '@/lib/admin-permissions'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
-
-function RequestProcessingWordlistsRoute() {
-  return <RequestProcessing initialBuiltin='wordlists' />
-}
+import { PromptWordlists } from '@/features/prompt-audit/wordlists'
 
 export const Route = createFileRoute(
   '/_authenticated/request-processing/wordlists'
 )({
-  beforeLoad: () => {
-    const user = useAuthStore.getState().auth.user
-    if (
-      !user ||
-      user.role < ROLE.ADMIN ||
-      !hasPermission(
-        user,
-        ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
-        ADMIN_PERMISSION_ACTIONS.MANAGE
-      )
-    ) {
-      throw redirect({ to: '/403' })
-    }
-  },
-  component: RequestProcessingWordlistsRoute,
+  component: PromptWordlists,
 })

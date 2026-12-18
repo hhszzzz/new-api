@@ -43,13 +43,14 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 	defer info.CloseConversionSession()
 	outputAuditSetting := prompt_audit_setting.GetSetting()
 	outputAuditSetting.OutputMaxBytes = outputAuditSetting.OutputCaptureLimit()
+	outputAuditRecording := service.PromptAuditRecordAllEnabled(c, info.OriginModelName)
 	// Enforcement and recording install the same capture writer: one holds the
 	// response back for a verdict, the other only keeps a copy of it.
 	outputAuditEnforcing := outputAuditSetting.OutputMode != prompt_audit_setting.ModeOff &&
-		service.PromptAuditAppliesToRequest(c, outputAuditSetting, outputAuditSetting.OutputMode)
+		service.PromptAuditAppliesToReply(c, outputAuditSetting)
 	baseWriter := c.Writer
 	var outputAuditWriter *promptAuditResponseWriter
-	if !info.IsChannelTest && (outputAuditEnforcing || outputAuditSetting.RecordAll) {
+	if !info.IsChannelTest && (outputAuditEnforcing || outputAuditRecording) {
 		outputAuditWriter = newPromptAuditResponseWriter(baseWriter, outputAuditSetting, outputAuditEnforcing && outputAuditSetting.OutputMode == prompt_audit_setting.ModeBlocking)
 		c.Writer = outputAuditWriter
 		defer func() {

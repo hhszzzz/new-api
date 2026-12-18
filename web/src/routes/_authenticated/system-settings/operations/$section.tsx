@@ -30,7 +30,8 @@ export const Route = createFileRoute(
   beforeLoad: ({ params }) => {
     if (params.section === 'client-policy') {
       throw redirect({
-        to: '/request-processing/client-policy',
+        to: '/system-settings/security/$section',
+        params: { section: 'client-policy' },
         replace: true,
       })
     }

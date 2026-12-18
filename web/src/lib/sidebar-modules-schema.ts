@@ -102,11 +102,11 @@ function buildUrlToConfigMap(): Record<
     '/request-processing': { section: 'admin', module: 'requestProcessing' },
     '/request-processing/protocols': {
       section: 'admin',
-      module: 'requestProcessing',
+      module: 'models',
     },
     '/request-processing/client-policy': {
       section: 'admin',
-      module: 'requestProcessing',
+      module: 'setting',
     },
     '/request-processing/prompt-audit': {
       section: 'admin',
@@ -131,11 +131,11 @@ function buildUrlToConfigMap(): Record<
     },
     '/system-settings/security/client-policy': {
       section: 'admin',
-      module: 'requestProcessing',
+      module: 'setting',
     },
     '/system-settings/models/protocols': {
       section: 'admin',
-      module: 'requestProcessing',
+      module: 'models',
     },
     '/system-settings/request-policies': {
       section: 'admin',

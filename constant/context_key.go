@@ -34,6 +34,7 @@ const (
 	ContextKeyClientDetectionRule         ContextKey = "client_detection_rule"
 	ContextKeyChannelClientBlocked        ContextKey = "channel_client_blocked"
 	ContextKeyChannelClientAllowed        ContextKey = "channel_client_allowed"
+	ContextKeyNativeCandidateResults      ContextKey = "native_candidate_results"
 	ContextKeyUpstreamRequestSize         ContextKey = "upstream_request_size"
 
 	/* token related keys */
@@ -75,9 +76,10 @@ const (
 	// and for adaptors that build official endpoints themselves.
 	ContextKeyUpstreamRequestOrigin ContextKey = "upstream_request_origin"
 
-	ContextKeyAutoGroup           ContextKey = "auto_group"
-	ContextKeyAutoGroupIndex      ContextKey = "auto_group_index"
-	ContextKeyAutoGroupRetryIndex ContextKey = "auto_group_retry_index"
+	ContextKeyAutoGroup             ContextKey = "auto_group"
+	ContextKeyAutoGroupIndex        ContextKey = "auto_group_index"
+	ContextKeyAutoGroupRetryIndex   ContextKey = "auto_group_retry_index"
+	ContextKeyRequestPluginSnapshot ContextKey = "request_plugin_snapshot"
 
 	/* user related keys */
 	ContextKeyUserId                    ContextKey = "id"

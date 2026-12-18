@@ -23,6 +23,7 @@ import { ClaudeSettingsCard } from './claude-settings-card'
 import { GeminiSettingsCard } from './gemini-settings-card'
 import { GlobalSettingsCard } from './global-settings-card'
 import { GrokSettingsCard } from './grok-settings-card'
+import { ProtocolSettingsCard } from './protocol-settings-card'
 
 function formatJsonForEditor(value: string, fallback: string) {
   const raw = (value ?? '').toString().trim()
@@ -54,6 +55,15 @@ const MODELS_SECTIONS = [
               settings['general_setting.ping_interval_seconds'],
           },
         }}
+      />
+    ),
+  },
+  {
+    id: 'protocols',
+    titleKey: 'Protocol settings',
+    build: (settings: ModelSettings) => (
+      <ProtocolSettingsCard
+        value={settings['global.protocol_policy'] || '{"version":1}'}
       />
     ),
   },

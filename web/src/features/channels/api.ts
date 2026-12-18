@@ -132,6 +132,8 @@ export type TaskPluginOption = {
   optional?: boolean
   /** The request processing stages the plugin runs at. */
   transform_hooks?: string[] | null
+  /** Host lifecycle hooks used by built-in request policy plugins. */
+  native_hooks?: string[] | null
   /** The models and channel types the plugin is made for, if it names them. */
   scope?: { models?: string[] | null; channelTypes?: number[] | null } | null
   configSchema?: RequestPluginConfigSchema
@@ -165,7 +167,7 @@ export type PluginRelayRoute = {
   default_enabled: boolean
 }
 
-/** The plugins a channel can be bound to: request processing alone is not one. */
+/** The plugins a channel can be bound to. Request-processing-only plugins are not providers. */
 export async function getTaskPluginOptions(): Promise<TaskPluginOption[]> {
   const response = await api.get<{
     success: boolean

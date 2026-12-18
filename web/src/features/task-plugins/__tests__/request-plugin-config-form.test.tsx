@@ -18,6 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
+import {
   cleanup,
   fireEvent,
   render,
@@ -25,6 +31,7 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import type { ReactNode } from 'react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import type { TaskPluginOption } from '@/features/channels/api'
@@ -38,6 +45,15 @@ import {
 import type { RequestPluginConfigSchema, RequestPluginInstance } from '../types'
 
 vi.mock('@/lib/lobe-icon', () => ({ getLobeIcon: () => null }))
+
+function renderWithRouter(children: ReactNode) {
+  const route = createRootRoute({ component: () => children })
+  const router = createRouter({
+    routeTree: route,
+    history: createMemoryHistory({ initialEntries: ['/'] }),
+  })
+  return render(<RouterProvider router={router} />)
+}
 
 const imagePlugin: TaskPluginOption = {
   key: 'image-compress',
@@ -161,6 +177,61 @@ const moderationPlugin: TaskPluginOption = {
   },
 }
 
+const scopedPlugin: TaskPluginOption = {
+  ...filterPlugin,
+  key: 'scoped-filter',
+  name: 'Scoped filter',
+  scope: { models: ['gpt-4o'], channelTypes: [1] },
+}
+
+const nativePolicyPlugins: TaskPluginOption[] = [
+  {
+    key: 'protocol-policy',
+    name: 'Protocol policy',
+    models: [],
+    task: false,
+    provider: false,
+    transform: true,
+    native_hooks: ['candidate'],
+  },
+  {
+    key: 'client-policy',
+    name: 'Client policy',
+    models: [],
+    task: false,
+    provider: false,
+    transform: true,
+    native_hooks: ['candidate'],
+  },
+  {
+    key: 'prompt-audit',
+    name: 'Prompt audit',
+    models: [],
+    task: false,
+    provider: false,
+    transform: true,
+    native_hooks: ['prompt_input', 'prompt_output', 'prompt_record'],
+  },
+  {
+    key: 'prompt-wordlists',
+    name: 'Prompt wordlists',
+    models: [],
+    task: false,
+    provider: false,
+    transform: true,
+    native_hooks: ['prompt_input'],
+  },
+  {
+    key: 'distribution-risk',
+    name: 'Distribution risk',
+    models: [],
+    task: false,
+    provider: false,
+    transform: true,
+    native_hooks: ['relay'],
+  },
+]
+
 beforeEach(() => {
   // jsdom cannot draw the sample image of the try panel.
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
@@ -174,12 +245,18 @@ afterEach(() => {
 async function openEditor(pluginName: string) {
   const user = userEvent.setup()
   const onSave = vi.fn<(instance: RequestPluginInstance) => void>()
-  render(
+  renderWithRouter(
     <QueryClientProvider client={new QueryClient()}>
       <RequestPluginInstanceEditor
         open
         instance={null}
-        plugins={[imagePlugin, filterPlugin, moderationPlugin]}
+        plugins={[
+          imagePlugin,
+          filterPlugin,
+          moderationPlugin,
+          scopedPlugin,
+          ...nativePolicyPlugins,
+        ]}
         instanceCounts={{}}
         groups={[]}
         models={[]}
@@ -190,7 +267,7 @@ async function openEditor(pluginName: string) {
     </QueryClientProvider>
   )
   const picker = await screen.findByRole('dialog', {
-    name: 'Add request processing',
+    name: 'Add request plugin',
   })
   await user.click(
     within(picker).getByRole('button', { name: new RegExp(pluginName) })
@@ -198,6 +275,25 @@ async function openEditor(pluginName: string) {
   const dialog = screen.getByRole('dialog')
   return { user, dialog, onSave }
 }
+
+test.each([
+  ['Protocol policy', '/system-settings/models/protocols'],
+  ['Client policy', '/system-settings/security/client-policy'],
+  ['Prompt audit', '/prompt-audit/settings'],
+  ['Prompt wordlists', '/prompt-audit/wordlists'],
+  ['Distribution risk', '/distribution-risk/settings'],
+])(
+  'native policy plugin %s links to its detailed settings',
+  async (pluginName, settingsPath) => {
+    const { dialog } = await openEditor(pluginName)
+    expect(
+      within(dialog).getByRole('link', { name: 'Configure' })
+    ).toHaveAttribute('href', settingsPath)
+    expect(
+      within(dialog).queryByRole('complementary', { name: 'Try it' })
+    ).not.toBeInTheDocument()
+  }
+)
 
 async function chooseMode(
   user: ReturnType<typeof userEvent.setup>,
@@ -207,6 +303,71 @@ async function chooseMode(
   await user.click(within(dialog).getByRole('combobox', { name: 'Mode' }))
   await user.click(await screen.findByRole('option', { name: mode }))
 }
+
+test('a plugin with a declared scope follows it by default when added', async () => {
+  const { user, dialog, onSave } = await openEditor('Scoped filter')
+
+  expect(
+    within(dialog).getByRole('radio', { name: /Where the plugin suggests/ })
+  ).toBeChecked()
+  expect(within(dialog).getByText('gpt-4o')).toBeVisible()
+
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+  expect(onSave).toHaveBeenCalledWith(
+    expect.objectContaining({
+      plugin: 'scoped-filter',
+      global: false,
+      groups: [],
+      models: [],
+      plugin_scope: { models: ['gpt-4o'], channel_types: [1] },
+    })
+  )
+})
+
+test('an edited plugin-scoped instance confirms the plugin updated range', async () => {
+  const existing: RequestPluginInstance = {
+    id: 'rp_scope0001',
+    name: 'Scoped filter',
+    plugin: 'scoped-filter',
+    enabled: true,
+    global: false,
+    groups: [],
+    models: [],
+    plugin_scope: { models: ['claude-sonnet-4-5'], channel_types: [14] },
+    config: {},
+  }
+  const user = userEvent.setup()
+  const onSave = vi.fn<(instance: RequestPluginInstance) => void>()
+  renderWithRouter(
+    <QueryClientProvider client={new QueryClient()}>
+      <RequestPluginInstanceEditor
+        open
+        instance={existing}
+        plugins={[scopedPlugin]}
+        instanceCounts={{}}
+        groups={[]}
+        models={[]}
+        saving={false}
+        onOpenChange={() => {}}
+        onSave={onSave}
+      />
+    </QueryClientProvider>
+  )
+
+  expect(
+    await screen.findByText(
+      'The plugin changed where it runs. Saving confirms the new range.'
+    )
+  ).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+
+  expect(onSave).toHaveBeenCalledWith(
+    expect.objectContaining({
+      plugin_scope: { models: ['gpt-4o'], channel_types: [1] },
+    })
+  )
+})
 
 test('an omitted boolean keeps its declared default when an instance is edited', async () => {
   const onSave = vi.fn<(instance: RequestPluginInstance) => void>()
@@ -221,7 +382,7 @@ test('an omitted boolean keeps its declared default when an instance is edited',
     config: {},
   }
   const user = userEvent.setup()
-  render(
+  renderWithRouter(
     <QueryClientProvider client={new QueryClient()}>
       <RequestPluginInstanceEditor
         open

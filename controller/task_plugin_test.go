@@ -534,6 +534,59 @@ export function validateConfig(config) { if (config.limit === 13) throw new Erro
 	assert.JSONEq(t, `{"limit":3}`, string(instances[0].Config))
 }
 
+func TestNativeRequestPluginsAppearAsRequestPluginsOnly(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	get := func(handler gin.HandlerFunc, target string, result any) {
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		context.Request = httptest.NewRequest(http.MethodGet, target, nil)
+		handler(context)
+		require.Contains(t, recorder.Body.String(), `"success":true`)
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), result))
+	}
+	type nativeOption struct {
+		Key            string   `json:"key"`
+		Transform      bool     `json:"transform"`
+		TransformHooks []string `json:"transform_hooks"`
+		NativeHooks    []string `json:"native_hooks"`
+	}
+	var options struct {
+		Data []nativeOption `json:"data"`
+	}
+	get(GetTaskPluginOptions, "/api/task_plugin_options", &options)
+	byKey := make(map[string]nativeOption, len(options.Data))
+	for _, option := range options.Data {
+		byKey[option.Key] = option
+	}
+	nativeKeys := map[string]struct{}{}
+	for key, hooks := range map[string][]string{
+		"protocol-policy":   {jsplugin.NativeHookCandidate},
+		"client-policy":     {jsplugin.NativeHookCandidate},
+		"prompt-audit":      {jsplugin.NativeHookPromptInput, jsplugin.NativeHookPromptOutput, jsplugin.NativeHookPromptRecord},
+		"prompt-wordlists":  {jsplugin.NativeHookPromptInput},
+		"distribution-risk": {jsplugin.NativeHookRelay},
+	} {
+		nativeKeys[key] = struct{}{}
+		option, exists := byKey[key]
+		require.True(t, exists, "native request plugin %s must be discoverable", key)
+		assert.True(t, option.Transform)
+		assert.Empty(t, option.TransformHooks, "host hooks are not JavaScript stage hooks")
+		assert.Equal(t, hooks, option.NativeHooks)
+	}
+	var pluginsList struct {
+		Data []struct {
+			Meta struct {
+				Key string `json:"key"`
+			} `json:"meta"`
+		} `json:"data"`
+	}
+	get(ListTaskPlugins, "/api/plugin/task", &pluginsList)
+	for _, plugin := range pluginsList.Data {
+		_, native := nativeKeys[plugin.Meta.Key]
+		assert.False(t, native, "native request plugins stay out of the source manager")
+	}
+}
+
 func TestGetTaskPluginOptionsIncludesDescriptionUsageSchemaIconBaseURLAndChannelTypes(t *testing.T) {
 	setupTaskPluginControllerTest(t)
 	const key = "usage-options-probe"

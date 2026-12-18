@@ -247,6 +247,7 @@ type taskPluginParts struct {
 	Provider       bool     `json:"provider"`
 	Transform      bool     `json:"transform"`
 	TransformHooks []string `json:"transform_hooks"`
+	NativeHooks    []string `json:"native_hooks,omitempty"`
 	Login          bool     `json:"login"`
 	Refresh        bool     `json:"refresh"`
 }
@@ -259,6 +260,7 @@ func loadedTaskPluginParts(plugin *jsplugin.LoadedPlugin) taskPluginParts {
 		Provider:       plugin.Meta.HasProviderPart(),
 		Transform:      plugin.Meta.HasTransformPart(),
 		TransformHooks: append([]string{}, plugin.TransformHooks()...),
+		NativeHooks:    append([]string{}, plugin.HostHooks()...),
 		Login:          plugin.HasProviderHook("login"),
 		Refresh:        plugin.HasProviderHook("refresh"),
 	}
@@ -276,7 +278,8 @@ func servedTaskPluginParts(meta jsplugin.Meta, served bool) taskPluginParts {
 		return loadedTaskPluginParts(plugin)
 	}
 	return taskPluginParts{Task: meta.FetchMode != "", Provider: meta.HasProviderPart(),
-		Transform: meta.HasTransformPart(), TransformHooks: append([]string{}, meta.TransformHooks()...)}
+		Transform: meta.HasTransformPart(), TransformHooks: append([]string{}, meta.TransformHooks()...),
+		NativeHooks: append([]string{}, meta.HostHooks()...)}
 }
 
 type taskPluginRebuildOutcome struct {
@@ -307,6 +310,9 @@ func ListTaskPlugins(c *gin.Context) {
 	factory := make(map[string]jsplugin.Meta, len(snapshot.Factory))
 	override := make(map[string]jsplugin.Meta, len(snapshot.Override))
 	for _, meta := range snapshot.Factory {
+		if len(meta.HostHooks()) > 0 && !meta.HasTaskPart() && !meta.HasProviderPart() {
+			continue
+		}
 		factory[meta.Key] = meta
 	}
 	for _, meta := range snapshot.Override {
@@ -1005,6 +1011,7 @@ func GetTaskPluginOptions(c *gin.Context) {
 				"provider":        parts.Provider,
 				"transform":       parts.Transform,
 				"transform_hooks": parts.TransformHooks,
+				"native_hooks":    parts.NativeHooks,
 				"samples":         append([]jsplugin.Sample{}, meta.Samples...),
 				"optional":        meta.Optional,
 				"scope":           meta.Scope,

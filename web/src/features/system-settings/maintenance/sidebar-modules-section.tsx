@@ -180,18 +180,20 @@ export function SidebarModulesSection({
         description: t('Manage subscription plans and pricing.'),
       },
       requestProcessing: {
-        title: t('Request processing'),
+        title: t('Request plugins'),
         description: t(
-          'Manage request plugins, protocol, client, audit, and risk rules.'
+          'Manage request processing plugins and transformations.'
         ),
       },
       promptAudit: {
-        title: t('Prompt logs'),
+        title: t('Prompt audit'),
         description: t('Review prompt risks and configure audit enforcement.'),
       },
       distributionRisk: {
-        title: t('Risk logs'),
-        description: t('Review distribution risk events and evidence.'),
+        title: t('Distribution risk'),
+        description: t(
+          'Change detection settings and review distribution risk events.'
+        ),
       },
     },
   }

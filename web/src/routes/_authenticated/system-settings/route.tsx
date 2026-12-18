@@ -27,15 +27,23 @@ export const Route = createFileRoute('/_authenticated/system-settings')({
     const pathname = location.pathname.replace(/\/$/, '')
     if (pathname === '/system-settings/security/distribution-risk') {
       throw redirect({
-        to: '/request-processing/risk-detection',
+        to: '/distribution-risk/settings',
         replace: true,
       })
     }
     if (pathname === '/system-settings/security/client-policy') {
-      throw redirect({ to: '/request-processing/client-policy', replace: true })
+      throw redirect({
+        to: '/system-settings/security/$section',
+        params: { section: 'client-policy' },
+        replace: true,
+      })
     }
     if (pathname === '/system-settings/models/protocols') {
-      throw redirect({ to: '/request-processing/protocols', replace: true })
+      throw redirect({
+        to: '/system-settings/models/$section',
+        params: { section: 'protocols' },
+        replace: true,
+      })
     }
     const { auth } = useAuthStore.getState()
 

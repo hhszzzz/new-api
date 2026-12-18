@@ -214,7 +214,7 @@ func GetGroupsEnabledModels(groups []string) []string {
 // channel in the requested groups allows for client. It mirrors channel
 // distribution so a model list does not advertise entries every serving channel
 // rejects for the current client.
-func GetGroupsEnabledModelsForClient(groups []string, client string) []string {
+func GetGroupsEnabledModelsForClient(groups []string, client string, clientPolicyAllowsChannel func(group, modelName string, channel *model.Channel) bool) []string {
 	seen := make(map[string]struct{})
 	models := make([]string, 0)
 	for _, group := range groups {
@@ -223,8 +223,14 @@ func GetGroupsEnabledModelsForClient(groups []string, client string) []string {
 				continue
 			}
 			channel, err := model.CacheGetChannel(ability.ChannelId)
-			if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled ||
-				!clientpolicy.IsChannelAllowed(channel, client) {
+			if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled {
+				continue
+			}
+			allowed := clientpolicy.IsChannelAllowed(channel, client)
+			if clientPolicyAllowsChannel != nil {
+				allowed = clientPolicyAllowsChannel(group, ability.Model, channel)
+			}
+			if !allowed {
 				continue
 			}
 			seen[ability.Model] = struct{}{}

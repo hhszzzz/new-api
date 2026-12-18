@@ -236,6 +236,16 @@ func TestBuiltInRequestPluginsExportTheirStageHooks(t *testing.T) {
 	}
 }
 
+func TestBuiltInNativeRequestPolicyPluginsAreRegistered(t *testing.T) {
+	for _, key := range []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk"} {
+		plugin, found := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(key)
+		require.True(t, found, key)
+		require.True(t, plugin.IsNative(), key)
+		require.True(t, plugin.Meta.HasTransformPart(), key)
+		assert.Empty(t, plugin.Meta.Relay, key)
+	}
+}
+
 func TestBuiltInResponsesDecodersEchoChannelMappedAlias(t *testing.T) {
 	bodyOverrides := map[string]map[string]any{}
 	for _, key := range expectedKeys {

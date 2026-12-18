@@ -213,8 +213,8 @@ func Distribute() func(c *gin.Context) {
 				}
 				selectionModel := routeSelectionModel(c, modelRequest.Model)
 				selectionGroup := routeSelectionGroup(c, usingGroup)
-				candidateFilter := BuildChannelCandidateFilter(c, selectionModel)
-				candidateClassifier := BuildChannelCandidateClassifier(c, selectionModel)
+				candidateFilter := BuildChannelCandidateFilter(c, selectionModel, selectionGroup)
+				candidateClassifier := BuildChannelCandidateClassifier(c, selectionModel, selectionGroup)
 				if protocolBinding != nil && protocolBinding.ChannelID > 0 {
 					bound, boundErr := model.CacheGetChannel(protocolBinding.ChannelID)
 					if boundErr == nil && bound != nil && bound.IsSchedulableAt(time.Now()) &&
@@ -254,6 +254,12 @@ func Distribute() func(c *gin.Context) {
 						RequestPath: c.Request.URL.Path, AllowedChannelIds: routeSelectionChannelIds(c),
 						AllowedGroups: routeSelectionExecutionGroups(c), CandidateFilter: candidateFilter,
 						CandidateClassifier: candidateClassifier, Retry: common.GetPointer(0),
+						ClientGroupFilter: func(candidateGroup string) bool {
+							return RequestPluginGroupAllowsClient(c, candidateGroup, selectionModel, "")
+						},
+						ClientChannelFilter: func(candidateGroup string, candidate *model.Channel) bool {
+							return RequestPluginChannelAllowsClient(c, candidate, candidateGroup, selectionModel, "")
+						},
 					})
 					if selectErr != nil {
 						message := selectErr.Message

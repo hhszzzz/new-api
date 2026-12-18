@@ -176,7 +176,23 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	if relayFormat == types.RelayFormatGemini {
 		relay.ConfigureGeminiBillingModel(relayInfo)
 	}
-	riskDecision, riskErr := service.CheckDistributionRisk(c, relayInfo.UserId, relayInfo.TokenId, c.ClientIP(), c.Request.UserAgent(), sessionID)
+	var nativeChannel *pluginruntime.TransformChannel
+	if relayInfo.ChannelMeta != nil {
+		nativeChannel = &pluginruntime.TransformChannel{ID: relayInfo.ChannelMeta.ChannelId, Type: relayInfo.ChannelMeta.ChannelType}
+	}
+	channelPlugins := []string(nil)
+	if relayInfo.ChannelMeta != nil {
+		channelPlugins = relayInfo.ChannelSetting.RequestPlugins
+	} else if channelSetting, ok := common.GetContextKeyType[taskdto.ChannelSettings](c, constant.ContextKeyChannelSetting); ok {
+		channelPlugins = channelSetting.RequestPlugins
+	}
+	riskDecision, riskErr, riskHandled := requestplugin.NativeRelay(c.Request.Context(), c, pluginruntime.NativeRelayContext{
+		Host: c, UserID: relayInfo.UserId, TokenID: relayInfo.TokenId, IP: c.ClientIP(),
+		UserAgent: c.Request.UserAgent(), SessionID: sessionID,
+	}, relayInfo.OriginModelName, relayInfo.UsingGroup, nativeChannel, channelPlugins)
+	if !riskHandled {
+		riskDecision, riskErr = service.CheckDistributionRisk(c, relayInfo.UserId, relayInfo.TokenId, c.ClientIP(), c.Request.UserAgent(), sessionID)
+	}
 	if riskErr != nil {
 		common.SysLog(common.LogText("distribution risk check failed: %s", riskErr.Error()))
 	}
@@ -1422,9 +1438,15 @@ func buildRelayRetryParam(c *gin.Context, info *relaycommon.RelayInfo) *service.
 		RequestPath:         c.Request.URL.Path,
 		AllowedChannelIds:   channelIds,
 		AllowedGroups:       executionGroups,
-		CandidateFilter:     middleware.BuildChannelCandidateFilter(c, modelName),
-		CandidateClassifier: middleware.BuildChannelCandidateClassifier(c, modelName),
-		Retry:               common.GetPointer(0),
+		CandidateFilter:     middleware.BuildChannelCandidateFilter(c, modelName, group),
+		CandidateClassifier: middleware.BuildChannelCandidateClassifier(c, modelName, group),
+		ClientGroupFilter: func(candidateGroup string) bool {
+			return middleware.RequestPluginGroupAllowsClient(c, candidateGroup, modelName, "")
+		},
+		ClientChannelFilter: func(candidateGroup string, channel *model.Channel) bool {
+			return middleware.RequestPluginChannelAllowsClient(c, channel, candidateGroup, modelName, "")
+		},
+		Retry: common.GetPointer(0),
 	}
 }
 

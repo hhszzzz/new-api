@@ -16,37 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { createFileRoute, redirect } from '@tanstack/react-router'
+import { createFileRoute } from '@tanstack/react-router'
 
-import { RequestProcessing } from '@/features/request-processing'
-import {
-  ADMIN_PERMISSION_ACTIONS,
-  ADMIN_PERMISSION_RESOURCES,
-  hasPermission,
-} from '@/lib/admin-permissions'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
-
-function RequestProcessingPromptAuditRoute() {
-  return <RequestProcessing initialBuiltin='prompt-audit' />
-}
+import { PromptAuditSettings } from '@/features/prompt-audit/settings'
 
 export const Route = createFileRoute(
   '/_authenticated/request-processing/prompt-audit'
 )({
-  beforeLoad: () => {
-    const user = useAuthStore.getState().auth.user
-    if (
-      !user ||
-      user.role < ROLE.ADMIN ||
-      !hasPermission(
-        user,
-        ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
-        ADMIN_PERMISSION_ACTIONS.MANAGE
-      )
-    ) {
-      throw redirect({ to: '/403' })
-    }
-  },
-  component: RequestProcessingPromptAuditRoute,
+  component: PromptAuditSettings,
 })

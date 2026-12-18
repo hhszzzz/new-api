@@ -10,10 +10,15 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	_ "github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/clientpolicy"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -133,6 +138,152 @@ func TestGroupAllowsRequestClientEnforcesAllowAndDenyModes(t *testing.T) {
 	claudeContext.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	claudeContext.Request.Header.Set("User-Agent", "claude-cli/2.0.0")
 	assert.False(t, groupAllowsRequestClient(claudeContext, "no-claude"))
+}
+
+func TestNativeClientPolicyPluginControlsLegacyPolicyByInstanceScope(t *testing.T) {
+	policySetting := operation_setting.GetClientPolicySetting()
+	previousPolicySetting := *operation_setting.GetClientPolicySettingSnapshot()
+	policySetting.GroupPolicies = map[string]operation_setting.ClientAccessPolicy{
+		"team": {Mode: operation_setting.ClientPolicyModeAllow, Clients: []string{clientpolicy.ClientCodex}},
+	}
+	operation_setting.NormalizeClientPolicySetting()
+	t.Cleanup(func() {
+		*policySetting = previousPolicySetting
+		operation_setting.NormalizeClientPolicySetting()
+	})
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
+
+	loadInstances := func(instances request_plugin_setting.Instances) {
+		t.Helper()
+		encoded, marshalErr := common.Marshal(instances)
+		require.NoError(t, marshalErr)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption: string(encoded),
+		}))
+	}
+	channelSettings := hostdto.ChannelOtherSettings{ClientPolicy: operation_setting.ClientAccessPolicy{
+		Mode: operation_setting.ClientPolicyModeAllow, Clients: []string{clientpolicy.ClientCodex},
+	}}
+	encodedSettings, err := common.Marshal(channelSettings)
+	require.NoError(t, err)
+	channel := &model.Channel{Type: 1, OtherSettings: string(encodedSettings)}
+	newContext := func(group string) *gin.Context {
+		context, _ := gin.CreateTestContext(httptest.NewRecorder())
+		context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		context.Request.Header.Set("User-Agent", "curl/8.0")
+		common.SetContextKey(context, constant.ContextKeyUsingGroup, group)
+		return context
+	}
+
+	loadInstances(request_plugin_setting.Instances{{
+		ID: "client-policy-team", Name: "Team client policy", Plugin: "client-policy", Enabled: true,
+		Groups: []string{"team"}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	team := newContext("team")
+	assert.False(t, BuildChannelCandidateFilter(team, "gpt-5.5", "team")(channel))
+	assert.True(t, common.GetContextKeyBool(team, constant.ContextKeyChannelClientBlocked))
+	assert.Equal(t, clientpolicy.AllowedClients(channelSettings.ClientPolicy), common.GetContextKeyStringSlice(team, constant.ContextKeyChannelClientAllowed))
+	assert.False(t, groupAllowsRequestClient(team, "team"))
+	assert.False(t, RequestPluginGroupAllowsClient(team, "team", "gpt-5.5", ""))
+	assert.False(t, RequestPluginChannelAllowsClient(team, channel, "team", "gpt-5.5", ""))
+	assert.True(t, RequestPluginChannelAllowsClient(team, channel, "team", "gpt-5.5", clientpolicy.ClientCodex), "model-list filtering can evaluate an explicitly selected client")
+	otherGroup := newContext("other")
+	assert.True(t, BuildChannelCandidateFilter(otherGroup, "gpt-5.5", "other")(channel), "a group-scoped plugin leaves other groups to their own plugins")
+	assert.True(t, groupAllowsRequestClient(otherGroup, "other"))
+	assert.True(t, RequestPluginGroupAllowsClient(otherGroup, "other", "gpt-5.5", ""))
+	assert.True(t, RequestPluginChannelAllowsClient(otherGroup, channel, "other", "gpt-5.5", ""))
+
+	channelBound := &model.Channel{Type: channel.Type, OtherSettings: channel.OtherSettings}
+	channelBound.SetSetting(hostdto.ChannelSettings{RequestPlugins: []string{"client-policy-channel"}})
+	loadInstances(request_plugin_setting.Instances{{
+		ID: "client-policy-channel", Name: "Channel client policy", Plugin: "client-policy", Enabled: true,
+		Groups: []string{}, Models: []string{"gpt-5.5"}, Config: []byte(`{}`),
+	}})
+	channelOnly := newContext("other")
+	assert.False(t, RequestPluginChannelAllowsClient(channelOnly, channelBound, "other", "gpt-5.5", ""), "a channel-bound instance applies its channel policy")
+	assert.True(t, RequestPluginChannelAllowsClient(channelOnly, channelBound, "other", "claude-sonnet-4-5", ""), "the selected model scope limits a channel-bound policy")
+	assert.True(t, RequestPluginChannelAllowsClient(channelOnly, channel, "other", "gpt-5.5", ""), "another channel that does not bind the instance remains outside scope")
+
+	loadInstances(request_plugin_setting.Instances{{
+		ID: "client-policy-off", Name: "Disabled client policy", Plugin: "client-policy", Enabled: false, Global: true,
+		Groups: []string{}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	disabled := newContext("team")
+	assert.True(t, BuildChannelCandidateFilter(disabled, "gpt-5.5", "team")(channel), "a disabled managed plugin does not leave its old enforcement path active")
+	assert.True(t, RequestPluginGroupAllowsClient(disabled, "team", "gpt-5.5", ""))
+	assert.True(t, RequestPluginChannelAllowsClient(disabled, channel, "team", "gpt-5.5", ""))
+}
+
+func TestPromptPolicyPluginUsesInstanceGroupModelAndStageScopes(t *testing.T) {
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
+	instances := request_plugin_setting.Instances{
+		{
+			ID: "prompt-audit-team", Name: "Team prompt audit", Plugin: "prompt-audit", Enabled: true,
+			Groups: []string{"team"}, Models: []string{"gpt-4o"}, Config: []byte(`{}`),
+		},
+		{
+			ID: "prompt-wordlists-team", Name: "Team wordlists", Plugin: "prompt-wordlists", Enabled: true,
+			Groups: []string{"team"}, Models: []string{"gpt-4o"}, Config: []byte(`{}`),
+		},
+	}
+	encoded, err := common.Marshal(instances)
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       string(encoded),
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+	}))
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	common.SetContextKey(context, constant.ContextKeyUsingGroup, "team")
+	auditSetting := prompt_audit_setting.GetSetting()
+	auditSetting.Mode = prompt_audit_setting.ModeBlocking
+	auditSetting.AllGroups = true
+	assert.True(t, service.PromptAuditAppliesToRequestForModel(context, auditSetting, auditSetting.Mode, "gpt-4o"), "the host audit uses the native prompt_input hook")
+	for _, hook := range []string{service.PromptPluginInputHook, service.PromptPluginOutputHook, service.PromptPluginRecordHook} {
+		assert.True(t, service.PromptRequestPluginEnabled(context, "prompt-audit", hook, "gpt-4o"))
+	}
+	assert.True(t, service.PromptRequestPluginEnabled(context, "prompt-wordlists", service.PromptPluginInputHook, "gpt-4o"))
+	assert.False(t, service.PromptRequestPluginEnabled(context, "prompt-wordlists", service.PromptPluginOutputHook, "gpt-4o"))
+	assert.True(t, service.PromptRequestPluginApplies(context, "prompt-audit", "gpt-4o"))
+	assert.False(t, service.PromptRequestPluginApplies(context, "prompt-audit", "claude-sonnet"))
+
+	common.SetContextKey(context, constant.ContextKeyUsingGroup, "other")
+	assert.False(t, service.PromptAuditAppliesToRequestForModel(context, auditSetting, auditSetting.Mode, "gpt-4o"), "a group-scoped instance stays disabled outside its group")
+	for _, hook := range []string{service.PromptPluginInputHook, service.PromptPluginOutputHook, service.PromptPluginRecordHook} {
+		assert.False(t, service.PromptRequestPluginEnabled(context, "prompt-audit", hook, "gpt-4o"))
+	}
+	assert.False(t, service.PromptRequestPluginEnabled(context, "prompt-wordlists", service.PromptPluginInputHook, "gpt-4o"))
+	disabled, err := common.Marshal(request_plugin_setting.Instances{{
+		ID: "prompt-audit-disabled", Name: "Disabled prompt audit", Plugin: "prompt-audit", Enabled: false,
+		Global: true, Groups: []string{}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       string(disabled),
+		request_plugin_setting.LegacyMigrationOption: `["prompt-audit"]`,
+	}))
+	disabledContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+	disabledContext.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	common.SetContextKey(disabledContext, constant.ContextKeyUsingGroup, "team")
+	assert.False(t, service.PromptAuditAppliesToRequestForModel(disabledContext, auditSetting, auditSetting.Mode, "gpt-4o"), "a disabled migrated instance does not fall back to legacy enforcement")
 }
 
 func TestDistributeRejectsRealRequestForDisallowedGroupClient(t *testing.T) {

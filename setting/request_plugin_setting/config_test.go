@@ -36,3 +36,28 @@ func TestConfigUpdatePublishesDetachedInstanceSnapshot(t *testing.T) {
 	assert.Equal(t, []string{"model-a"}, instances[0].Models)
 	assert.JSONEq(t, `{"key":"original"}`, string(instances[0].Config))
 }
+
+func TestPluginMigrationMarkerKeepsLegacyPolicyUnderPluginLifecycle(t *testing.T) {
+	previousInstances, err := common.Marshal(requestPluginSetting.Instances)
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(requestPluginSetting.NativeMigrated)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		handled, restoreErr := config.GlobalConfig.Update("request_plugin_setting", map[string]string{
+			"instances":       string(previousInstances),
+			"native_migrated": string(previousMigrated),
+		})
+		require.NoError(t, restoreErr)
+		assert.True(t, handled)
+	})
+
+	handled, err := config.GlobalConfig.Update("request_plugin_setting", map[string]string{
+		"instances":       `[]`,
+		"native_migrated": `["prompt-audit"]`,
+	})
+	require.NoError(t, err)
+	assert.True(t, handled)
+
+	assert.True(t, IsPluginManaged("prompt-audit"), "deleting a migrated instance must not reactivate the legacy always-on path")
+	assert.False(t, IsPluginManaged("prompt-wordlists"))
+}

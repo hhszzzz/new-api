@@ -30,6 +30,7 @@ import {
 
 export function RequestProcessingBreadcrumb(props: { current: string }) {
   const { t } = useTranslation()
+
   return (
     <Breadcrumb>
       <BreadcrumbList>

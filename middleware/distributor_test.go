@@ -18,9 +18,11 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/service/clientpolicy"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -390,6 +392,16 @@ func TestNoAvailableChannelMessageWithoutPlugin(t *testing.T) {
 
 func TestDistributeExplainsClientPolicyRejection(t *testing.T) {
 	require.NoError(t, i18n.Init())
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
 	previousDB := model.DB
 	previousMemoryCacheEnabled := common.MemoryCacheEnabled
 	db, err := gorm.Open(sqlite.Open("file:distributor_client_policy?mode=memory&cache=shared"), &gorm.Config{})
@@ -435,15 +447,33 @@ func TestDistributeExplainsClientPolicyRejection(t *testing.T) {
 		c.Status(http.StatusNoContent)
 	})
 
-	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"zz-client-policy-model","messages":[{"role":"user","content":"hi"}]}`))
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Accept-Language", "en")
-	request.Header.Set("User-Agent", "curl/8.0")
-	recorder := httptest.NewRecorder()
-	router.ServeHTTP(recorder, request)
+	serveRequest := func() *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"zz-client-policy-model","messages":[{"role":"user","content":"hi"}]}`))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept-Language", "en")
+		request.Header.Set("User-Agent", "curl/8.0")
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		return recorder
+	}
+	assertClientPolicyRejection := func(recorder *httptest.ResponseRecorder) {
+		t.Helper()
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+		assert.Contains(t, recorder.Body.String(), "Model zz-client-policy-model under group default only accepts requests from Claude Code")
+	}
+	assertClientPolicyRejection(serveRequest())
 
-	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), "Model zz-client-policy-model under group default only accepts requests from Claude Code")
+	instances, err := common.Marshal(request_plugin_setting.Instances{{
+		ID: "client-policy", Name: "Client policy", Plugin: "client-policy", Enabled: true,
+		Global: true, Groups: []string{}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       string(instances),
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+	}))
+	assertClientPolicyRejection(serveRequest())
 }
 
 func TestSharedEndpointRebindsToSelectedType61Plugin(t *testing.T) {

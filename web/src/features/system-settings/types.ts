@@ -346,6 +346,7 @@ export type ContentSettings = {
 
 export type ModelSettings = {
   'global.thinking_model_blacklist': string
+  'global.protocol_policy': string
   'general_setting.ping_interval_enabled': boolean
   'general_setting.ping_interval_seconds': number
   'gemini.safety_settings': string
@@ -531,6 +532,9 @@ export type SecuritySettings = {
   'group_rate_limit_setting.registration_code_required': boolean
   'group_rate_limit_setting.default_new_user_rpm': number
   'group_rate_limit_setting.default_new_user_concurrency': number
+  'client_policy_setting.enabled': boolean
+  'client_policy_setting.rules': string
+  'client_policy_setting.group_policies': string
   CheckSensitiveEnabled: boolean
   CheckSensitiveOnPromptEnabled: boolean
   SensitiveWords: string

@@ -169,15 +169,13 @@ func validateSelectedRouteChannel(c *gin.Context, channel *model.Channel, reques
 	if !channelSupportsRequestPath(channel, requestPath, selectionModel) {
 		return fmt.Errorf("selected channel does not support this request path")
 	}
-	if !BuildChannelCandidateFilter(c, selectionModel)(channel) {
-		return fmt.Errorf("selected channel does not allow this protocol or client")
-	}
 	selectionGroups := routeSelectionExecutionGroups(c)
 	if len(selectionGroups) == 0 {
 		selectionGroups = []string{routeSelectionGroup(c, common.GetContextKeyString(c, constant.ContextKeyUsingGroup))}
 	}
 	for _, selectionGroup := range selectionGroups {
-		if groupAllowsRequestClient(c, selectionGroup) && model.IsChannelEnabledForGroupModel(selectionGroup, selectionModel, channel.Id) {
+		if BuildChannelCandidateFilter(c, selectionModel, selectionGroup)(channel) &&
+			groupAllowsRequestClient(c, selectionGroup) && model.IsChannelEnabledForGroupModel(selectionGroup, selectionModel, channel.Id) {
 			commitRouteSelectionGroup(c, routeSelectionGroup(c, selectionGroup), selectionGroup)
 			return nil
 		}

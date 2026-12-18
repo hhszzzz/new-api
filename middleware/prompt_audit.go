@@ -14,7 +14,6 @@ import (
 	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 
 	"github.com/gin-gonic/gin"
@@ -33,14 +32,18 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 		return nil, true
 	}
 	configured := prompt_audit_setting.GetSetting()
-	enforcing := !service.PromptAuditAdminExempt(c, configured) &&
-		(setting.ShouldCheckPromptSensitive() || service.PromptAuditAppliesToRequest(c, configured, configured.Mode))
-	probeEnforcing := configured.ProbeBlockEnabled && (configured.ProbeIncludeAdmins || c.GetInt("role") < common.RoleAdminUser)
-	enforcing = enforcing || probeEnforcing
-	if !enforcing && !configured.RecordAll {
+	modelName := ""
+	if modelRequest != nil {
+		modelName = modelRequest.Model
+	}
+	if modelName == "" {
+		modelName = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	}
+	recordAll := service.PromptAuditRecordAllEnabled(c, modelName)
+	enforcing := service.PromptAuditEnforcesInputForModel(c, modelName)
+	if !enforcing && !recordAll {
 		return nil, true
 	}
-
 	format, taskRequest, supported := promptAuditRequestKind(c.Request.URL.Path)
 	if !supported && pluginSubmission {
 		format, taskRequest, supported = types.RelayFormatTask, true, true
@@ -110,6 +113,11 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 		// text: counts arrive on every step of an agent run, and auditing each one
 		// turned the audit node's own rate limit into refused counts.
 		WordlistOnly: strings.HasPrefix(c.Request.URL.Path, "/v1/messages/count_tokens"),
+	}
+	service.ApplyPromptAuditPluginScopes(c, &auditRequest)
+	if auditRequest.SkipModelAudit && auditRequest.SkipWordlists && !recordAll {
+		common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+		return cleanup, true
 	}
 	if !taskRequest && (configured.InspectAttachments || configured.InspectImages) {
 		enrichPromptAuditMedia(c, configured, &auditRequest)

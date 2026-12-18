@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
 import { JsonCodeEditor } from '@/components/json-code-editor'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
 import {
@@ -156,9 +157,26 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
     const plugin = props.plugins.find((item) => item.key === key)
     return plugin ? localizedPluginName(plugin, i18n.language) : key
   }
+  const hasUnsimulatedHooks = props.instances.some((instance) => {
+    if (!instance.enabled) return false
+    const plugin = props.plugins.find((item) => item.key === instance.plugin)
+    return Boolean(
+      plugin?.native_hooks?.length ||
+      plugin?.transform_hooks?.includes('report')
+    )
+  })
 
   return (
     <div className='space-y-5'>
+      {hasUnsimulatedHooks && (
+        <Alert role='note'>
+          <AlertDescription>
+            {t(
+              'Dry run uses enabled JavaScript request and reply hooks only. Host-managed policy hooks and final reports are not simulated.'
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
       <div className='grid gap-4 sm:grid-cols-2'>
         <Field>
           <FieldLabel htmlFor='request-plugin-dry-run-format'>

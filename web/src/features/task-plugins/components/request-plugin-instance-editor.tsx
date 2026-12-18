@@ -51,16 +51,14 @@ import { localizedPluginName } from '../lib/plugin-name'
 import { declaredPluginScope, samePluginScope } from '../lib/plugin-scope'
 import {
   fromRequestPluginConfigDraft,
+  requestPluginCanDryRun,
   requestPluginConfigDefaults,
   toRequestPluginConfigDraft,
 } from '../lib/request-plugins'
 import type { RequestPluginInstance, RequestPluginScope } from '../types'
 import { PluginScopeSummary } from './plugin-scope-summary'
 import { RequestPluginConfigForm } from './request-plugin-config-form'
-import {
-  RequestPluginPicker,
-  type RequestProcessingBuiltinOption,
-} from './request-plugin-picker'
+import { RequestPluginPicker } from './request-plugin-picker'
 import {
   RequestPluginIconTile,
   RequestPluginRunLine,
@@ -74,7 +72,6 @@ type RequestPluginInstanceEditorProps = {
   plugins: TaskPluginOption[]
   /** How many instances each plugin already has, by plugin key. */
   instanceCounts: Record<string, number>
-  builtinItems?: readonly RequestProcessingBuiltinOption[]
   groups: string[]
   /** Model names to pick from; other names can be typed in. */
   models: string[]
@@ -83,13 +80,9 @@ type RequestPluginInstanceEditorProps = {
   error?: string
   onOpenChange: (open: boolean) => void
   onSave: (instance: RequestPluginInstance) => void
-  onPickBuiltin?: (id: string) => void
 }
 
-/**
- * Which requests an instance processes besides the channels that add it;
- * plugin follows the scope its plugin suggests.
- */
+/** Which requests an instance processes besides the channels that add it. */
 type InstanceScope = 'plugin' | 'all' | 'groups' | 'channels'
 
 const PLUGIN_SCOPE = {
@@ -210,7 +203,6 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
   const [name, setName] = useState(props.instance?.name ?? '')
   const [renaming, setRenaming] = useState(false)
   const [enabled, setEnabled] = useState(props.instance?.enabled ?? true)
-  // A new instance takes its place once a plugin is picked.
   const [scope, setScope] = useState<InstanceScope>(() => {
     if (props.instance?.plugin_scope) return 'plugin'
     if (!props.instance || props.instance.global) return 'all'
@@ -222,6 +214,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
     models.length > 0 ? 'chosen' : 'all'
   )
   const plugin = props.plugins.find((item) => item.key === pluginKey)
+  const canDryRun = requestPluginCanDryRun(plugin)
   const [draft, setDraft] = useState(() =>
     toRequestPluginConfigDraft(
       plugin?.configSchema,
@@ -250,8 +243,6 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
     : pluginKey
   const declaredScope = declaredPluginScope(plugin)
   const savedScope = props.instance?.plugin_scope ?? null
-  // The scope the instance confirms: the plugin's current one, or the one a
-  // saved instance confirmed when the plugin has none to offer any more.
   const confirmedScope: RequestPluginScope | null = declaredScope ?? savedScope
   const scopeChanged =
     savedScope !== null &&
@@ -295,7 +286,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
       models: modelScope === 'chosen' ? models : [],
       config,
     }
-    if (!followsPlugin) return instance
+    if (!followsPlugin || !confirmedScope) return instance
     return {
       ...instance,
       global: false,
@@ -322,29 +313,20 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
   }
 
   if (!pluginKey) {
-    const hasBuiltins = Boolean(props.builtinItems?.length)
     return (
       <Dialog
         open={props.open}
         onOpenChange={props.onOpenChange}
-        title={t('Add request processing')}
-        description={
-          hasBuiltins
-            ? t(
-                'Pick a plugin or built-in policy to start. You can change its settings at any time.'
-              )
-            : t(
-                'Pick a plugin to start. You can change its settings at any time.'
-              )
-        }
+        title={t('Add request plugin')}
+        description={t(
+          'Pick a plugin to start. You can change its settings at any time.'
+        )}
         contentClassName='sm:max-w-3xl'
       >
         <RequestPluginPicker
           plugins={props.plugins}
           instanceCounts={props.instanceCounts}
-          builtinItems={props.builtinItems}
           onPick={pick}
-          onPickBuiltin={props.onPickBuiltin}
         />
       </Dialog>
     )
@@ -455,7 +437,9 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
     >
       <div
         className={
-          plugin ? 'grid gap-8 lg:grid-cols-[minmax(0,1fr)_360px]' : 'space-y-7'
+          canDryRun
+            ? 'grid gap-8 lg:grid-cols-[minmax(0,1fr)_360px]'
+            : 'space-y-7'
         }
       >
         <form
@@ -508,7 +492,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
               }
               onValueChange={setScope}
             />
-            {followsPlugin && (
+            {followsPlugin && confirmedScope && (
               <div className='space-y-2 rounded-xl border p-3'>
                 {scopeChanged && (
                   <p className='text-sm font-medium'>
@@ -588,7 +572,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
             </FieldError>
           )}
         </form>
-        {plugin && (
+        {plugin && canDryRun && (
           <RequestPluginTryPanel
             plugin={plugin}
             instance={

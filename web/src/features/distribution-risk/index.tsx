@@ -267,7 +267,7 @@ export function DistributionRiskPage() {
           <Button
             size='sm'
             variant='outline'
-            render={<Link to='/request-processing/risk-detection' />}
+            render={<Link to='/distribution-risk/settings' />}
           >
             <Settings2 data-icon='inline-start' />
             {t('Detection settings')}

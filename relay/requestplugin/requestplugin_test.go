@@ -28,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
+	_ "github.com/QuantumNous/new-api/plugins"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
@@ -2447,4 +2448,171 @@ func TestMasterSwitchOffKeepsRequestProcessing(t *testing.T) {
 	stored, err := storage.Bytes()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"gpt","messages":[],"patched":true}`, string(stored))
+}
+
+func TestNativeRelayIgnoresOtherNativePluginInstances(t *testing.T) {
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption: string(previous),
+		}))
+	})
+	instances, err := common.Marshal(request_plugin_setting.Instances{{
+		ID: "client-policy-only", Name: "Client policy", Plugin: "client-policy", Enabled: true,
+		Global: true, Groups: []string{}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption: string(instances),
+	}))
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	decision, err, handled := NativeRelay(context.Request.Context(), context, jsplugin.NativeRelayContext{}, "gpt-4o", "default", nil, nil)
+	require.NoError(t, err)
+	assert.False(t, handled)
+	assert.NotNil(t, decision)
+}
+
+func TestNativeRelayWithoutConfiguredPluginsLeavesLegacyCheckToTheCaller(t *testing.T) {
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       `[]`,
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+	}))
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	decision, err, handled := NativeRelay(c.Request.Context(), c, jsplugin.NativeRelayContext{}, "gpt-4o", "default", nil, nil)
+	require.NoError(t, err)
+	assert.Nil(t, decision)
+	assert.False(t, handled)
+}
+
+func TestNativeRequestPluginHostHooksRespectInstanceScope(t *testing.T) {
+	plan := newPlanOf([]request_plugin_setting.Instance{
+		{ID: "protocol", Name: "Protocol", Plugin: "protocol-policy", Enabled: true, Global: true, Config: []byte(`{}`)},
+		{ID: "client", Name: "Client", Plugin: "client-policy", Enabled: true, Global: true, Models: []string{"claude-sonnet-4-5"}, Config: []byte(`{}`)},
+		{ID: "audit", Name: "Audit", Plugin: "prompt-audit", Enabled: true, Groups: []string{"team"}, Config: []byte(`{}`)},
+		{ID: "wordlists", Name: "Wordlists", Plugin: "prompt-wordlists", Enabled: true, Global: true, Config: []byte(`{}`)},
+		{ID: "risk", Name: "Risk", Plugin: "distribution-risk", Enabled: true, Global: true, Config: []byte(`{}`)},
+	})
+	require.NotNil(t, plan)
+	for hook, expected := range map[string][]string{
+		"candidate":                     {"protocol-policy"},
+		jsplugin.NativeHookPromptInput:  {"prompt-wordlists"},
+		jsplugin.NativeHookPromptOutput: {},
+		jsplugin.NativeHookPromptRecord: {},
+		"relay":                         {"distribution-risk"},
+	} {
+		var plugins []string
+		for _, instance := range plan.nativeScope(hook, "default", "gpt-4o", 1, nil) {
+			plugins = append(plugins, instance.Plugin)
+		}
+		if len(expected) == 0 {
+			assert.Empty(t, plugins, hook)
+		} else {
+			assert.Equal(t, expected, plugins, hook)
+		}
+	}
+	var teamAudit []string
+	for _, instance := range plan.nativeScope(jsplugin.NativeHookPromptInput, "team", "gpt-4o", 1, nil) {
+		teamAudit = append(teamAudit, instance.Plugin)
+	}
+	assert.Equal(t, []string{"prompt-wordlists", "prompt-audit"}, teamAudit)
+	var otherModel []string
+	for _, instance := range plan.nativeScope("candidate", "default", "claude-sonnet-4-5", 1, nil) {
+		otherModel = append(otherModel, instance.Plugin)
+	}
+	assert.Equal(t, []string{"protocol-policy", "client-policy"}, otherModel)
+}
+
+func TestNativeRelayRunsOnlyTheInScopeDistributionRiskPlugin(t *testing.T) {
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption: string(previous),
+		}))
+	})
+	instances, err := common.Marshal(request_plugin_setting.Instances{{
+		ID: "risk-team", Name: "Team risk", Plugin: "distribution-risk", Enabled: true,
+		Groups: []string{"team"}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption: string(instances),
+	}))
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	teamDecision, err, teamHandled := NativeRelay(context.Request.Context(), context, jsplugin.NativeRelayContext{Host: context}, "gpt-4o", "team", nil, nil)
+	require.NoError(t, err)
+	assert.True(t, teamHandled)
+	assert.NotNil(t, teamDecision)
+	otherDecision, err, otherHandled := NativeRelay(context.Request.Context(), context, jsplugin.NativeRelayContext{Host: context}, "gpt-4o", "other", nil, nil)
+	require.NoError(t, err)
+	assert.True(t, otherHandled, "a managed risk plugin owns the legacy entry point even when the request is out of scope")
+	assert.NotNil(t, otherDecision)
+}
+
+func TestNativeRelayDoesNotRestoreMigratedPolicyAfterInstanceDeletion(t *testing.T) {
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       `[]`,
+		request_plugin_setting.LegacyMigrationOption: `["distribution-risk"]`,
+	}))
+
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	decision, err, handled := NativeRelay(context.Request.Context(), context, jsplugin.NativeRelayContext{}, "gpt-4o", "default", nil, nil)
+	require.NoError(t, err)
+	assert.True(t, handled, "the old always-on path must stay suppressed after an administrator deletes the migrated instance")
+	assert.NotNil(t, decision)
+}
+
+func TestNativePluginManagementUsesRequestSnapshot(t *testing.T) {
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       `[{"id":"client-policy","name":"Client policy","plugin":"client-policy","enabled":true,"global":true,"groups":[],"models":[],"config":{}}]`,
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+	}))
+
+	requestContext := newContext(`{"model":"gpt","messages":[]}`, "default")
+	assert.True(t, NativePluginManaged(requestContext, "client-policy"))
+
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       `[]`,
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+	}))
+	assert.True(t, NativePluginManaged(requestContext, "client-policy"), "an in-flight request keeps its captured plugin plan")
+
+	nextRequest := newContext(`{"model":"gpt","messages":[]}`, "default")
+	assert.False(t, NativePluginManaged(nextRequest, "client-policy"), "a new request sees the deleted instance")
 }

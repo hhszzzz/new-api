@@ -88,7 +88,8 @@ func GetOptions(c *gin.Context) {
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
-		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
+		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" ||
+			k == request_plugin_setting.InstancesOption || k == request_plugin_setting.LegacyMigrationOption {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -277,6 +278,10 @@ func UpdateOption(c *gin.Context) {
 		// The request plugin API validates each instance config.
 		if option.Key == request_plugin_setting.InstancesOption {
 			common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
+			return
+		}
+		if option.Key == request_plugin_setting.LegacyMigrationOption {
+			common.ApiErrorT(c, "Request plugin migration state is internal and cannot be changed through the general settings API")
 			return
 		}
 	}

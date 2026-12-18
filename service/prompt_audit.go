@@ -173,6 +173,12 @@ type PromptAuditRequest struct {
 	Images        []requestmedia.ImageRef `json:"-"`
 	GroupKey      string
 	groupPrepared bool
+	// SkipModelAudit and SkipWordlists are derived from native request-plugin
+	// instance scope. They leave the legacy audit configuration intact for
+	// migrations and remove one capability from the host adapter when its
+	// request-plugin instance is disabled or out of scope.
+	SkipModelAudit bool
+	SkipWordlists  bool
 }
 
 type promptAuditPayload struct {
@@ -326,6 +332,7 @@ func CheckPromptAudit(c *gin.Context, request PromptAuditRequest) (PromptAuditRe
 
 func InspectOutput(c *gin.Context, request PromptAuditRequest) (PromptAuditResult, *hosttypes.NewAPIError) {
 	request.Direction = PromptAuditDirectionOutput
+	ApplyPromptAuditPluginScopes(c, &request)
 	request = preparePromptAuditRequest(c, request)
 	setting := prompt_audit_setting.GetSetting()
 	if setting.ExpandBase64 {
@@ -354,19 +361,62 @@ func expandPromptAuditRequestBase64(request PromptAuditRequest) PromptAuditReque
 }
 
 func PromptAuditAppliesToRequest(c *gin.Context, setting prompt_audit_setting.PromptAuditSetting, mode string) bool {
-	return !PromptAuditAdminExempt(c, setting) && setting.AppliesToGroupForMode(effectivePromptAuditGroup(c), mode)
+	modelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	if modelName == "" {
+		modelName = c.GetString("model")
+	}
+	return PromptAuditAppliesToRequestForModel(c, setting, mode, modelName)
+}
+
+func PromptAuditAppliesToRequestForModel(c *gin.Context, setting prompt_audit_setting.PromptAuditSetting, mode, modelName string) bool {
+	return !PromptAuditAdminExempt(c, setting) && setting.AppliesToGroupForMode(effectivePromptAuditGroup(c), mode) &&
+		PromptRequestPluginEnabled(c, "prompt-audit", PromptPluginInputHook, modelName)
+}
+
+func PromptAuditAppliesToReply(c *gin.Context, setting prompt_audit_setting.PromptAuditSetting) bool {
+	modelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	if modelName == "" {
+		modelName = c.GetString("model")
+	}
+	return !PromptAuditAdminExempt(c, setting) && setting.AppliesToGroupForMode(effectivePromptAuditGroup(c), setting.OutputMode) &&
+		PromptRequestPluginEnabled(c, "prompt-audit", PromptPluginOutputHook, modelName)
+}
+
+// PromptAuditRecordAllEnabled reports whether store-only prompt records are
+// enabled for the request's report-stage plugin scope.
+func PromptAuditRecordAllEnabled(c *gin.Context, modelName string) bool {
+	if !prompt_audit_setting.GetSetting().RecordAll {
+		return false
+	}
+	if modelName == "" && c != nil {
+		modelName = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+		if modelName == "" {
+			modelName = c.GetString("model")
+		}
+	}
+	return PromptRequestPluginEnabled(c, "prompt-audit", PromptPluginRecordHook, modelName)
 }
 
 // PromptAuditEnforcesInput reports whether an input audit failure must stop
 // this request, including the independent probe gate.
 func PromptAuditEnforcesInput(c *gin.Context) bool {
+	modelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	if modelName == "" {
+		modelName = c.GetString("model")
+	}
+	return PromptAuditEnforcesInputForModel(c, modelName)
+}
+
+func PromptAuditEnforcesInputForModel(c *gin.Context, modelName string) bool {
 	configured := prompt_audit_setting.GetSetting()
 	if PromptAuditChannelExempt(c) {
 		return false
 	}
+	wordlistEnabled := PromptRequestPluginEnabled(c, "prompt-wordlists", PromptPluginInputHook, modelName)
+	auditEnabled := PromptRequestPluginEnabled(c, "prompt-audit", PromptPluginInputHook, modelName)
 	return (!PromptAuditAdminExempt(c, configured) &&
-		(setting.ShouldCheckPromptSensitive() || PromptAuditAppliesToRequest(c, configured, configured.Mode))) ||
-		(configured.ProbeBlockEnabled && (configured.ProbeIncludeAdmins || contextInt(c, "role") < common.RoleAdminUser))
+		(wordlistEnabled && setting.ShouldCheckPromptSensitive() || auditEnabled && PromptAuditAppliesToRequestForModel(c, configured, configured.Mode, modelName))) ||
+		(auditEnabled && configured.ProbeBlockEnabled && (configured.ProbeIncludeAdmins || contextInt(c, "role") < common.RoleAdminUser))
 }
 
 // PromptAuditUnavailableError is the fail-closed response when an enforced
@@ -463,7 +513,7 @@ func ReinspectPromptAfterRequestProcessing(c *gin.Context, request PromptAuditRe
 // leave no audit row behind. Callers must run InspectPrompt first: that call
 // prepares the grouping identity the deferred row keeps.
 func DeferPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
-	if c == nil || !prompt_audit_setting.GetSetting().RecordAll {
+	if c == nil || !PromptAuditRecordAllEnabled(c, request.Model) {
 		return
 	}
 	if _, exists := c.Get(promptAuditPendingStoredKey); exists {
@@ -477,7 +527,7 @@ func DeferPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
 // that request-processing hooks leave for the provider. It keeps the arrival
 // grouping identity, while replacing the content and protocol metadata.
 func ReplaceDeferredPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
-	if c == nil || !prompt_audit_setting.GetSetting().RecordAll {
+	if c == nil || !PromptAuditRecordAllEnabled(c, request.Model) {
 		return
 	}
 	value, exists := c.Get(promptAuditPendingStoredKey)
@@ -532,7 +582,7 @@ func CommitPromptAuditStored(c *gin.Context) {
 // never claims it, and the listing reads it as stored only.
 func RecordPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
 	setting := prompt_audit_setting.GetSetting()
-	if !setting.RecordAll {
+	if !PromptAuditRecordAllEnabled(c, request.Model) {
 		return
 	}
 	request = preparePromptAuditRequest(c, request)
@@ -581,7 +631,7 @@ func RecordOutputAuditUnavailable(c *gin.Context, request PromptAuditRequest, fa
 		DeliveryStatus: request.DeliveryStatus, CoverageComplete: request.CoverageComplete,
 		ActualAction: PromptAuditActionUnavailable,
 	}
-	if !PromptAuditAppliesToRequest(c, setting, setting.OutputMode) {
+	if !PromptAuditAppliesToReply(c, setting) {
 		result.Enabled = false
 		return result
 	}
@@ -741,6 +791,7 @@ func TestPromptAuditPolicy(ctx context.Context, direction string, snapshot dto.P
 }
 
 func checkPromptAuditWithSetting(c *gin.Context, request PromptAuditRequest, setting prompt_audit_setting.PromptAuditSetting) (PromptAuditResult, *hosttypes.NewAPIError) {
+	ApplyPromptAuditPluginScopes(c, &request)
 	request = preparePromptAuditRequest(c, request)
 	direction := strings.ToLower(strings.TrimSpace(request.Direction))
 	if direction == "" {
@@ -751,13 +802,22 @@ func checkPromptAuditWithSetting(c *gin.Context, request PromptAuditRequest, set
 		mode = setting.OutputMode
 	}
 	result := PromptAuditResult{Mode: mode, ConfigVersion: setting.ConfigVersion, InspectionType: "model", Direction: direction, DeliveryStatus: request.DeliveryStatus, CoverageComplete: request.CoverageComplete}
+	if request.SkipModelAudit {
+		result.Outcome = "skipped_plugin_scope"
+		AttachPromptAuditResult(c, result)
+		return result, nil
+	}
 	if request.Wordlist != nil {
 		result.InspectionType, result.Wordlist = "wordlist_model", request.Wordlist
 	}
 	if direction == PromptAuditDirectionInput {
 		result.CoverageComplete = !request.CoverageIncomplete && !request.MediaCoverageIncomplete
 	}
-	if !PromptAuditAppliesToRequest(c, setting, mode) {
+	applies := PromptAuditAppliesToRequest(c, setting, mode)
+	if direction == PromptAuditDirectionOutput {
+		applies = PromptAuditAppliesToReply(c, setting)
+	}
+	if !applies {
 		AttachPromptAuditResult(c, result)
 		return result, nil
 	}

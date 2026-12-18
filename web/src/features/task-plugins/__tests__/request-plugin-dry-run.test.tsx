@@ -59,6 +59,25 @@ const plugins: TaskPluginOption[] = [
     transform: true,
   },
 ]
+const nativeAuditInstance: RequestPluginInstance = {
+  id: 'rp_native001',
+  name: 'Prompt audit',
+  plugin: 'prompt-audit',
+  enabled: true,
+  global: true,
+  groups: [],
+  models: [],
+  config: {},
+}
+const nativeAuditPlugin: TaskPluginOption = {
+  key: 'prompt-audit',
+  name: 'Prompt audit',
+  models: [],
+  task: false,
+  provider: false,
+  transform: true,
+  native_hooks: ['prompt_input', 'prompt_output', 'prompt_record'],
+}
 
 let client: QueryClient
 afterEach(() => {
@@ -67,7 +86,13 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function renderDryRun(result: RequestPluginDryRunResult) {
+function renderDryRun(
+  result: RequestPluginDryRunResult,
+  options?: {
+    instances?: RequestPluginInstance[]
+    plugins?: TaskPluginOption[]
+  }
+) {
   const post = vi
     .spyOn(api, 'post')
     .mockResolvedValue({ data: { success: true, data: result } })
@@ -80,8 +105,8 @@ function renderDryRun(result: RequestPluginDryRunResult) {
       <RequestPluginDryRunDialog
         open
         onOpenChange={() => undefined}
-        instances={instances}
-        plugins={plugins}
+        instances={options?.instances ?? instances}
+        plugins={options?.plugins ?? plugins}
         groups={['default', 'vip']}
       />
     </QueryClientProvider>
@@ -147,6 +172,20 @@ test('a dry run sends the sample request and shows the refusal with each step', 
   expect(step).toHaveTextContent('Refused')
   expect(step).toHaveTextContent('kw1 (keyword) × 2')
   expect(step).toHaveTextContent('3 ms')
+})
+
+test('explains when the dry run skips host-managed policy hooks', () => {
+  renderDryRun(
+    { rejected: null, failed: null, steps: [], body: {} },
+    {
+      instances: [...instances, nativeAuditInstance],
+      plugins: [...plugins, nativeAuditPlugin],
+    }
+  )
+
+  expect(screen.getByRole('note')).toHaveTextContent(
+    'Dry run uses enabled JavaScript request and reply hooks only. Host-managed policy hooks and final reports are not simulated.'
+  )
 })
 
 test('a Gemini model with a slash stays within one dry-run path segment', async () => {

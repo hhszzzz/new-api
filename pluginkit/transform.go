@@ -106,9 +106,10 @@ func decodeTransformScope(value any) (*TransformScope, error) {
 	return scope, nil
 }
 
-// HasTransformPart reports whether the plugin exports a stage hook.
+// HasTransformPart reports whether the plugin has a request-processing part,
+// either JavaScript stage hooks or a host-owned native implementation.
 func (m Meta) HasTransformPart() bool {
-	return len(m.transformHooks) > 0
+	return len(m.transformHooks) > 0 || m.nativeRequestPart
 }
 
 // TransformHooks returns the stage hooks the plugin exports, in
@@ -123,6 +124,23 @@ func (m Meta) TransformHooks() []string {
 // nil when it has no request processing part.
 func (p *LoadedPlugin) TransformHooks() []string {
 	return p.Meta.TransformHooks()
+}
+
+// HostHooks returns the lifecycle hooks of a native request-processing plugin.
+// JavaScript plugins have no host hooks.
+func (m Meta) HostHooks() []string {
+	return slices.Clone(m.hostHooks)
+}
+
+// HostHooks returns the lifecycle hooks of a native request-processing plugin.
+func (p *LoadedPlugin) HostHooks() []string {
+	return p.Meta.HostHooks()
+}
+
+// HasHostHook reports whether a native request-processing plugin participates
+// in hook.
+func (p *LoadedPlugin) HasHostHook(hook string) bool {
+	return p != nil && p.IsNative() && slices.Contains(p.Meta.hostHooks, hook)
 }
 
 type TransformChannel struct {
@@ -230,6 +248,81 @@ type TransformResult struct {
 	// Notice is the plugin's plain explanation of what it did, which the host
 	// shows users in the log; nil when absent.
 	Notice LocalizedText
+}
+
+const (
+	// NativeHookCandidate runs while the host evaluates a concrete channel.
+	NativeHookCandidate = "candidate"
+	// NativeHookRelay runs after the host selected a channel and before it relays.
+	NativeHookRelay = "relay"
+	// NativeHookPromptInput runs after channel selection and before upstream use.
+	NativeHookPromptInput = "prompt_input"
+	// NativeHookPromptOutput inspects model output before client delivery.
+	NativeHookPromptOutput = "prompt_output"
+	// NativeHookPromptRecord writes the host's prompt audit record.
+	NativeHookPromptRecord = "prompt_record"
+)
+
+var nativeRequestHostHooks = []string{
+	NativeHookCandidate, NativeHookRelay, NativeHookPromptInput,
+	NativeHookPromptOutput, NativeHookPromptRecord,
+}
+
+// NativeRequestPluginHandler validates host-owned request plugin settings.
+// Runtime capabilities are supplied by the optional native policy interfaces
+// below, rather than by pretending the plugin exports JavaScript hooks.
+type NativeRequestPluginHandler interface {
+	ValidateConfig(json.RawMessage) (json.RawMessage, error)
+}
+
+// NativeCandidatePolicyHandler is an optional host hook for channel candidate
+// filtering. It receives the request-plugin instance scope like other hooks.
+type NativeCandidatePolicyHandler interface {
+	Candidate(context.Context, NativeCandidateContext) (NativePolicyResult, error)
+}
+
+// NativeRelayPolicyHandler is an optional hook for checks that need the
+// selected channel and authenticated relay identity, such as distribution
+// risk. It runs at the same point where the legacy host check used to run.
+type NativeRelayPolicyHandler interface {
+	Relay(context.Context, NativeRelayContext) (NativePolicyResult, error)
+}
+
+type NativeRelayContext struct {
+	Host           any
+	UserID         int
+	TokenID        int
+	IP             string
+	UserAgent      string
+	SessionID      string
+	Plugin         string
+	InstanceID     string
+	InstanceName   string
+	InstanceConfig json.RawMessage
+}
+
+type NativeCandidateContext struct {
+	Host           any
+	Channel        any
+	Features       any
+	Group          string
+	Path           string
+	Model          string
+	Format         string
+	ChannelID      int
+	ChannelType    int
+	UpstreamModel  string
+	Plugin         string
+	InstanceID     string
+	InstanceName   string
+	InstanceConfig json.RawMessage
+}
+
+type NativePolicyResult struct {
+	Allowed bool
+	Code    string
+	Message string
+	Release func()
 }
 
 // Classes of a TransformError.

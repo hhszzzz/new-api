@@ -6,11 +6,13 @@ import (
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/service/channelcompat"
 	"github.com/QuantumNous/new-api/service/clientpolicy"
@@ -28,7 +30,7 @@ type autoProtocolAttempt struct {
 	RetryPending           bool
 }
 
-func BuildChannelCandidateFilter(c *gin.Context, modelName string) model.ChannelCandidateFilter {
+func BuildChannelCandidateFilter(c *gin.Context, modelName string, groups ...string) model.ChannelCandidateFilter {
 	if c == nil || c.Request == nil || c.Request.URL == nil {
 		return nil
 	}
@@ -38,8 +40,31 @@ func BuildChannelCandidateFilter(c *gin.Context, modelName string) model.Channel
 	modelName = strings.TrimSpace(modelName)
 	client := requestClient(c)
 	bridgeClassifierOwnsProtocolFiltering := protocol == channelcompat.ProtocolResponses || protocol == channelcompat.ProtocolMessages
+	protocolManaged := requestplugin.NativePluginManaged(c, "protocol-policy")
+	group := requestPluginGroup(c)
+	if len(groups) > 0 {
+		group = groups[0]
+	}
 	return func(channel *model.Channel) bool {
-		if !clientpolicy.IsChannelAllowed(channel, client) {
+		pluginFormat := string(protocol)
+		_, pinnedEndpoint := pinnedEndpointCandidateForChannel(c, channel, c.GetString("expected_task_plugin_key"))
+		if pinnedEndpoint || providerPluginChannelServesRequest(channel, requestPath, modelName) {
+			pluginFormat = ""
+		}
+		candidateGroup := group
+		if group == "auto" {
+			if resolvedGroup := requestPluginGroup(c); resolvedGroup != "" && resolvedGroup != "auto" {
+				candidateGroup = resolvedGroup
+			}
+		}
+		now := time.Now()
+		if channel.IsQuotaCoolingForModel(candidateGroup, modelName, now) || !channel.HasQuotaCredentialForModel(candidateGroup, modelName, now) {
+			return false
+		}
+		if !requestplugin.NativeCandidate(c, channel, pluginFormat, modelName, "", features, candidateGroup) {
+			return false
+		}
+		if !requestplugin.NativePluginManaged(c, "client-policy") && !clientpolicy.IsChannelAllowed(channel, client) {
 			// Remember that a candidate existed but the client policy removed it,
 			// so an empty result can be explained instead of reported as a plain
 			// "no available channel". Allow-list policies also contribute the
@@ -64,14 +89,23 @@ func BuildChannelCandidateFilter(c *gin.Context, modelName string) model.Channel
 		if providerPluginChannelServesRequest(channel, requestPath, modelName) {
 			return true
 		}
-		if bridgeClassifierOwnsProtocolFiltering {
+		if bridgeClassifierOwnsProtocolFiltering && !protocolManaged {
 			return true
+		}
+		if protocolManaged {
+			if requestplugin.NativePluginApplies(c, "protocol-policy", requestplugin.StageIngress, candidateGroup, modelName, channel.Type, channel.GetSetting().RequestPlugins) {
+				return true
+			}
+			plans := channelcompat.PlansForRequest(channel, protocol, modelName, requestPath, features)
+			return slices.ContainsFunc(plans, func(plan channelcompat.ProtocolPlan) bool {
+				return plan.Status == channelcompat.StatusNative
+			})
 		}
 		return protocol == "" || channelcompat.PlanForRequest(channel, protocol, modelName, requestPath, features).Status != channelcompat.StatusIncompatible
 	}
 }
 
-func BuildChannelCandidateClassifier(c *gin.Context, modelName string) model.ChannelCandidateClassifier {
+func BuildChannelCandidateClassifier(c *gin.Context, modelName string, groups ...string) model.ChannelCandidateClassifier {
 	if c == nil || c.Request == nil || c.Request.URL == nil {
 		return nil
 	}
@@ -82,6 +116,11 @@ func BuildChannelCandidateClassifier(c *gin.Context, modelName string) model.Cha
 	requestPath := c.Request.URL.Path
 	features := requestProtocolFeatures(c, protocol)
 	modelName = strings.TrimSpace(modelName)
+	group := requestPluginGroup(c)
+	if len(groups) > 0 {
+		group = groups[0]
+	}
+	protocolManaged := requestplugin.NativePluginManaged(c, "protocol-policy")
 	return func(channel *model.Channel) model.ChannelCandidateClass {
 		if _, matched := pinnedEndpointCandidateForChannel(c, channel, c.GetString("expected_task_plugin_key")); matched {
 			return model.ChannelCandidateNative
@@ -89,8 +128,25 @@ func BuildChannelCandidateClassifier(c *gin.Context, modelName string) model.Cha
 		if providerPluginChannelServesRequest(channel, requestPath, modelName) {
 			return model.ChannelCandidateNative
 		}
+		candidateGroup := group
+		if group == "auto" {
+			if resolvedGroup := requestPluginGroup(c); resolvedGroup != "" && resolvedGroup != "auto" {
+				candidateGroup = resolvedGroup
+			}
+		}
+		if !requestplugin.NativeCandidate(c, channel, string(protocol), modelName, "", features, candidateGroup) {
+			return model.ChannelCandidateIncompatible
+		}
 		plans := channelcompat.PlansForRequest(channel, protocol, modelName, requestPath, features)
 		if len(plans) == 0 {
+			return model.ChannelCandidateIncompatible
+		}
+		if protocolManaged && !requestplugin.NativePluginApplies(c, "protocol-policy", requestplugin.StageIngress, candidateGroup, modelName, channel.Type, channel.GetSetting().RequestPlugins) {
+			for _, plan := range plans {
+				if plan.Status == channelcompat.StatusNative {
+					return model.ChannelCandidateNative
+				}
+			}
 			return model.ChannelCandidateIncompatible
 		}
 		plan := plans[0]
@@ -176,8 +232,55 @@ func requestClient(c *gin.Context) string {
 	return identity.Client
 }
 
+func requestPluginGroup(c *gin.Context) string {
+	if group := common.GetContextKeyString(c, constant.ContextKeyAutoGroup); group != "" {
+		return group
+	}
+	return common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+}
+
 func groupAllowsRequestClient(c *gin.Context, group string) bool {
-	return clientpolicy.IsGroupAllowed(group, requestClient(c))
+	return RequestPluginGroupAllowsClient(c, group, common.GetContextKeyString(c, constant.ContextKeyOriginalModel), "")
+}
+
+// RequestPluginGroupAllowsClient applies the managed client-policy plugin to a
+// group check. An unmanaged installation retains the legacy policy behavior.
+func RequestPluginGroupAllowsClient(c *gin.Context, group, modelName, client string) bool {
+	clientWasSpecified := client != ""
+	if client == "" {
+		client = requestClient(c)
+	}
+	if c != nil && requestplugin.NativePluginManaged(c, "client-policy") {
+		if clientWasSpecified {
+			if !requestplugin.NativePluginApplies(c, "client-policy", requestplugin.StageIngress, group, modelName, 0, nil) {
+				return true
+			}
+			return clientpolicy.IsGroupAllowed(group, client)
+		}
+		return requestplugin.NativeCandidate(c, nil, "", modelName, "", nil, group)
+	}
+	return clientpolicy.IsGroupAllowed(group, client)
+}
+
+// RequestPluginChannelAllowsClient applies the group and channel checks at
+// channel scope, including instances bound directly to that channel.
+func RequestPluginChannelAllowsClient(c *gin.Context, channel *model.Channel, group, modelName, client string) bool {
+	if channel == nil {
+		return false
+	}
+	clientWasSpecified := client != ""
+	if client == "" {
+		client = requestClient(c)
+	}
+	if c != nil && requestplugin.NativePluginManaged(c, "client-policy") {
+		if !requestplugin.NativePluginApplies(c, "client-policy", requestplugin.StageIngress, group, modelName, channel.Type, channel.GetSetting().RequestPlugins) {
+			return true
+		}
+		if !clientWasSpecified {
+			return requestplugin.NativeCandidate(c, channel, "", modelName, "", nil, group)
+		}
+	}
+	return clientpolicy.IsGroupAllowed(group, client) && clientpolicy.IsChannelAllowed(channel, client)
 }
 
 func applySelectedChannelCompatibility(c *gin.Context, channel *model.Channel, modelName string) error {
@@ -186,7 +289,17 @@ func applySelectedChannelCompatibility(c *gin.Context, channel *model.Channel, m
 	}
 	c.Request = c.Request.WithContext(relayconvert.WithProtocolBridgeContext(c.Request.Context()))
 	common.SetContextKey(c, constant.ContextKeyProtocolResponseStreamState, nil)
-	if !clientpolicy.IsChannelAllowed(channel, requestClient(c)) {
+	protocol := channelcompat.DetectRequestProtocol(c.Request.URL.Path)
+	pluginFormat := string(protocol)
+	_, pinnedEndpoint := pinnedEndpointCandidateForChannel(c, channel, c.GetString("expected_task_plugin_key"))
+	if pinnedEndpoint || providerPluginChannelServesRequest(channel, c.Request.URL.Path, modelName) {
+		pluginFormat = ""
+	}
+	features := requestProtocolFeatures(c, protocol)
+	if !requestplugin.NativeCandidate(c, channel, pluginFormat, modelName, "", features, requestPluginGroup(c)) {
+		return fmt.Errorf("request policy plugin rejected the request")
+	}
+	if !requestplugin.NativePluginManaged(c, "client-policy") && !clientpolicy.IsChannelAllowed(channel, requestClient(c)) {
 		return fmt.Errorf("channel %d does not accept requests from %s", channel.Id, clientpolicy.DisplayName(requestClient(c)))
 	}
 	if _, matched := pinnedEndpointCandidateForChannel(c, channel, c.GetString("expected_task_plugin_key")); matched {
@@ -196,7 +309,6 @@ func applySelectedChannelCompatibility(c *gin.Context, channel *model.Channel, m
 		common.SetContextKey(c, constant.ContextKeyProtocolPlan, nil)
 		return nil
 	}
-	protocol := channelcompat.DetectRequestProtocol(c.Request.URL.Path)
 	if protocol == "" {
 		return nil
 	}
@@ -205,7 +317,17 @@ func applySelectedChannelCompatibility(c *gin.Context, channel *model.Channel, m
 		common.SetContextKey(c, constant.ContextKeyProtocolPlan, nil)
 		return nil
 	}
-	plans := channelcompat.PlansForRequest(channel, protocol, modelName, c.Request.URL.Path, requestProtocolFeatures(c, protocol))
+	plans := channelcompat.PlansForRequest(channel, protocol, modelName, c.Request.URL.Path, features)
+	if requestplugin.NativePluginManaged(c, "protocol-policy") && !requestplugin.NativePluginApplies(c, "protocol-policy", requestplugin.StageIngress, requestPluginGroup(c), modelName, channel.Type, channel.GetSetting().RequestPlugins) {
+		for _, nativePlan := range plans {
+			if nativePlan.Status == channelcompat.StatusNative {
+				common.SetContextKey(c, constant.ContextKeyProtocolAutoAttempt, nil)
+				setProtocolPlanContext(c, protocol, nativePlan)
+				return nil
+			}
+		}
+		return fmt.Errorf("channel %d does not support native %s requests for model %s", channel.Id, protocol, modelName)
+	}
 	plan := plans[0]
 	if plan.SelectionMode == hostdto.ProtocolSelectionModeAuto && plan.Status != channelcompat.StatusIncompatible {
 		plan = selectAutomaticProtocolPlan(c, channel, plans)
@@ -225,13 +347,17 @@ func applySelectedChannelCompatibility(c *gin.Context, channel *model.Channel, m
 			reason,
 		)
 	}
+	setProtocolPlanContext(c, protocol, plan)
+	return nil
+}
+
+func setProtocolPlanContext(c *gin.Context, protocol channelcompat.Protocol, plan channelcompat.ProtocolPlan) {
 	common.SetContextKey(c, constant.ContextKeyRequestProtocol, string(protocol))
 	common.SetContextKey(c, constant.ContextKeyUpstreamProtocol, string(plan.UpstreamProtocol))
 	common.SetContextKey(c, constant.ContextKeyProtocolConverter, plan.RequestConverter)
 	common.SetContextKey(c, constant.ContextKeyProtocolLossyConversion, strings.Join(plan.LossyContentTypes, ","))
 	common.SetContextKey(c, constant.ContextKeyProtocolStateMode, plan.StateMode)
 	common.SetContextKey(c, constant.ContextKeyProtocolPlan, plan)
-	return nil
 }
 
 func selectAutomaticProtocolPlan(c *gin.Context, channel *model.Channel, plans []channelcompat.ProtocolPlan) channelcompat.ProtocolPlan {

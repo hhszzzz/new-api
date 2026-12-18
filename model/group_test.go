@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -505,9 +506,24 @@ func TestGroupRegistryMigratesLegacySchemaAndMutatesGroupsOnSQLDialects(t *testi
 				Groups: []string{"vip", "team"}, Models: []string{}, Config: []byte(`{}`),
 			}})
 			require.NoError(t, err)
-			require.NoError(t, db.Create(&Option{
-				Key: request_plugin_setting.InstancesOption, Value: string(requestPluginInstances),
-			}).Error)
+			var requestPluginOption Option
+			requestPluginErr := db.Where(commonKeyCol+" = ?", request_plugin_setting.InstancesOption).First(&requestPluginOption).Error
+			if errors.Is(requestPluginErr, gorm.ErrRecordNotFound) {
+				require.NoError(t, db.Create(&Option{
+					Key: request_plugin_setting.InstancesOption, Value: string(requestPluginInstances),
+				}).Error)
+			} else {
+				require.NoError(t, requestPluginErr)
+				var instances request_plugin_setting.Instances
+				require.NoError(t, common.UnmarshalJsonStr(requestPluginOption.Value, &instances))
+				instances = append(instances, request_plugin_setting.Instance{
+					ID: "rp_group_dialect", Name: "Dialect policy", Plugin: "request-filter", Enabled: true,
+					Groups: []string{"vip", "team"}, Models: []string{}, Config: []byte(`{}`),
+				})
+				encoded, encodeErr := common.Marshal(instances)
+				require.NoError(t, encodeErr)
+				require.NoError(t, db.Model(&Option{}).Where(commonKeyCol+" = ?", request_plugin_setting.InstancesOption).Update("value", string(encoded)).Error)
+			}
 
 			require.NoError(t, RenameGroup("vip", Group{
 				Name:        "premium",
@@ -533,12 +549,18 @@ func TestGroupRegistryMigratesLegacySchemaAndMutatesGroupsOnSQLDialects(t *testi
 			var chats Option
 			require.NoError(t, db.First(&chats, commonKeyCol+" = ?", "Chats").Error)
 			assert.JSONEq(t, `[{"Public":"https://public.example"},{"Team only":{"url":"https://team.example","groups":[" team "]}},{"Shared":{"url":"https://shared.example","groups":["premium","team"]}}]`, chats.Value)
-			var requestPluginOption Option
 			require.NoError(t, db.First(&requestPluginOption, commonKeyCol+" = ?", request_plugin_setting.InstancesOption).Error)
 			var renamedRequestPluginInstances request_plugin_setting.Instances
 			require.NoError(t, common.UnmarshalJsonStr(requestPluginOption.Value, &renamedRequestPluginInstances))
-			require.Len(t, renamedRequestPluginInstances, 1)
-			assert.Equal(t, []string{"premium", "team"}, renamedRequestPluginInstances[0].Groups)
+			var renamedDialectInstance *request_plugin_setting.Instance
+			for index := range renamedRequestPluginInstances {
+				if renamedRequestPluginInstances[index].ID == "rp_group_dialect" {
+					renamedDialectInstance = &renamedRequestPluginInstances[index]
+					break
+				}
+			}
+			require.NotNil(t, renamedDialectInstance)
+			assert.Equal(t, []string{"premium", "team"}, renamedDialectInstance.Groups)
 			require.ErrorIs(t, DeleteGroup("team"), ErrGroupHasSubscriptions)
 			require.NoError(t, db.Unscoped().Delete(&subscriptionCode).Error)
 			require.NoError(t, DeleteGroup("team"))
@@ -584,7 +606,14 @@ func TestGroupRegistryMigratesLegacySchemaAndMutatesGroupsOnSQLDialects(t *testi
 			}
 			require.NoError(t, db.First(&requestPluginOption, commonKeyCol+" = ?", request_plugin_setting.InstancesOption).Error)
 			require.NoError(t, common.UnmarshalJsonStr(requestPluginOption.Value, &renamedRequestPluginInstances))
-			assert.Equal(t, []string{"premium"}, renamedRequestPluginInstances[0].Groups)
+			var dialectGroups []string
+			for _, instance := range renamedRequestPluginInstances {
+				if instance.ID == "rp_group_dialect" {
+					dialectGroups = instance.Groups
+					break
+				}
+			}
+			assert.Equal(t, []string{"premium"}, dialectGroups)
 			groups, err := ListGroups()
 			require.NoError(t, err)
 			require.Len(t, groups, 3)

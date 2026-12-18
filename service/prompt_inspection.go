@@ -16,12 +16,16 @@ import (
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	goahocorasick "github.com/anknown/ahocorasick"
 	"github.com/gin-gonic/gin"
@@ -88,6 +92,69 @@ func RefreshPromptWordlists() error {
 	}
 	promptWordlists.Store(next)
 	return nil
+}
+
+func PromptRequestPluginEnabled(c *gin.Context, key, hook, modelName string) bool {
+	if !PromptRequestPluginApplies(c, key, modelName) {
+		return false
+	}
+	snapshot := requestPluginConfigSnapshot(c)
+	if !snapshot.IsPluginManaged(key) {
+		return true
+	}
+	plugin, ok := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(key)
+	return ok && plugin.HasHostHook(hook)
+}
+
+const (
+	PromptPluginInputHook  = jsplugin.NativeHookPromptInput
+	PromptPluginOutputHook = jsplugin.NativeHookPromptOutput
+	PromptPluginRecordHook = jsplugin.NativeHookPromptRecord
+)
+
+// PromptRequestPluginApplies checks the request plugin instance scope without
+// requiring a JavaScript stage hook. Host-owned audits may be executed by the
+// existing audit pipeline while their lifecycle remains controlled by the
+// plugin instance.
+func PromptRequestPluginApplies(c *gin.Context, key, modelName string) bool {
+	snapshot := requestPluginConfigSnapshot(c)
+	if !snapshot.IsPluginManaged(key) {
+		return true
+	}
+	plugin, ok := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(key)
+	if !ok || !plugin.IsNative() {
+		return false
+	}
+	var bound []string
+	if channelSetting, exists := common.GetContextKeyType[hostdto.ChannelSettings](c, constant.ContextKeyChannelSetting); exists {
+		bound = channelSetting.RequestPlugins
+	}
+	return snapshot.Applies(key, effectivePromptAuditGroup(c), modelName, common.GetContextKeyInt(c, constant.ContextKeyChannelType), bound)
+}
+
+func requestPluginConfigSnapshot(c *gin.Context) *request_plugin_setting.Snapshot {
+	if c == nil {
+		return request_plugin_setting.GetSnapshot()
+	}
+	if snapshot, ok := common.GetContextKeyType[*request_plugin_setting.Snapshot](c, constant.ContextKeyRequestPluginSnapshot); ok && snapshot != nil {
+		return snapshot
+	}
+	snapshot := request_plugin_setting.GetSnapshot()
+	common.SetContextKey(c, constant.ContextKeyRequestPluginSnapshot, snapshot)
+	return snapshot
+}
+
+func ApplyPromptAuditPluginScopes(c *gin.Context, request *PromptAuditRequest) {
+	if request == nil {
+		return
+	}
+	if request.Direction == PromptAuditDirectionOutput {
+		request.SkipModelAudit = !PromptRequestPluginEnabled(c, "prompt-audit", PromptPluginOutputHook, request.Model)
+		request.SkipWordlists = true
+		return
+	}
+	request.SkipModelAudit = !PromptRequestPluginEnabled(c, "prompt-audit", PromptPluginInputHook, request.Model)
+	request.SkipWordlists = !PromptRequestPluginEnabled(c, "prompt-wordlists", PromptPluginInputHook, request.Model)
 }
 
 func compilePromptWordlists() error {
@@ -379,13 +446,17 @@ func InspectPrompt(c *gin.Context, request PromptAuditRequest) (PromptAuditResul
 	request = preparePromptAuditRequest(c, request)
 	configured := prompt_audit_setting.GetSetting()
 	group := effectivePromptAuditGroup(c)
-	auditConfigured := PromptAuditAppliesToRequest(c, configured, configured.Mode)
-	auditEnabled := auditConfigured || setting.ShouldCheckPromptSensitive()
-
 	direction := strings.ToLower(strings.TrimSpace(request.Direction))
 	if direction == "" {
 		direction = PromptAuditDirectionInput
 	}
+	mode := configured.Mode
+	if direction == PromptAuditDirectionOutput {
+		mode = configured.OutputMode
+	}
+	auditConfigured := !request.SkipModelAudit && !PromptAuditAdminExempt(c, configured) && configured.AppliesToGroupForMode(group, mode)
+	auditEnabled := auditConfigured || !request.SkipWordlists && setting.ShouldCheckPromptSensitive()
+
 	if direction == PromptAuditDirectionInput {
 		setPromptAuditSnapshotBaseline(c, request.Snapshot)
 	}
@@ -447,7 +518,7 @@ func InspectPrompt(c *gin.Context, request PromptAuditRequest) (PromptAuditResul
 	probeGate := ""
 	var probeScores map[string]float64
 	var probeEndpointID, probeEndpointModel string
-	if direction == PromptAuditDirectionInput && configured.ProbeBlockEnabled && !probeExempt {
+	if direction == PromptAuditDirectionInput && !request.SkipModelAudit && configured.ProbeBlockEnabled && !probeExempt {
 		// The probe judgement reads the text as the client sent it: an expanded
 		// blob decodes to something long, and only the raw turn is what the
 		// caller literally sent as its whole request.
@@ -508,14 +579,18 @@ func InspectPrompt(c *gin.Context, request PromptAuditRequest) (PromptAuditResul
 	}
 	if direction == PromptAuditDirectionInput && request.MediaCoverageIncomplete {
 		userPolicy := configured.PolicyFor(dto.PromptScopeUser)
-		blockingModelAudit := auditConfigured && configured.Mode == prompt_audit_setting.ModeBlocking &&
+		blockingModelAudit := !request.SkipModelAudit && auditConfigured && configured.Mode == prompt_audit_setting.ModeBlocking &&
 			(userPolicy.ModelAudit && configured.InspectAttachments || configured.InspectImages)
-		blockingWordlist := promptAuditWordlistBlocksScope(dto.PromptScopeUser, configured)
+		blockingWordlist := !request.SkipWordlists && promptAuditWordlistBlocksScope(dto.PromptScopeUser, configured)
 		if blockingModelAudit || blockingWordlist {
 			return failPromptAuditMediaCoverage(c, request, configured)
 		}
 	}
-	match, err := matchPromptWordlists(wordlistSnapshot, configured)
+	var match *PromptWordlistMatch
+	var err error
+	if !request.SkipWordlists {
+		match, err = matchPromptWordlists(wordlistSnapshot, configured)
+	}
 
 	// A request that generates nothing (a token count) is held to the wordlist
 	// gate alone: that gate is local and keeps listed text from reaching the
@@ -523,7 +598,7 @@ func InspectPrompt(c *gin.Context, request PromptAuditRequest) (PromptAuditResul
 	// capacity on every counting step and turn its limits into refused counts.
 	// The text is audited in full by the request that generates from it. Only a
 	// block match stops a count; nothing is recorded for one that passes.
-	if request.WordlistOnly && err == nil && (match == nil || match.Action != prompt_audit_setting.WordlistActionBlock) {
+	if request.WordlistOnly && err == nil && (request.SkipWordlists || match == nil || match.Action != prompt_audit_setting.WordlistActionBlock) {
 		return PromptAuditResult{Enabled: auditEnabled, Mode: configured.Mode, Direction: direction, ConfigVersion: configured.ConfigVersion, Outcome: "skipped_wordlist_only"}, nil
 	}
 

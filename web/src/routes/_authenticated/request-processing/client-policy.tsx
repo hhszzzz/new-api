@@ -18,20 +18,14 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
-import { RequestProcessing } from '@/features/request-processing'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
-
-function RequestProcessingClientPolicyRoute() {
-  return <RequestProcessing initialBuiltin='client-policy' />
-}
-
 export const Route = createFileRoute(
   '/_authenticated/request-processing/client-policy'
 )({
   beforeLoad: () => {
-    const { auth } = useAuthStore.getState()
-    if (auth.user?.role !== ROLE.SUPER_ADMIN) throw redirect({ to: '/403' })
+    throw redirect({
+      to: '/system-settings/security/$section',
+      params: { section: 'client-policy' },
+      replace: true,
+    })
   },
-  component: RequestProcessingClientPolicyRoute,
 })

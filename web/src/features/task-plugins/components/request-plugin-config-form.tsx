@@ -16,8 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
 import { Wand2 } from 'lucide-react'
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -57,10 +58,63 @@ export function RequestPluginConfigForm(props: RequestPluginConfigFormProps) {
   const properties = props.schema?.properties ?? {}
   const entries = Object.entries(properties)
   if (entries.length === 0) {
+    let settingsLink: ReactNode = null
+    const linkClassName =
+      'text-primary text-sm font-medium underline-offset-4 hover:underline'
+    switch (props.pluginKey) {
+      case 'protocol-policy':
+        settingsLink = (
+          <Link
+            to='/system-settings/models/$section'
+            params={{ section: 'protocols' }}
+            className={linkClassName}
+          >
+            {t('Configure')}
+          </Link>
+        )
+        break
+      case 'client-policy':
+        settingsLink = (
+          <Link
+            to='/system-settings/security/$section'
+            params={{ section: 'client-policy' }}
+            className={linkClassName}
+          >
+            {t('Configure')}
+          </Link>
+        )
+        break
+      case 'prompt-audit':
+        settingsLink = (
+          <Link to='/prompt-audit/settings' className={linkClassName}>
+            {t('Configure')}
+          </Link>
+        )
+        break
+      case 'prompt-wordlists':
+        settingsLink = (
+          <Link to='/prompt-audit/wordlists' className={linkClassName}>
+            {t('Configure')}
+          </Link>
+        )
+        break
+      case 'distribution-risk':
+        settingsLink = (
+          <Link to='/distribution-risk/settings' className={linkClassName}>
+            {t('Configure')}
+          </Link>
+        )
+        break
+    }
     return (
-      <p className='text-muted-foreground text-sm'>
-        {t('This plugin has no settings.')}
-      </p>
+      <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3.5'>
+        <p className='text-muted-foreground text-sm'>
+          {settingsLink
+            ? t('This plugin uses host-managed policy settings.')
+            : t('This plugin has no settings.')}
+        </p>
+        {settingsLink}
+      </div>
     )
   }
   const required = new Set(props.schema?.required ?? [])

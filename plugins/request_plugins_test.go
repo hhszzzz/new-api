@@ -261,6 +261,36 @@ func TestRequestRedactPlugin(t *testing.T) {
 		}`, patched)
 	})
 
+	t.Run("redacts text in tool arguments and results", func(t *testing.T) {
+		body := `{
+			"model": "gpt-test",
+			"messages": [{
+				"content": [{"type": "tool_use", "input": {"email": "a@example.com"}}],
+				"tool_calls": [{"function": {"arguments": "{\"email\":\"b@example.com\"}"}}]
+			}],
+			"input": [{"type": "function_call", "arguments": "{\"email\":\"c@example.com\"}"}],
+			"contents": [{"parts": [
+				{"functionCall": {"args": {"email": "d@example.com"}}},
+				{"functionResponse": {"response": {"email": "e@example.com"}}}
+			]}]
+		}`
+		result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: 5}}, result.Findings)
+		patched, _ := applyEffects(t, body, result)
+		assert.JSONEq(t, `{
+			"model": "gpt-test",
+			"messages": [{
+				"content": [{"type": "tool_use", "input": {"email": "[REDACTED]"}}],
+				"tool_calls": [{"function": {"arguments": "{\"email\":\"[REDACTED]\"}"}}]
+			}],
+			"input": [{"type": "function_call", "arguments": "{\"email\":\"[REDACTED]\"}"}],
+			"contents": [{"parts": [
+				{"functionCall": {"args": {"email": "[REDACTED]"}}},
+				{"functionResponse": {"response": {"email": "[REDACTED]"}}}
+			]}]
+		}`, patched)
+	})
+
 	t.Run("saving compiles every custom rule", func(t *testing.T) {
 		plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
 		require.True(t, found)
@@ -652,6 +682,8 @@ func TestReplyOptionOffDryRun(t *testing.T) {
 func TestAutoReasoningDefaultRules(t *testing.T) {
 	plugin, found := jsplugin.DefaultRegistry.Generation().Get("auto-reasoning")
 	require.True(t, found)
+	_, err := plugin.ValidateConfig(json.RawMessage(`{"minEffort":"high","maxEffort":"low"}`))
+	require.ErrorContains(t, err, "Lowest effort must not exceed highest effort")
 	config, err := plugin.ValidateConfig(nil)
 	require.NoError(t, err)
 	assert.JSONEq(t, `[{"minTools":1,"effort":"high"},{"minTotalChars":4000,"effort":"high"}]`, gjson.GetBytes(config, "rules").Raw)

@@ -18,35 +18,10 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
-import { RequestProcessing } from '@/features/request-processing'
-import {
-  ADMIN_PERMISSION_ACTIONS,
-  ADMIN_PERMISSION_RESOURCES,
-  hasPermission,
-} from '@/lib/admin-permissions'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
-
-function RequestProcessingRiskDetectionRoute() {
-  return <RequestProcessing initialBuiltin='risk-detection' />
-}
-
 export const Route = createFileRoute(
   '/_authenticated/request-processing/risk-detection'
 )({
   beforeLoad: () => {
-    const user = useAuthStore.getState().auth.user
-    if (
-      !user ||
-      user.role < ROLE.ADMIN ||
-      !hasPermission(
-        user,
-        ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK,
-        ADMIN_PERMISSION_ACTIONS.MANAGE
-      )
-    ) {
-      throw redirect({ to: '/403' })
-    }
+    throw redirect({ to: '/distribution-risk/settings', replace: true })
   },
-  component: RequestProcessingRiskDetectionRoute,
 })

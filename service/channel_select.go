@@ -59,6 +59,8 @@ type RetryParam struct {
 	AllowedGroups       []string
 	CandidateFilter     model.ChannelCandidateFilter
 	CandidateClassifier model.ChannelCandidateClassifier
+	ClientGroupFilter   func(group string) bool
+	ClientChannelFilter func(group string, channel *model.Channel) bool
 	Retry               *int
 	resetNextTry        bool
 	excludedChannelIds  map[int]struct{}
@@ -125,32 +127,106 @@ func (p *RetryParam) ClearChannelExclusions() {
 }
 
 func (p *RetryParam) AllowsChannel(channel *model.Channel) bool {
-	if channel == nil {
+	if p == nil {
+		return channel != nil && clientpolicy.IsChannelAllowed(channel, clientpolicy.ClientUnknown)
+	}
+	for _, group := range p.candidateGroups() {
+		if p.AllowsChannelInGroup(group, channel) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *RetryParam) AllowsChannelInGroup(group string, channel *model.Channel) bool {
+	if p == nil || channel == nil || !p.allowsClientGroup(group) {
 		return false
+	}
+	if p.ClientChannelFilter != nil {
+		if !p.ClientChannelFilter(group, channel) {
+			return false
+		}
+	} else if !clientpolicy.IsChannelAllowed(channel, requestClientName(p.Ctx)) {
+		return false
+	}
+	if len(p.AllowedChannelIds) > 0 && !slices.Contains(p.AllowedChannelIds, channel.Id) {
+		return false
+	}
+	if p.CandidateClassifier != nil {
+		class := withRequestSelectionGroup(p.Ctx, group, func() model.ChannelCandidateClass {
+			return p.CandidateClassifier(channel)
+		})
+		if class != model.ChannelCandidateNative && class != model.ChannelCandidateConvertible {
+			return false
+		}
+	}
+	filter := p.effectiveCandidateFilter(group)
+	return filter == nil || filter(channel)
+}
+
+func (p *RetryParam) allowsClientGroup(group string) bool {
+	if p != nil && p.ClientGroupFilter != nil {
+		return p.ClientGroupFilter(group)
 	}
 	client := clientpolicy.ClientUnknown
 	if p != nil {
 		client = requestClientName(p.Ctx)
 	}
-	if !clientpolicy.IsChannelAllowed(channel, client) {
-		if p != nil && p.CandidateFilter != nil {
-			p.CandidateFilter(channel)
-		}
-		return false
+	return clientpolicy.IsGroupAllowed(group, client)
+}
+
+func (p *RetryParam) effectiveGroup() string {
+	if p == nil {
+		return ""
 	}
-	if p != nil {
-		if len(p.AllowedChannelIds) > 0 && !slices.Contains(p.AllowedChannelIds, channel.Id) {
-			return false
-		}
-		if p.CandidateClassifier != nil {
-			class := p.CandidateClassifier(channel)
-			if class != model.ChannelCandidateNative && class != model.ChannelCandidateConvertible {
-				return false
-			}
+	if group := common.GetContextKeyString(p.Ctx, constant.ContextKeyAutoGroup); group != "" {
+		return group
+	}
+	return p.TokenGroup
+}
+
+func (p *RetryParam) candidateGroups() []string {
+	if p.TokenGroup != "auto" {
+		return []string{p.TokenGroup}
+	}
+	if len(p.AllowedGroups) > 0 {
+		return p.AllowedGroups
+	}
+	userGroups := common.GetContextKeyStringSlice(p.Ctx, constant.ContextKeyUserGroups)
+	if len(userGroups) == 0 {
+		if userGroup := common.GetContextKeyString(p.Ctx, constant.ContextKeyUserGroup); userGroup != "" {
+			userGroups = []string{userGroup}
 		}
 	}
-	filter := p.effectiveCandidateFilter()
-	return filter == nil || filter(channel)
+	return GetRequestAutoGroupsForGroups(p.Ctx, userGroups)
+}
+
+func (p *RetryParam) candidateClassifier(group string) model.ChannelCandidateClassifier {
+	if p.CandidateClassifier == nil {
+		return nil
+	}
+	return func(channel *model.Channel) model.ChannelCandidateClass {
+		return withRequestSelectionGroup(p.Ctx, group, func() model.ChannelCandidateClass {
+			return p.CandidateClassifier(channel)
+		})
+	}
+}
+
+func withRequestSelectionGroup[T any](c *gin.Context, group string, callback func() T) T {
+	if c == nil || group == "" || group == "auto" {
+		return callback()
+	}
+	key := string(constant.ContextKeyAutoGroup)
+	previous, existed := c.Get(key)
+	common.SetContextKey(c, constant.ContextKeyAutoGroup, group)
+	defer func() {
+		if existed {
+			c.Set(key, previous)
+		} else {
+			delete(c.Keys, key)
+		}
+	}()
+	return callback()
 }
 
 func requestClientName(c *gin.Context) string {
@@ -166,7 +242,7 @@ func requestClientName(c *gin.Context) string {
 	return identity.Client
 }
 
-func (p *RetryParam) effectiveCandidateFilter() model.ChannelCandidateFilter {
+func (p *RetryParam) effectiveCandidateFilter(groups ...string) model.ChannelCandidateFilter {
 	if p == nil {
 		return nil
 	}
@@ -175,18 +251,28 @@ func (p *RetryParam) effectiveCandidateFilter() model.ChannelCandidateFilter {
 		if channel == nil {
 			return false
 		}
+		group := p.effectiveGroup()
+		if len(groups) > 0 {
+			group = groups[0]
+		}
 		now := time.Now()
-		if channel.HasActiveQuotaCooldownAt(now) && (channel.IsQuotaCoolingForModel("", p.ModelName, now) || !channel.HasQuotaCredentialForModel("", p.ModelName, now)) {
+		if channel.HasActiveQuotaCooldownAt(now) &&
+			(channel.IsQuotaCoolingForModel(group, p.ModelName, now) || !channel.HasQuotaCredentialForModel(group, p.ModelName, now)) {
 			return false
 		}
 		if _, excluded := p.excludedChannelIds[channel.Id]; excluded {
 			return false
 		}
-		if p.CandidateFilter != nil && !p.CandidateFilter(channel) {
-			return false
-		}
-		allowed, _ := model.ChannelSatisfiesFilters(channel, p.ModelName, filters)
-		return allowed
+		return withRequestSelectionGroup(p.Ctx, group, func() bool {
+			if p.CandidateFilter != nil && !p.CandidateFilter(channel) {
+				return false
+			}
+			if p.ClientChannelFilter != nil && !p.ClientChannelFilter(group, channel) {
+				return false
+			}
+			allowed, _ := model.ChannelSatisfiesFilters(channel, p.ModelName, filters)
+			return allowed
+		})
 	}
 }
 
@@ -198,9 +284,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		return nil, "", errors.New("invalid channel selection parameters")
 	}
 	selectGroup := param.TokenGroup
-	client := requestClientName(param.Ctx)
 	if param.TokenGroup != "auto" && len(param.AllowedGroups) <= 1 {
-		if !clientpolicy.IsGroupAllowed(param.TokenGroup, client) {
+		if !param.allowsClientGroup(param.TokenGroup) {
 			return nil, selectGroup, nil
 		}
 		affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
@@ -210,8 +295,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			max(param.GetRetry()-affinityRetryOffset, 0),
 			param.RequestPath,
 			param.AllowedChannelIds,
-			param.effectiveCandidateFilter(),
-			param.CandidateClassifier,
+			param.effectiveCandidateFilter(param.TokenGroup),
+			param.candidateClassifier(param.TokenGroup),
 		)
 		return channel, selectGroup, err
 	}
@@ -261,7 +346,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	lookupErrGroup := ""
 	for index := startGroupIndex; index < len(autoGroups); index++ {
 		autoGroup := autoGroups[index]
-		if !clientpolicy.IsGroupAllowed(autoGroup, client) {
+		if !param.allowsClientGroup(autoGroup) {
 			continue
 		}
 		groupRetry := param.GetRetry()
@@ -277,8 +362,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			priorityRetry,
 			param.RequestPath,
 			param.AllowedChannelIds,
-			param.effectiveCandidateFilter(),
-			param.CandidateClassifier,
+			param.effectiveCandidateFilter(autoGroup),
+			param.candidateClassifier(autoGroup),
 		)
 		if err != nil {
 			if errors.Is(err, model.ErrNoCompatibleChannel) {
@@ -422,7 +507,6 @@ type ChannelSelectError struct {
 // filters. The group the channel was chosen from is returned for auto-group
 // callers. The caller still applies SetupContextForSelectedChannel.
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
-	client := requestClientName(c)
 	constraints := GetChannelConstraints(c)
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		for _, lost := range overridden {
@@ -473,7 +557,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 						groups = GetRequestAutoGroupsForGroups(c, userGroups)
 					}
 					for _, g := range groups {
-						if clientpolicy.IsGroupAllowed(g, client) && model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
+						if retry.AllowsChannelInGroup(g, preferred) && model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
 							selectGroup = g
 							publishSelectedGroupContext(c, g)
 							channel = preferred
@@ -482,7 +566,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 							break
 						}
 					}
-				} else if clientpolicy.IsGroupAllowed(usingGroup, client) && model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
+				} else if retry.AllowsChannelInGroup(usingGroup, preferred) && model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
 					channel = preferred
 					selectGroup = usingGroup
 					affinityUsable = true

@@ -77,6 +77,31 @@ export function ingress() { return {action: "continue"}; }`, Options{})
 	require.ErrorContains(t, err, `export "outbound" is not a function`)
 }
 
+type testNativeRequestPluginHandler struct{}
+
+func (testNativeRequestPluginHandler) ValidateConfig(config json.RawMessage) (json.RawMessage, error) {
+	return config, nil
+}
+
+func TestNativeRequestPluginUsesHostHooksWithoutJavaScriptStages(t *testing.T) {
+	plugin, err := NewNativeRequestPlugin(Meta{Key: "client-policy"}, []string{NativeHookCandidate}, testNativeRequestPluginHandler{})
+	require.NoError(t, err)
+	assert.True(t, plugin.IsNative())
+	assert.False(t, plugin.Meta.HasTaskPart())
+	assert.False(t, plugin.Meta.HasProviderPart())
+	assert.True(t, plugin.Meta.HasTransformPart())
+	assert.Empty(t, plugin.TransformHooks())
+	assert.Equal(t, []string{NativeHookCandidate}, plugin.HostHooks())
+	assert.True(t, plugin.HasHostHook(NativeHookCandidate))
+	assert.False(t, plugin.HasHostHook("report"))
+	cloned := plugin.Meta.Clone()
+	cloned.hostHooks[0] = "changed"
+	assert.Equal(t, []string{NativeHookCandidate}, plugin.HostHooks(), "a registry snapshot must not share native hook metadata")
+
+	_, err = NewNativeRequestPlugin(Meta{Key: "invalid-policy"}, []string{"unsupported"}, testNativeRequestPluginHandler{})
+	require.ErrorContains(t, err, `unsupported host hook "unsupported"`)
+}
+
 func TestPluginWithoutTaskPartRejectsTaskFields(t *testing.T) {
 	parts := map[string]struct{ meta, exports string }{
 		"provider part":  {`, relay: ` + simpleRelay, ""},

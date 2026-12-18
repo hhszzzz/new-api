@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/clientpolicy"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -71,6 +73,38 @@ func TestUpdateOptionValidatesClientGroupPolicies(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	assert.Equal(t, false, response["success"])
 	assert.Contains(t, response["message"], "invalid client policy mode")
+}
+
+func TestRequestPluginMigrationMarkerIsHiddenAndReadOnly(t *testing.T) {
+	previousOptions := common.OptionMap
+	common.OptionMapRWMutex.Lock()
+	common.OptionMap = map[string]string{
+		request_plugin_setting.InstancesOption:       `[]`,
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+		"SystemName": "Gateway",
+	}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/option", nil)
+	GetOptions(context)
+	assert.NotContains(t, recorder.Body.String(), request_plugin_setting.InstancesOption)
+	assert.NotContains(t, recorder.Body.String(), request_plugin_setting.LegacyMigrationOption)
+	assert.Contains(t, recorder.Body.String(), "SystemName")
+
+	body := `{"key":"request_plugin_setting.native_migrated","value":"[]"}`
+	recorder = httptest.NewRecorder()
+	context, _ = gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPut, "/api/option", strings.NewReader(body))
+	UpdateOption(context)
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+	assert.Contains(t, recorder.Body.String(), "migration state is internal")
 }
 
 func TestUpdateClientPolicyOptionsRejectsWholeInvalidPayload(t *testing.T) {

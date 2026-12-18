@@ -12,12 +12,16 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	_ "github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service/channelcompat"
 	"github.com/QuantumNous/new-api/service/protocolstate"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -223,6 +227,55 @@ func TestBridgeCandidateFilterTreatsExplicitChatCapabilityAsConvertible(t *testi
 	assert.Equal(t, model.ChannelCandidateConvertible, classifier(chatOnly))
 }
 
+func TestNativeProtocolPluginControlsConversionByInstanceState(t *testing.T) {
+	instancesBefore, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption: string(instancesBefore),
+		}))
+	})
+	settings := model_setting.GetGlobalSettings()
+	previousPolicy := settings.ProtocolBridgePolicy
+	settings.ProtocolBridgePolicy.Enabled = true
+	settings.ProtocolBridgePolicy.DefaultAllowConversion = false
+	t.Cleanup(func() { settings.ProtocolBridgePolicy = previousPolicy })
+	loadInstances := func(instances request_plugin_setting.Instances) {
+		t.Helper()
+		encoded, marshalErr := common.Marshal(instances)
+		require.NoError(t, marshalErr)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption: string(encoded),
+		}))
+	}
+	chatOnly := &model.Channel{Id: 71, Type: constant.ChannelTypeOpenAI}
+	chatOnly.SetOtherSettings(hostdto.ChannelOtherSettings{ProtocolCapabilities: &hostdto.ProtocolCapabilities{
+		UpstreamProtocols: []string{hostdto.ProtocolCapabilityChat},
+	}})
+
+	loadInstances(request_plugin_setting.Instances{{
+		ID: "protocol-policy-off", Name: "Disabled protocol policy", Plugin: "protocol-policy", Enabled: false,
+		Global: true, Groups: []string{}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"public-model"}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	assert.False(t, BuildChannelCandidateFilter(ctx, "public-model")(chatOnly), "disabling protocol conversion leaves only channels that natively support Responses")
+
+	loadInstances(request_plugin_setting.Instances{{
+		ID: "protocol-policy-team", Name: "Team protocol policy", Plugin: "protocol-policy", Enabled: true,
+		Groups: []string{"team"}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	ctx, _ = gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"public-model"}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	common.SetContextKey(ctx, constant.ContextKeyUsingGroup, "team")
+	filter := BuildChannelCandidateFilter(ctx, "public-model", "team")
+	classifier := BuildChannelCandidateClassifier(ctx, "public-model")
+	assert.True(t, filter(chatOnly), "an enabled in-scope plugin uses the host conversion plan")
+	assert.Equal(t, model.ChannelCandidateConvertible, classifier(chatOnly))
+}
+
 func TestAdvancedCustomCountTokensPathUsesMessagesRouteAsSelectionFallback(t *testing.T) {
 	mapping := `{"public-model":"provider-model"}`
 	channel := &model.Channel{Type: constant.ChannelTypeAdvancedCustom, ModelMapping: &mapping}
@@ -276,6 +329,42 @@ func TestAutomaticProtocolSelectionUsesAffinityThenRetriesSameChannel(t *testing
 	assert.Equal(t, channelcompat.ProtocolResponses, retriedPlan.UpstreamProtocol)
 	_, retryStillPending := PendingAutoProtocolRetryChannelID(ctx)
 	assert.False(t, retryStillPending)
+}
+
+func TestNativeProtocolPluginKeepsIncompatibilityReason(t *testing.T) {
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
+	instances, err := common.Marshal(request_plugin_setting.Instances{{
+		ID: "protocol-policy", Name: "Protocol policy", Plugin: "protocol-policy", Enabled: true,
+		Global: true, Groups: []string{}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       string(instances),
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+	}))
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-public"}`))
+	channel := &model.Channel{Id: 9920, Type: constant.ChannelTypeOpenAI}
+	channel.SetOtherSettings(hostdto.ChannelOtherSettings{ProtocolCapabilities: &hostdto.ProtocolCapabilities{
+		UpstreamProtocols: []string{hostdto.ProtocolCapabilityChat},
+	}})
+
+	allowed := requestplugin.NativeCandidate(ctx, channel, string(channelcompat.ProtocolMessages), "claude-public", "", channelcompat.RequestFeatureSet{
+		MessagesNativeFields: []string{"output_format", "container"},
+	})
+
+	assert.False(t, allowed)
+	assert.Contains(t, common.GetContextKeyString(ctx, constant.ContextKeyProtocolIncompatibleReason), "output_format, container")
 }
 
 func TestAutomaticProtocolClassifierRequiresEvidenceBeforeNativeTier(t *testing.T) {

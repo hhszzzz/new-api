@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Option struct {
@@ -324,8 +325,99 @@ func LoadOptionsFromDatabase() error {
 	if err != nil {
 		return err
 	}
+	options, err = migrateLegacyRequestPluginInstances(options)
+	if err != nil {
+		return err
+	}
 	publishPersistedOptions(options)
 	return nil
+}
+
+func migrateLegacyRequestPluginInstances(options []*Option) ([]*Option, error) {
+	common.OptionMapRWMutex.RLock()
+	optionMapInitialized := len(common.OptionMap) > 0
+	common.OptionMapRWMutex.RUnlock()
+	if !optionMapInitialized {
+		// Tests and node-sync replay use an intentionally empty option map and
+		// must apply exactly the rows received from the other node.
+		return options, nil
+	}
+	defaults := request_plugin_setting.LegacyBuiltInInstances()
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		markerInsert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: request_plugin_setting.LegacyMigrationOption, Value: "[]"})
+		if markerInsert.Error != nil {
+			return markerInsert.Error
+		}
+		var markerRow Option
+		if err := lockForUpdate(tx).Where(&Option{Key: request_plugin_setting.LegacyMigrationOption}).First(&markerRow).Error; err != nil {
+			return err
+		}
+		var migrated []string
+		if err := common.UnmarshalJsonStr(markerRow.Value, &migrated); err != nil {
+			return fmt.Errorf("decode native request plugin migration markers: %w", err)
+		}
+		markerSet := make(map[string]struct{}, len(migrated))
+		for _, key := range migrated {
+			markerSet[key] = struct{}{}
+		}
+
+		instances := []request_plugin_setting.Instance{}
+		var stored Option
+		storedErr := lockForUpdate(tx).Where(&Option{Key: request_plugin_setting.InstancesOption}).First(&stored).Error
+		if storedErr != nil && !errors.Is(storedErr, gorm.ErrRecordNotFound) {
+			return storedErr
+		}
+		if storedErr == nil {
+			if err := common.UnmarshalJsonStr(stored.Value, &instances); err != nil {
+				return fmt.Errorf("decode request plugin instances before native plugin migration: %w", err)
+			}
+		}
+		seen := make(map[string]struct{}, len(instances))
+		for _, instance := range instances {
+			seen[instance.Plugin] = struct{}{}
+		}
+		migrationAdded := false
+		for _, instance := range defaults {
+			if _, exists := markerSet[instance.Plugin]; exists {
+				continue
+			}
+			if _, exists := seen[instance.Plugin]; !exists {
+				instances = append(instances, instance)
+				seen[instance.Plugin] = struct{}{}
+			}
+			markerSet[instance.Plugin] = struct{}{}
+			migrated = append(migrated, instance.Plugin)
+			migrationAdded = true
+		}
+		if migrationAdded {
+			sort.Strings(migrated)
+			encodedMarkers, err := common.Marshal(migrated)
+			if err != nil {
+				return err
+			}
+			if err = tx.Model(&Option{}).Where(&Option{Key: request_plugin_setting.LegacyMigrationOption}).Update("value", string(encodedMarkers)).Error; err != nil {
+				return err
+			}
+		}
+		encoded, err := common.Marshal(instances)
+		if err != nil {
+			return err
+		}
+		if storedErr == nil {
+			if stored.Value == string(encoded) {
+				return nil
+			}
+			return tx.Model(&Option{}).Where(&Option{Key: request_plugin_setting.InstancesOption}).Update("value", string(encoded)).Error
+		}
+		return tx.Create(&Option{Key: request_plugin_setting.InstancesOption, Value: string(encoded)}).Error
+	}); err != nil {
+		return options, err
+	}
+	options, err := AllOption()
+	if err != nil {
+		return options, err
+	}
+	return options, nil
 }
 
 func SyncOptions(frequency int) {
