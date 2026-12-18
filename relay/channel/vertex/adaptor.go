@@ -3,6 +3,8 @@ package vertex
 import (
 	"errors"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
 	"strings"
@@ -13,7 +15,6 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -137,12 +138,16 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) getRequestUrl(info *relaycommon.RelayInfo, modelName, suffix string) (string, error) {
-	region := GetModelRegion(info.ApiVersion, info.OriginModelName)
+	regionModel := info.OriginModelName
+	if regionModel == "" {
+		regionModel = info.UpstreamModelName
+	}
+	region := GetModelRegion(info.ApiVersion, regionModel)
 	googleAPIVersion := DefaultAPIVersion
 	if info.ChannelOtherSettings.VertexAPIVersion != "" {
 		googleAPIVersion = info.ChannelOtherSettings.VertexAPIVersion
 	}
-	if info.ChannelOtherSettings.VertexKeyType != dto.VertexKeyTypeAPIKey {
+	if info.ChannelOtherSettings.VertexKeyType != hostdto.VertexKeyTypeAPIKey {
 		adc := &Credentials{}
 		if err := common.Unmarshal([]byte(info.ApiKey), adc); err != nil {
 			return "", fmt.Errorf("failed to decode credentials file: %w", err)
@@ -217,7 +222,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
-	if info.ChannelOtherSettings.VertexKeyType != dto.VertexKeyTypeAPIKey {
+	if info.ChannelOtherSettings.VertexKeyType != hostdto.VertexKeyTypeAPIKey {
 		accessToken, err := getAccessToken(a, info)
 		if err != nil {
 			return err
@@ -228,7 +233,7 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 		req.Set("x-goog-user-project", a.AccountCredentials.ProjectID)
 	}
 	if strings.Contains(info.UpstreamModelName, "claude") {
-		claude.CommonClaudeHeadersOperation(c, req, info)
+		claude.ApplyClaudeRequestHeaders(c, req, info)
 	}
 	return nil
 }
@@ -338,43 +343,20 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	return nil, errors.New("not implemented")
 }
 
-func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
-	return channel.DoApiRequest(a, c, info, requestBody)
+func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*channel.TransportResult, error) {
+	return channel.HTTPResult(channel.DoApiRequest(a, c, info, requestBody))
 }
 
-func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
-	claudeAdaptor := claude.Adaptor{}
-	if info.IsStream {
-		switch a.RequestMode {
-		case RequestModeClaude:
-			return claudeAdaptor.DoResponse(c, resp, info)
-		case RequestModeGemini:
-			if info.RelayMode == constant.RelayModeGemini {
-				return gemini.GeminiTextGenerationStreamHandler(c, info, resp)
-			} else {
-				return gemini.GeminiChatStreamHandler(c, info, resp)
-			}
-		case RequestModeOpenSource:
-			return openai.OaiStreamHandler(c, info, resp)
-		}
-	} else {
-		switch a.RequestMode {
-		case RequestModeClaude:
-			return claudeAdaptor.DoResponse(c, resp, info)
-		case RequestModeGemini:
-			if info.RelayMode == constant.RelayModeGemini {
-				return gemini.GeminiTextGenerationHandler(c, info, resp)
-			} else {
-				if strings.HasPrefix(info.UpstreamModelName, "imagen") {
-					return gemini.GeminiImageHandler(c, info, resp)
-				}
-				return gemini.GeminiChatHandler(c, info, resp)
-			}
-		case RequestModeOpenSource:
-			return openai.OpenaiHandler(c, info, resp)
-		}
+func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage dto.UsageResult, err *hosttypes.NewAPIError) {
+	switch a.RequestMode {
+	case RequestModeClaude:
+		return (&claude.Adaptor{}).DoResponse(c, resp, info)
+	case RequestModeGemini:
+		return (&gemini.Adaptor{}).DoResponse(c, resp, info)
+	case RequestModeOpenSource:
+		return (&openai.Adaptor{}).DoResponse(c, resp, info)
 	}
-	return
+	return nil, hosttypes.NewOpenAIError(errors.New("unsupported request mode"), hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError)
 }
 
 func (a *Adaptor) GetModelList() []string {

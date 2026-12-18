@@ -3,6 +3,7 @@ package advancedcustom_test
 import (
 	"bytes"
 	"context"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -108,7 +109,7 @@ func TestSGLangRerankRequestAndResponse(t *testing.T) {
 	require.NoError(t, err)
 	response, err := adaptor.DoRequest(c, info, bytes.NewReader(body))
 	require.NoError(t, err)
-	usage, apiErr := adaptor.DoResponse(c, response.(*http.Response), info)
+	usage, apiErr := adaptor.DoResponse(c, response.Response, info)
 	require.Nil(t, apiErr)
 	assert.Equal(t, 12, usage.(*dto.Usage).TotalTokens)
 	var decoded dto.RerankResponse
@@ -122,7 +123,7 @@ func TestSGLangRerankRejectsMalformedResults(t *testing.T) {
 	for _, body := range []string{`null`, `{}`, `[{"index":99,"score":1}]`, `[{"index":-1,"score":0}]`, `[{"index":0}]`, `[{"score":1}]`} {
 		t.Run(body, func(t *testing.T) {
 			adaptor := &advancedcustom.Adaptor{}
-			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: common.GetAdvancedCustomPreset(constant.ChannelTypeSGLang)}}, RequestURLPath: "/v1/rerank", RelayMode: relayconstant.RelayModeRerank, RerankerInfo: &relaycommon.RerankerInfo{Documents: []any{"only document"}}}
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelOtherSettings: hostdto.ChannelOtherSettings{AdvancedCustom: common.GetAdvancedCustomPreset(constant.ChannelTypeSGLang)}}, RequestURLPath: "/v1/rerank", RelayMode: relayconstant.RelayModeRerank, RerankerInfo: &relaycommon.RerankerInfo{Documents: []any{"only document"}}}
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			usage, err := adaptor.DoResponse(c, &http.Response{Body: io.NopCloser(strings.NewReader(body))}, info)

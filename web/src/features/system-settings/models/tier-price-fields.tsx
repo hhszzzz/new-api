@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { ChevronDown } from 'lucide-react'
-import { useEffect, useId, useState } from 'react'
+import { useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -122,13 +122,14 @@ type TierPriceFieldsProps = {
   prices: Partial<Record<VisualPrice['variable'], number | string>>
   onChange: (variable: VisualPrice['variable'], value: string) => void
   onInclude?: (variable: VisualPrice['variable'], included: boolean) => void
-  cacheMode: CachePricingMode
-  onCacheModeChange: (mode: CachePricingMode) => void
+  cacheMode?: CachePricingMode
+  onCacheModeChange?: (mode: CachePricingMode) => void
   invalidVariables?: string[]
 }
 export function TierPriceFields(props: TierPriceFieldsProps) {
   const { t } = useTranslation()
   const cacheModeId = useId()
+  const cacheMode = props.cacheMode ?? 'custom'
   const [pendingCacheMode, setPendingCacheMode] =
     useState<CachePricingMode | null>(null)
   const removedPrices = pendingCacheMode
@@ -146,9 +147,12 @@ export function TierPriceFields(props: TierPriceFieldsProps) {
       : Number(props.prices[variable.key] ?? 0) > 0
   )
   const [mediaOpen, setMediaOpen] = useState(hasMediaPricing)
-  useEffect(() => {
+  const [prevHasMediaPricing, setPrevHasMediaPricing] =
+    useState(hasMediaPricing)
+  if (hasMediaPricing !== prevHasMediaPricing) {
+    setPrevHasMediaPricing(hasMediaPricing)
     if (hasMediaPricing) setMediaOpen(true)
-  }, [hasMediaPricing])
+  }
   const renderPriceVariable = (variable: {
     key: VisualPrice['variable']
     label: string
@@ -156,7 +160,7 @@ export function TierPriceFields(props: TierPriceFieldsProps) {
     const label = t(
       getCachePriceLabels(
         { ...variable, shortLabel: variable.label },
-        props.cacheMode
+        cacheMode
       ).label
     )
     return (
@@ -246,58 +250,58 @@ export function TierPriceFields(props: TierPriceFieldsProps) {
           </div>
 
           <div className='space-y-3'>
-            <Field>
-              <FieldLabel id={cacheModeId}>
-                {t('Cache billing method')}
-              </FieldLabel>
-              <ToggleGroup
-                aria-labelledby={cacheModeId}
-                value={[props.cacheMode]}
-                spacing={2}
-                variant='outline'
-                className='grid w-full grid-cols-2 sm:grid-cols-4'
-                onValueChange={(values) => {
-                  const mode = values[0] as CachePricingMode | undefined
-                  if (!mode || mode === props.cacheMode) return
-                  const removesPrices = CACHE_PRICE_VARS.some(
-                    (variable) =>
-                      props.prices[variable.key] !== undefined &&
-                      !CACHE_PRICING_MODES[mode].variables.includes(
-                        variable.key
-                      )
-                  )
-                  if (removesPrices) setPendingCacheMode(mode)
-                  else props.onCacheModeChange(mode)
-                }}
-              >
-                {Object.entries(CACHE_PRICING_MODES).map(([mode, option]) => (
-                  <ToggleGroupItem
-                    key={mode}
-                    value={mode}
-                    aria-label={t(option.label)}
-                    className='aria-pressed:border-primary aria-pressed:bg-accent h-auto min-h-14 min-w-0 flex-col items-start gap-1 px-3 py-2 text-left whitespace-normal'
-                  >
-                    <span className='text-xs font-medium'>
-                      {t(option.label)}
-                    </span>
-                    <span className='text-muted-foreground text-xs font-normal'>
-                      {t(option.hint)}
-                    </span>
-                  </ToggleGroupItem>
-                ))}
-              </ToggleGroup>
-              <FieldDescription>
-                {t(CACHE_PRICING_MODES[props.cacheMode].description)}
-              </FieldDescription>
-            </Field>
+            {props.onCacheModeChange && (
+              <Field>
+                <FieldLabel id={cacheModeId}>
+                  {t('Cache billing method')}
+                </FieldLabel>
+                <ToggleGroup
+                  aria-labelledby={cacheModeId}
+                  value={[cacheMode]}
+                  spacing={2}
+                  variant='outline'
+                  className='grid w-full grid-cols-2 sm:grid-cols-4'
+                  onValueChange={(values) => {
+                    const mode = values[0] as CachePricingMode | undefined
+                    if (!mode || mode === cacheMode) return
+                    const removesPrices = CACHE_PRICE_VARS.some(
+                      (variable) =>
+                        props.prices[variable.key] !== undefined &&
+                        !CACHE_PRICING_MODES[mode].variables.includes(
+                          variable.key
+                        )
+                    )
+                    if (removesPrices) setPendingCacheMode(mode)
+                    else props.onCacheModeChange?.(mode)
+                  }}
+                >
+                  {Object.entries(CACHE_PRICING_MODES).map(([mode, option]) => (
+                    <ToggleGroupItem
+                      key={mode}
+                      value={mode}
+                      aria-label={t(option.label)}
+                      className='aria-pressed:border-primary aria-pressed:bg-accent h-auto min-h-14 min-w-0 flex-col items-start gap-1 px-3 py-2 text-left whitespace-normal'
+                    >
+                      <span className='text-xs font-medium'>
+                        {t(option.label)}
+                      </span>
+                      <span className='text-muted-foreground text-xs font-normal'>
+                        {t(option.hint)}
+                      </span>
+                    </ToggleGroupItem>
+                  ))}
+                </ToggleGroup>
+                <FieldDescription>
+                  {t(CACHE_PRICING_MODES[cacheMode].description)}
+                </FieldDescription>
+              </Field>
+            )}
             <div className='flex flex-wrap items-end gap-x-4 gap-y-2'>
               {CACHE_PRICE_VARS.filter((variable) =>
-                CACHE_PRICING_MODES[props.cacheMode].variables.includes(
-                  variable.key
-                )
+                CACHE_PRICING_MODES[cacheMode].variables.includes(variable.key)
               ).map(renderPriceVariable)}
             </div>
-            {props.cacheMode === 'generic' && (
+            {cacheMode === 'generic' && (
               <Alert role='note'>
                 <AlertTitle>{t('Explicit cache storage charges')}</AlertTitle>
                 <AlertDescription>
@@ -348,14 +352,14 @@ export function TierPriceFields(props: TierPriceFieldsProps) {
               : '',
             prices: removedPrices
               .map((variable) =>
-                t(getCachePriceLabels(variable, props.cacheMode).label)
+                t(getCachePriceLabels(variable, cacheMode).label)
               )
               .join(', '),
           }
         )}
         confirmText={t('Switch method')}
         handleConfirm={() => {
-          if (pendingCacheMode) props.onCacheModeChange(pendingCacheMode)
+          if (pendingCacheMode) props.onCacheModeChange?.(pendingCacheMode)
           setPendingCacheMode(null)
         }}
       />

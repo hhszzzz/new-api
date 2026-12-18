@@ -67,6 +67,7 @@ export function SignUpForm({
   const { t } = useTranslation()
   const [isLoading, setIsLoading] = useState(false)
   const [verificationCode, setVerificationCode] = useState('')
+  const [registrationCode, setRegistrationCode] = useState('')
   const [agreedToLegal, setAgreedToLegal] = useState(false)
   const [wechatCode, setWeChatCode] = useState('')
   const [isWeChatDialogOpen, setIsWeChatDialogOpen] = useState(false)
@@ -104,7 +105,7 @@ export function SignUpForm({
     name: 'confirmPassword',
   })
 
-  const emailValue = form.watch('email')
+  const emailValue = useWatch({ control: form.control, name: 'email' })
   const registrationEnabled =
     status?.register_enabled ?? status?.data?.register_enabled ?? true
   const passwordRegisterEnabled =
@@ -113,6 +114,12 @@ export function SignUpForm({
     true
   const emailVerificationRequired =
     status?.email_verification ?? status?.data?.email_verification ?? false
+  const registrationCodeRequired = Boolean(
+    status?.registration_code_required ??
+    status?.data?.registration_code_required
+  )
+  const registrationCodeMissing =
+    registrationCodeRequired && !registrationCode.trim()
   const hasUserAgreement = Boolean(status?.user_agreement_enabled)
   const hasPrivacyPolicy = Boolean(status?.privacy_policy_enabled)
   const requiresLegalConsent = hasUserAgreement || hasPrivacyPolicy
@@ -138,8 +145,10 @@ export function SignUpForm({
 
   useEffect(() => {
     if (requiresLegalConsent) {
+      // eslint-disable-next-line react/set-state-in-effect -- Reset consent when policy requirements change after status loads.
       setAgreedToLegal(false)
     } else {
+      // eslint-disable-next-line react/set-state-in-effect -- Reset consent when policy requirements change after status loads.
       setAgreedToLegal(true)
     }
   }, [requiresLegalConsent])
@@ -162,6 +171,10 @@ export function SignUpForm({
     }
     if (requiresLegalConsent && !agreedToLegal) {
       toast.error(legalConsentErrorMessage)
+      return
+    }
+    if (registrationCodeMissing) {
+      toast.error(t('Please enter a registration code'))
       return
     }
 
@@ -188,6 +201,7 @@ export function SignUpForm({
         email: data.email || undefined,
         verification_code: verificationCode || undefined,
         aff_code: getAffiliateCode(),
+        registration_code: registrationCode.trim() || undefined,
         turnstile: turnstileToken,
       })
 
@@ -211,6 +225,10 @@ export function SignUpForm({
       toast.error(legalConsentErrorMessage)
       return
     }
+    if (registrationCodeMissing) {
+      toast.error(t('Please enter a registration code'))
+      return
+    }
 
     setIsWeChatDialogOpen(true)
   }
@@ -228,10 +246,18 @@ export function SignUpForm({
       toast.error(t('Please enter the verification code'))
       return
     }
+    if (registrationCodeMissing) {
+      toast.error(t('Please enter a registration code'))
+      return
+    }
 
     setIsWeChatSubmitting(true)
     try {
-      const res = await wechatLoginByCode(wechatCode)
+      const res = await wechatLoginByCode(
+        wechatCode,
+        registrationCode,
+        registrationCodeRequired
+      )
       if (res?.success) {
         handleWeChatDialogChange(false)
         if (await handleLoginResult(res.data)) {
@@ -414,6 +440,19 @@ export function SignUpForm({
         {...props}
       >
         {passwordFields}
+        {registrationCodeRequired && (
+          <div className='grid gap-2'>
+            <Label htmlFor='registration-code'>{t('Registration code')}</Label>
+            <Input
+              id='registration-code'
+              autoComplete='one-time-code'
+              maxLength={128}
+              value={registrationCode}
+              onChange={(event) => setRegistrationCode(event.target.value)}
+              disabled={isLoading || isWeChatSubmitting}
+            />
+          </div>
+        )}
         <LegalConsent
           status={status}
           checked={agreedToLegal}
@@ -441,9 +480,15 @@ export function SignUpForm({
         {oauthRegisterEnabled && (
           <OAuthProviders
             status={status}
-            disabled={isLoading || (requiresLegalConsent && !agreedToLegal)}
+            disabled={
+              isLoading ||
+              registrationCodeMissing ||
+              (requiresLegalConsent && !agreedToLegal)
+            }
             onWeChatLogin={hasWeChatLogin ? handleOpenWeChatDialog : undefined}
             isWeChatLoading={isWeChatSubmitting}
+            intent='register'
+            registrationCode={registrationCode}
             className='pt-2'
           />
         )}
@@ -477,6 +522,7 @@ export function SignUpForm({
                 disabled={
                   isWeChatSubmitting ||
                   !wechatCode.trim() ||
+                  registrationCodeMissing ||
                   (requiresLegalConsent && !agreedToLegal)
                 }
                 className='gap-2'

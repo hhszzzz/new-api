@@ -26,6 +26,8 @@ export type AdminCapabilities = AdminPermissionMatrix
 export const ADMIN_PERMISSION_RESOURCES = {
   AUDIT: 'audit',
   CHANNEL: 'channel',
+  DISTRIBUTION_RISK: 'distribution_risk',
+  PROMPT_AUDIT: 'prompt_audit',
   TASK_PLUGIN: 'task_plugin',
 } as const
 
@@ -35,6 +37,9 @@ export const ADMIN_PERMISSION_ACTIONS = {
   WRITE: 'write',
   SENSITIVE_WRITE: 'sensitive_write',
   SECRET_VIEW: 'secret_view',
+  VIEW_FULL_PROMPT: 'view_full_prompt',
+  MANAGE: 'manage',
+  DELETE: 'delete',
   BIND: 'bind',
 } as const
 

@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"math"
 	"net/http"
@@ -12,7 +13,6 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
@@ -49,7 +49,12 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 					usage.TotalTokens = simpleResponse.TotalTokens
 				}
 			}
-			if err := helper.StringData(c, data); err != nil {
+			clientData, err := relaycommon.RedactUserModelRouteJSON([]byte(data), info)
+			if err != nil {
+				sr.Stop(err)
+				return
+			}
+			if err := helper.StringData(c, string(clientData)); err != nil {
 				sr.Error(err)
 			}
 		})
@@ -98,7 +103,10 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 			logger.LogWarn(c, common.LogText("failed to get audio duration: %v", durationErr))
 			// 如果无法获取时长，则设置保底的 CompletionTokens，根据body大小计算
 			sizeInKB := float64(len(bodyBytes)) / 1000.0
-			estimatedTokens := int(math.Ceil(sizeInKB)) // 粗略估算每KB约等于1 token
+			estimatedTokens, clamp := common.QuotaRoundChecked(math.Ceil(sizeInKB)) // 粗略估算每KB约等于1 token
+			if info != nil && info.QuotaClamp == nil {
+				info.QuotaClamp = clamp
+			}
 			usage.CompletionTokens = estimatedTokens
 			usage.CompletionTokenDetails.AudioTokens = estimatedTokens
 		} else if duration > 0 {
@@ -114,30 +122,36 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	return usage
 }
 
-func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, responseFormat string) (*types.NewAPIError, *dto.Usage) {
+func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, responseFormat string) (*hosttypes.NewAPIError, *dto.Usage) {
 	defer service.CloseResponseBodyGracefully(resp)
 
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
+		return hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
 	}
-	// 写入新的 response body
-	service.IOCopyBytesGracefully(c, resp, responseBody)
-
 	var responseData struct {
 		Usage *dto.Usage `json:"usage"`
 	}
+	var upstreamUsage *dto.Usage
 	if err := common.Unmarshal(responseBody, &responseData); err == nil && responseData.Usage != nil {
 		if responseData.Usage.TotalTokens > 0 {
-			usage := responseData.Usage
-			if usage.PromptTokens == 0 {
-				usage.PromptTokens = usage.InputTokens
+			upstreamUsage = responseData.Usage
+			if upstreamUsage.PromptTokens == 0 {
+				upstreamUsage.PromptTokens = upstreamUsage.InputTokens
 			}
-			if usage.CompletionTokens == 0 {
-				usage.CompletionTokens = usage.OutputTokens
+			if upstreamUsage.CompletionTokens == 0 {
+				upstreamUsage.CompletionTokens = upstreamUsage.OutputTokens
 			}
-			return nil, usage
 		}
+	}
+
+	clientResponseBody, err := relaycommon.RedactUserModelRouteJSON(responseBody, info)
+	if err != nil {
+		return hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError), nil
+	}
+	service.IOCopyBytesGracefully(c, resp, clientResponseBody)
+	if upstreamUsage != nil {
+		return nil, upstreamUsage
 	}
 
 	usage := &dto.Usage{}

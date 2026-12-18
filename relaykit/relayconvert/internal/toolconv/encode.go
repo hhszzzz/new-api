@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	sharedbridge "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/bridge"
 	sharedclaude "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
 	sharedgemini "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/gemini"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -132,7 +134,8 @@ func attachOpenAIChatRequest(request any, set Set, options *convmeta.Options) (a
 			diagnostics = append(diagnostics, semanticLoss(
 				fmt.Sprintf("tools[%d]", index),
 				"unsupported_hosted_tool",
-				fmt.Sprintf("OpenAI Chat Completions cannot represent hosted tool %q", definition.NativeType),
+				`OpenAI Chat Completions cannot represent hosted tool "{{tool}}"`,
+				map[string]string{"tool": definition.NativeType},
 			))
 		}
 	}
@@ -147,8 +150,12 @@ func attachOpenAIChatRequest(request any, set Set, options *convmeta.Options) (a
 	}
 	normalizedChoice, allowedChoiceDiagnostics := narrowAllowedFunctionChoice(responsesCustomToolChoice(set.Choice, customTools), types.RelayFormatOpenAI)
 	choice, choiceDiagnostics := encodeOpenAIChatChoice(normalizedChoice)
-	target.ToolChoice = choice
-	target.ParallelTooCalls = set.ParallelAllowed
+	if set.Choice != nil || set.ParallelAllowed != nil {
+		target.ToolChoice = choice
+	}
+	if set.ParallelAllowed != nil {
+		target.ParallelTooCalls = set.ParallelAllowed
+	}
 	diagnostics = append(diagnostics, allowedChoiceDiagnostics...)
 	diagnostics = append(diagnostics, choiceDiagnostics...)
 	return target, diagnostics, nil
@@ -254,6 +261,7 @@ func jsonSchemaParameters(index int, function *Function) (json.RawMessage, []typ
 // a function whose only argument is the raw input string.
 type responsesCustomTool struct {
 	name        string
+	identity    sharedbridge.ToolIdentity
 	description string
 }
 
@@ -278,7 +286,7 @@ func (tool *responsesCustomTool) chatTool() dto.ToolCallRequest {
 	return dto.ToolCallRequest{
 		Type: "function",
 		Function: dto.FunctionRequest{
-			Name:        tool.name,
+			Name:        tool.identity.UpstreamName,
 			Description: tool.description,
 			Parameters:  parameters,
 		},
@@ -293,6 +301,14 @@ const responsesCustomToolType = "custom"
 func ResponsesCustomToolNames(set Set) map[string]struct{} {
 	customTools, _ := responsesCustomTools(set)
 	var names map[string]struct{}
+	for _, definition := range set.Definitions {
+		if definition.Identity != nil && definition.Identity.Kind == "custom" {
+			if names == nil {
+				names = make(map[string]struct{})
+			}
+			names[definition.Identity.UpstreamName] = struct{}{}
+		}
+	}
 	for _, tool := range customTools {
 		if tool == nil {
 			continue
@@ -300,9 +316,20 @@ func ResponsesCustomToolNames(set Set) map[string]struct{} {
 		if names == nil {
 			names = make(map[string]struct{}, len(customTools))
 		}
-		names[tool.name] = struct{}{}
+		names[tool.identity.UpstreamName] = struct{}{}
 	}
 	return names
+}
+
+func ResponsesCustomToolIdentities(set Set) []sharedbridge.ToolIdentity {
+	customTools, _ := responsesCustomTools(set)
+	identities := make([]sharedbridge.ToolIdentity, 0, len(customTools))
+	for _, tool := range customTools {
+		if tool != nil {
+			identities = append(identities, tool.identity)
+		}
+	}
+	return identities
 }
 
 // ResponsesToolNamespaces maps the upstream name of every tool flattened
@@ -314,13 +341,17 @@ func ResponsesToolNamespaces(set Set) map[string]string {
 	}
 	var namespaces map[string]string
 	for _, definition := range set.Definitions {
-		if definition.Namespace == "" || definition.Namespace == convmeta.DefaultResponsesToolNamespace || definition.Name == "" {
+		namespace := definition.Namespace
+		if definition.Identity != nil {
+			namespace = definition.Identity.Namespace
+		}
+		if namespace == "" || namespace == convmeta.DefaultResponsesToolNamespace || definition.Name == "" {
 			continue
 		}
 		if namespaces == nil {
 			namespaces = make(map[string]string)
 		}
-		namespaces[definition.Name] = definition.Namespace
+		namespaces[definition.Name] = namespace
 	}
 	return namespaces
 }
@@ -357,13 +388,25 @@ func responsesCustomTools(set Set) (map[int]*responsesCustomTool, []types.Conver
 			tools = make(map[int]*responsesCustomTool)
 		}
 		path := fmt.Sprintf("tools[%d]", index)
-		if _, exists := functionNames[tool.name]; exists {
+		namespace := strings.TrimSpace(definition.Namespace)
+		name := strings.TrimSpace(tool.name)
+		if namespace != "" {
+			name = strings.TrimPrefix(name, namespace+"__")
+		}
+		identity := sharedbridge.ToolIdentity{
+			Kind:         sharedbridge.ToolKindCustom,
+			Name:         name,
+			Namespace:    namespace,
+			UpstreamName: EncodedChatToolName(sharedbridge.ToolKindCustom, namespace, name),
+		}
+		if _, exists := functionNames[identity.UpstreamName]; exists {
 			tools[index] = nil
 			diagnostics = append(diagnostics, semanticLoss(path, "custom_tool_name_conflict",
-				fmt.Sprintf("custom tool %q shares its name with another tool, so the target protocol cannot tell their calls apart", tool.name)))
+				fmt.Sprintf("custom tool %q conflicts after Chat name encoding as %q", tool.name, identity.UpstreamName)))
 			continue
 		}
-		functionNames[tool.name] = struct{}{}
+		functionNames[identity.UpstreamName] = struct{}{}
+		tool.identity = identity
 		tools[index] = tool
 		diagnostics = append(diagnostics, presentationLoss(path, "custom_tool_as_function",
 			fmt.Sprintf("the target protocol has no freeform tools; custom tool %q is sent as a function with one string argument and its input format becomes a description hint", tool.name)))
@@ -411,10 +454,11 @@ func responsesCustomToolChoice(choice *Choice, customTools map[int]*responsesCus
 	if err := kitutil.Unmarshal(choice.Raw, &value); err != nil {
 		return choice
 	}
-	name := convmeta.NamespacedToolName(strings.TrimSpace(kitutil.Interface2String(value["namespace"])), strings.TrimSpace(kitutil.Interface2String(value["name"])))
+	namespace := strings.TrimSpace(kitutil.Interface2String(value["namespace"]))
+	name := strings.TrimSpace(kitutil.Interface2String(value["name"]))
 	for _, tool := range customTools {
-		if tool != nil && tool.name == name {
-			return &Choice{Mode: ChoiceNamed, Kind: KindFunction, Name: name}
+		if tool != nil && tool.identity.Name == name && tool.identity.Namespace == namespace {
+			return &Choice{Mode: ChoiceNamed, Kind: KindFunction, Name: tool.identity.UpstreamName}
 		}
 	}
 	return choice
@@ -426,6 +470,15 @@ func attachOpenAIResponsesRequest(request any, set Set, options *convmeta.Option
 		return nil, nil, fmt.Errorf("expected OpenAI Responses request, got %T", request)
 	}
 	tools := make([]any, 0, len(set.Definitions))
+	if target.Tools != nil {
+		raw, err := rawJSON(target.Tools)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := kitutil.Unmarshal(raw, &tools); err != nil {
+			return nil, nil, err
+		}
+	}
 	var diagnostics []types.ConversionDiagnostic
 	for index, definition := range set.Definitions {
 		switch definition.Kind {
@@ -448,6 +501,17 @@ func attachOpenAIResponsesRequest(request any, set Set, options *convmeta.Option
 				tool["strict"] = *definition.Function.Strict
 			}
 			deleteEmptyStrings(tool)
+			// A protocol converter can synthesize a declaration for historical
+			// calls while the original declarations are in this tool set. Prefer
+			// the original schema when restoring the matching function.
+			for i := 0; i < len(tools); {
+				existing, ok := tools[i].(map[string]any)
+				if ok && existing["type"] == "function" && existing["name"] == definition.Function.Name {
+					tools = append(tools[:i], tools[i+1:]...)
+					continue
+				}
+				i++
+			}
 			tools = append(tools, tool)
 		case KindWebSearch:
 			if set.Source == types.RelayFormatGemini {
@@ -507,7 +571,8 @@ func attachOpenAIResponsesRequest(request any, set Set, options *convmeta.Option
 			diagnostics = append(diagnostics, semanticLoss(
 				fmt.Sprintf("tools[%d]", index),
 				"unsupported_hosted_tool",
-				fmt.Sprintf("OpenAI Responses has no verified mapping for hosted tool %q", definition.NativeType),
+				`OpenAI Responses has no verified mapping for hosted tool "{{tool}}"`,
+				map[string]string{"tool": definition.NativeType},
 			))
 		}
 	}
@@ -529,7 +594,9 @@ func attachOpenAIResponsesRequest(request any, set Set, options *convmeta.Option
 	if err != nil {
 		return nil, diagnostics, err
 	}
-	target.ToolChoice = choice
+	if set.Choice != nil || set.ParallelAllowed != nil {
+		target.ToolChoice = choice
+	}
 	if set.ParallelAllowed != nil {
 		target.ParallelToolCalls, _ = kitutil.Marshal(*set.ParallelAllowed)
 	}
@@ -543,8 +610,17 @@ func attachClaudeRequest(request any, set Set, options *convmeta.Options) (any, 
 	if !ok || target == nil {
 		return nil, nil, fmt.Errorf("expected Claude Messages request, got %T", request)
 	}
-	tools := make([]any, 0, len(set.Definitions))
 	customTools, diagnostics := responsesCustomTools(set)
+	tools := make([]any, 0, len(set.Definitions))
+	if target.Tools != nil {
+		raw, err := rawJSON(target.Tools)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := kitutil.Unmarshal(raw, &tools); err != nil {
+			return nil, nil, err
+		}
+	}
 	for index, definition := range set.Definitions {
 		switch definition.Kind {
 		case KindFunction:
@@ -640,7 +716,7 @@ func attachClaudeRequest(request any, set Set, options *convmeta.Options) (any, 
 				if tool != nil {
 					inputSchema, _ := kitutil.Marshal(tool.inputSchema())
 					tools = append(tools, &dto.Tool{
-						Name:        tool.name,
+						Name:        tool.identity.UpstreamName,
 						Description: tool.description,
 						InputSchema: inputSchema,
 					})
@@ -650,7 +726,8 @@ func attachClaudeRequest(request any, set Set, options *convmeta.Options) (any, 
 			diagnostics = append(diagnostics, semanticLoss(
 				fmt.Sprintf("tools[%d]", index),
 				"unsupported_hosted_tool",
-				fmt.Sprintf("Claude Messages has no verified mapping for hosted tool %q", definition.NativeType),
+				`Claude Messages has no verified mapping for hosted tool "{{tool}}"`,
+				map[string]string{"tool": definition.NativeType},
 			))
 		}
 	}
@@ -675,8 +752,13 @@ func attachClaudeRequest(request any, set Set, options *convmeta.Options) (any, 
 			"Claude rejects forced tool use while manual extended thinking is enabled; tool_choice was sent as auto, so the model may answer without calling a tool"))
 	}
 	choice, choiceDiagnostics := encodeClaudeChoice(normalizedChoice, set.ParallelAllowed, set.Source)
-	target.ToolChoice = choice
+	if set.Choice != nil || set.ParallelAllowed != nil {
+		target.ToolChoice = choice
+	}
 	diagnostics = append(diagnostics, choiceDiagnostics...)
+	if err := sharedclaude.ResolveThinkingToolChoice(target); err != nil {
+		return nil, diagnostics, err
+	}
 	return target, diagnostics, nil
 }
 
@@ -705,44 +787,37 @@ func attachGeminiRequest(request any, set Set, options *convmeta.Options) (any, 
 		}
 		return target, unsupportedHostedHistoryDiagnostics(types.RelayFormatGemini, set.History), nil
 	}
+	customTools, diagnostics := responsesCustomTools(set)
 	var (
 		functions []map[string]any
 		tools     []any
 	)
-	jsonSchema := options != nil && options.Gemini.SupportsJSONSchemaModel(set.Model)
-	customTools, diagnostics := responsesCustomTools(set)
+	if len(target.Tools) > 0 {
+		if err := kitutil.Unmarshal(target.Tools, &tools); err != nil {
+			return nil, nil, err
+		}
+	}
 	for index, definition := range set.Definitions {
 		switch definition.Kind {
 		case KindFunction:
 			if definition.Function == nil {
 				continue
 			}
-			parametersField, parameters := "parameters", any(nil)
-			if definition.Function.Parameters != nil {
-				var schema any
-				if err := kitutil.Unmarshal(definition.Function.Parameters, &schema); err != nil {
-					return nil, diagnostics, fmt.Errorf("tools[%d].parameters: %w", index, err)
-				}
-				var misfits []string
-				parametersField, parameters, misfits = sharedgemini.FunctionParameters(schema, jsonSchema)
-				if parametersField == "parametersJsonSchema" {
-					// The schema goes unchanged; send the client's bytes and property order.
-					parameters = definition.Function.Parameters
-				}
-				if len(misfits) > 0 {
-					diagnostics = append(diagnostics, presentationLoss(fmt.Sprintf("tools[%d].parameters", index), "gemini_schema_keyword_dropped",
-						fmt.Sprintf("Gemini function parameters cannot carry %s", strings.Join(misfits, ", "))))
-				}
-			}
+			declaration := dto.FunctionRequest{Parameters: definition.Function.Parameters}
+			sharedgemini.PrepareFunctionDeclaration(&declaration)
 			function := map[string]any{
-				"name":          definition.Function.Name,
-				"description":   definition.Function.Description,
-				parametersField: parameters,
+				"name":        definition.Function.Name,
+				"description": definition.Function.Description,
+			}
+			if declaration.ParametersJsonSchema != nil {
+				function["parametersJsonSchema"] = declaration.ParametersJsonSchema
+			} else {
+				function["parameters"] = declaration.Parameters
 			}
 			deleteEmptyStrings(function)
 			functions = append(functions, function)
-			if definition.Function.Strict != nil {
-				diagnostics = append(diagnostics, presentationLoss(fmt.Sprintf("tools[%d].strict", index), "unsupported_function_strict", "Gemini does not expose OpenAI function strictness"))
+			if definition.Function.Strict != nil && *definition.Function.Strict {
+				diagnostics = append(diagnostics, semanticLoss(fmt.Sprintf("tools[%d].strict", index), "unsupported_function_strict", "Gemini does not expose OpenAI function strictness"))
 			}
 		case KindWebSearch:
 			call := newWebSearchCall(set, index, definition, types.RelayFormatGemini)
@@ -790,7 +865,7 @@ func attachGeminiRequest(request any, set Set, options *convmeta.Options) (any, 
 			if tool, handled := customTools[index]; handled {
 				if tool != nil {
 					functions = append(functions, map[string]any{
-						"name":        tool.name,
+						"name":        tool.identity.UpstreamName,
 						"description": tool.description,
 						"parameters":  sharedgemini.CleanFunctionParameters(tool.inputSchema()),
 					})
@@ -803,14 +878,16 @@ func attachGeminiRequest(request any, set Set, options *convmeta.Options) (any, 
 				diagnostics = append(diagnostics, semanticLoss(
 					fmt.Sprintf("tools[%d]", index),
 					"unsupported_opaque_tool",
-					fmt.Sprintf("Gemini cannot represent OpenAI opaque tool %q; the definition was omitted", definition.NativeType),
+					`Gemini cannot represent OpenAI opaque tool "{{tool}}"; the definition was omitted`,
+					map[string]string{"tool": definition.NativeType},
 				))
 				continue
 			}
 			diagnostics = append(diagnostics, semanticLoss(
 				fmt.Sprintf("tools[%d]", index),
 				"unsupported_hosted_tool",
-				fmt.Sprintf("Gemini generateContent has no verified mapping for hosted tool %q", definition.NativeType),
+				`Gemini generateContent has no verified mapping for hosted tool "{{tool}}"`,
+				map[string]string{"tool": definition.NativeType},
 			))
 		}
 	}
@@ -824,12 +901,10 @@ func attachGeminiRequest(request any, set Set, options *convmeta.Options) (any, 
 		}
 		target.Tools = encoded
 	}
-	if len(functions) == 0 {
-		diagnostics = append(diagnostics, unsupportedHostedHistoryDiagnostics(types.RelayFormatGemini, set.History)...)
-		return target, append(diagnostics, toolChoiceWithoutToolsDiagnostics(set)...), nil
-	}
 	config, choiceDiagnostics := encodeGeminiChoice(responsesCustomToolChoice(set.Choice, customTools))
-	target.ToolConfig = config
+	if set.Choice != nil {
+		target.ToolConfig = config
+	}
 	diagnostics = append(diagnostics, choiceDiagnostics...)
 	if set.ParallelAllowed != nil && !*set.ParallelAllowed {
 		diagnostics = append(diagnostics, semanticLoss(
@@ -907,7 +982,8 @@ func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, se
 				diagnostics = append(diagnostics, semanticLoss(
 					fmt.Sprintf("hosted_history[%d]", index),
 					"hosted_tool_history_unsupported",
-					fmt.Sprintf("%s cannot preserve hosted-tool continuation item %q", types.RelayFormatOpenAIResponses, history.NativeType),
+					`{{protocol}} cannot preserve hosted-tool continuation item "{{tool}}"`,
+					map[string]string{"protocol": string(types.RelayFormatOpenAIResponses), "tool": history.NativeType},
 				))
 				continue
 			}
@@ -936,11 +1012,7 @@ func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, se
 								encoded, normalized, err = responsesMCPStringFromClaudeContent(history.Results)
 							}
 							if err != nil {
-								diagnostics = append(diagnostics, semanticLoss(
-									fmt.Sprintf("hosted_history[%d].content", index),
-									"mcp_result_unrepresentable",
-									err.Error(),
-								))
+								diagnostics = append(diagnostics, hostedToolErrorLoss(fmt.Sprintf("hosted_history[%d].content", index), "mcp_result_unrepresentable", err))
 								continue
 							}
 							var value string
@@ -1003,11 +1075,7 @@ func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, se
 				if len(history.Action) > 0 {
 					arguments, err := responsesMCPArgumentsFromClaude(history.Action)
 					if err != nil {
-						diagnostics = append(diagnostics, semanticLoss(
-							fmt.Sprintf("hosted_history[%d].input", index),
-							"mcp_arguments_unrepresentable",
-							err.Error(),
-						))
+						diagnostics = append(diagnostics, hostedToolErrorLoss(fmt.Sprintf("hosted_history[%d].input", index), "mcp_arguments_unrepresentable", err))
 						continue
 					}
 					var value string
@@ -1033,11 +1101,7 @@ func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, se
 						encoded, normalized, err = responsesMCPStringFromClaudeContent(history.Results)
 					}
 					if err != nil {
-						diagnostics = append(diagnostics, semanticLoss(
-							fmt.Sprintf("hosted_history[%d].content", index),
-							"mcp_result_unrepresentable",
-							err.Error(),
-						))
+						diagnostics = append(diagnostics, hostedToolErrorLoss(fmt.Sprintf("hosted_history[%d].content", index), "mcp_result_unrepresentable", err))
 						continue
 					}
 					var value string
@@ -1176,7 +1240,8 @@ func appendHostedHistoryToClaude(target *dto.ClaudeRequest, set Set) ([]types.Co
 				diagnostics = append(diagnostics, semanticLoss(
 					fmt.Sprintf("hosted_history[%d].status", index),
 					"hosted_tool_status_unrepresentable",
-					fmt.Sprintf("Claude cannot preserve Responses MCP status %q", history.Status),
+					`Claude cannot preserve Responses MCP status "{{status}}"`,
+					map[string]string{"status": history.Status},
 				))
 			}
 			mcpResult := history.Results
@@ -1213,11 +1278,7 @@ func appendHostedHistoryToClaude(target *dto.ClaudeRequest, set Set) ([]types.Co
 			}
 			input, inputErr := claudeMCPInputFromResponses(history.Action)
 			if inputErr != nil {
-				diagnostics = append(diagnostics, semanticLoss(
-					fmt.Sprintf("hosted_history[%d].arguments", index),
-					"mcp_arguments_unrepresentable",
-					inputErr.Error(),
-				))
+				diagnostics = append(diagnostics, hostedToolErrorLoss(fmt.Sprintf("hosted_history[%d].arguments", index), "mcp_arguments_unrepresentable", inputErr))
 				continue
 			}
 			call := map[string]any{
@@ -1238,11 +1299,7 @@ func appendHostedHistoryToClaude(target *dto.ClaudeRequest, set Set) ([]types.Co
 			if rawJSONPresent(mcpResult) {
 				content, resultErr := claudeMCPContentFromResponsesString(mcpResult)
 				if resultErr != nil {
-					diagnostics = append(diagnostics, semanticLoss(
-						fmt.Sprintf("hosted_history[%d].output", index),
-						"mcp_result_unrepresentable",
-						resultErr.Error(),
-					))
+					diagnostics = append(diagnostics, hostedToolErrorLoss(fmt.Sprintf("hosted_history[%d].output", index), "mcp_result_unrepresentable", resultErr))
 					continue
 				}
 				result := map[string]any{"type": "mcp_tool_result", "tool_use_id": id, "content": content}
@@ -1254,7 +1311,8 @@ func appendHostedHistoryToClaude(target *dto.ClaudeRequest, set Set) ([]types.Co
 				diagnostics = append(diagnostics, semanticLoss(
 					fmt.Sprintf("hosted_history[%d]", index),
 					"mcp_result_missing",
-					fmt.Sprintf("Responses MCP history has status %q but no output or error", history.Status),
+					`Responses MCP history has status "{{status}}" but no output or error`,
+					map[string]string{"status": history.Status},
 				))
 			}
 			blocksBySourceIndex[history.MessageIndex] = append(blocksBySourceIndex[history.MessageIndex], blocks...)
@@ -1265,7 +1323,8 @@ func appendHostedHistoryToClaude(target *dto.ClaudeRequest, set Set) ([]types.Co
 			diagnostics = append(diagnostics, semanticLoss(
 				fmt.Sprintf("hosted_history[%d]", index),
 				"hosted_tool_history_unsupported",
-				fmt.Sprintf("%s cannot preserve hosted-tool continuation item %q", types.RelayFormatClaude, history.NativeType),
+				`{{protocol}} cannot preserve hosted-tool continuation item "{{tool}}"`,
+				map[string]string{"protocol": string(types.RelayFormatClaude), "tool": history.NativeType},
 			))
 			continue
 		}
@@ -1277,11 +1336,7 @@ func appendHostedHistoryToClaude(target *dto.ClaudeRequest, set Set) ([]types.Co
 		if history.Kind == KindWebSearch {
 			webInput, inputErr := claudeWebSearchInputFromResponses(history.Action)
 			if inputErr != nil {
-				diagnostics = append(diagnostics, semanticLoss(
-					fmt.Sprintf("hosted_history[%d].action", index),
-					"web_search_action_unrepresentable",
-					inputErr.Error(),
-				))
+				diagnostics = append(diagnostics, hostedToolErrorLoss(fmt.Sprintf("hosted_history[%d].action", index), "web_search_action_unrepresentable", inputErr))
 				continue
 			}
 			input = webInput
@@ -1407,7 +1462,8 @@ func unsupportedHostedHistoryDiagnostics(format types.RelayFormat, history []Hos
 		diagnostics = append(diagnostics, semanticLoss(
 			fmt.Sprintf("hosted_history[%d]", index),
 			"hosted_tool_history_unsupported",
-			fmt.Sprintf("%s cannot preserve hosted-tool continuation item %q", format, item.NativeType),
+			`{{protocol}} cannot preserve hosted-tool continuation item "{{tool}}"`,
+			map[string]string{"protocol": string(format), "tool": item.NativeType},
 		))
 	}
 	return diagnostics
@@ -1423,7 +1479,7 @@ func openAIChatWebSearchDiagnostics(index int, search *WebSearch) []types.Conver
 		diagnostics = append(diagnostics, semanticLoss(path+".domains", "unsupported_domain_filter", "Chat Completions web_search_options cannot preserve domain access constraints"))
 	}
 	if search.MaxUses != nil {
-		diagnostics = append(diagnostics, semanticLoss(path+".max_uses", "unsupported_search_limit", "Chat Completions cannot preserve Claude max_uses"))
+		diagnostics = append(diagnostics, tuningLoss(path+".max_uses", "unsupported_search_limit", "Chat Completions cannot preserve Claude max_uses"))
 	}
 	if len(search.AllowedCallers) > 0 || search.ExternalWebAccess != nil {
 		diagnostics = append(diagnostics, semanticLoss(path, "unsupported_search_controls", "Chat Completions cannot preserve caller or external-access constraints"))
@@ -1441,7 +1497,7 @@ func openAIResponsesWebSearchDiagnostics(index int, search *WebSearch) []types.C
 	path := fmt.Sprintf("tools[%d]", index)
 	var diagnostics []types.ConversionDiagnostic
 	if search.MaxUses != nil {
-		diagnostics = append(diagnostics, semanticLoss(path+".max_uses", "unsupported_search_limit", "OpenAI Responses cannot preserve Claude max_uses"))
+		diagnostics = append(diagnostics, tuningLoss(path+".max_uses", "unsupported_search_limit", "OpenAI Responses cannot preserve Claude max_uses"))
 	}
 	if len(search.BlockedDomains) > 0 {
 		diagnostics = append(diagnostics, semanticLoss(path+".blocked_domains", "unsupported_blocked_domains", "OpenAI Responses web search supports allow filters but not Claude blocked_domains"))
@@ -1482,8 +1538,11 @@ func geminiWebSearchDiagnostics(index int, search *WebSearch) []types.Conversion
 		return nil
 	}
 	var diagnostics []types.ConversionDiagnostic
-	if len(search.AllowedDomains) > 0 || len(search.BlockedDomains) > 0 || search.ExternalWebAccess != nil || search.MaxUses != nil || len(search.AllowedCallers) > 0 {
-		diagnostics = append(diagnostics, semanticLoss(path, "unsupported_search_constraints", "Gemini Google Search cannot preserve source web-search access or execution constraints"))
+	if len(search.AllowedDomains) > 0 || len(search.BlockedDomains) > 0 || search.ExternalWebAccess != nil || len(search.AllowedCallers) > 0 {
+		diagnostics = append(diagnostics, semanticLoss(path, "unsupported_search_constraints", "Gemini Google Search cannot preserve source web-search access constraints"))
+	}
+	if search.MaxUses != nil {
+		diagnostics = append(diagnostics, tuningLoss(path+".max_uses", "unsupported_search_limit", "Gemini Google Search cannot preserve Claude max_uses"))
 	}
 	if search.Location != nil || search.SearchContextSize != "" || search.ResponseInclusion != "" || len(search.ReturnTokenBudget) > 0 {
 		diagnostics = append(diagnostics, presentationLoss(path, "unsupported_search_tuning", "Gemini Google Search cannot preserve source web-search location or result tuning"))
@@ -1501,25 +1560,29 @@ func geminiNativeWebSearchDiagnostics(index int, definition Definition, target t
 		return []types.ConversionDiagnostic{semanticLoss(
 			path+".googleSearch",
 			"unsupported_native_search_config",
-			fmt.Sprintf("%s cannot preserve Gemini googleSearch configuration", target),
+			`{{protocol}} cannot preserve Gemini googleSearch configuration`,
+			map[string]string{"protocol": string(target)},
 		)}
 	case "googleSearchRetrieval":
 		return []types.ConversionDiagnostic{semanticLoss(
 			path+".googleSearchRetrieval",
 			"legacy_search_semantics_unrepresentable",
-			fmt.Sprintf("%s cannot preserve Gemini legacy dynamic-retrieval semantics", target),
+			`{{protocol}} cannot preserve Gemini legacy dynamic-retrieval semantics`,
+			map[string]string{"protocol": string(target)},
 		)}
 	case "enterpriseWebSearch":
 		return []types.ConversionDiagnostic{semanticLoss(
 			path+".enterpriseWebSearch",
 			"enterprise_search_semantics_unrepresentable",
-			fmt.Sprintf("%s cannot replace Gemini enterprise search with public web search without changing its data source", target),
+			`{{protocol}} cannot replace Gemini enterprise search with public web search without changing its data source`,
+			map[string]string{"protocol": string(target)},
 		)}
 	default:
 		return []types.ConversionDiagnostic{semanticLoss(
 			path,
 			"unverified_search_mapping",
-			fmt.Sprintf("%s has no verified mapping for Gemini search tool %q", target, definition.NativeType),
+			`{{protocol}} has no verified mapping for Gemini search tool "{{tool}}"`,
+			map[string]string{"protocol": string(target), "tool": definition.NativeType},
 		)}
 	}
 }
@@ -1558,7 +1621,8 @@ func narrowAllowedFunctionChoice(choice *Choice, target types.RelayFormat) (*Cho
 	return &normalized, []types.ConversionDiagnostic{semanticLoss(
 		"tool_choice.allowed_function_names",
 		"allowed_function_subset_unrepresentable",
-		fmt.Sprintf("%s cannot restrict a required tool call to Gemini's %d-name function subset", target, len(choice.AllowedNames)),
+		`{{protocol}} cannot restrict a required tool call to Gemini's {{count}}-name function subset`,
+		map[string]string{"protocol": string(target), "count": strconv.Itoa(len(choice.AllowedNames))},
 	)}
 }
 
@@ -1690,12 +1754,55 @@ func encodeGeminiChoice(choice *Choice) (*dto.ToolConfig, []types.ConversionDiag
 	return config, nil
 }
 
-func semanticLoss(path string, code string, message string) types.ConversionDiagnostic {
-	return types.ConversionDiagnostic{Code: code, Path: path, Message: message, Severity: types.ConversionDiagnosticError}
+// semanticLoss, presentationLoss and tuningLoss take an optional trailing value
+// map. A site whose sentence carries per-request values writes the sentence with
+// {{name}} slots and passes the values; one that does not passes nothing and
+// records the sentence as written.
+func semanticLoss(path string, code string, message string, params ...map[string]string) types.ConversionDiagnostic {
+	text, key, values := types.FillDiagnosticMessage(message, params...)
+	return types.ConversionDiagnostic{Code: code, Path: path, Message: text, MessageKey: key, Params: values, Severity: types.ConversionDiagnosticError, LossClass: types.ConversionLossSemantic}
 }
 
-func presentationLoss(path string, code string, message string) types.ConversionDiagnostic {
-	return types.ConversionDiagnostic{Code: code, Path: path, Message: message, Severity: types.ConversionDiagnosticWarning}
+func presentationLoss(path string, code string, message string, params ...map[string]string) types.ConversionDiagnostic {
+	text, key, values := types.FillDiagnosticMessage(message, params...)
+	return types.ConversionDiagnostic{Code: code, Path: path, Message: text, MessageKey: key, Params: values, Severity: types.ConversionDiagnosticWarning, LossClass: types.ConversionLossPresentation}
+}
+
+func tuningLoss(path string, code string, message string, params ...map[string]string) types.ConversionDiagnostic {
+	text, key, values := types.FillDiagnosticMessage(message, params...)
+	return types.ConversionDiagnostic{Code: code, Path: path, Message: text, MessageKey: key, Params: values, Severity: types.ConversionDiagnosticWarning, LossClass: types.ConversionLossTuning}
+}
+
+// hostedToolErrorLossTemplates gives each payload-decoding failure a fixed
+// sentence so a client can translate it. The decoder's own text is not prose and
+// not translatable, so it travels verbatim in the {{error}} slot; the code picks
+// the sentence, which keeps every site reporting that code at the same wording.
+var hostedToolErrorLossTemplates = map[string]string{
+	"mcp_result_unrepresentable":        `the MCP result cannot be represented: {{error}}`,
+	"mcp_arguments_unrepresentable":     `the MCP arguments cannot be represented: {{error}}`,
+	"web_search_action_unrepresentable": `the web search action cannot be represented: {{error}}`,
+	"hosted_tool_input_invalid":         `the hosted-tool input is invalid: {{error}}`,
+}
+
+// hostedToolErrorLoss records a hosted-tool payload that could not be decoded,
+// keeping the decoder's own text as the detail. An unknown code falls back to
+// the bare decoder text.
+func hostedToolErrorLoss(path string, code string, err error) types.ConversionDiagnostic {
+	template, ok := hostedToolErrorLossTemplates[code]
+	if !ok {
+		return semanticLoss(path, code, err.Error())
+	}
+	return semanticLoss(path, code, template, map[string]string{"error": err.Error()})
+}
+
+// responseHostedToolErrorLoss is hostedToolErrorLoss for response-phase
+// conversions, which record no loss class.
+func responseHostedToolErrorLoss(path string, code string, err error) types.ConversionDiagnostic {
+	template, ok := hostedToolErrorLossTemplates[code]
+	if !ok {
+		return responseSemanticLoss(path, code, err.Error())
+	}
+	return responseSemanticLoss(path, code, template, map[string]string{"error": err.Error()})
 }
 
 func locationMap(location *ApproximateLocation) map[string]any {

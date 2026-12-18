@@ -34,12 +34,14 @@ import { cn } from '@/lib/utils'
 
 const calendarLocales = {
   en: enUS,
+  fr,
+  ja,
+  ru,
+  vi,
   zhCN,
   zhTW,
-  fr,
-  ru,
-  ja,
-  vi,
+  zh: zhCN,
+  'zh-TW': zhTW,
 } as const
 
 interface DateTimePickerProps {
@@ -57,21 +59,28 @@ export function DateTimePicker({
 }: DateTimePickerProps) {
   const { t, i18n } = useTranslation()
   const placeholderText = placeholder ?? t('Select date')
+  const language = i18n.resolvedLanguage ?? i18n.language
   const calendarLocale =
-    calendarLocales[i18n.language as keyof typeof calendarLocales] ?? enUS
+    calendarLocales[language as keyof typeof calendarLocales] ??
+    calendarLocales[language.split('-')[0] as keyof typeof calendarLocales] ??
+    enUS
   const currentYear = new Date().getFullYear()
   const [open, setOpen] = React.useState(false)
   const [date, setDate] = React.useState<Date | undefined>(value)
   const [month, setMonth] = React.useState<Date | undefined>(value)
-  const [time, setTime] = React.useState<string>('00:00:00')
+  const [time, setTime] = React.useState<string>('00:00')
+  const [prevValue, setPrevValue] = React.useState<Date | undefined | null>(
+    null
+  )
 
-  React.useEffect(() => {
+  if (prevValue !== value) {
+    setPrevValue(value)
     setDate(value)
     setMonth(value)
     if (value) {
       setTime(dayjs(value).format('HH:mm:ss'))
     }
-  }, [value])
+  }
 
   const handleDateSelect = (selectedDate: Date | undefined) => {
     if (selectedDate) {

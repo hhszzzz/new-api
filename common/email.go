@@ -3,11 +3,17 @@ package common
 import (
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/smtp"
 	"strings"
 	"time"
+)
+
+var (
+	ErrSMTPAccountInvalid = errors.New("invalid SMTP account")
+	ErrSMTPNotConfigured  = errors.New("SMTP server is not configured")
 )
 
 // A delivery must use the same server, TLS policy and credentials throughout,
@@ -42,8 +48,8 @@ func smtpSettingsSnapshot() smtpSettings {
 
 func generateMessageID(from string) (string, error) {
 	_, domain, ok := strings.Cut(from, "@")
-	if !ok {
-		return "", fmt.Errorf("invalid SMTP account")
+	if !ok || domain == "" {
+		return "", ErrSMTPAccountInvalid
 	}
 	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), GetRandomString(12), domain), nil
 }
@@ -110,7 +116,7 @@ func SendEmail(subject string, receiver string, content string) error {
 		return err
 	}
 	if settings.server == "" && settings.username == "" {
-		return NewMessage("SMTP server is not configured")
+		return ErrSMTPNotConfigured
 	}
 	encodedSubject := fmt.Sprintf("=?UTF-8?B?%s?=", base64.StdEncoding.EncodeToString([]byte(subject)))
 	mail := []byte(fmt.Sprintf("To: %s\r\n"+

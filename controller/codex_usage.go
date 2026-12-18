@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/codex"
 	"github.com/QuantumNous/new-api/service"
@@ -21,8 +21,8 @@ func GetCodexChannelUsage(c *gin.Context) {
 	fetchCodexChannelWhamData(
 		c,
 		service.FetchCodexWhamUsage,
-		common.LogText("failed to fetch codex usage"),
-		"Failed to fetch usage. Please try again later",
+		"failed to fetch codex usage",
+		i18n.MsgCodexUsageFetchFailed,
 	)
 }
 
@@ -30,8 +30,8 @@ func GetCodexChannelRateLimitResetCredits(c *gin.Context) {
 	fetchCodexChannelWhamData(
 		c,
 		service.FetchCodexWhamRateLimitResetCredits,
-		common.LogText("failed to fetch codex reset credits"),
-		"Failed to fetch reset credit details. Please try again later",
+		"failed to fetch codex reset credits",
+		i18n.MsgCodexResetCreditsFetchFailed,
 	)
 }
 
@@ -39,8 +39,8 @@ func ResetCodexChannelUsage(c *gin.Context) {
 	fetchCodexChannelWhamData(
 		c,
 		service.ConsumeCodexWhamRateLimitResetCredit,
-		common.LogText("failed to reset codex usage"),
-		"Failed to reset usage. Please try again later",
+		"failed to reset codex usage",
+		i18n.MsgCodexResetUsageFailed,
 	)
 }
 
@@ -56,11 +56,11 @@ func fetchCodexChannelWhamData(
 	c *gin.Context,
 	fetch codexWhamFetchFunc,
 	logPrefix string,
-	userMessage string,
+	messageKey string,
 ) {
 	channelId, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		common.ApiError(c, fmt.Errorf("invalid channel id: %w", err))
+		common.ApiErrorI18n(c, i18n.MsgChannelIdFormatError)
 		return
 	}
 
@@ -70,32 +70,32 @@ func fetchCodexChannelWhamData(
 		return
 	}
 	if ch == nil {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "channel not found"})
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgChannelNotExists)})
 		return
 	}
 	if ch.Type != constant.ChannelTypeCodex {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "channel type is not Codex"})
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgCodexChannelTypeInvalid)})
 		return
 	}
 	if ch.ChannelInfo.IsMultiKey {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "multi-key channel is not supported"})
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgCodexMultiKeyUnsupported)})
 		return
 	}
 
 	oauthKey, err := codex.ParseOAuthKey(strings.TrimSpace(ch.Key))
 	if err != nil {
-		common.SysError(common.LogText("failed to parse oauth key: %s", err.Error()))
-		common.ApiErrorT(c, "Failed to parse credentials. Please check the channel configuration")
+		common.SysError("failed to parse oauth key: " + err.Error())
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgCodexCredentialParseFailed)})
 		return
 	}
 	accessToken := strings.TrimSpace(oauthKey.AccessToken)
 	accountID := strings.TrimSpace(oauthKey.AccountID)
 	if accessToken == "" {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "codex channel: access_token is required"})
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgCodexAccessTokenRequired)})
 		return
 	}
 	if accountID == "" {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "codex channel: account_id is required"})
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgCodexAccountIdRequired)})
 		return
 	}
 
@@ -112,7 +112,7 @@ func fetchCodexChannelWhamData(
 	statusCode, body, err := fetch(ctx, client, ch.GetBaseURL(), accessToken, accountID)
 	if err != nil {
 		common.SysError(logPrefix + ": " + err.Error())
-		common.ApiErrorT(c, userMessage)
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": common.TranslateMessage(c, messageKey)})
 		return
 	}
 
@@ -142,8 +142,8 @@ func fetchCodexChannelWhamData(
 			defer cancel2()
 			statusCode, body, err = fetch(ctx2, client, ch.GetBaseURL(), oauthKey.AccessToken, accountID)
 			if err != nil {
-				common.SysError(common.LogText("%s after refresh: %s", logPrefix, err.Error()))
-				common.ApiErrorT(c, userMessage)
+				common.SysError(logPrefix + " after refresh: " + err.Error())
+				c.JSON(http.StatusOK, gin.H{"success": false, "message": common.TranslateMessage(c, messageKey)})
 				return
 			}
 		}
@@ -165,7 +165,7 @@ func fetchCodexChannelWhamData(
 		"data":            payload,
 	}
 	if !ok {
-		resp["message"] = fmt.Sprintf("upstream status: %d", statusCode)
+		resp["message"] = common.TranslateMessage(c, i18n.MsgCodexUpstreamStatus, map[string]any{"Status": statusCode})
 	}
 	c.JSON(http.StatusOK, resp)
 }

@@ -34,7 +34,7 @@ import { formatUseTime } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import { getFirstResponseTimeColor, getResponseTimeColor } from '../lib/format'
-import type { LogOtherData } from '../types'
+import type { LogOtherData, LogTransport } from '../types'
 
 /**
  * Softened fills for the full-height timing bar. The bar sits directly beside
@@ -158,6 +158,7 @@ export function TimingMetricsCell(props: TimingMetricsCellProps) {
 
 interface StreamTpsCellProps {
   isStream: boolean
+  transport?: LogTransport
   compact?: boolean
   /** Task logs are asynchronous jobs; stream vs non-stream does not apply. */
   isTask?: boolean
@@ -170,15 +171,24 @@ interface StreamTpsCellProps {
 
 export function StreamTpsCell(props: StreamTpsCellProps) {
   const { t } = useTranslation()
+  const transport = props.transport ?? (props.isStream ? 'sse' : 'http')
   const showStreamError =
-    props.isStream && props.streamStatus && props.streamStatus.status !== 'ok'
+    !props.isTask &&
+    props.isStream &&
+    props.streamStatus &&
+    props.streamStatus.status !== 'ok'
   const tpsLabel =
     props.tokensPerSecond != null
       ? `${Math.round(props.tokensPerSecond)} t/s`
       : '—'
-  let streamLabel = props.isStream ? t('Stream') : t('Non-stream')
+  let transportLabel = 'HTTP'
+  if (transport === 'websocket') {
+    transportLabel = 'WebSocket'
+  } else if (transport === 'sse') {
+    transportLabel = 'SSE'
+  }
   if (props.isTask) {
-    streamLabel = props.isSyncTask ? t('Sync') : t('Async')
+    transportLabel = props.isSyncTask ? t('Sync') : t('Async')
   }
 
   return (
@@ -192,10 +202,12 @@ export function StreamTpsCell(props: StreamTpsCellProps) {
       <span
         className={cn(
           'inline-flex items-center gap-1 font-medium',
-          props.isStream ? 'text-info' : 'text-muted-foreground'
+          props.isTask || transport !== 'http'
+            ? 'text-info'
+            : 'text-muted-foreground'
         )}
       >
-        {streamLabel}
+        {transportLabel}
         {showStreamError && (
           <TooltipProvider>
             <Tooltip>

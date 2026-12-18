@@ -9,8 +9,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -126,21 +126,21 @@ func parseURLField(m map[string]any, key string) (string, error) {
 	return url, nil
 }
 
-func MultimodalEmbeddingHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*types.NewAPIError, *dto.Usage) {
+func MultimodalEmbeddingHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*hosttypes.NewAPIError, *dto.Usage) {
 	responseBody, err := io.ReadAll(resp.Body)
 	service.CloseResponseBodyGracefully(resp)
 	if err != nil {
-		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
+		return hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
 	}
 
 	var aliResponse AliMultimodalEmbeddingResponse
 	if err = common.Unmarshal(responseBody, &aliResponse); err != nil {
-		return types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError), nil
+		return hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError), nil
 	}
 	// The native endpoint can answer 200 with an error code in the body; the
 	// client must not receive that failure as a 200.
 	if aliResponse.Code != "" {
-		return types.WithOpenAIError(types.OpenAIError{
+		return hosttypes.WithOpenAIError(hosttypes.OpenAIError{
 			Message: aliResponse.Message,
 			Type:    aliResponse.Code,
 			Param:   aliResponse.RequestId,
@@ -188,7 +188,7 @@ func MultimodalEmbeddingHandler(c *gin.Context, resp *http.Response, info *relay
 
 	jsonResponse, err := common.Marshal(embeddingResponse)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeBadResponseBody), nil
+		return hosttypes.NewError(err, hosttypes.ErrorCodeBadResponseBody), nil
 	}
 	service.IOCopyBytesGracefully(c, resp, jsonResponse)
 	return nil, &usage

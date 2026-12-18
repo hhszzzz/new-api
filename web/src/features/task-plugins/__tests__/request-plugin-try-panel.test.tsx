@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -26,6 +27,8 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { createInstance } from 'i18next'
+import { I18nextProvider, initReactI18next } from 'react-i18next'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import type { TaskPluginOption } from '@/features/channels/api'
@@ -192,12 +195,33 @@ test('running the sample sends the settings being edited and marks the replaced 
   expect(within(panel).getByText('What the usage log shows')).toBeVisible()
   expect(within(panel).getByText('Took 4 ms')).toBeVisible()
   expect(
-    within(panel).queryByText('The settings changed since this run.')
+    within(panel).queryByText('The request or settings changed since this run.')
   ).toBeNull()
 
   rerender({ ...instance, config: { types: ['email'] } })
   expect(
-    within(panel).getByText('The settings changed since this run.')
+    within(panel).getByText('The request or settings changed since this run.')
+  ).toBeVisible()
+})
+
+test('editing the request after a dry run marks its result as stale', async () => {
+  const { panel, user } = renderPanel(result({}))
+
+  await user.click(within(panel).getByRole('button', { name: 'Run' }))
+  await within(panel).findByText('No changes. The request is sent as it is.')
+  await user.click(within(panel).getByRole('tab', { name: 'Paste a request' }))
+
+  expect(
+    within(panel).getByText('The request or settings changed since this run.')
+  ).toBeVisible()
+  fireEvent.input(
+    within(panel).getByRole('textbox', { name: 'Request body' }),
+    {
+      target: { value: '{"model":"gpt-4.1-mini","messages":[]}' },
+    }
+  )
+  expect(
+    within(panel).getByText('The request or settings changed since this run.')
   ).toBeVisible()
 })
 
@@ -439,6 +463,80 @@ test("a plugin's own samples show by name, and the one picked runs in its format
     },
     expect.anything()
   )
+})
+
+test('a localized sample change marks the previous run as stale', async () => {
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: result({}) },
+  })
+  const language = createInstance()
+  await language.use(initReactI18next).init({
+    lng: 'en',
+    fallbackLng: 'en',
+    resources: { en: { translation: {} }, zh: { translation: {} } },
+    interpolation: { escapeValue: false },
+  })
+  const localizedPlugin: TaskPluginOption = {
+    ...plugin,
+    samples: [
+      {
+        name: { en: 'English sample', zh: '中文示例' },
+        lang: 'en',
+        format: 'openai',
+        body: {
+          model: 'gpt-4.1-mini',
+          messages: [{ role: 'user', content: 'English test prompt' }],
+        },
+      },
+      {
+        name: { zh: '中文示例' },
+        lang: 'zh',
+        format: 'openai',
+        body: {
+          model: 'gpt-4.1-mini',
+          messages: [{ role: 'user', content: '中文测试提示' }],
+        },
+      },
+    ],
+  }
+  render(
+    <I18nextProvider i18n={language}>
+      <QueryClientProvider client={client}>
+        <RequestPluginTryPanel plugin={localizedPlugin} instance={instance} />
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+  const user = userEvent.setup()
+  const panel = screen.getByRole('complementary', { name: 'Try it' })
+  expect(within(panel).getByText('English test prompt')).toBeVisible()
+
+  await user.click(within(panel).getByRole('button', { name: 'Run' }))
+  await within(panel).findByText('No changes. The request is sent as it is.')
+
+  await act(async () => {
+    await language.changeLanguage('zh')
+  })
+
+  expect(
+    within(panel).getByText('The request or settings changed since this run.')
+  ).toBeVisible()
+
+  await user.click(within(panel).getByRole('button', { name: 'Run' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenLastCalledWith(
+      '/api/request_plugin/dry_run',
+      expect.objectContaining({
+        body: {
+          model: 'gpt-4.1-mini',
+          messages: [{ role: 'user', content: '中文测试提示' }],
+        },
+      }),
+      expect.anything()
+    )
+  )
+  expect(
+    within(panel).queryByText('The request or settings changed since this run.')
+  ).not.toBeInTheDocument()
 })
 
 test('a plugin that checks replies sends the sample reply and shows the masked parts of the answer', async () => {

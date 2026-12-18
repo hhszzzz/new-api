@@ -96,13 +96,13 @@ func GetCustomOAuthProvider(c *gin.Context) {
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
-		common.ApiErrorT(c, "Invalid ID")
+		common.ApiErrorI18n(c, i18n.MsgInvalidId)
 		return
 	}
 
 	provider, err := model.GetCustomOAuthProviderById(id)
 	if err != nil {
-		common.ApiErrorT(c, "OAuth provider not found")
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthNotFound)
 		return
 	}
 
@@ -144,7 +144,7 @@ type FetchCustomOAuthDiscoveryRequest struct {
 func FetchCustomOAuthDiscovery(c *gin.Context) {
 	var req FetchCustomOAuthDiscoveryRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 
@@ -152,7 +152,7 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 	issuerURL := strings.TrimSpace(req.IssuerURL)
 
 	if wellKnownURL == "" && issuerURL == "" {
-		common.ApiErrorT(c, "Enter the Discovery URL or Issuer URL first")
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthDiscoveryURLEmpty)
 		return
 	}
 
@@ -164,7 +164,7 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 
 	parsedURL, err := url.Parse(targetURL)
 	if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
-		common.ApiErrorT(c, "Invalid Discovery URL. Only http and https are supported")
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthDiscoveryURLInvalid)
 		return
 	}
 
@@ -173,7 +173,7 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		common.ApiErrorT(c, "Invalid Discovery URL. Only http and https are supported")
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthDiscoveryFetch, map[string]any{"Error": common.PublicError(err).Error()})
 		return
 	}
 	httpReq.Header.Set("Accept", "application/json")
@@ -181,19 +181,19 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		common.ApiErrorT(c, "Unable to connect to {{provider}} server, please try again later", providerParams("OIDC"))
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthDiscoveryFetch, map[string]any{"Error": common.PublicError(err).Error()})
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		common.ApiErrorT(c, "Failed to fetch the Discovery configuration: {{error}}", map[string]any{"error": strconv.Itoa(resp.StatusCode)})
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthDiscoveryFetch, map[string]any{"Error": resp.Status})
 		return
 	}
 
 	var discovery map[string]any
 	if err = common.DecodeJson(resp.Body, &discovery); err != nil {
-		common.ApiErrorT(c, "Failed to parse the Discovery configuration: {{error}}", map[string]any{"error": common.PublicError(err).Error()})
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthDiscoveryParse, map[string]any{"Error": common.PublicError(err).Error()})
 		return
 	}
 
@@ -211,19 +211,19 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 func CreateCustomOAuthProvider(c *gin.Context) {
 	var req CreateCustomOAuthProviderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		common.ApiErrorI18n(c, i18n.MsgInvalidParamsDetail, map[string]any{"Error": err.Error()})
 		return
 	}
 
 	// Check if slug is already taken
 	if model.IsSlugTaken(req.Slug, 0) {
-		common.ApiErrorT(c, "This slug is already in use")
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthSlugExists)
 		return
 	}
 
 	// Check if slug conflicts with built-in providers
 	if oauth.IsProviderRegistered(req.Slug) && !oauth.IsCustomProvider(req.Slug) {
-		common.ApiErrorT(c, "This slug conflicts with a built-in OAuth provider")
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthSlugBuiltinConflict)
 		return
 	}
 
@@ -256,7 +256,11 @@ func CreateCustomOAuthProvider(c *gin.Context) {
 	// Register the provider in the OAuth registry
 	oauth.RegisterOrUpdateCustomProvider(provider)
 
-	common.ApiSuccessT(c, "Provider created successfully", toCustomOAuthProviderResponse(provider))
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgCreateSuccess),
+		"data":    toCustomOAuthProviderResponse(provider),
+	})
 }
 
 // UpdateCustomOAuthProviderRequest is the request structure for updating a custom OAuth provider
@@ -286,20 +290,20 @@ func UpdateCustomOAuthProvider(c *gin.Context) {
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
-		common.ApiErrorT(c, "Invalid ID")
+		common.ApiErrorI18n(c, i18n.MsgInvalidId)
 		return
 	}
 
 	var req UpdateCustomOAuthProviderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 
 	// Get existing provider
 	provider, err := model.GetCustomOAuthProviderById(id)
 	if err != nil {
-		common.ApiErrorT(c, "OAuth provider not found")
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthNotFound)
 		return
 	}
 
@@ -308,12 +312,12 @@ func UpdateCustomOAuthProvider(c *gin.Context) {
 	// Check if new slug is taken by another provider
 	if req.Slug != "" && req.Slug != provider.Slug {
 		if model.IsSlugTaken(req.Slug, id) {
-			common.ApiErrorT(c, "This slug is already in use")
+			common.ApiErrorI18n(c, i18n.MsgCustomOAuthSlugExists)
 			return
 		}
 		// Check if slug conflicts with built-in providers
 		if oauth.IsProviderRegistered(req.Slug) && !oauth.IsCustomProvider(req.Slug) {
-			common.ApiErrorT(c, "This slug conflicts with a built-in OAuth provider")
+			common.ApiErrorI18n(c, i18n.MsgCustomOAuthSlugBuiltinConflict)
 			return
 		}
 	}
@@ -385,7 +389,11 @@ func UpdateCustomOAuthProvider(c *gin.Context) {
 	}
 	oauth.RegisterOrUpdateCustomProvider(provider)
 
-	common.ApiSuccessT(c, "Provider updated successfully", toCustomOAuthProviderResponse(provider))
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgUpdateSuccess),
+		"data":    toCustomOAuthProviderResponse(provider),
+	})
 }
 
 // DeleteCustomOAuthProvider deletes a custom OAuth provider
@@ -393,26 +401,26 @@ func DeleteCustomOAuthProvider(c *gin.Context) {
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
-		common.ApiErrorT(c, "Invalid ID")
+		common.ApiErrorI18n(c, i18n.MsgInvalidId)
 		return
 	}
 
 	// Get existing provider to get slug
 	provider, err := model.GetCustomOAuthProviderById(id)
 	if err != nil {
-		common.ApiErrorT(c, "OAuth provider not found")
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthNotFound)
 		return
 	}
 
 	// Check if there are any user bindings
 	count, err := model.GetBindingCountByProviderId(id)
 	if err != nil {
-		common.SysError(common.LogText("Failed to get binding count for provider %s: %s", strconv.Itoa(id), err.Error()))
-		common.ApiErrorT(c, "Failed to check user bindings, please try again later")
+		common.SysError("Failed to get binding count for provider " + strconv.Itoa(id) + ": " + err.Error())
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthBindingCheckFailed)
 		return
 	}
 	if count > 0 {
-		common.ApiErrorT(c, "This OAuth provider still has linked users and cannot be deleted. Unbind all users first.")
+		common.ApiErrorI18n(c, i18n.MsgCustomOAuthHasBindings)
 		return
 	}
 
@@ -424,7 +432,10 @@ func DeleteCustomOAuthProvider(c *gin.Context) {
 	// Unregister the provider from the OAuth registry
 	oauth.UnregisterCustomProvider(provider.Slug)
 
-	common.ApiSuccessT(c, "Provider deleted successfully", nil)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgDeleteSuccess),
+	})
 }
 
 func buildUserOAuthBindingsResponse(userId int) ([]UserOAuthBindingResponse, error) {
@@ -455,7 +466,7 @@ func buildUserOAuthBindingsResponse(userId int) ([]UserOAuthBindingResponse, err
 func GetUserOAuthBindings(c *gin.Context) {
 	userId := c.GetInt("id")
 	if userId == 0 {
-		common.ApiErrorT(c, "Not logged in")
+		common.ApiErrorI18n(c, i18n.MsgUnauthorized)
 		return
 	}
 
@@ -476,7 +487,7 @@ func GetUserOAuthBindingsByAdmin(c *gin.Context) {
 	userIdStr := c.Param("id")
 	userId, err := strconv.Atoi(userIdStr)
 	if err != nil {
-		common.ApiErrorMsg(c, "invalid user id")
+		common.ApiErrorI18n(c, i18n.MsgInvalidId)
 		return
 	}
 
@@ -488,7 +499,7 @@ func GetUserOAuthBindingsByAdmin(c *gin.Context) {
 
 	myRole := c.GetInt("role")
 	if !canManageTargetRole(myRole, targetUser.Role) {
-		common.ApiErrorMsg(c, "no permission")
+		common.ApiErrorI18n(c, i18n.MsgForbidden)
 		return
 	}
 
@@ -516,7 +527,7 @@ func UnbindCustomOAuth(c *gin.Context) {
 	providerIdStr := c.Param("provider_id")
 	providerId, err := strconv.Atoi(providerIdStr)
 	if err != nil || providerId <= 0 {
-		common.ApiErrorT(c, "Invalid provider ID")
+		common.ApiErrorI18n(c, i18n.MsgInvalidId)
 		return
 	}
 
@@ -544,14 +555,18 @@ func UnbindCustomOAuth(c *gin.Context) {
 	}
 	notificationFailed = service.NotifyAccountSecurityChange(service.AccountMailLanguage(c, user.Id), user.Email, i18n.MsgSecurityEventLoginUnlinked) != nil
 
-	common.ApiSuccessT(c, "Unbound successfully", gin.H{"notification_warning": notificationFailed})
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgCustomOAuthUnbindSuccess),
+		"data":    gin.H{"notification_warning": notificationFailed},
+	})
 }
 
 func UnbindCustomOAuthByAdmin(c *gin.Context) {
 	userIdStr := c.Param("id")
 	userId, err := strconv.Atoi(userIdStr)
 	if err != nil {
-		common.ApiErrorMsg(c, "invalid user id")
+		common.ApiErrorI18n(c, i18n.MsgInvalidId)
 		return
 	}
 
@@ -563,14 +578,14 @@ func UnbindCustomOAuthByAdmin(c *gin.Context) {
 
 	myRole := c.GetInt("role")
 	if !canManageTargetRole(myRole, targetUser.Role) {
-		common.ApiErrorMsg(c, "no permission")
+		common.ApiErrorI18n(c, i18n.MsgForbidden)
 		return
 	}
 
 	providerIdStr := c.Param("provider_id")
 	providerId, err := strconv.Atoi(providerIdStr)
 	if err != nil || providerId <= 0 {
-		common.ApiErrorT(c, "Invalid provider ID")
+		common.ApiErrorI18n(c, i18n.MsgInvalidId)
 		return
 	}
 	authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserBindingClear, service.AdminUserBindingContext{UserID: userId, ProviderID: providerId})
@@ -591,6 +606,6 @@ func UnbindCustomOAuthByAdmin(c *gin.Context) {
 	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
-		"message": "success",
+		"message": common.TranslateMessage(c, i18n.MsgOperationSuccess),
 	})
 }

@@ -124,16 +124,21 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 			usage, apiErr := handler(c, resp, info)
 
 			assert.True(t, info.StreamStatus.ResponseFailed())
-			assert.NotEqual(t, relaycommon.StreamEndReasonPanic, info.StreamStatus.EndReason)
+			snapshot := info.StreamStatus.Snapshot()
+			assert.NotEqual(t, relaycommon.StreamEndReasonPanic, snapshot.EndReason)
 			// EOF can win the race with a recovered scanner panic. A typed nil
 			// used to leave a blank error even when the end reason was EOF.
-			require.Len(t, info.StreamStatus.Errors, 1)
-			assert.NotEmpty(t, info.StreamStatus.Errors[0].Message)
+			require.Len(t, snapshot.Errors, 1)
+			assert.NotEmpty(t, snapshot.Errors[0].Message)
 			if len(tc.wantBody) > 0 {
 				for _, want := range tc.wantBody {
 					assert.Contains(t, recorder.Body.String(), want)
 				}
-				assert.Equal(t, 1, strings.Count(recorder.Body.String(), tc.wantBody[0]), "the failure is sent once")
+				failureMarker := tc.wantBody[0]
+				if tc.format == types.RelayFormatGemini {
+					failureMarker = `"type":"overloaded_error"`
+				}
+				assert.Equal(t, 1, strings.Count(recorder.Body.String(), failureMarker), "the failure is sent once")
 			}
 			if tc.wantErr {
 				require.NotNil(t, apiErr)

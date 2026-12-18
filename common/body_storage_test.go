@@ -3,10 +3,13 @@ package common
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,6 +19,99 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type bodyStorageSpillProbe struct {
+	body     []byte
+	cacheDir string
+	after    int
+	read     int
+	sawSpill bool
+}
+
+func (r *bodyStorageSpillProbe) Read(p []byte) (int, error) {
+	if !r.sawSpill && r.read >= r.after {
+		entries, err := os.ReadDir(r.cacheDir)
+		if err != nil {
+			return 0, fmt.Errorf("read body cache directory: %w", err)
+		}
+		if len(entries) != 1 {
+			return 0, fmt.Errorf("body was not spooled before reading beyond %d bytes", r.after)
+		}
+		info, err := entries[0].Info()
+		if err != nil {
+			return 0, fmt.Errorf("stat body cache file: %w", err)
+		}
+		if info.Size() != int64(r.after) {
+			return 0, fmt.Errorf("spooled prefix has %d bytes, want %d", info.Size(), r.after)
+		}
+		r.sawSpill = true
+	}
+	if r.read == len(r.body) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.body[r.read:])
+	r.read += n
+	return n, nil
+}
+
+func TestUnknownLengthBodySpillsToDiskAfterThreshold(t *testing.T) {
+	previous := GetDiskCacheConfig()
+	cachePath := t.TempDir()
+	SetDiskCacheConfig(DiskCacheConfig{Enabled: true, ThresholdMB: 1, MaxSizeMB: 4, Path: cachePath})
+	t.Cleanup(func() { SetDiskCacheConfig(previous) })
+
+	maxBytes := int64(2 << 20)
+	prefix := bytes.Repeat([]byte{'a'}, (1<<20)+1)
+	remaining := bytes.Repeat([]byte{'b'}, 64<<10)
+	body := append(prefix, remaining...)
+	stream := &bodyStorageSpillProbe{
+		body:     body,
+		cacheDir: filepath.Join(cachePath, diskCacheDir),
+		after:    len(prefix),
+	}
+	stored, err := CreateBodyStorageFromReader(stream, -1, maxBytes)
+	require.NoError(t, err)
+	require.True(t, stream.sawSpill, "the body should be spooled before reading the remainder")
+	require.NotNil(t, stored)
+	require.True(t, stored.IsDisk())
+	t.Cleanup(func() { require.NoError(t, stored.Close()) })
+
+	body, err = stored.Bytes()
+	require.NoError(t, err)
+	assert.Equal(t, stream.body, body)
+	require.NoError(t, stored.Close())
+
+	tooLarge := bytes.Repeat([]byte{'x'}, int(maxBytes+1))
+	oversizedStorage, err := CreateBodyStorageFromReader(bytes.NewReader(tooLarge), -1, maxBytes)
+	require.ErrorIs(t, err, ErrRequestBodyTooLarge)
+	assert.Nil(t, oversizedStorage)
+	entries, err := os.ReadDir(filepath.Join(cachePath, diskCacheDir))
+	require.NoError(t, err)
+	assert.Empty(t, entries, "an oversized request must remove its partial cache file")
+
+	// When maxBytes exceeds the disk-cache budget (e.g. default 128 MiB limit
+	// with a smaller MaxSizeMB), requests within the remaining disk budget still
+	// spool to disk, while larger valid requests reclaim the partial file and
+	// finish in memory without exceeding the disk cap.
+	largerLimit := int64(8 << 20)
+	withinDiskBudget := bytes.Repeat([]byte{'c'}, 2<<20)
+	spooledUnderLargerLimit, err := CreateBodyStorageFromReader(bytes.NewReader(withinDiskBudget), -1, largerLimit)
+	require.NoError(t, err)
+	require.True(t, spooledUnderLargerLimit.IsDisk())
+	require.NoError(t, spooledUnderLargerLimit.Close())
+
+	beyondDiskBudget := bytes.Repeat([]byte{'d'}, 5<<20)
+	fallbackStorage, err := CreateBodyStorageFromReader(bytes.NewReader(beyondDiskBudget), -1, largerLimit)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, fallbackStorage.Close()) })
+	assert.False(t, fallbackStorage.IsDisk())
+	fallbackBytes, err := fallbackStorage.Bytes()
+	require.NoError(t, err)
+	assert.Equal(t, beyondDiskBudget, fallbackBytes)
+	entries, err = os.ReadDir(filepath.Join(cachePath, diskCacheDir))
+	require.NoError(t, err)
+	assert.Empty(t, entries, "reclaimed partial spool file must not remain on disk")
+}
 
 func TestReplayableBodiesOverOneStorageKeepOwnCursors(t *testing.T) {
 	previous := GetDiskCacheConfig()

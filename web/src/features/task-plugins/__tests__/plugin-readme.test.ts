@@ -20,6 +20,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { PluginDocumentDownloadError } from '../lib/plugin-document'
 import { fetchPluginReadme, parsePluginReadme } from '../lib/plugin-readme'
+import { computeSourceSha256 } from '../lib/plugin-url'
 import type { MarketplacePlugin } from '../types'
 
 const sourceUrl = 'https://github.com/alice/demo/blob/abc/README.md'
@@ -238,5 +239,80 @@ describe('usage guide downloads', () => {
     )
     expect(await load('en')).toBeNull()
     await expect(load('en')).rejects.toBeInstanceOf(PluginDocumentDownloadError)
+  })
+
+  test('checks the exact downloaded bytes against the index digest', async () => {
+    const digest = await computeSourceSha256(english)
+    expect(digest).toMatch(/^[0-9a-f]{64}$/)
+    const readme = plugin.versions[0]?.readme
+    if (!readme || !digest) throw new Error('Missing README digest fixture')
+    const pinned = {
+      ...plugin,
+      versions: [
+        {
+          ...plugin.versions[0],
+          readme: { ...readme, sha256: digest },
+        },
+      ],
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(english))
+    )
+    expect((await load('en', pinned))?.locale).toBe('en')
+
+    const mismatched = {
+      ...pinned,
+      versions: [
+        {
+          ...pinned.versions[0],
+          readme: {
+            ...pinned.versions[0].readme,
+            sha256: '0'.repeat(64),
+          },
+        },
+      ],
+    }
+    await expect(load('en', mismatched)).rejects.toMatchObject({
+      code: 'integrity',
+      file: 'README.md',
+    })
+  })
+
+  test('falls back to English when a listed translation fails its digest check', async () => {
+    const readme = plugin.versions[0]?.readme
+    const chineseReadme = readme?.translations?.['zh-CN']
+    if (!readme || !chineseReadme) {
+      throw new Error('Missing translated README fixture')
+    }
+    const pinned = {
+      ...plugin,
+      versions: [
+        {
+          ...plugin.versions[0],
+          readme: {
+            ...readme,
+            translations: {
+              'zh-CN': {
+                ...chineseReadme,
+                sha256: '0'.repeat(64),
+              },
+            },
+          },
+        },
+      ],
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.endsWith('readme-zh')
+          ? new Response(chinese)
+          : new Response(english)
+      )
+    )
+    expect(await load('zhCN', pinned)).toMatchObject({
+      locale: 'en',
+      sourceUrl,
+    })
   })
 })

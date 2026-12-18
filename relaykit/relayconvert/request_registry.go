@@ -15,6 +15,7 @@ import (
 	geminichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/gemini_chat"
 	oaichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_chat"
 	oairesponses "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_responses"
+	sharedbridge "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/bridge"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/toolconv"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
@@ -247,6 +248,7 @@ func executeRequestSteps(c context.Context, info convmeta.Meta, from types.Relay
 	if err != nil {
 		return nil, err
 	}
+	c = toolconv.WithDeferredRequestTools(c)
 	steps := make([]RequestStep, 0, len(specs))
 	for _, spec := range specs {
 		var step RequestStep
@@ -286,6 +288,9 @@ func executeRequestSteps(c context.Context, info convmeta.Meta, from types.Relay
 			info.SetResponsesToolState(responsesToolState(tools))
 		}
 	}
+	if from == types.RelayFormatOpenAIResponses {
+		setResponsesBridgeToolState(c, tools)
+	}
 
 	converters := make([]string, 0, len(steps))
 	for _, step := range steps {
@@ -303,6 +308,50 @@ func executeRequestSteps(c context.Context, info convmeta.Meta, from types.Relay
 		Steps:       steps,
 		Diagnostics: diagnostics,
 	}, nil
+}
+
+func setResponsesBridgeToolState(ctx context.Context, tools toolconv.Set) {
+	customNames := toolconv.ResponsesCustomToolNames(tools)
+	namespaces := toolconv.ResponsesToolNamespaces(tools)
+	var identities []sharedbridge.ToolIdentity
+	for _, definition := range tools.Definitions {
+		if definition.Identity != nil {
+			identities = append(identities, *definition.Identity)
+		}
+	}
+	identities = append(identities, toolconv.ResponsesCustomToolIdentities(tools)...)
+	if len(customNames) == 0 && len(namespaces) == 0 && len(identities) == 0 {
+		return
+	}
+	state := sharedbridge.NewToolState()
+	for _, identity := range identities {
+		state.Register(identity)
+	}
+	upstreamNames := make(map[string]struct{}, len(customNames)+len(namespaces))
+	for name := range customNames {
+		upstreamNames[name] = struct{}{}
+	}
+	for name := range namespaces {
+		upstreamNames[name] = struct{}{}
+	}
+	for upstreamName := range upstreamNames {
+		namespace := namespaces[upstreamName]
+		name := strings.TrimPrefix(upstreamName, namespace+"__")
+		kind := sharedbridge.ToolKindFunction
+		if _, ok := customNames[upstreamName]; ok {
+			kind = sharedbridge.ToolKindCustom
+		}
+		state.Register(sharedbridge.ToolIdentity{
+			Kind:         kind,
+			Name:         name,
+			Namespace:    namespace,
+			UpstreamName: upstreamName,
+		})
+	}
+	for _, identity := range identities {
+		state.Register(identity)
+	}
+	sharedbridge.SetToolState(ctx, state)
 }
 
 // responsesToolState records which Responses custom tools were sent upstream
@@ -432,7 +481,7 @@ func convertChatRequestToResponses(c context.Context, _ convmeta.Meta, request a
 	if chatRequest == nil {
 		return nil, fmt.Errorf("expected OpenAI chat completions request, got %T", request)
 	}
-	return oaichat.ChatCompletionsRequestToResponsesRequest(c, chatRequest)
+	return oaichat.ChatCompletionsRequestToResponsesRequestWithContext(c, chatRequest)
 }
 
 func convertClaudeRequestToOpenAI(c context.Context, info convmeta.Meta, request any) (any, error) {
@@ -445,7 +494,7 @@ func convertClaudeRequestToOpenAI(c context.Context, info convmeta.Meta, request
 	if claudeRequest == nil {
 		return nil, fmt.Errorf("expected Anthropic Messages request, got %T", request)
 	}
-	return claudemessages.ClaudeMessagesRequestToOpenAIChat(c, *claudeRequest, info)
+	return claudemessages.ClaudeMessagesRequestToOpenAIChatWithContext(c, *claudeRequest, info)
 }
 
 func convertClaudeRequestToOpenAIResponses(c context.Context, info convmeta.Meta, request any) (any, error) {
@@ -458,7 +507,7 @@ func convertClaudeRequestToOpenAIResponses(c context.Context, info convmeta.Meta
 	if claudeRequest == nil {
 		return nil, fmt.Errorf("expected Anthropic Messages request, got %T", request)
 	}
-	return claudemessages.ClaudeMessagesRequestToOpenAIResponses(c, *claudeRequest, info)
+	return claudemessages.ClaudeMessagesRequestToOpenAIResponsesWithContext(c, *claudeRequest, info)
 }
 
 func convertOpenAIRequestToClaude(c context.Context, info convmeta.Meta, request any) (any, error) {
@@ -484,7 +533,7 @@ func convertGeminiRequestToOpenAI(c context.Context, info convmeta.Meta, request
 	if geminiRequest == nil {
 		return nil, fmt.Errorf("expected Gemini generateContent request, got %T", request)
 	}
-	return geminichat.GeminiGenerateContentRequestToOpenAIChat(c, geminiRequest, info)
+	return geminichat.GeminiGenerateContentRequestToOpenAIChatWithContext(c, geminiRequest, info)
 }
 
 func convertOpenAIRequestToGemini(c context.Context, info convmeta.Meta, request any) (any, error) {
@@ -526,5 +575,5 @@ func convertResponsesRequestToChat(c context.Context, _ convmeta.Meta, request a
 	if responsesRequest == nil {
 		return nil, fmt.Errorf("expected OpenAI responses request, got %T", request)
 	}
-	return oairesponses.ResponsesRequestToChatCompletionsRequest(c, responsesRequest)
+	return oairesponses.ResponsesRequestToChatCompletionsRequestWithContext(c, responsesRequest)
 }

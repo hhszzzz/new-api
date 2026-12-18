@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func newImageTestContext(t *testing.T, body, contentType string, isStream bool) (*gin.Context, *httptest.ResponseRecorder, *http.Response, *relaycommon.RelayInfo) {
@@ -249,40 +250,6 @@ func TestOpenaiImageStreamHandlerUsesCompletedEventCount(t *testing.T) {
 	require.Equal(t, 2.0, info.PriceData.OtherRatios()["n"])
 }
 
-// blockingBody serves one SSE chunk, then blocks until Close (the scanner's
-// cleanup) and returns EOF — keeping the upstream "open" while the client-side
-// disconnect is simulated elsewhere.
-type blockingBody struct {
-	mu     sync.Mutex
-	sent   bool
-	chunk  []byte
-	closed chan struct{}
-}
-
-func (b *blockingBody) Read(p []byte) (int, error) {
-	b.mu.Lock()
-	if !b.sent {
-		b.sent = true
-		n := copy(p, b.chunk)
-		b.mu.Unlock()
-		return n, nil
-	}
-	b.mu.Unlock()
-	<-b.closed
-	return 0, io.EOF
-}
-
-func (b *blockingBody) Close() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	select {
-	case <-b.closed:
-	default:
-		close(b.closed)
-	}
-	return nil
-}
-
 // cancelAfterWriter cancels the request context right after the payload
 // containing needle has been written to the client, simulating a client that
 // disconnects after receiving that event. Cancelling from the write side (not
@@ -318,10 +285,7 @@ func newDisconnectingImageStream(t *testing.T, sseBody, disconnectAfter string) 
 	t.Cleanup(cancel)
 	c.Request = c.Request.WithContext(ctx)
 	c.Writer = &cancelAfterWriter{ResponseWriter: c.Writer, needle: disconnectAfter, cancel: cancel}
-	resp.Body = &blockingBody{
-		chunk:  []byte(sseBody),
-		closed: make(chan struct{}),
-	}
+	resp.Body = io.NopCloser(strings.NewReader(sseBody))
 	return c, recorder, resp, info
 }
 
@@ -353,7 +317,7 @@ func TestOpenaiImageStreamHandlerClientDisconnectKeepsRequestedCount(t *testing.
 	// handler_stop (failed client write); both must be treated as untrusted.
 	require.Contains(t,
 		[]relaycommon.StreamEndReason{relaycommon.StreamEndReasonClientGone, relaycommon.StreamEndReasonHandlerStop},
-		info.StreamStatus.EndReason)
+		info.StreamStatus.Snapshot().EndReason)
 	require.Contains(t, recorder.Body.String(), `"b64_json":"first"`)
 	require.Equal(t, 3.0, info.PriceData.OtherRatios()["n"], "client abort must not reduce the billed image count")
 }
@@ -388,7 +352,7 @@ func TestOpenaiImageStreamHandlerClientDisconnectRaisesCount(t *testing.T) {
 	require.NotNil(t, info.StreamStatus)
 	require.Contains(t,
 		[]relaycommon.StreamEndReason{relaycommon.StreamEndReasonClientGone, relaycommon.StreamEndReasonHandlerStop},
-		info.StreamStatus.EndReason)
+		info.StreamStatus.Snapshot().EndReason)
 	require.Equal(t, 2.0, info.PriceData.OtherRatios()["n"], "completed events beyond the recorded n must raise the charge even on abort")
 }
 
@@ -621,13 +585,89 @@ func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 	require.Nil(t, err)
 	require.NotNil(t, usage)
 	require.NotNil(t, info.StreamStatus)
-	require.Equal(t, relaycommon.StreamEndReasonEOF, info.StreamStatus.EndReason)
+	snapshot := info.StreamStatus.Snapshot()
+	require.Equal(t, relaycommon.StreamEndReasonEOF, snapshot.EndReason)
 	require.True(t, info.StreamStatus.HasErrors())
 	require.Equal(t, 1, info.StreamStatus.TotalErrorCount())
-	require.Contains(t, info.StreamStatus.Errors[0].Message, "INTERNAL_ERROR")
+	require.Contains(t, snapshot.Errors[0].Message, "INTERNAL_ERROR")
 	// The scanner strips the upstream "event: error" line; the event name is
 	// rebuilt from the JSON "type" field (upstream_error). The error message
 	// is still forwarded in the data: payload (stream ID 77).
 	require.Contains(t, recorder.Body.String(), `event: upstream_error`)
 	require.Contains(t, recorder.Body.String(), `stream ID 77`)
+}
+
+func TestOpenaiImageHandlersHideUserModelRouteWithoutChangingImageContent(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	const (
+		publicModel = "gpt-5.4"
+		targetModel = "gpt-5.5"
+		finalModel  = "provider/gpt-5.5"
+	)
+	applyRoute := func(info *relaycommon.RelayInfo) {
+		info.OriginModelName = publicModel
+		info.UserModelRouteId = 7
+		info.RouteTargetModelName = targetModel
+		info.UpstreamModelName = finalModel
+	}
+
+	t.Run("non-stream JSON", func(t *testing.T) {
+		body := `{"model":"provider/gpt-5.5","data":[{"b64_json":"provider/gpt-5.5","revised_prompt":"gpt-5.5"}],"metadata":{"model":"provider/gpt-5.5"}}`
+		context, recorder, response, info := newImageTestContext(t, body, "application/json", false)
+		applyRoute(info)
+
+		usage, apiErr := OpenaiImageHandler(context, info, response)
+
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		output := recorder.Body.String()
+		require.Equal(t, publicModel, gjson.Get(output, "model").String())
+		require.Equal(t, finalModel, gjson.Get(output, "data.0.b64_json").String())
+		require.Equal(t, targetModel, gjson.Get(output, "data.0.revised_prompt").String())
+		require.Equal(t, finalModel, gjson.Get(output, "metadata.model").String())
+	})
+
+	t.Run("SSE JSON event", func(t *testing.T) {
+		oldTimeout := constant.StreamingTimeout
+		constant.StreamingTimeout = 30
+		t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+		body := strings.Join([]string{
+			`data: {"type":"image_generation.partial_image","model":"provider/gpt-5.5","error":{"message":"gpt-5.5 unavailable"},"b64_json":"provider/gpt-5.5","revised_prompt":"gpt-5.5","metadata":{"model":"provider/gpt-5.5"}}`,
+			``,
+			`data: [DONE]`,
+			``,
+		}, "\n")
+		context, recorder, response, info := newImageTestContext(t, body, "text/event-stream", true)
+		applyRoute(info)
+
+		usage, apiErr := OpenaiImageStreamHandler(context, info, response)
+
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		output := recorder.Body.String()
+		require.Contains(t, output, `"model":"gpt-5.4"`)
+		require.Contains(t, output, `"message":"gpt-5.4 unavailable"`)
+		require.Contains(t, output, `"b64_json":"provider/gpt-5.5"`)
+		require.Contains(t, output, `"revised_prompt":"gpt-5.5"`)
+		require.Contains(t, output, `"metadata":{"model":"provider/gpt-5.5"}`)
+	})
+
+	t.Run("structured error", func(t *testing.T) {
+		body := `{"error":{"message":"provider/gpt-5.5 unavailable via gpt-5.5","type":"provider/gpt-5.5","code":"gpt-5.5"}}`
+		context, recorder, response, info := newImageTestContext(t, body, "application/json", false)
+		applyRoute(info)
+
+		usage, apiErr := OpenaiImageHandler(context, info, response)
+
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		require.Empty(t, recorder.Body.String())
+		publicError := apiErr.ToOpenAIError()
+		require.Equal(t, "gpt-5.4 unavailable via gpt-5.4", publicError.Message)
+		require.Equal(t, publicModel, publicError.Type)
+		require.Equal(t, publicModel, publicError.Code)
+	})
 }

@@ -20,9 +20,10 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -216,6 +217,8 @@ type reportJob struct {
 	// taskData and taskURL are the result of a task, which run reads.
 	taskData []byte
 	taskURL  string
+	// taskDataTruncated marks a stored result the worker intentionally did not read.
+	taskDataTruncated bool
 }
 
 // Report hands a finished relay request to the report hooks of its plan:
@@ -225,7 +228,7 @@ type reportJob struct {
 // request. info is nil when the request ended before its RelayInfo existed;
 // ingressRecord is then its public record. apiErr is the error the client
 // received.
-func Report(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo, ingressRecord []relaycommon.RequestPluginRecord, apiErr *types.NewAPIError) {
+func Report(c *gin.Context, format relaytypes.RelayFormat, info *relaycommon.RelayInfo, ingressRecord []relaycommon.RequestPluginRecord, apiErr *types.NewAPIError) {
 	plan := planOf(c)
 	// A stored task reports once, when it reaches its final state.
 	if plan == nil || plan.response == nil || plan.submission != nil && plan.submission.stored {
@@ -314,7 +317,7 @@ func Report(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInf
 		job.record.Usage = usage
 		job.record.Cost.Quota = params.Quota
 	}
-	job.record.Cost.USD = float64(job.record.Cost.Quota) / common.QuotaPerUnit
+	job.record.Cost.USD = float64(job.record.Cost.Quota) / common.GetQuotaPerUnit()
 	if apiErr != nil {
 		job.record.Error = newReportError(format, apiErr, common.UpstreamAddresses(c))
 	}
@@ -322,9 +325,9 @@ func Report(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInf
 }
 
 // newReportError is the error a client received, as the record shows it.
-func newReportError(format types.RelayFormat, apiErr *types.NewAPIError, upstreamURLs []string) *reportError {
+func newReportError(format relaytypes.RelayFormat, apiErr *types.NewAPIError, upstreamURLs []string) *reportError {
 	reported := &reportError{Status: apiErr.StatusCode, Code: apiErr.GetErrorCode()}
-	if format == types.RelayFormatClaude {
+	if format == relaytypes.RelayFormatClaude {
 		claudeErr := apiErr.ToClaudeError(upstreamURLs...)
 		reported.Type, reported.Message = claudeErr.Type, claudeErr.Message
 	} else {
@@ -357,6 +360,7 @@ func (job *reportJob) run() {
 	}
 	if record.Task != nil {
 		record.Task.Result = taskResult(job.taskData, job.taskURL)
+		record.Task.Result.Truncated = record.Task.Result.Truncated || job.taskDataTruncated
 	}
 	if response := record.Response; response != nil && response.Stream {
 		response.Events = reportEvents(job.response, response.Truncated)

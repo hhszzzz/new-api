@@ -172,23 +172,29 @@ export async function githubOAuthStart(clientId: string, state: string) {
 // Get OAuth state for CSRF protection
 export async function createOAuthAuthorization(
   provider: string,
-  intent: 'login' | 'bind' | 'verify',
+  intent: 'login' | 'register' | 'bind' | 'verify',
   operation?: VerificationOperation,
   signal?: AbortSignal,
-  proofToken?: string
+  proofToken?: string,
+  registrationCode?: string
 ): Promise<{ state: string; authorizationUrl?: string }> {
-  const aff = intent === 'login' ? getAffiliateCode() : ''
+  const aff =
+    intent === 'login' || intent === 'register' ? getAffiliateCode() : ''
   const res = await api.post(
     '/api/oauth/state',
     {
       provider,
       intent,
       aff: aff || undefined,
+      registration_code:
+        intent === 'register'
+          ? registrationCode?.trim() || undefined
+          : undefined,
       scope: operation?.scope,
       ...(operation?.context ? { context: operation.context } : {}),
     },
     {
-      skipAuthRefresh: intent === 'login',
+      skipAuthRefresh: intent === 'login' || intent === 'register',
       ...(proofToken ? { headers: { 'X-Security-Proof': proofToken } } : {}),
       singleUseAuthorization: intent === 'bind',
       signal,
@@ -215,17 +221,60 @@ export async function createOAuthAuthorization(
 
 export async function createOAuthFlow(
   provider: string,
-  intent: 'login' | 'bind' | 'verify',
+  intent: 'login' | 'register' | 'bind' | 'verify',
   operation?: VerificationOperation,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  registrationCode?: string
 ): Promise<string> {
-  return (await createOAuthAuthorization(provider, intent, operation, signal))
-    .state
+  return (
+    await createOAuthAuthorization(
+      provider,
+      intent,
+      operation,
+      signal,
+      undefined,
+      registrationCode
+    )
+  ).state
 }
 
 // WeChat login by authorization code
-export async function wechatLoginByCode(code: string): Promise<ApiResponse> {
-  const res = await api.get('/api/oauth/wechat', { params: { code } })
+export async function wechatLoginByCode(
+  code: string,
+  registrationCode?: string,
+  registrationMode = false
+): Promise<ApiResponse> {
+  const stateResponse = await api.post(
+    '/api/oauth/wechat/state',
+    {},
+    { skipAuthRefresh: true }
+  )
+  const flowState = (
+    stateResponse.data?.data as { state?: unknown } | undefined
+  )?.state
+  if (
+    !stateResponse.data?.success ||
+    typeof flowState !== 'string' ||
+    !flowState
+  ) {
+    throw new AuthOperationError(
+      getServerErrorMessageKey(stateResponse.data) ||
+        getServerMessage(stateResponse.data) ||
+        'Failed to initialize WeChat login',
+      stateResponse.data?.code
+    )
+  }
+  const res = await api.post(
+    '/api/oauth/wechat',
+    {
+      code,
+      state: flowState,
+      registration_code: registrationMode
+        ? registrationCode?.trim() || undefined
+        : undefined,
+    },
+    { skipAuthRefresh: true }
+  )
   return res.data
 }
 

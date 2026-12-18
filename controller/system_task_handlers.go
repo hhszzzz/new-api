@@ -2,12 +2,16 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/modellab"
+	"github.com/QuantumNous/new-api/setting/model_lab_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
@@ -20,6 +24,8 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelTestHandler{})
 	service.RegisterSystemTaskHandler(channelBalanceHandler{})
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
+	service.RegisterSystemTaskHandler(modelRadarSyncHandler{})
+	service.RegisterSystemTaskHandler(modelLabInspectHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
@@ -40,11 +46,94 @@ func (systemTaskCleanupHandler) NewPayload() any { return nil }
 func (systemTaskCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	days := max(operation_setting.GetSystemTaskSetting().RetentionDays, 1)
 	deleted, err := model.DeleteFinishedSystemTasks(ctx, common.GetTimestamp()-int64(days)*24*60*60)
+	labDays := max(model_lab_setting.GetSettingSnapshot().RetentionDays, 1)
+	deletedLab, _ := model.DeleteExpiredModelLabData(ctx, common.GetTimestamp()-int64(labDays)*24*60*60)
 	status := model.SystemTaskStatusSucceeded
 	if err != nil {
 		status = model.SystemTaskStatusFailed
 	}
-	finishSystemTaskHandler(task, runnerID, status, map[string]int64{"deleted_count": deleted}, err)
+	finishSystemTaskHandler(task, runnerID, status, map[string]int64{
+		"deleted_count":           deleted,
+		"deleted_model_lab_count": deletedLab,
+	}, err)
+}
+
+type modelLabInspectTaskPayload struct {
+	Suite  string `json:"suite,omitempty"`
+	Manual bool   `json:"manual,omitempty"`
+}
+
+type modelLabInspectHandler struct{}
+
+func (modelLabInspectHandler) Type() string { return model.SystemTaskTypeModelLabInspect }
+
+func (modelLabInspectHandler) Enabled() bool {
+	cfg := model_lab_setting.GetSettingSnapshot()
+	return cfg != nil && cfg.ScheduleEnabled && cfg.HasScheduledInspectionTarget()
+}
+
+func (modelLabInspectHandler) Interval() time.Duration {
+	cfg := model_lab_setting.GetSettingSnapshot()
+	minutes := 30
+	if cfg != nil && cfg.ScheduleIntervalMinutes >= 30 {
+		minutes = cfg.ScheduleIntervalMinutes
+	}
+	return time.Duration(minutes) * time.Minute
+}
+
+func (modelLabInspectHandler) NewPayload() any { return nil }
+
+func (modelLabInspectHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	payload := modelLabInspectTaskPayload{}
+	if err := task.DecodePayload(&payload); err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	caller, err := newAdminInspectionModelCaller()
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	triggerType := model.ModelLabTriggerScheduled
+	if payload.Manual {
+		triggerType = model.ModelLabTriggerManual
+	}
+	reporter := service.NewSystemTaskProgressReporter(task, runnerID)
+	run, summary, runErr := modellab.ExecuteBoardInspection(ctx, payload.Suite, triggerType, task.TaskID, caller, func(done, total int, _ string) {
+		reporter(done, total)
+	})
+	if runErr != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, runErr)
+		return
+	}
+	resPayload := map[string]any{
+		"summary": summary,
+	}
+	if run != nil {
+		resPayload["run_id"] = run.RunID
+		resPayload["status"] = run.Status
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, resPayload, nil)
+}
+
+type modelRadarSyncHandler struct{}
+
+func (modelRadarSyncHandler) Type() string { return model.SystemTaskTypeModelRadarSync }
+
+func (modelRadarSyncHandler) Enabled() bool { return service.ModelRadarSyncEnabled() }
+
+func (modelRadarSyncHandler) Interval() time.Duration { return service.ModelRadarSyncInterval() }
+
+func (modelRadarSyncHandler) NewPayload() any { return nil }
+
+func (modelRadarSyncHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	result, err := service.SyncModelRadar(ctx)
+	if err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("model radar sync failed: %v", err))
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, result, nil)
 }
 
 // channelTestHandler runs the scheduled "test all channels" job. Enablement and

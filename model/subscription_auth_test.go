@@ -21,6 +21,15 @@ func TestSubscriptionGroupTransitionsPreserveAuthVersionAndSessions(t *testing.T
 	truncateTables(t)
 	useUserCacheMiniRedis(t)
 	now := time.Now().Unix()
+	require.NoError(t, DB.Create(&Group{
+		Name: "pro", Description: "Pro", Ratio: 1, SortOrder: 2,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error)
+	t.Cleanup(func() {
+		require.NoError(t, DB.Where("upgrade_group = ? OR downgrade_group = ? OR prev_user_group = ?", "pro", "pro", "pro").
+			Delete(&UserSubscription{}).Error)
+		require.NoError(t, DB.Delete(&Group{}, "name = ?", "pro").Error)
+	})
 	user := User{
 		Username:    "subscription-auth-user",
 		Password:    "unused-password-hash",

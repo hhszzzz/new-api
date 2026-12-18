@@ -160,7 +160,8 @@ function renderDetails(isAdmin: boolean) {
     withClient(
       <DetailsDialog
         log={makeLog()}
-        isAdmin={isAdmin}
+        isAdminView={isAdmin}
+        canViewModelRoute={false}
         isRoot={false}
         open
         onOpenChange={() => undefined}
@@ -170,9 +171,10 @@ function renderDetails(isAdmin: boolean) {
 }
 
 function ModelCell(props: { other?: LogOtherData }) {
+  // oxlint-disable-next-line react/incompatible-library -- The harness renders a TanStack cell directly to verify its visible log marker.
   const table = useReactTable({
     data: [makeLog(props.other)],
-    columns: useCommonLogsColumns(false, false),
+    columns: useCommonLogsColumns(false, false, false),
     getCoreRowModel: getCoreRowModel(),
   })
   const cell = table
@@ -207,6 +209,53 @@ describe('request processing in the log details', () => {
     expect(
       screen.getByText('Email address × 1, passport × 2')
     ).toBeInTheDocument()
+  })
+
+  test('historical strings and containers show their size without revealing text', () => {
+    render(
+      withClient(
+        <DetailsDialog
+          log={makeLog({
+            request_plugins: [
+              {
+                plugin: 'request-redact',
+                name: 'Request redaction',
+                stage: 'ingress',
+                changes: [
+                  {
+                    op: 'replace',
+                    path: 'messages[0].content',
+                    value: 'legacy prompt text',
+                  },
+                  {
+                    op: 'replace',
+                    path: 'messages[0].metadata',
+                    value: { prompt: 'legacy nested prompt' },
+                  },
+                  {
+                    op: 'replace',
+                    path: 'messages[0].parts',
+                    value: [{ text: 'legacy array prompt' }],
+                  },
+                ],
+              },
+            ],
+          })}
+          isAdminView={false}
+          canViewModelRoute={false}
+          isRoot={false}
+          open
+          onOpenChange={() => undefined}
+        />
+      )
+    )
+
+    expect(screen.getByText('Text, 18 characters')).toBeInTheDocument()
+    expect(screen.getByText('Object, 1 fields')).toBeInTheDocument()
+    expect(screen.getByText('List, 1 items')).toBeInTheDocument()
+    expect(screen.queryByText('legacy prompt text')).toBeNull()
+    expect(screen.queryByText('legacy nested prompt')).toBeNull()
+    expect(screen.queryByText('legacy array prompt')).toBeNull()
   })
 
   test('a refusal reads as blocked with its code, and a cut record says how much is left out', () => {
@@ -341,7 +390,8 @@ test('reply checks show their stage, the parts they masked, a stop with its code
             },
           ],
         })}
-        isAdmin={false}
+        isAdminView={false}
+        canViewModelRoute={false}
         isRoot={false}
         open
         onOpenChange={() => undefined}
@@ -380,7 +430,8 @@ test('a Realtime session shows its unchecked audio input once and a transcript s
             },
           ],
         })}
-        isAdmin={false}
+        isAdminView={false}
+        canViewModelRoute={false}
         isRoot={false}
         open
         onOpenChange={() => undefined}
@@ -411,7 +462,8 @@ function renderAttachments(
             },
           ],
         })}
-        isAdmin={false}
+        isAdminView={false}
+        canViewModelRoute={false}
         isRoot={false}
         open
         onOpenChange={() => undefined}

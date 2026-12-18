@@ -71,10 +71,27 @@ func TestCountBillableToolCallFunctionCallRequiresPrice(t *testing.T) {
 	assert.NotContains(t, info.ResponsesUsageInfo.BuiltInTools, "unpriced_fn")
 }
 
-// Hosted-tool price keys bill hosted tools only: a client function or
-// tool_use with the same name is never counted, even when the operator prices
-// that name. The reserved set is the built-in price seed plus the hosted
-// tools without a built-in price; an operator price alone reserves nothing.
+func TestCountBillableToolCallFunctionCallUsesFrozenPriceAndBillingModel(t *testing.T) {
+	const priceKey = "snapshot_fn:private-model*"
+	operation_setting.SetToolPriceForTest(priceKey, 5)
+	frozenPrices := operation_setting.GetToolPriceSnapshot()
+	operation_setting.SetToolPriceForTest(priceKey, 0)
+	t.Cleanup(func() {
+		operation_setting.DeleteToolPriceForTest(priceKey)
+	})
+
+	info := &RelayInfo{
+		OriginModelName:   "public-model",
+		BillingModelName:  "private-model-v1",
+		ToolPriceSnapshot: frozenPrices,
+	}
+	info.CountBillableToolCall(dto.BuildInCallFunctionCall, "snapshot_fn")
+
+	require.NotNil(t, info.ResponsesUsageInfo)
+	require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, "snapshot_fn")
+	assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools["snapshot_fn"].CallCount)
+}
+
 func TestCountBillableToolCallFunctionCallSkipsReservedNames(t *testing.T) {
 	wantBilled := map[string]bool{
 		dto.BuildInToolWebSearchPreview: false,
@@ -152,7 +169,7 @@ func TestBillableToolCountSources(t *testing.T) {
 				info.WebFetchBillingKey = "deepseek_fetch"
 				info.InitChannelMeta(c)
 			},
-			want: map[string]int{dto.BuildInToolWebSearch: 2},
+			want: map[string]int{},
 		},
 	}
 	for _, tt := range tests {
@@ -162,8 +179,10 @@ func TestBillableToolCountSources(t *testing.T) {
 			info := &RelayInfo{OriginModelName: "gpt-5.1"}
 			tt.record(c, info)
 			counts := map[string]int{}
-			for name, tool := range info.ResponsesUsageInfo.BuiltInTools {
-				counts[name] = tool.CallCount
+			if info.ResponsesUsageInfo != nil {
+				for name, tool := range info.ResponsesUsageInfo.BuiltInTools {
+					counts[name] = tool.CallCount
+				}
 			}
 			assert.Equal(t, tt.want, counts)
 			assert.Equal(t, tt.wantVendorHook, info.VendorToolUsage != nil)

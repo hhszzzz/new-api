@@ -23,8 +23,12 @@ import { useTranslation } from 'react-i18next'
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadgeTypeContext } from '@/components/status-badge'
 
-import { CHANNEL_STATUS } from '../constants'
-import { isTagAggregateRow, parseGroupsList } from '../lib'
+import {
+  getChannelEffectiveStatus,
+  isChannelAggregateRow,
+  isTagAggregateRow,
+  parseGroupsList,
+} from '../lib'
 import type { Channel } from '../types'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { useChannels } from './channels-provider'
@@ -37,7 +41,7 @@ const SENSITIVE_MASK = '••••'
  * preserved: row selection, provider/multi-key/IO.NET type badge, id,
  * name/remark + warning icons, status (with tooltips), groups, inline
  * priority/weight spinners, balance refresh, response/test times, tag
- * expand-collapse, and the per-row (or per-tag) actions menu.
+ * expand-collapse, admission monitoring, and the per-row (or per-tag) actions menu.
  */
 function ChannelCardComponent({
   row,
@@ -51,6 +55,11 @@ function ChannelCardComponent({
   const { t } = useTranslation()
   const { sensitiveVisible } = useChannels()
   const isTagRow = isTagAggregateRow(row.original)
+  const isChannelAggregate = isChannelAggregateRow(row.original)
+  const isSummaryRow = isTagRow || isChannelAggregate
+  // Aggregate children keep their own monitor cell: the aggregate row shows the
+  // shared total while each child may also cap its own usage.
+  const showAdmissionMonitor = !isTagRow
   const cells = row.getAllCells()
 
   const renderCell = (id: string) => {
@@ -62,9 +71,11 @@ function ChannelCardComponent({
   }
 
   const groups = parseGroupsList(row.original.group ?? '')
+  const effectiveStatus = getChannelEffectiveStatus(row.original)
 
   const reorderCell = reorderEnabled ? renderCell('reorder') : null
   const selectCell = renderCell('select')
+  const admissionMonitorCell = renderCell('admission-monitor')
   const typeCell = renderCell('type')
   const nameCell = renderCell('name')
   const statusCell = renderCell('status')
@@ -81,9 +92,8 @@ function ChannelCardComponent({
   // power toggle, so the plain "Enabled"/"Disabled" badge is redundant. Keep
   // only the informative states (e.g. auto-disabled, unknown) and tag rows.
   const showStatusBadge =
-    isTagRow ||
-    (row.original.status !== CHANNEL_STATUS.ENABLED &&
-      row.original.status !== CHANNEL_STATUS.MANUAL_DISABLED)
+    isSummaryRow ||
+    (effectiveStatus !== 'enabled' && effectiveStatus !== 'manual_disabled')
 
   return (
     <ChannelRowActionsLayoutContext.Provider value='card'>
@@ -94,7 +104,7 @@ function ChannelCardComponent({
         {/* Row 1: selection + type, with status badge + actions menu */}
         <div className='flex items-center justify-between gap-2'>
           <div className='flex min-w-0 flex-1 items-center gap-2'>
-            {reorderCell}
+            {reorderCell && <span className='shrink-0'>{reorderCell}</span>}
             {!isTagRow && selectCell && (
               <span className='shrink-0'>{selectCell}</span>
             )}
@@ -111,7 +121,7 @@ function ChannelCardComponent({
         <StatusBadgeTypeContext.Provider value='text'>
           <div className='grid grid-cols-[minmax(0,1fr)_auto_auto] items-start gap-3'>
             <div className='min-w-0 overflow-hidden text-sm'>
-              {!isTagRow && (
+              {!isSummaryRow && (
                 <div className={labelClass}>
                   #{sensitiveVisible ? row.original.id : SENSITIVE_MASK}
                 </div>
@@ -173,6 +183,11 @@ function ChannelCardComponent({
             <span className='text-muted-foreground text-sm'>-</span>
           )}
         </div>
+        {showAdmissionMonitor && admissionMonitorCell && (
+          <div className='flex min-w-0 items-center border-t pt-2'>
+            {admissionMonitorCell}
+          </div>
+        )}
       </div>
     </ChannelRowActionsLayoutContext.Provider>
   )

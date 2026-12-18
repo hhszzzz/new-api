@@ -98,7 +98,7 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
 
   useEffect(() => {
     form.reset(formDefaults)
-  }, [formDefaults, form])
+  }, [form, formDefaults])
 
   const onSubmit = async (values: LogSettingsFormValues) => {
     const changes = [

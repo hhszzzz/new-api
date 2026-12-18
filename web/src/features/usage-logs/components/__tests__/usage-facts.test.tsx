@@ -31,11 +31,17 @@ const i18nKeys = {
   'Billing Details': 'Billing Details',
   'Billing Mode': 'Billing Mode',
   'Per-token': 'Per-token',
+  'Per-token dynamic billing': 'Per-token dynamic billing',
   'Dynamic Pricing': 'Dynamic Pricing',
   'Matched Tier': 'Matched Tier',
   'Group Ratio': 'Group Ratio',
   'Total Cost': 'Total Cost',
   'Usage parameters': 'Usage parameters',
+  Input: 'Input',
+  Output: 'Output',
+  'Peak hours': 'Peak hours',
+  'Idle hours': 'Idle hours',
+  '{{tier}} multiplier': '{{tier}} multiplier',
 }
 
 function makeLog(other: LogOtherData): UsageLog {
@@ -64,7 +70,11 @@ function makeLog(other: LogOtherData): UsageLog {
   }
 }
 
-function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
+function renderDetails(
+  other: LogOtherData,
+  promptTokens = 0,
+  canViewModelRoute = false
+): QueryClient {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -80,8 +90,9 @@ function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
     <QueryClientProvider client={queryClient}>
       <DetailsDialog
         log={{ ...makeLog(other), prompt_tokens: promptTokens }}
-        isAdmin={false}
+        isAdminView={false}
         isRoot={false}
+        canViewModelRoute={canViewModelRoute}
         open
         onOpenChange={() => undefined}
       />
@@ -91,23 +102,46 @@ function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
 }
 
 function rowValue(label: string): string | null {
-  return screen.getByText(label).nextElementSibling?.textContent ?? null
+  const values = screen
+    .getAllByText(label)
+    .filter(
+      (element) =>
+        element.tagName === 'SPAN' &&
+        element.nextElementSibling?.tagName === 'SPAN'
+    )
+    .map((element) => element.nextElementSibling?.textContent ?? '')
+  return values.find((value) => value.startsWith('$')) ?? values[0] ?? null
 }
 
-test('shows the recorded request and response models in log details', () => {
-  const queryClient = renderDetails({
-    response_model: {
-      requested_model: 'requested-model',
-      upstream_model: 'mapped-model',
-      returned_model: 'unexpected-model',
-    },
-  })
-  expect(screen.getByText('Response model: unexpected-model')).toBeVisible()
-  expect(rowValue('Request Model')).toBe('requested-model')
-  expect(rowValue('Upstream Model')).toBe('mapped-model')
-  expect(screen.getByText('unexpected-model')).toBeVisible()
-  queryClient.clear()
-})
+test.each([true, false])(
+  'gates recorded response models by routing permission (%s)',
+  (canView) => {
+    const queryClient = renderDetails(
+      {
+        response_model: {
+          requested_model: 'requested-model',
+          upstream_model: 'mapped-model',
+          returned_model: 'unexpected-model',
+        },
+      },
+      0,
+      canView
+    )
+    if (!canView) {
+      expect(
+        screen.queryByText('Response model: unexpected-model')
+      ).not.toBeInTheDocument()
+      expect(screen.queryByText('mapped-model')).not.toBeInTheDocument()
+      queryClient.clear()
+      return
+    }
+    expect(screen.getByText('Response model: unexpected-model')).toBeVisible()
+    expect(rowValue('Request Model')).toBe('requested-model')
+    expect(rowValue('Upstream Model')).toBe('mapped-model')
+    expect(screen.getByText('unexpected-model')).toBeVisible()
+    queryClient.clear()
+  }
+)
 
 test('splits OpenAI cache writes into 30-minute and 12-hour rows with their prices', () => {
   const queryClient = renderDetails(
@@ -124,9 +158,17 @@ test('splits OpenAI cache writes into 30-minute and 12-hour rows with their pric
     },
     4000
   )
-  expect(screen.getByText('500').previousElementSibling).toHaveTextContent(
-    'Cache Write (30m)'
+  // Input shows 4000 - 2000 read - 1500 write; the cache rows keep their own
+  // counts, so 500 now appears only as the 30-minute write.
+  const tokenRows = within(
+    screen.getByText('Token Breakdown').parentElement as HTMLElement
   )
+  expect(
+    tokenRows.getByText('Input Tokens').nextElementSibling
+  ).toHaveTextContent('500')
+  expect(
+    tokenRows.getByText('Cache Write (30m)').nextElementSibling
+  ).toHaveTextContent('500')
   expect(screen.getByText('1,000').previousElementSibling).toHaveTextContent(
     'Cache Write (12h)'
   )
@@ -267,14 +309,60 @@ describe('usage facts billing details', () => {
     expect(billable.getByText('Image In').nextElementSibling).toHaveTextContent(
       '400'
     )
+    // Input Tokens shows the non-cached part of the cache-inclusive prompt:
+    // 1000 prompt - 300 cache read, so it never overlaps the cache rows.
     expect(
       screen.getByText('Input Tokens').nextElementSibling
-    ).toHaveTextContent('1,000')
+    ).toHaveTextContent('700')
     expect(
       screen
         .getAllByText('Cache Read')
         .some((label) => label.nextElementSibling?.textContent === '300')
     ).toBe(true)
+  })
+
+  test('keeps an Anthropic prompt that already excludes the cache', () => {
+    queryClients.push(
+      renderDetails(
+        {
+          // An Anthropic log reports input_tokens without its cache read.
+          cache_tokens: 94592,
+        },
+        16492
+      )
+    )
+
+    // A cache-exclusive prompt is smaller than its cache read, so it stays.
+    expect(
+      screen.getByText('Input Tokens').nextElementSibling
+    ).toHaveTextContent('16,492')
+  })
+
+  test('aligns the response model warning inside the model grid', () => {
+    queryClients.push(
+      renderDetails(
+        {
+          response_model: {
+            requested_model: 'deepseek-v4.1-flash-1017',
+            upstream_model: 'deepseek/deepseek-v4.1-flash',
+            returned_model: 'deepseek-v4.1-flash-dedicated',
+          },
+        },
+        0,
+        true
+      )
+    )
+
+    const warning = screen.getByText(
+      'Response model: deepseek-v4.1-flash-dedicated'
+    )
+    // The warning is a grid cell of the model rows, not a pill above them.
+    expect(warning.closest('[data-slot="response-model-grid"]')).not.toBeNull()
+    expect(warning.closest('[data-slot="status-badge"]')).toBeNull()
+    const grid = warning.closest('[data-slot="response-model-grid"]')
+    expect(
+      within(grid as HTMLElement).getByText('Response Model')
+    ).toBeVisible()
   })
 
   beforeAll(() => {
@@ -306,8 +394,7 @@ describe('usage facts billing details', () => {
     expect(screen.getByText('Usage parameters')).toBeInTheDocument()
     expect(rowValue('resolution')).toBe('720P')
     expect(rowValue('seconds')).toBe('5')
-    expect(rowValue('Billing Mode')).toBe('Dynamic Pricing')
-    expect(rowValue('Matched Tier')).toBe('720P')
+    expect(rowValue('Billing Mode')).toBe('Per-token dynamic billing')
 
     const usageHeader = screen.getByText('Usage parameters')
     const totalCost = screen.getByText('Total Cost')
@@ -342,5 +429,74 @@ describe('usage facts billing details', () => {
     expect(screen.queryByText('resolution')).toBeNull()
     expect(screen.queryByText('seconds')).toBeNull()
     expect(screen.getByText('Total Cost')).toBeInTheDocument()
+  })
+
+  test('states the clock multiplier a time-priced log was billed at', () => {
+    const expression =
+      'hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 18 ? tier("peak", p * 6 + c * 24) : tier("off_peak", p * 3 + c * 12)'
+    queryClients.push(
+      renderDetails({
+        group_ratio: 1,
+        billing_mode: 'tiered_expr',
+        expr_b64: Buffer.from(expression, 'utf8').toString('base64'),
+        matched_tier: 'peak',
+      })
+    )
+
+    // Settlement stores only the matched tier's prices, so the peak markup the
+    // clock added must be restated from the expression the log was billed on.
+    expect(rowValue('Input')).toBe('$6/M')
+    expect(rowValue('Output')).toBe('$24/M')
+    expect(rowValue('Peak hours multiplier')).toBe('2x')
+    expect(rowValue('Group Ratio')).toBe('1.0000x')
+  })
+
+  test('states the idle multiplier when the log was billed off peak', () => {
+    const expression =
+      'hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 18 ? tier("peak", p * 6 + c * 24) : tier("off_peak", p * 3 + c * 12)'
+    queryClients.push(
+      renderDetails({
+        group_ratio: 1,
+        billing_mode: 'tiered_expr',
+        expr_b64: Buffer.from(expression, 'utf8').toString('base64'),
+        matched_tier: 'off_peak',
+      })
+    )
+
+    // Off-peak is the standard price the schedule falls back to, so it bills
+    // at the reference 1x rather than a discount against the peak window.
+    expect(rowValue('Idle hours multiplier')).toBe('1x')
+  })
+
+  test('names each ratio when the branches mark up the variables differently', () => {
+    const expression =
+      'hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 18 ? tier("peak", p * 8 + c * 3) : tier("off_peak", p * 4 + c * 2)'
+    queryClients.push(
+      renderDetails({
+        group_ratio: 1,
+        billing_mode: 'tiered_expr',
+        expr_b64: Buffer.from(expression, 'utf8').toString('base64'),
+        matched_tier: 'peak',
+      })
+    )
+
+    // A single number would misstate whichever price it did not describe.
+    expect(rowValue('Peak hours multiplier')).toBe('Input 2x · Output 1.5x')
+  })
+
+  test('omits the clock multiplier for a tier chain that never changes with the clock', () => {
+    const expression =
+      'len <= 272000 ? tier("standard", p * 10) : tier("long_context", p * 20)'
+    queryClients.push(
+      renderDetails({
+        group_ratio: 1,
+        billing_mode: 'tiered_expr',
+        expr_b64: Buffer.from(expression, 'utf8').toString('base64'),
+        matched_tier: 'standard',
+      })
+    )
+
+    expect(rowValue('Input')).toBe('$10/M')
+    expect(screen.queryByText(/multiplier/)).toBeNull()
   })
 })

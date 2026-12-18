@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"slices"
 	"strings"
 	"testing"
@@ -10,7 +11,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -42,7 +42,7 @@ func TestPricingCarriesTaskUsageSchemaAndRefreshesWithPluginGeneration(t *testin
 	require.NoError(t, err)
 	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(pluginKey) })
 
-	insertPricingEndpointChannel(t, 901, constant.ChannelTypeTaskPlugin, dto.ChannelOtherSettings{})
+	insertPricingEndpointChannel(t, 901, constant.ChannelTypeTaskPlugin, hostdto.ChannelOtherSettings{})
 	insertPricingEndpointAbility(t, 901, "pricing-usage-model")
 	insertPricingEndpointAbility(t, 901, "ordinary-model")
 
@@ -245,7 +245,7 @@ func TestPricingSharedPluginVariantsUseEachSchemaAndExpression(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(spec.key) })
 	}
-	insertPricingEndpointChannel(t, 930, constant.ChannelTypeTaskPlugin, dto.ChannelOtherSettings{})
+	insertPricingEndpointChannel(t, 930, constant.ChannelTypeTaskPlugin, hostdto.ChannelOtherSettings{})
 	insertPricingEndpointAbility(t, 930, "pricing-usage-model")
 	const expression = `tier("base", u("seconds") * 0.4)`
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
@@ -341,10 +341,10 @@ func TestPluginTaskPricesBesideAChatPrice(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(key) })
 	}
-	insertPricingEndpointChannel(t, 940, constant.ChannelTypeTaskPlugin, dto.ChannelOtherSettings{})
+	insertPricingEndpointChannel(t, 940, constant.ChannelTypeTaskPlugin, hostdto.ChannelOtherSettings{})
 	// A legacy channel type pricing-task claims, and an ordinary channel.
-	insertPricingEndpointChannel(t, 941, 9400, dto.ChannelOtherSettings{})
-	insertPricingEndpointChannel(t, 942, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
+	insertPricingEndpointChannel(t, 941, 9400, hostdto.ChannelOtherSettings{})
+	insertPricingEndpointChannel(t, 942, constant.ChannelTypeOpenAI, hostdto.ChannelOtherSettings{})
 	options := map[string]string{
 		"ModelPrice":                            `{"dual-per-call":0.04}`,
 		"ModelRatio":                            `{"dual-ratio":10}`,

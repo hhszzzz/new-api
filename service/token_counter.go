@@ -46,19 +46,36 @@ func getImageToken(c *gin.Context, fileMeta *types.FileMeta, model string, strea
 }
 
 func EstimateRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo) (int, error) {
+	return estimateRequestToken(c, meta, info, false)
+}
+
+// EstimateRequestTokenForCount performs an explicit API token count even when
+// relay-side token estimation is disabled globally.
+func EstimateRequestTokenForCount(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo) (int, error) {
+	return estimateRequestToken(c, meta, info, true)
+}
+
+func estimateRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo, explicitCount bool) (int, error) {
 	// 是否统计token
-	if !constant.CountToken {
+	if !explicitCount && !constant.CountToken {
 		return 0, nil
 	}
-	return CountRequestToken(c, meta, info)
+	return countRequestToken(c, meta, info, explicitCount)
 }
 
 // CountRequestToken counts request tokens regardless of the billing estimation
 // switch. Utility endpoints such as Claude's messages/count_tokens must remain
 // available even when operators disable request-token estimation for relays.
 func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo) (int, error) {
+	return countRequestToken(c, meta, info, true)
+}
+
+func countRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo, explicitCount bool) (int, error) {
 	if meta == nil {
 		return 0, errors.New("token count meta is nil")
+	}
+	if info == nil {
+		return 0, errors.New("relay info is nil")
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAIRealtime {
@@ -95,6 +112,9 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 	}
 
 	model := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	if explicitCount && info.ChannelMeta != nil && strings.TrimSpace(info.UpstreamModelName) != "" {
+		model = info.UpstreamModelName
+	}
 	tkm := 0
 
 	if meta.TokenType == types.TokenTypeTextNumber {
@@ -107,6 +127,13 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		tkm += meta.ToolsCount * 8
 		tkm += meta.MessagesCount * 3 // 每条消息的格式化token数量
 		tkm += meta.NameCount * 3
+		tkm += 3
+	} else if explicitCount && info.RelayFormat == types.RelayFormatClaude {
+		// Anthropic does not publish an exact local counting formula. Keep the
+		// structural estimate deterministic and include message/tool framing that
+		// is absent from the serialized user text.
+		tkm += meta.ToolsCount * 8
+		tkm += meta.MessagesCount * 3
 		tkm += 3
 	}
 
@@ -177,8 +204,10 @@ func CountTokenRealtime(info *relaycommon.RelayInfo, request dto.RealtimeEvent, 
 	switch request.Type {
 	case dto.RealtimeEventTypeSessionUpdate:
 		if request.Session != nil {
-			msgTokens := tokenkit.Count(model, request.Session.Instructions)
-			textToken += msgTokens
+			var instructions *string
+			if err := common.Unmarshal(request.Session.Instructions, &instructions); err == nil && instructions != nil {
+				textToken += tokenkit.Count(model, *instructions)
+			}
 		}
 	case dto.RealtimeEventResponseAudioDelta:
 		// count audio token

@@ -3,17 +3,23 @@ package gemini
 import (
 	"bytes"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service/channelcompat"
+	"github.com/QuantumNous/new-api/service/protocolstate"
 	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -23,7 +29,7 @@ import (
 func TestStreamResponseGeminiChat2OpenAIAttachesUsageMetadata(t *testing.T) {
 	t.Parallel()
 
-	withUsage, isStop := streamResponseGeminiChat2OpenAI(&dto.GeminiChatResponse{
+	withUsage, isStop := relayconvert.StreamResponseGeminiChat2OpenAI(&dto.GeminiChatResponse{
 		Candidates: []dto.GeminiChatCandidate{{
 			Content: dto.GeminiChatContent{
 				Role:  "model",
@@ -48,7 +54,7 @@ func TestStreamResponseGeminiChat2OpenAIAttachesUsageMetadata(t *testing.T) {
 	require.Equal(t, 3868, withUsage.Usage.BillingUsage.GeminiUsageMetadata.PromptTokenCount)
 	require.False(t, withUsage.Usage.BillingUsage.Estimated)
 
-	withoutUsage, _ := streamResponseGeminiChat2OpenAI(&dto.GeminiChatResponse{
+	withoutUsage, _ := relayconvert.StreamResponseGeminiChat2OpenAI(&dto.GeminiChatResponse{
 		Candidates: []dto.GeminiChatCandidate{{
 			Content: dto.GeminiChatContent{
 				Role:  "model",
@@ -84,12 +90,14 @@ func TestGeminiChatStreamHandlerClaudeFirstFrameUsesUpstreamUsage(t *testing.T) 
 	}
 	info.SetEstimatePromptTokens(4994)
 
+	finishReason := "STOP"
 	chunkData, err := common.Marshal(dto.GeminiChatResponse{
 		Candidates: []dto.GeminiChatCandidate{{
 			Content: dto.GeminiChatContent{
 				Role:  "model",
 				Parts: []dto.GeminiPart{{Text: "hello"}},
 			},
+			FinishReason: &finishReason,
 		}},
 		UsageMetadata: dto.GeminiUsageMetadata{
 			PromptTokenCount: 3868,
@@ -147,7 +155,6 @@ func TestGeminiChatStreamHandlerClaudeFirstFrameUsesUpstreamUsage(t *testing.T) 
 func TestGeminiChatHandlerCompletionTokensExcludeToolUsePromptTokens(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -195,8 +202,54 @@ func TestGeminiChatHandlerCompletionTokensExcludeToolUsePromptTokens(t *testing.
 	require.Equal(t, 1120, usage.CompletionTokenDetails.ReasoningTokens)
 }
 
+func TestGeminiMessagesHandlerUsesCCSwitchVisiblePartSemantics(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Set(common.RequestIdKey, "gemini-messages-visible-parts")
+
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatClaude,
+		OriginModelName: "public-model",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "gemini-test",
+		},
+	}
+	stop := "STOP"
+	payload := dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{
+			{
+				FinishReason: &stop,
+				Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{
+					{Thought: true, Text: "private chain of thought"},
+					{Text: "answer"},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "aGVsbG8="}},
+				}},
+			},
+			{Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{{Text: "second candidate"}}}},
+		},
+		UsageMetadata:    dto.GeminiUsageMetadata{PromptTokenCount: 2, CandidatesTokenCount: 1, TotalTokenCount: 3},
+		HasUsageMetadata: true,
+	}
+	body, err := common.Marshal(payload)
+	require.NoError(t, err)
+
+	usage, apiError := GeminiChatHandler(c, info, &http.Response{Body: io.NopCloser(bytes.NewReader(body))})
+	require.Nil(t, apiError)
+	require.NotNil(t, usage)
+	var response dto.ClaudeResponse
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Len(t, response.Content, 2)
+	assert.Equal(t, "text", response.Content[0].Type)
+	assert.Equal(t, "answer", response.Content[0].GetText())
+	assert.Equal(t, "image", response.Content[1].Type)
+	require.NotNil(t, response.Content[1].Source)
+	assert.Equal(t, "aGVsbG8=", response.Content[1].Source.Data)
+	assert.NotContains(t, recorder.Body.String(), "private chain of thought")
+	assert.NotContains(t, recorder.Body.String(), "second candidate")
+}
+
 func TestGeminiStreamHandlerCompletionTokensExcludeToolUsePromptTokens(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -252,10 +305,146 @@ func TestGeminiStreamHandlerCompletionTokensExcludeToolUsePromptTokens(t *testin
 	require.Equal(t, 1120, usage.CompletionTokenDetails.ReasoningTokens)
 }
 
+func TestGeminiProtocolBridgeStreamReturnsInitialUnsupportedErrorWithoutWriting(t *testing.T) {
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldStreamingTimeout
+	})
+
+	tests := []struct {
+		name        string
+		path        string
+		relayFormat types.RelayFormat
+		handler     func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *hosttypes.NewAPIError)
+	}{
+		{
+			name:        "responses entry",
+			path:        "/v1/responses",
+			relayFormat: types.RelayFormatOpenAIResponses,
+			handler:     GeminiResponsesStreamHandler,
+		},
+		{
+			name:        "messages entry",
+			path:        "/v1/messages",
+			relayFormat: types.RelayFormatClaude,
+			handler: func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *hosttypes.NewAPIError) {
+				return GeminiChatStreamHandler(c, info, resp)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, test.path, nil)
+			c.Set(common.RequestIdKey, "gemini-protocol-unsupported-test")
+
+			info := &relaycommon.RelayInfo{
+				IsStream:        true,
+				DisablePing:     true,
+				RelayFormat:     test.relayFormat,
+				OriginModelName: "public-model",
+				ChannelMeta: &relaycommon.ChannelMeta{
+					UpstreamModelName: "gemini-test",
+				},
+			}
+			response := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(
+					"data: {\"error\":{\"message\":\"unsupported endpoint /v1beta/models/gemini-test:streamGenerateContent\"}}\n\n",
+				)),
+			}
+
+			_, apiError := test.handler(c, info, response)
+
+			require.NotNil(t, apiError)
+			require.True(t, apiError.HasProtocolUnsupportedEvidence())
+			require.Contains(t, apiError.Error(), "unsupported endpoint")
+			require.False(t, c.Writer.Written())
+			require.Empty(t, recorder.Body.String())
+		})
+	}
+}
+
+func TestGeminiResponsesStreamDoesNotHideUnsupportedErrorAfterOutput(t *testing.T) {
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldStreamingTimeout
+	})
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Set(common.RequestIdKey, "gemini-protocol-partial-test")
+
+	info := &relaycommon.RelayInfo{
+		IsStream:        true,
+		DisablePing:     true,
+		RelayFormat:     types.RelayFormatOpenAIResponses,
+		OriginModelName: "public-model",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "gemini-test",
+		},
+	}
+	chunk := dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{
+				Role:  "model",
+				Parts: []dto.GeminiPart{{Text: "partial"}},
+			},
+		}},
+	}
+	chunkData, err := common.Marshal(chunk)
+	require.NoError(t, err)
+	streamBody := "data: " + string(chunkData) + "\n\n" +
+		"data: {\"error\":{\"message\":\"unsupported endpoint /v1beta/models/gemini-test:streamGenerateContent\"}}\n\n"
+
+	_, apiError := GeminiResponsesStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(streamBody)),
+	})
+
+	require.NotNil(t, apiError)
+	require.True(t, apiError.HasProtocolUnsupportedEvidence())
+	require.True(t, c.Writer.Written())
+	require.Contains(t, recorder.Body.String(), "partial")
+}
+
+func TestGeminiStreamHandlerReturnsMalformedChunkError(t *testing.T) {
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldStreamingTimeout
+	})
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info := &relaycommon.RelayInfo{
+		DisablePing: true,
+		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
+	}
+
+	_, apiError := geminiStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("data: {not-json}\n\n")),
+	}, func(_ string, _ *dto.GeminiChatResponse) bool {
+		return true
+	})
+
+	require.NotNil(t, apiError)
+	require.Contains(t, apiError.Error(), "failed to unmarshal Gemini stream response")
+	require.Equal(t, types.ErrorCodeBadResponseBody, apiError.GetErrorCode())
+}
+
 func TestGeminiTextGenerationHandlerPromptTokensIncludeToolUsePromptTokens(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-flash-preview:generateContent", nil)
 
@@ -305,7 +494,6 @@ func TestGeminiTextGenerationHandlerPromptTokensIncludeToolUsePromptTokens(t *te
 func TestGeminiChatHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -354,7 +542,6 @@ func TestGeminiChatHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *tes
 }
 
 func TestGeminiStreamHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -413,7 +600,6 @@ func TestGeminiStreamHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *t
 func TestGeminiTextGenerationHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-flash-preview:generateContent", nil)
 
@@ -463,7 +649,6 @@ func TestGeminiTextGenerationHandlerUsesEstimatedPromptTokensWhenUsagePromptMiss
 func TestGeminiChatHandlerMissingUsageMetadataBuildsEstimatedBillingUsage(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -496,7 +681,8 @@ func TestGeminiChatHandlerMissingUsageMetadataBuildsEstimatedBillingUsage(t *tes
 }
 
 func TestGeminiStreamHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *testing.T) {
-	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
 	oldStreamingTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 300
@@ -563,14 +749,128 @@ func TestGeminiStreamHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *
 			require.True(t, usage.BillingUsage.Estimated)
 			require.NotNil(t, usage.BillingUsage.GeminiUsageMetadata)
 			require.Equal(t, usage.CompletionTokens, usage.BillingUsage.GeminiUsageMetadata.CandidatesTokenCount)
+			require.True(t, info.StreamStatus.Snapshot().SemanticOutput)
 		})
 	}
+}
+
+func TestGeminiChatStreamHandlerRejectsTruncatedStream(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set(common.RequestIdKey, "gemini-chat-truncated-test")
+
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldStreamingTimeout
+	})
+
+	info := &relaycommon.RelayInfo{
+		IsStream:        true,
+		DisablePing:     true,
+		RelayFormat:     types.RelayFormatOpenAI,
+		OriginModelName: "gemini-test",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "gemini-test",
+		},
+	}
+	chunk := dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{
+				Role:  "model",
+				Parts: []dto.GeminiPart{{Text: "partial"}},
+			},
+		}},
+	}
+	chunkData, err := common.Marshal(chunk)
+	require.NoError(t, err)
+	streamBody := strings.Join([]string{
+		"data: " + string(chunkData),
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+
+	usage, apiError := GeminiChatStreamHandler(c, info, &http.Response{
+		Body: io.NopCloser(strings.NewReader(streamBody)),
+	})
+
+	require.NotNil(t, usage)
+	require.NotNil(t, apiError)
+	require.Contains(t, apiError.Error(), "terminal finish reason")
+	require.Contains(t, recorder.Body.String(), `"content":"partial"`)
+	require.NotContains(t, recorder.Body.String(), `"finish_reason":"stop"`)
+}
+
+func TestGeminiMessagesStreamMarksProtocolAttemptComplete(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Set(common.RequestIdKey, "gemini-messages-complete-test")
+	common.SetContextKey(c, constant.ContextKeyProtocolPlan, channelcompat.ProtocolPlan{
+		RequestProtocol:  channelcompat.ProtocolMessages,
+		UpstreamProtocol: channelcompat.ProtocolGemini,
+		Status:           channelcompat.StatusConvertible,
+		SelectionMode:    hostdto.ProtocolSelectionModeAuto,
+		Features:         channelcompat.RequestFeatureSet{Stream: true},
+	})
+
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldStreamingTimeout
+	})
+
+	info := &relaycommon.RelayInfo{
+		IsStream:        true,
+		DisablePing:     true,
+		RelayFormat:     types.RelayFormatClaude,
+		OriginModelName: "public-model",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "gemini-test",
+		},
+	}
+	stop := "STOP"
+	chunks := []dto.GeminiChatResponse{
+		{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{Thought: true, Text: "private chain of thought"},
+					{Text: "hello"},
+				}},
+			}},
+		},
+		{
+			Candidates:       []dto.GeminiChatCandidate{{FinishReason: &stop}},
+			UsageMetadata:    dto.GeminiUsageMetadata{PromptTokenCount: 2, CandidatesTokenCount: 1, TotalTokenCount: 3},
+			HasUsageMetadata: true,
+		},
+	}
+	streamLines := make([]string, 0, len(chunks)+2)
+	for _, chunk := range chunks {
+		data, err := common.Marshal(chunk)
+		require.NoError(t, err)
+		streamLines = append(streamLines, "data: "+string(data), "")
+	}
+	streamLines = append(streamLines, "data: [DONE]", "")
+
+	usage, apiError := GeminiChatStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(strings.Join(streamLines, "\n"))),
+	})
+
+	require.Nil(t, apiError)
+	require.NotNil(t, usage)
+	assert.True(t, protocolstate.AttemptCompleted(c))
+	assert.Contains(t, recorder.Body.String(), `"type":"message_stop"`)
+	assert.NotContains(t, recorder.Body.String(), "private chain of thought")
+	assert.NotContains(t, recorder.Body.String(), "thinking_delta")
 }
 
 func TestGeminiChatHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -617,7 +917,6 @@ func TestGeminiChatHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *te
 }
 
 func TestGeminiStreamHandlerEmptyUsageMetadataBuildsEstimatedBillingUsage(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -655,6 +954,68 @@ func TestGeminiStreamHandlerEmptyUsageMetadataBuildsEstimatedBillingUsage(t *tes
 	require.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
 }
 
+func TestGeminiNativeResponseRedactsRoutedModelVersion(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-public:generateContent", nil)
+
+	info := &relaycommon.RelayInfo{
+		OriginModelName:      "gemini-public",
+		UserModelRouteId:     7,
+		RouteTargetModelName: "provider-gemini-private",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "provider-gemini-private",
+		},
+	}
+	responseBody := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"provider-gemini-private remains content"}]}}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2},"modelVersion":"provider-gemini-private"}`)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(responseBody)),
+	}
+
+	usage, newAPIError := GeminiTextGenerationHandler(c, info, resp)
+	require.Nil(t, newAPIError)
+	require.NotNil(t, usage)
+	require.Contains(t, recorder.Body.String(), `"modelVersion":"gemini-public"`)
+	require.Contains(t, recorder.Body.String(), `"text":"provider-gemini-private remains content"`)
+	require.NotContains(t, recorder.Body.String(), `"modelVersion":"provider-gemini-private"`)
+}
+
+func TestGeminiNativeStreamRedactsRoutedModelVersion(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-public:streamGenerateContent", nil)
+
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldStreamingTimeout
+	})
+
+	info := &relaycommon.RelayInfo{
+		OriginModelName:      "gemini-public",
+		UserModelRouteId:     7,
+		RouteTargetModelName: "provider-gemini-private",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "provider-gemini-private",
+		},
+	}
+	streamBody := []byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"provider-gemini-private remains content\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1,\"totalTokenCount\":2},\"modelVersion\":\"provider-gemini-private\"}\n\ndata: [DONE]\n\n")
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(streamBody)),
+	}
+
+	usage, newAPIError := GeminiTextGenerationStreamHandler(c, info, resp)
+	require.Nil(t, newAPIError)
+	require.NotNil(t, usage)
+	require.Contains(t, recorder.Body.String(), `"modelVersion":"gemini-public"`)
+	require.Contains(t, recorder.Body.String(), `"text":"provider-gemini-private remains content"`)
+	require.NotContains(t, recorder.Body.String(), `"modelVersion":"provider-gemini-private"`)
+}
+
 // geminiInlineFrame is one stream frame carrying a single inlineData part.
 func geminiInlineFrame(mimeType, data string) string {
 	return `{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"` + mimeType + `","data":"` + data + `"}}]},"index":0}],"modelVersion":"gemini-3.8-flash-lite-tts"}`
@@ -686,12 +1047,11 @@ func TestGeminiStreamHandlerWithoutUsageMetadataEstimatesInlineOutput(t *testing
 	}{
 		{
 			// 0.3 s of audio: ceil(0.3 * 25) = 8.
-			name: "pcm audio chunks then in-stream error",
+			name: "pcm audio chunks",
 			frames: []string{
 				l16Chunk,
 				l16Chunk,
 				l16Chunk,
-				`{"error":{"code":504,"message":"context deadline exceeded","status":"DEADLINE_EXCEEDED"}}`,
 			},
 			wantCompletionTokens: 8,
 			wantAudioTokens:      8,
@@ -752,7 +1112,7 @@ func TestGeminiStreamHandlerWithoutUsageMetadataEstimatesInlineOutput(t *testing
 
 			var streamBody strings.Builder
 			for _, frame := range tc.frames {
-				streamBody.WriteString("data: " + frame + "\n")
+				streamBody.WriteString("data: " + frame + "\n\n")
 			}
 			resp := &http.Response{
 				Body: io.NopCloser(strings.NewReader(streamBody.String())),
@@ -790,15 +1150,20 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 
 	audioPart := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "audio/l16; rate=24000; channels=1", Data: pcm100ms}}
 	imagePart := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "iVBORw0KGgo="}}
+	textPart := dto.GeminiPart{Text: "spoken output"}
+	textTokens := tokenkit.Estimate("gemini-3.8-flash", textPart.Text)
 
 	for _, tc := range []struct {
 		name                 string
 		parts                []dto.GeminiPart
 		wantCompletionTokens int
 		wantAudioTokens      int
+		wantImageTokens      int
 	}{
-		{"audio", []dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8},
-		{"image", []dto.GeminiPart{imagePart, imagePart}, 2 * 1400, 0},
+		{"audio", []dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8, 0},
+		{"image", []dto.GeminiPart{imagePart, imagePart}, 2 * 1400, 0, 2 * 1400},
+		{"audio with text uses text estimate only", []dto.GeminiPart{textPart, audioPart, audioPart, audioPart}, textTokens, 0, 0},
+		{"image with text uses text estimate only", []dto.GeminiPart{textPart, imagePart}, textTokens, 0, 0},
 	} {
 		for _, metadata := range []struct {
 			name                 string
@@ -838,7 +1203,7 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 					var newAPIError *types.NewAPIError
 					if stream {
 						resp := &http.Response{
-							Body: io.NopCloser(strings.NewReader("data: " + string(body) + "\n" + "data: [DONE]\n")),
+							Body: io.NopCloser(strings.NewReader("data: " + string(body) + "\n\n" + "data: [DONE]\n\n")),
 						}
 						usage, newAPIError = geminiStreamHandler(c, info, resp, func(_ string, _ *dto.GeminiChatResponse) bool {
 							return true
@@ -853,9 +1218,11 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 					require.NotNil(t, usage)
 					wantCompletion := tc.wantCompletionTokens
 					wantAudio := tc.wantAudioTokens
+					wantImage := tc.wantImageTokens
 					if metadata.hasUpstreamUsageComp {
 						wantCompletion = metadata.overrideCompletion
 						wantAudio = 0
+						wantImage = 0
 					}
 					assert.Equal(t, metadata.wantPromptTokens, usage.PromptTokens)
 					assert.Equal(t, wantCompletion, usage.CompletionTokens)
@@ -866,29 +1233,50 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 					settled, ok := usage.BillingUsage.CanonicalUsage()
 					require.True(t, ok)
 					assert.Equal(t, wantAudio, settled.CompletionTokenDetails.AudioTokens)
+					assert.Equal(t, wantImage, settled.CompletionTokenDetails.ImageTokens)
 				})
 			}
 		}
 	}
 }
 
-// Prompt-only usageMetadata that already lists an AUDIO candidate detail
-// without a candidate token count settles with the inline estimate once
-// (replacing it for audio, or clearing it when only images were estimated).
-func TestGeminiChatHandlerPromptOnlyUsageReplacesAudioCandidateDetail(t *testing.T) {
+// Prompt-only modality details are replaced with inline estimates only when
+// text estimation is zero; otherwise upstream details remain untouched.
+func TestGeminiChatHandlerPromptOnlyUsageUsesInlineEstimateOnlyWithoutText(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	audioPart := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "audio/l16; rate=24000; channels=1", Data: pcm100ms}}
 	imagePart := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "iVBORw0KGgo="}}
+	textPart := dto.GeminiPart{Text: "spoken output"}
+	textTokens := tokenkit.Estimate("gemini-3.8-flash", textPart.Text)
 
 	for _, tc := range []struct {
-		name                 string
-		parts                []dto.GeminiPart
-		wantCompletionTokens int
-		wantAudioTokens      int
+		name                  string
+		parts                 []dto.GeminiPart
+		wantCompletionTokens  int
+		wantAudioTokens       int
+		wantImageTokens       int
+		inputCandidateDetails []dto.GeminiPromptTokensDetails
+		wantCandidateDetails  []dto.GeminiPromptTokensDetails
 	}{
-		{"audio replaces stale detail", []dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8},
-		{"image clears stale audio detail", []dto.GeminiPart{imagePart}, 1400, 0},
+		{
+			"audio estimate replaces stale media details",
+			[]dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8, 0,
+			[]dto.GeminiPromptTokensDetails{{Modality: "audio", TokenCount: 5}, {Modality: "image", TokenCount: 9}},
+			[]dto.GeminiPromptTokensDetails{{Modality: "AUDIO", TokenCount: 8}},
+		},
+		{
+			"image estimate replaces stale media details",
+			[]dto.GeminiPart{imagePart}, 1400, 0, 1400,
+			[]dto.GeminiPromptTokensDetails{{Modality: "audio", TokenCount: 5}, {Modality: "image", TokenCount: 9}},
+			[]dto.GeminiPromptTokensDetails{{Modality: "IMAGE", TokenCount: 1400}},
+		},
+		{
+			"text estimate preserves upstream modality details",
+			[]dto.GeminiPart{textPart, audioPart, imagePart}, textTokens, 5, 9,
+			[]dto.GeminiPromptTokensDetails{{Modality: "AUDIO", TokenCount: 5}, {Modality: "IMAGE", TokenCount: 9}},
+			[]dto.GeminiPromptTokensDetails{{Modality: "AUDIO", TokenCount: 5}, {Modality: "IMAGE", TokenCount: 9}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -909,7 +1297,7 @@ func TestGeminiChatHandlerPromptOnlyUsageReplacesAudioCandidateDetail(t *testing
 				UsageMetadata: dto.GeminiUsageMetadata{
 					PromptTokenCount:        151,
 					TotalTokenCount:         151,
-					CandidatesTokensDetails: []dto.GeminiPromptTokensDetails{{Modality: "audio", TokenCount: 5}},
+					CandidatesTokensDetails: tc.inputCandidateDetails,
 				},
 			}
 			body, err := common.Marshal(payload)
@@ -920,13 +1308,40 @@ func TestGeminiChatHandlerPromptOnlyUsageReplacesAudioCandidateDetail(t *testing
 			require.NotNil(t, usage)
 			assert.Equal(t, tc.wantCompletionTokens, usage.CompletionTokens)
 			assert.Equal(t, tc.wantAudioTokens, usage.CompletionTokenDetails.AudioTokens)
+			assert.Equal(t, tc.wantImageTokens, usage.CompletionTokenDetails.ImageTokens)
 			require.NotNil(t, usage.BillingUsage)
 			settled, ok := usage.BillingUsage.CanonicalUsage()
 			require.True(t, ok)
 			assert.Equal(t, tc.wantCompletionTokens, settled.CompletionTokens)
 			assert.Equal(t, tc.wantAudioTokens, settled.CompletionTokenDetails.AudioTokens)
+			assert.Equal(t, tc.wantImageTokens, settled.CompletionTokenDetails.ImageTokens)
+			assert.Equal(t, tc.wantCandidateDetails, usage.BillingUsage.GeminiUsageMetadata.CandidatesTokensDetails)
 		})
 	}
+}
+
+func TestGeminiInlineOutputEstimateRecordsQuotaClamp(t *testing.T) {
+	usage := &dto.Usage{}
+	info := &relaycommon.RelayInfo{}
+	inlineOutput := geminiInlineOutput{images: common.MaxQuota}
+
+	require.True(t, inlineOutput.fillZeroCompletion(usage, info))
+	assert.Equal(t, common.MaxQuota, usage.CompletionTokens)
+	assert.Equal(t, common.MaxQuota, usage.CompletionTokenDetails.ImageTokens)
+	require.NotNil(t, info.QuotaClamp)
+	assert.Equal(t, common.QuotaClampOverflow, info.QuotaClamp.Kind)
+}
+
+func TestGeminiInlineOutputEstimateDoesNotAddToTextCompletion(t *testing.T) {
+	usage := &dto.Usage{CompletionTokens: 17}
+	info := &relaycommon.RelayInfo{}
+	inlineOutput := geminiInlineOutput{images: 1, audio: 100 * time.Millisecond}
+
+	assert.False(t, inlineOutput.fillZeroCompletion(usage, info))
+	assert.Equal(t, 17, usage.CompletionTokens)
+	assert.Zero(t, usage.CompletionTokenDetails.ImageTokens)
+	assert.Zero(t, usage.CompletionTokenDetails.AudioTokens)
+	assert.Nil(t, info.QuotaClamp)
 }
 
 // Google Search grounding records the unique trimmed non-empty queries
@@ -1009,12 +1424,13 @@ func TestGeminiHandlersCountGroundingQueries(t *testing.T) {
 				OriginModelName: "gemini-3.7-flash",
 				ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-3.7-flash"},
 			}
-			var apiErr *types.NewAPIError
+			var apiErr *hosttypes.NewAPIError
 			if tt.stream {
 				body := "data: " + strings.Join(tt.frames, "\ndata: ") + "\ndata: [DONE]\n"
-				_, apiErr = geminiStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body))}, func(string, *dto.GeminiChatResponse) bool {
+				_, relayErr := geminiStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body))}, func(string, *dto.GeminiChatResponse) bool {
 					return true
 				})
+				apiErr = hosttypes.FromRelayKitError(relayErr)
 			} else {
 				_, apiErr = GeminiTextGenerationHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(tt.frames[0]))})
 			}

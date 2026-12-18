@@ -2,13 +2,19 @@ package model
 
 import (
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func useFrontendOptionMigrationDB(t *testing.T) *gorm.DB {
@@ -70,6 +76,148 @@ func TestMigrateRetiredFrontendOptionsMigratesValidValuesIdempotently(t *testing
 	after, err := AllOption()
 	require.NoError(t, err)
 	assert.ElementsMatch(t, before, after)
+}
+
+func TestLoadOptionsMigratesNativeRequestPluginInstancesIdempotently(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
+	require.NoError(t, db.Create(&Option{Key: "client_policy_setting.enabled", Value: "true"}).Error)
+	common.OptionMapRWMutex.Lock()
+	previous := common.OptionMap
+	common.OptionMap = map[string]string{"initialized": "true"}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previous
+		common.OptionMapRWMutex.Unlock()
+	})
+
+	require.NoError(t, LoadOptionsFromDatabase())
+	var count int64
+	require.NoError(t, db.Model(&Option{}).Where("key = ?", request_plugin_setting.InstancesOption).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+	instances := request_plugin_setting.GetInstances()
+	require.Len(t, instances, 5)
+	pluginKeys := make([]string, 0, len(instances))
+	for _, instance := range instances {
+		pluginKeys = append(pluginKeys, instance.Plugin)
+	}
+	assert.ElementsMatch(t, []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk"}, pluginKeys)
+	var marker Option
+	require.NoError(t, db.Where(&Option{Key: request_plugin_setting.LegacyMigrationOption}).First(&marker).Error)
+	assert.JSONEq(t, `["client-policy","distribution-risk","prompt-audit","prompt-wordlists","protocol-policy"]`, marker.Value)
+	assert.Equal(t, int64(1), count)
+	require.NoError(t, LoadOptionsFromDatabase())
+	assert.ElementsMatch(t, []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk"}, request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, db.Model(&Option{}).Where("key = ?", request_plugin_setting.InstancesOption).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+	require.NoError(t, db.Model(&Option{}).Where("key = ?", request_plugin_setting.InstancesOption).Update("value", "[]").Error)
+	require.NoError(t, LoadOptionsFromDatabase())
+	assert.Empty(t, request_plugin_setting.GetInstances(), "a deliberately removed migrated instance must stay removed")
+}
+
+func TestNativeRequestPluginInstanceMigrationAcrossSQLDialects(t *testing.T) {
+	tests := []struct {
+		name      string
+		env       string
+		database  common.DatabaseType
+		dialector func(string) gorm.Dialector
+	}{
+		{name: "sqlite", database: common.DatabaseTypeSQLite, dialector: func(_ string) gorm.Dialector { return sqlite.Open(":memory:") }},
+		{name: "mysql", env: "TEST_MYSQL_DSN", database: common.DatabaseTypeMySQL, dialector: mysql.Open},
+		{name: "postgres", env: "TEST_POSTGRES_DSN", database: common.DatabaseTypePostgreSQL, dialector: postgres.Open},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dsn := ""
+			if test.env != "" {
+				dsn = os.Getenv(test.env)
+				if dsn == "" {
+					t.Skipf("set %s to run the real %s database test", test.env, test.name)
+				}
+			}
+			previousDB, previousLogDB := DB, LOG_DB
+			previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+			common.OptionMapRWMutex.Lock()
+			previousOptions := common.OptionMap
+			common.OptionMap = map[string]string{"migration-test": "initialized"}
+			common.OptionMapRWMutex.Unlock()
+			db, err := gorm.Open(test.dialector(dsn), &gorm.Config{})
+			require.NoError(t, err)
+			require.NoError(t, db.AutoMigrate(&Option{}))
+			require.NoError(t, db.Exec("DELETE FROM options").Error)
+			DB, LOG_DB = db, db
+			common.SetDatabaseTypes(test.database, test.database)
+			initCol()
+			t.Cleanup(func() {
+				DB, LOG_DB = previousDB, previousLogDB
+				common.SetDatabaseTypes(previousMain, previousLog)
+				common.OptionMapRWMutex.Lock()
+				common.OptionMap = previousOptions
+				common.OptionMapRWMutex.Unlock()
+				if sqlDB, sqlErr := db.DB(); sqlErr == nil {
+					_ = sqlDB.Close()
+				}
+			})
+			seedLegacyPolicy := func() {
+				require.NoError(t, db.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{
+					Key: request_plugin_setting.InstancesOption, Value: "[]",
+				}).Error)
+				require.NoError(t, db.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{
+					Key: request_plugin_setting.LegacyMigrationOption, Value: "[]",
+				}).Error)
+				require.NoError(t, db.Create(&Option{Key: "client_policy_setting.enabled", Value: "true"}).Error)
+			}
+			seedLegacyPolicy()
+			options, err := AllOption()
+			require.NoError(t, err)
+			migrated, err := migrateLegacyRequestPluginInstances(options)
+			require.NoError(t, err)
+			var saved Option
+			require.NoError(t, db.Where(&Option{Key: request_plugin_setting.InstancesOption}).First(&saved).Error)
+			var instances request_plugin_setting.Instances
+			require.NoError(t, common.UnmarshalJsonStr(saved.Value, &instances))
+			require.Len(t, instances, 5)
+			pluginKeys := make([]string, 0, len(instances))
+			for _, instance := range instances {
+				pluginKeys = append(pluginKeys, instance.Plugin)
+			}
+			assert.ElementsMatch(t, []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk"}, pluginKeys)
+			require.Len(t, migrated, 3)
+			var marker Option
+			require.NoError(t, db.Where(&Option{Key: request_plugin_setting.LegacyMigrationOption}).First(&marker).Error)
+			var migratedKeys []string
+			require.NoError(t, common.UnmarshalJsonStr(marker.Value, &migratedKeys))
+			assert.Len(t, migratedKeys, 5)
+
+			// A database with no saved legacy settings still installs every
+			// built-in request plugin on first initialization.
+			require.NoError(t, db.Exec("DELETE FROM options").Error)
+			_, err = migrateLegacyRequestPluginInstances(nil)
+			require.NoError(t, err)
+			require.NoError(t, db.Where(&Option{Key: request_plugin_setting.InstancesOption}).First(&saved).Error)
+			require.NoError(t, common.UnmarshalJsonStr(saved.Value, &instances))
+			assert.Len(t, instances, 5)
+
+			// A deleted built-in stays deleted once the migration marker exists.
+			require.NoError(t, db.Model(&Option{}).Where(&Option{Key: request_plugin_setting.InstancesOption}).Update("value", "[]").Error)
+			options, err = AllOption()
+			require.NoError(t, err)
+			_, err = migrateLegacyRequestPluginInstances(options)
+			require.NoError(t, err)
+			require.NoError(t, db.Where(&Option{Key: request_plugin_setting.InstancesOption}).First(&saved).Error)
+			assert.JSONEq(t, "[]", saved.Value, "a prior migration must not recreate an instance removed by an administrator")
+		})
+	}
 }
 
 func TestLegacyConsoleListMigrationCapsAPIInfoAndFAQ(t *testing.T) {

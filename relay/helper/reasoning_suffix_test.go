@@ -2,6 +2,7 @@ package helper
 
 import (
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -312,10 +313,12 @@ func TestApplyReasoningModelSuffixAppliesExplicitModifierChain(t *testing.T) {
 	assert.Equal(t, "enabled", info.ReasoningConversion.Mode)
 	assert.Equal(t, "high", info.ReasoningConversion.Effort)
 	assert.Contains(t, info.ConversionDiagnostics(), types.ConversionDiagnostic{
-		Code:     "model_modifier_overrode_request",
-		Path:     "model.@temperature",
-		Message:  "model temperature modifier overrides request temperature 0.9",
-		Severity: types.ConversionDiagnosticWarning,
+		Code:       "model_modifier_overrode_request",
+		Path:       "model.@temperature",
+		Message:    "model temperature modifier overrides request temperature 0.9",
+		MessageKey: "model temperature modifier overrides request temperature {{value}}",
+		Params:     map[string]string{"value": "0.9"},
+		Severity:   types.ConversionDiagnosticWarning,
 	})
 }
 
@@ -410,10 +413,12 @@ func TestApplyReasoningModelSuffixDuplicateModifierLastWins(t *testing.T) {
 	require.NotNil(t, info.ReasoningConversion)
 	assert.Equal(t, "disabled", info.ReasoningConversion.Mode)
 	assert.Contains(t, info.ConversionDiagnostics(), types.ConversionDiagnostic{
-		Code:     "duplicate_model_modifier",
-		Path:     "model.@thinking",
-		Message:  "model modifier \"thinking\" is repeated; the rightmost value is used",
-		Severity: types.ConversionDiagnosticWarning,
+		Code:       "duplicate_model_modifier",
+		Path:       "model.@thinking",
+		Message:    "model modifier \"thinking\" is repeated; the rightmost value is used",
+		MessageKey: "model modifier \"{{modifier}}\" is repeated; the rightmost value is used",
+		Params:     map[string]string{"modifier": "thinking"},
+		Severity:   types.ConversionDiagnosticWarning,
 	})
 }
 
@@ -527,7 +532,7 @@ func TestApplyReasoningModelSuffixChannelPassThroughKeepsModifierBodyVerbatim(t 
 		Request:         request,
 		ChannelMeta: &relaycommon.ChannelMeta{
 			UpstreamModelName: model,
-			ChannelSetting:    dto.ChannelSettings{PassThroughBodyEnabled: true},
+			ChannelSetting:    hostdto.ChannelSettings{PassThroughBodyEnabled: true},
 		},
 	}
 
@@ -622,10 +627,12 @@ func reasoningPluginContext(t *testing.T, override bool) *gin.Context {
 export function request(ctx) { return {action: "continue", effects: [{type: "reasoning.set", effort: "high", override: ctx.config.override}]}; }`, jsplugin.Options{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
 	instances := fmt.Sprintf(`[{"id":"effort","name":"Effort","plugin":"rp-effort","enabled":true,"global":true,"config":{"override":%t}}]`, override)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
 	t.Cleanup(func() {
-		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previousInstances)}))
 	})
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))

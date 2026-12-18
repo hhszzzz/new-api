@@ -34,7 +34,7 @@ func PluginBalanceUSD(result jsplugin.BalanceResult) (balance float64, ok bool) 
 // UpdatePluginKeyBalances merges results into the channel's per-key balance
 // records and updates the USD balance when the results have one.
 func UpdatePluginKeyBalances(channel *model.Channel, balances map[int]model.ChannelBalanceDetail) (*model.ChannelBalanceDetail, error) {
-	return model.UpdateChannelBalanceDetail(channel.Id, func(stored *model.ChannelBalanceDetail) (*model.ChannelBalanceDetail, *float64) {
+	return model.UpdateChannelBalanceDetailForPluginChannel(channel, func(stored *model.ChannelBalanceDetail) (*model.ChannelBalanceDetail, *float64) {
 		if stored == nil {
 			stored = &model.ChannelBalanceDetail{}
 		}

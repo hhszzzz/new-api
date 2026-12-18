@@ -20,6 +20,7 @@ import { RotateCcw, Save } from 'lucide-react'
 import {
   createContext,
   useContext,
+  useEffect,
   type ComponentProps,
   type ReactNode,
   type RefObject,
@@ -28,24 +29,35 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
+import { Spinner } from '@/components/ui/spinner'
 
 type SettingsPageContextValue = {
   actionsContainer: HTMLDivElement | null
+  footerStartContainer: HTMLDivElement | null
   titleStatusContainer: HTMLSpanElement | null
   suppressSectionHeader: boolean
+  isDialog: boolean
+  onSaveSuccess?: () => void
+  onSavingChange?: (saving: boolean) => void
 }
 
 const SettingsPageContext = createContext<SettingsPageContextValue>({
   actionsContainer: null,
+  footerStartContainer: null,
   titleStatusContainer: null,
   suppressSectionHeader: false,
+  isDialog: false,
 })
 
 type SettingsPageProviderProps = {
   actionsContainer: HTMLDivElement | null
+  footerStartContainer?: HTMLDivElement | null
   titleStatusContainer?: HTMLSpanElement | null
   children: ReactNode
   suppressSectionHeader?: boolean
+  isDialog?: boolean
+  onSaveSuccess?: () => void
+  onSavingChange?: (saving: boolean) => void
 }
 
 export function SettingsPageProvider(props: SettingsPageProviderProps) {
@@ -53,8 +65,12 @@ export function SettingsPageProvider(props: SettingsPageProviderProps) {
     <SettingsPageContext.Provider
       value={{
         actionsContainer: props.actionsContainer,
+        footerStartContainer: props.footerStartContainer ?? null,
         titleStatusContainer: props.titleStatusContainer ?? null,
         suppressSectionHeader: props.suppressSectionHeader ?? true,
+        isDialog: props.isDialog ?? false,
+        onSaveSuccess: props.onSaveSuccess,
+        onSavingChange: props.onSavingChange,
       }}
     >
       {props.children}
@@ -64,6 +80,25 @@ export function SettingsPageProvider(props: SettingsPageProviderProps) {
 
 export function useSuppressSettingsSectionHeader() {
   return useContext(SettingsPageContext).suppressSectionHeader
+}
+
+export function useSettingsPageDialog() {
+  const { isDialog, onSaveSuccess } = useContext(SettingsPageContext)
+  return { isDialog, onSaveSuccess }
+}
+
+type SettingsPageFooterStartPortalProps = {
+  children: ReactNode
+}
+
+export function SettingsPageFooterStartPortal(
+  props: SettingsPageFooterStartPortalProps
+) {
+  const { footerStartContainer } = useContext(SettingsPageContext)
+
+  if (!footerStartContainer) return null
+
+  return createPortal(props.children, footerStartContainer)
 }
 
 type SettingsPageTitleStatusPortalProps = {
@@ -112,34 +147,59 @@ type SettingsPageFormActionsProps = {
   saveButtonRef?: RefObject<HTMLButtonElement | null>
 }
 
-export function SettingsPageFormActions(props: SettingsPageFormActionsProps) {
+export function SettingsPageFormActions({
+  onSave,
+  onReset,
+  isSaving,
+  isSaveDisabled,
+  isResetDisabled,
+  saveLabel: saveLabelProp,
+  savingLabel,
+  resetLabel,
+  resetVariant,
+  saveButtonRef,
+}: SettingsPageFormActionsProps) {
   const { t } = useTranslation()
-  const saveLabel = props.isSaving
-    ? (props.savingLabel ?? 'Saving...')
-    : (props.saveLabel ?? 'Save Changes')
+  const { isDialog, onSavingChange } = useContext(SettingsPageContext)
+
+  useEffect(() => {
+    onSavingChange?.(Boolean(isSaving))
+    return () => {
+      onSavingChange?.(false)
+    }
+  }, [isSaving, onSavingChange])
+
+  const defaultSaveLabel = isDialog ? 'Save' : 'Save Changes'
+  const saveLabel = isSaving
+    ? (savingLabel ?? 'Saving...')
+    : (saveLabelProp ?? defaultSaveLabel)
 
   return (
     <SettingsPageActionsPortal>
-      {props.onReset && (
+      {onReset && (
         <Button
           type='button'
-          size='sm'
-          variant={props.resetVariant ?? 'outline'}
-          onClick={props.onReset}
-          disabled={props.isResetDisabled || props.isSaving}
+          size={isDialog ? 'default' : 'sm'}
+          variant={resetVariant ?? 'outline'}
+          onClick={onReset}
+          disabled={isResetDisabled || isSaving}
         >
           <RotateCcw data-icon='inline-start' />
-          <span>{t(props.resetLabel ?? 'Reset')}</span>
+          <span>{t(resetLabel ?? 'Reset')}</span>
         </Button>
       )}
       <Button
-        ref={props.saveButtonRef}
+        ref={saveButtonRef}
         type='button'
-        size='sm'
-        onClick={props.onSave}
-        disabled={props.isSaving || props.isSaveDisabled}
+        size={isDialog ? 'default' : 'sm'}
+        onClick={onSave}
+        disabled={isSaving || isSaveDisabled}
       >
-        <Save data-icon='inline-start' />
+        {isDialog ? (
+          isSaving && <Spinner aria-hidden='true' />
+        ) : (
+          <Save data-icon='inline-start' />
+        )}
         <span>{t(saveLabel)}</span>
       </Button>
     </SettingsPageActionsPortal>

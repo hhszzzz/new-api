@@ -29,6 +29,7 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { DEFAULT_TOKEN_UNIT } from '../constants'
 import { useBillingTime } from '../hooks/use-billing-time'
+import { localizedTierLabel } from '../lib/billing-expr'
 import {
   getCardExamplePrice,
   getDynamicDisplayGroupRatio,
@@ -54,6 +55,8 @@ export interface ModelCardProps {
   showRechargePrice?: boolean
   selectedGroup?: string
   perf?: ModelPerfBadgeData
+  onOpenPerformance?: (modelName: string) => void
+  availableGroups?: readonly string[]
 }
 
 export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
@@ -67,7 +70,12 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
   const isTokenBased = isTokenBasedModel(model)
   const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
   const tags = parseTags(props.model.tags)
-  const groups = props.model.enable_groups || []
+  const description = props.model.description?.trim()
+  // Only surface groups the site actually offers; enable_groups may list
+  // groups that were removed or never configured here.
+  const groups = (props.model.enable_groups || []).filter(
+    (group) => !props.availableGroups || props.availableGroups.includes(group)
+  )
   const endpoints = props.model.supported_endpoint_types || []
   const modelIconKey = props.model.icon || props.model.vendor_icon
   const modelIcon = modelIconKey ? getLobeIcon(modelIconKey, 28) : null
@@ -201,7 +209,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
               (entry) => entry.formattedRange
             ) && (
               <span className='text-muted-foreground col-span-full text-xs break-words'>
-                ({dynamicSummary.tier.label})
+                ({localizedTierLabel(dynamicSummary.tier.label, t)})
               </span>
             )}
         </>
@@ -307,9 +315,11 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
       </CardHeader>
       <CardContent className='flex flex-1 flex-col gap-3'>
         <div className='flex min-w-0 flex-col gap-1.5'>
-          <p className='text-muted-foreground line-clamp-2 text-[13px] leading-5 break-words'>
-            {props.model.description || t('No description available.')}
-          </p>
+          {description && (
+            <p className='text-muted-foreground line-clamp-2 text-[13px] leading-5 break-words'>
+              {description}
+            </p>
+          )}
           {tags.length > 0 && (
             <div
               role='group'
@@ -400,6 +410,11 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
       <CardFooter className='mt-auto border-0 bg-transparent pt-0'>
         <ModelPerfBadge
           perf={props.perf}
+          onOpenPerformance={
+            props.onOpenPerformance
+              ? () => props.onOpenPerformance?.(props.model.model_name || '')
+              : undefined
+          }
           className='border-border/60 border-t pt-2'
         >
           <Button

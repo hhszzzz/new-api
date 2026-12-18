@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -44,7 +45,11 @@ func performHeaderNavRequest(t *testing.T, handler gin.HandlerFunc, authenticate
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.GET("/api/test", handler, func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"success": true})
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"id":      c.GetInt("id"),
+			"role":    c.GetInt("role"),
+		})
 	})
 
 	var accessToken string
@@ -88,6 +93,16 @@ func TestHeaderNavModuleAuthAllowsDefaultPublicAccess(t *testing.T) {
 	recorder := performHeaderNavRequest(t, HeaderNavModuleAuth("pricing"), false)
 
 	require.Equal(t, http.StatusOK, recorder.Code)
+}
+
+func TestHeaderNavModuleAuthPopulatesOptionalUserIdentity(t *testing.T) {
+	withHeaderNavModules(t, "")
+
+	recorder := performHeaderNavRequest(t, HeaderNavModuleAuth("rankings"), true)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Body.String(), `"id":1`)
+	require.Contains(t, recorder.Body.String(), fmt.Sprintf(`"role":%d`, common.RoleCommonUser))
 }
 
 func TestHeaderNavModuleAuthRejectsDisabledPricing(t *testing.T) {
@@ -164,7 +179,10 @@ func TestDisabledPricingRequiresRootAuthentication(t *testing.T) {
 				c.JSON(http.StatusOK, gin.H{"success": true})
 			})
 
-			response := middlewareBearerRequest(router, "/api/"+module, token)
+			request := httptest.NewRequest(http.MethodGet, "/api/"+module, nil)
+			request.Header.Set("Authorization", "Bearer "+token)
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
 
 			assert.Equal(t, tc.wantStatus, response.Code)
 			assert.Equal(t, tc.wantStatus == http.StatusOK, handled)
@@ -188,6 +206,97 @@ func TestHeaderNavModuleAuthRequiresLoginForRankings(t *testing.T) {
 	recorder := performHeaderNavRequest(t, HeaderNavModuleAuth("rankings"), false)
 
 	require.Equal(t, http.StatusUnauthorized, recorder.Code)
+}
+
+func TestHeaderNavModuleAuthInheritsPricingAndAllowsModelStatusOverrides(t *testing.T) {
+	tests := []struct {
+		name          string
+		config        string
+		authenticated bool
+		wantStatus    int
+	}{
+		{
+			name:       "model status defaults to enabled and public",
+			config:     "",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "missing model status inherits disabled pricing",
+			config:     `{"pricing":{"enabled":false,"requireAuth":false}}`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "missing model status inherits pricing login requirement",
+			config:     `{"pricing":{"enabled":true,"requireAuth":true}}`,
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "legacy model status boolean inherits pricing login requirement",
+			config:     `{"pricing":{"enabled":true,"requireAuth":true},"modelStatus":true}`,
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "partial model status object inherits disabled pricing",
+			config:     `{"pricing":{"enabled":false,"requireAuth":true},"modelStatus":{"requireAuth":false}}`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "explicit model status settings override disabled pricing",
+			config:     `{"pricing":{"enabled":false,"requireAuth":false},"modelStatus":{"enabled":true,"requireAuth":false}}`,
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "model status can require login independently",
+			config:     `{"pricing":{"enabled":true,"requireAuth":false},"modelStatus":{"enabled":true,"requireAuth":true}}`,
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:          "authenticated user can access model status when login is required",
+			config:        `{"pricing":{"enabled":true,"requireAuth":false},"modelStatus":{"enabled":true,"requireAuth":true}}`,
+			authenticated: true,
+			wantStatus:    http.StatusOK,
+		},
+		{
+			name:       "model status can be disabled independently",
+			config:     `{"pricing":{"enabled":true,"requireAuth":false},"modelStatus":{"enabled":false,"requireAuth":false}}`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:          "disabled model status remains forbidden to authenticated users",
+			config:        `{"pricing":{"enabled":true,"requireAuth":false},"modelStatus":{"enabled":false,"requireAuth":false}}`,
+			authenticated: true,
+			wantStatus:    http.StatusForbidden,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			withHeaderNavModules(t, test.config)
+			recorder := performHeaderNavRequest(t, HeaderNavModuleAuth(HeaderNavModuleModelStatus), test.authenticated)
+			require.Equal(t, test.wantStatus, recorder.Code)
+		})
+	}
+}
+
+func TestHeaderNavModuleAuthModelRadarInheritsModelStatusAndAllowsOverrides(t *testing.T) {
+	tests := []struct {
+		name       string
+		config     string
+		wantStatus int
+	}{
+		{name: "defaults to public", config: "", wantStatus: http.StatusOK},
+		{name: "inherits disabled model status", config: `{"modelStatus":{"enabled":false,"requireAuth":false}}`, wantStatus: http.StatusForbidden},
+		{name: "inherits model status login requirement", config: `{"modelStatus":{"enabled":true,"requireAuth":true}}`, wantStatus: http.StatusUnauthorized},
+		{name: "overrides inherited status", config: `{"modelStatus":{"enabled":false,"requireAuth":true},"modelRadar":{"enabled":true,"requireAuth":false}}`, wantStatus: http.StatusOK},
+		{name: "can be disabled independently", config: `{"modelStatus":{"enabled":true,"requireAuth":false},"modelRadar":{"enabled":false,"requireAuth":false}}`, wantStatus: http.StatusForbidden},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			withHeaderNavModules(t, test.config)
+			recorder := performHeaderNavRequest(t, HeaderNavModuleAuth(HeaderNavModuleModelRadar), false)
+			require.Equal(t, test.wantStatus, recorder.Code)
+		})
+	}
 }
 
 func TestHeaderNavModuleAuthRejectsLegacyDisabledModule(t *testing.T) {

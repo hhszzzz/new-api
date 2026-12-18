@@ -572,6 +572,7 @@ func TestHailuoH3CompletionUsageFacts(t *testing.T) {
 	plugin := loadHailuoPlugin(t)
 	testCases := []struct {
 		name string
+		task map[string]any
 		body string
 		want map[string]any
 	}{
@@ -587,8 +588,15 @@ func TestHailuoH3CompletionUsageFacts(t *testing.T) {
 		},
 		{
 			name: "H3-Max settles at 480P",
+			task: map[string]any{"upstreamModel": "MiniMax-H3-Max"},
 			body: `{"task":{"id":"1","status":"succeeded","resolution":"480P","usage":{"output_seconds":5,"input_seconds":0,"input_image_count":0}}}`,
 			want: map[string]any{"seconds": float64(5), "resolution": "480P", "input_images": float64(0), "input_video_seconds": float64(0)},
+		},
+		{
+			name: "H3-Max rejects output duration below its minimum",
+			task: map[string]any{"upstreamModel": "MiniMax-H3-Max"},
+			body: `{"task":{"id":"1","status":"succeeded","resolution":"768P","usage":{"output_seconds":4,"input_seconds":0,"input_image_count":0}}}`,
+			want: map[string]any{"resolution": "768P", "input_images": float64(0), "input_video_seconds": float64(0)},
 		},
 		{
 			name: "zero output cannot erase the submission reservation",
@@ -610,7 +618,7 @@ func TestHailuoH3CompletionUsageFacts(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			var body any
 			require.NoError(t, common.UnmarshalJsonStr(testCase.body, &body))
-			assert.Equal(t, testCase.want, callHailuoHook(t, plugin, "extractUsageOnComplete", nil, nil, body))
+			assert.Equal(t, testCase.want, callHailuoHook(t, plugin, "extractUsageOnComplete", testCase.task, nil, body))
 		})
 	}
 

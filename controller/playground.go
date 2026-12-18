@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -15,25 +16,26 @@ import (
 )
 
 func Playground(c *gin.Context) {
-	var newAPIError *types.NewAPIError
+	var newAPIError *hosttypes.NewAPIError
 
 	defer func() {
 		if newAPIError != nil {
+			newAPIError.SetMessage(common.MaskSensitiveInfo(newAPIError.Error(), common.UpstreamAddresses(c)...))
 			c.JSON(newAPIError.StatusCode, gin.H{
-				"error": newAPIError.ToOpenAIError(common.UpstreamAddresses(c)...),
+				"error": newAPIError.ToOpenAIError(),
 			})
 		}
 	}()
 
 	useAccessToken := c.GetBool("use_access_token")
 	if useAccessToken {
-		newAPIError = types.NewError(errors.New(i18n.T(c, i18n.MsgRelayAccessTokenUnsupported)), types.ErrorCodeAccessDenied, types.ErrOptionWithSkipRetry())
+		newAPIError = hosttypes.NewError(errors.New(i18n.T(c, i18n.MsgRelayPlaygroundAccessTokenUnsupported)), hosttypes.ErrorCodeAccessDenied, hosttypes.ErrOptionWithSkipRetry())
 		return
 	}
 
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, nil, nil)
 	if err != nil {
-		newAPIError = types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+		newAPIError = hosttypes.NewError(err, hosttypes.ErrorCodeInvalidRequest, hosttypes.ErrOptionWithSkipRetry())
 		return
 	}
 
@@ -42,7 +44,7 @@ func Playground(c *gin.Context) {
 	// Write user context to ensure acceptUnsetRatio is available
 	userCache, err := model.GetUserCache(userId)
 	if err != nil {
-		newAPIError = types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+		newAPIError = hosttypes.NewError(err, hosttypes.ErrorCodeQueryDataError, hosttypes.ErrOptionWithSkipRetry())
 		return
 	}
 	userCache.WriteContext(c)

@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -53,6 +54,7 @@ func CreateVendorMeta(c *gin.Context) {
 		vendorAPIError(c, err)
 		return
 	}
+	model.InvalidatePricingCache()
 	recordManageAudit(c, "vendor.metadata.save", map[string]any{"vendor_id": v.Id, "name": v.Name})
 	common.ApiSuccess(c, &v)
 }
@@ -65,13 +67,14 @@ func UpdateVendorMeta(c *gin.Context) {
 		return
 	}
 	if v.Id == 0 {
-		common.ApiErrorT(c, "Missing vendor ID")
+		common.ApiErrorI18n(c, i18n.MsgVendorIdMissing)
 		return
 	}
 	if err := v.Update(); err != nil {
 		vendorAPIError(c, err)
 		return
 	}
+	model.InvalidatePricingCache()
 	recordManageAudit(c, "vendor.metadata.save", map[string]any{"vendor_id": v.Id, "name": v.Name})
 	common.ApiSuccess(c, &v)
 }
@@ -88,6 +91,7 @@ func DeleteVendorMeta(c *gin.Context) {
 		vendorAPIError(c, err)
 		return
 	}
+	model.InvalidatePricingCache()
 	recordManageAudit(c, "vendor.metadata.delete", map[string]any{"vendor_id": id})
 	common.ApiSuccess(c, nil)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"math"
 	"net"
 	"net/http"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"golang.org/x/net/proxy"
@@ -341,7 +341,9 @@ func newTransportFactory(proxyURL *url.URL, tlsConfig *tls.Config) (func() *http
 }
 
 func newHTTPClientFromPolicy(policy HTTPTransportPolicy, proxyURL *url.URL, tlsConfig *tls.Config) (*http.Client, error) {
-	if policy.TLSInsecureSkipVerify {
+	if policy.ForceTLSVerification {
+		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else if policy.TLSInsecureSkipVerify {
 		tlsConfig = common.InsecureTLSConfig
 	}
 	factory, err := newTransportFactory(proxyURL, tlsConfig)
@@ -355,7 +357,7 @@ func newHTTPClientFromTransportFactory(policy HTTPTransportPolicy, factory func(
 	if policy.Shards < 1 {
 		policy.Shards = 1
 	}
-	if policy.Protocol == dto.HTTPProtocolHTTP1 || policy.Shards == 1 {
+	if policy.Protocol == hostdto.HTTPProtocolHTTP1 || policy.Shards == 1 {
 		transport := factory()
 		applyHTTPTransportPolicy(transport, policy)
 		return newRelayHTTPClient(transport)
@@ -391,14 +393,23 @@ func newProxyHTTPClient(proxyURL *url.URL) (*http.Client, error) {
 
 // GetHttpClientWithProxy returns the default client or a cached proxy-enabled client.
 func GetHttpClientWithProxy(rawProxyURL string) (*http.Client, error) {
-	return GetHttpClientWithProxySettings(rawProxyURL, dto.ChannelSettings{})
+	return GetHttpClientWithProxySettings(rawProxyURL, hostdto.ChannelSettings{})
 }
 
 // GetHttpClientWithProxySettings returns a cached HTTP client for the proxy URL and
 // channel transport settings. Default auto + 1 shard shares the same client pool as
 // GetHttpClientWithProxy / GetHttpClient for the empty-proxy case.
-func GetHttpClientWithProxySettings(rawProxyURL string, settings dto.ChannelSettings) (*http.Client, error) {
+func GetHttpClientWithProxySettings(rawProxyURL string, settings hostdto.ChannelSettings) (*http.Client, error) {
+	return getHttpClientWithTransportPolicy(rawProxyURL, NormalizeHTTPTransportPolicy(settings))
+}
+
+func getVerifiedPluginHTTPClient(rawProxyURL string, settings hostdto.ChannelSettings) (*http.Client, error) {
 	policy := NormalizeHTTPTransportPolicy(settings)
+	policy.ForceTLSVerification = !policy.TLSInsecureSkipVerify
+	return getHttpClientWithTransportPolicy(rawProxyURL, policy)
+}
+
+func getHttpClientWithTransportPolicy(rawProxyURL string, policy HTTPTransportPolicy) (*http.Client, error) {
 	trimmedProxyURL := strings.TrimSpace(rawProxyURL)
 
 	if trimmedProxyURL == "" {

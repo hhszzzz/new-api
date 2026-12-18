@@ -6,11 +6,12 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 )
 
 func formatNotifyType(channelId int, status int) string {
@@ -27,7 +28,7 @@ func shouldCloseActiveWebSocketsAfterDisable(channelId int) (bool, *model.Channe
 }
 
 // disable & notify
-func DisableChannel(channelError types.ChannelError, reason string) {
+func DisableChannel(channelError hosttypes.ChannelError, reason string) {
 	common.SysLog(common.LogText("channel %q (#%d) failed, disabling it, reason: %s", channelError.ChannelName, channelError.ChannelId, common.LocalLogPreview(reason)))
 
 	// 检查是否启用自动禁用功能
@@ -62,7 +63,63 @@ func EnableChannel(channelId int, usingKey string, channelName string) {
 	}
 }
 
-func ShouldDisableChannel(err *types.NewAPIError) bool {
+// DisableChannelModel disables one (group, model) on a channel, leaving the rest
+// of the channel usable. An empty group disables the model across every group of
+// the channel. Source distinguishes auto-disabled from manually disabled entries.
+func DisableChannelModel(channelId int, group string, modelName string, reason string, source string) bool {
+	if strings.TrimSpace(modelName) == "" {
+		return false
+	}
+	if source == "" {
+		source = hostdto.DisabledModelSourceAuto
+	}
+	entry := hostdto.DisabledModelEntry{
+		Group:  group,
+		Model:  modelName,
+		Source: source,
+		Reason: reason,
+		Time:   common.GetTimestamp(),
+	}
+	if err := model.SetChannelModelDisabled(channelId, entry, true); err != nil {
+		common.SysLog(fmt.Sprintf("failed to disable model on channel: channel_id=%d, model=%s, error=%v", channelId, modelName, err))
+		return false
+	}
+	params := map[string]any{"Id": channelId, "Model": modelName, "Group": group, "Reason": reason}
+	NotifyChannelWatchers(formatNotifyType(channelId, common.ChannelStatusAutoDisabled), func(lang string) (string, string) {
+		return i18n.Translate(lang, i18n.MsgChannelModelDisabledSubject, params), i18n.Translate(lang, i18n.MsgChannelModelDisabledContent, params)
+	})
+	return true
+}
+
+// EnableChannelModel clears a disabled (group, model) entry and restores
+// routing when the channel itself is enabled.
+func EnableChannelModel(channelId int, group string, modelName string) bool {
+	if strings.TrimSpace(modelName) == "" {
+		return false
+	}
+	entry := hostdto.DisabledModelEntry{Group: group, Model: modelName}
+	if err := model.SetChannelModelDisabled(channelId, entry, false); err != nil {
+		common.SysLog(fmt.Sprintf("failed to enable model on channel: channel_id=%d, model=%s, error=%v", channelId, modelName, err))
+		return false
+	}
+	return true
+}
+
+// DisableChannelOrModel applies the channel's auto-disable policy. When
+// DisableModelOnError is on, only the failing (group, model) is disabled;
+// otherwise the legacy whole-channel disable runs. Multi-key channels keep the
+// existing key/channel handling.
+func DisableChannelOrModel(channelError hosttypes.ChannelError, group string, modelName string, reason string) {
+	channel, err := model.GetChannelById(channelError.ChannelId, false)
+	if err == nil && strings.TrimSpace(modelName) != "" && !channel.ChannelInfo.IsMultiKey &&
+		channel.GetOtherSettings().DisableModelOnError {
+		DisableChannelModel(channelError.ChannelId, group, modelName, reason, hostdto.DisabledModelSourceAuto)
+		return
+	}
+	DisableChannel(channelError, reason)
+}
+
+func ShouldDisableChannel(err *hosttypes.NewAPIError) bool {
 	if !common.AutomaticDisableChannelEnabled {
 		return false
 	}
@@ -79,7 +136,7 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 	case "local":
 		return false
 	}
-	if types.IsSkipRetryError(err) {
+	if hosttypes.IsSkipRetryError(err) {
 		return false
 	}
 	if operation_setting.ShouldDisableByStatusCode(err.StatusCode) {
@@ -91,7 +148,7 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 	return search
 }
 
-func ShouldEnableChannel(newAPIError *types.NewAPIError, status int) bool {
+func ShouldEnableChannel(newAPIError *hosttypes.NewAPIError, status int) bool {
 	if !common.AutomaticEnableChannelEnabled {
 		return false
 	}

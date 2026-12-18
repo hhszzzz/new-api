@@ -10,6 +10,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -230,6 +231,7 @@ func TestSetupRequestHeaderForwardsEveryAnthropicBetaValue(t *testing.T) {
 	c.Request.Header.Add("anthropic-beta", "thinking-binding-controls-2026-08-01")
 	info := &relaycommon.RelayInfo{
 		OriginModelName: "claude-opus-5-5",
+		RelayFormat:     types.RelayFormatClaude,
 		ChannelMeta:     &relaycommon.ChannelMeta{ApiKey: "sk-test"},
 	}
 

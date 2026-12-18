@@ -19,7 +19,9 @@ For commercial licensing, please contact support@quantumnous.com
 import { memo, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Button } from '@/components/ui/button'
 import {
+  formatCacheHitRate,
   formatLatency,
   formatThroughput,
   getSuccessRateDotClass,
@@ -33,14 +35,77 @@ export type ModelPerfBadgeData = {
   avg_latency_ms: number
   success_rate: number
   avg_tps: number
+  cache_hit_rate?: number | null
   recent_success_series?: SuccessRatePoint[]
 }
 
 export interface ModelPerfBadgeProps extends React.HTMLAttributes<HTMLDivElement> {
   perf: ModelPerfBadgeData | undefined
+  onOpenPerformance?: () => void
 }
 
 const STATUS_SAMPLE_LIMIT = 24
+const STATUS_SLOTS = Array.from(
+  { length: STATUS_SAMPLE_LIMIT },
+  (_, slot) => slot
+)
+
+// 24-hour success-rate strip. When `onOpenPerformance` is provided the strip
+// becomes a ghost button that opens the model's performance details, without
+// triggering the surrounding card's click handler.
+function StatusStrip(props: {
+  rates: (number | undefined)[]
+  label: string
+  onOpenPerformance?: () => void
+}) {
+  const { t } = useTranslation()
+  const bars = STATUS_SLOTS.map((slot) => {
+    const rate = props.rates[slot]
+    return (
+      <span
+        key={slot}
+        aria-hidden
+        className={cn(
+          'h-full w-[3px] shrink-0 rounded-xs',
+          rate != null && Number.isFinite(rate) && rate >= 0 && rate <= 100
+            ? getSuccessRateDotClass(rate)
+            : 'bg-muted-foreground/15'
+        )}
+      />
+    )
+  })
+  if (props.onOpenPerformance) {
+    return (
+      <Button
+        variant='ghost'
+        className='h-3 w-24 rounded-xs p-0'
+        aria-label={t('View performance')}
+        onClick={(event) => {
+          event.stopPropagation()
+          props.onOpenPerformance?.()
+        }}
+      >
+        <span
+          role='img'
+          aria-label={props.label}
+          className='flex h-3 w-24 items-center gap-px'
+        >
+          {bars}
+        </span>
+      </Button>
+    )
+  }
+  return (
+    <span
+      role='img'
+      aria-label={props.label}
+      title={props.label}
+      className='flex h-3 w-24 items-center gap-px'
+    >
+      {bars}
+    </span>
+  )
+}
 
 export const ModelPerfBadge = memo(function ModelPerfBadge(
   props: ModelPerfBadgeProps
@@ -51,6 +116,8 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
     ' t/s',
     't/s'
   )
+  const cacheHitRate = props.perf?.cache_hit_rate
+  const cacheText = formatCacheHitRate(cacheHitRate)
   const successRate = props.perf?.success_rate
   const hasSuccessRate =
     successRate != null &&
@@ -71,10 +138,17 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
         .slice(-STATUS_SAMPLE_LIMIT),
     [props.perf?.recent_success_series]
   )
-  const statusLabel =
-    statusSamples.length > 0
-      ? t('Success rate')
-      : t('No performance data available')
+  const statusRates = useMemo(() => {
+    const rates: Array<number | undefined> = Array.from(
+      { length: STATUS_SAMPLE_LIMIT },
+      () => undefined
+    )
+    const offset = STATUS_SAMPLE_LIMIT - statusSamples.length
+    statusSamples.forEach((sample, index) => {
+      rates[offset + index] = sample.success_rate
+    })
+    return rates
+  }, [statusSamples])
 
   return (
     <div
@@ -97,26 +171,14 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
               {hasSuccessRate ? `${successRate.toFixed(2)}%` : '—'}
             </span>
           </dt>
-          <dd
-            role='img'
-            aria-label={statusLabel}
-            title={statusLabel}
-            className='mt-1 flex h-3 w-24 items-center gap-px'
-          >
-            {statusSamples.length > 0 ? (
-              statusSamples.map((sample) => (
-                <span
-                  key={sample.ts}
-                  aria-hidden
-                  className={cn(
-                    'h-full w-[3px] shrink-0 rounded-xs',
-                    getSuccessRateDotClass(sample.success_rate)
-                  )}
-                />
-              ))
-            ) : (
-              <span className='text-muted-foreground'>—</span>
-            )}
+          <dd className='mt-1 flex h-3 items-center'>
+            <StatusStrip
+              rates={statusRates}
+              label={t(
+                'Recent success-rate samples; gray bars indicate missing data.'
+              )}
+              onOpenPerformance={props.onOpenPerformance}
+            />
           </dd>
         </div>
         <div title={t('Average latency')} className='shrink-0'>
@@ -134,6 +196,12 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
           <dd className='mt-1 font-mono whitespace-nowrap'>
             {throughputText === '—' ? '—t/s' : throughputText}
           </dd>
+        </div>
+        <div title={t('Cache hit rate')} className='shrink-0'>
+          <dt className='text-muted-foreground text-[11px] leading-4'>
+            {t('Cache short')}
+          </dt>
+          <dd className='mt-1 font-mono whitespace-nowrap'>{cacheText}</dd>
         </div>
       </dl>
       {props.children}

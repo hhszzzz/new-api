@@ -25,6 +25,7 @@ import { useReducedMotion } from 'motion/react'
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -33,6 +34,7 @@ import {
 } from 'react'
 
 import {
+  createPriorityDrop,
   previewPriorityDrop,
   type PriorityDrop,
   type PriorityPosition,
@@ -132,6 +134,9 @@ type DragPoint = {
 /** The gesture keeps React rows and DOM order fixed. Only transforms change. */
 export function useChannelPriorityDrag(options: DragOptions) {
   const root = useRef<HTMLDivElement>(null)
+  const attachRoot = useCallback((element: HTMLDivElement | null) => {
+    root.current = element
+  }, [])
   const point = useRef<DragPoint | null>(null)
   const [feedbackContainer, setFeedbackContainer] =
     useState<HTMLElement | null>(null)
@@ -140,7 +145,9 @@ export function useChannelPriorityDrag(options: DragOptions) {
   const landing = useRef<AnimationPlaybackControls | null>(null)
   const animations = useRef(new Map<HTMLElement, AnimationPlaybackControls>())
   const latest = useRef(options)
-  latest.current = options
+  useLayoutEffect(() => {
+    latest.current = options
+  }, [options])
   const reduced = useReducedMotion()
   const transition = useMemo(
     () =>
@@ -334,7 +341,7 @@ export function useChannelPriorityDrag(options: DragOptions) {
   )
 
   const tick = useCallback(
-    (time: number) => {
+    function onFrame(time: number) {
       frame.current = undefined
       const current = point.current
       if (!current || !root.current) return
@@ -481,6 +488,8 @@ export function useChannelPriorityDrag(options: DragOptions) {
         current.overlay = overlay
         current.clone = ghost
         for (const slot of current.slots) {
+          // Pointer-driven DOM styles are updated outside React rendering.
+          // eslint-disable-next-line react/immutability
           slot.element.style.willChange = 'transform'
           if (slot.element.tagName !== 'TR') {
             slot.element.style.minHeight = `${slot.rect.height}px`
@@ -565,7 +574,12 @@ export function useChannelPriorityDrag(options: DragOptions) {
           let position: PriorityPosition = 'same'
           if (offset < leadingEdge) position = leading
           else if (offset > trailingEdge) position = trailing
-          next = { id: current.id, target_id: current.hitTarget, position }
+          next = createPriorityDrop(
+            current.items,
+            current.id,
+            current.hitTarget,
+            position
+          )
         }
       } else {
         current.hitIndex = -1
@@ -616,7 +630,7 @@ export function useChannelPriorityDrag(options: DragOptions) {
       }
       // Idle pointers do not run a perpetual frame loop. Continue only to scroll.
       if (current.scroller.scrollTop !== scrollBefore) {
-        frame.current = requestAnimationFrame(tick)
+        frame.current = requestAnimationFrame(onFrame)
       }
     },
     [preview]
@@ -695,11 +709,14 @@ export function useChannelPriorityDrag(options: DragOptions) {
       const target = latest.current.items[index + delta]
       if (!target) return
       latest.current.begin()
-      latest.current.select({
-        id,
-        target_id: target.id,
-        position: delta < 0 === latest.current.desc ? 'before' : 'after',
-      })
+      latest.current.select(
+        createPriorityDrop(
+          latest.current.items,
+          id,
+          target.id,
+          delta < 0 === latest.current.desc ? 'before' : 'after'
+        )
+      )
       void latest.current.commit()
     },
     [stop]
@@ -761,12 +778,8 @@ export function useChannelPriorityDrag(options: DragOptions) {
     }
   }, [clearVisuals, stop])
 
-  return {
-    root,
-    feedbackContainer,
-    start,
-    keyDown,
-    rootEvents: {
+  const rootEvents = useMemo(
+    () => ({
       onPointerMove: (event: PointerEvent<HTMLDivElement>) => {
         if (point.current?.pointerId !== event.pointerId) return
         point.current.x = event.clientX
@@ -789,6 +802,15 @@ export function useChannelPriorityDrag(options: DragOptions) {
       onLostPointerCapture: () => {
         if (point.current) stop()
       },
-    },
+    }),
+    [stop, tick]
+  )
+
+  return {
+    root: attachRoot,
+    feedbackContainer,
+    start,
+    keyDown,
+    rootEvents,
   }
 }

@@ -14,6 +14,7 @@ import (
 )
 
 func TestChatCompletionsRequestToResponsesRequestInstructionsAndTools(t *testing.T) {
+	strict := true
 	req := &dto.GeneralOpenAIRequest{
 		Model: "gpt-test",
 		N:     lo.ToPtr(1),
@@ -27,9 +28,19 @@ func TestChatCompletionsRequestToResponsesRequestInstructionsAndTools(t *testing
 			assistantMessageWithTool("partial text", "call_1", "lookup", `{"q":"x"}`),
 			{Role: "tool", ToolCallId: "call_1", Content: "tool result"},
 		},
+		Tools: []dto.ToolCallRequest{
+			{
+				Type: "function",
+				Function: dto.FunctionRequest{
+					Name:       "lookup",
+					Parameters: json.RawMessage(`{"type":"object"}`),
+					Strict:     &strict,
+				},
+			},
+		},
 	}
 
-	got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), req)
+	got, err := ChatCompletionsRequestToResponsesRequestWithContext(context.Background(), req)
 	require.NoError(t, err)
 
 	assert.Equal(t, "gpt-test", got.Model)
@@ -38,6 +49,7 @@ func TestChatCompletionsRequestToResponsesRequestInstructionsAndTools(t *testing
 	assert.Equal(t, "function_call", ojson.GetBytes(got.Input, "2.type").String())
 	assert.Equal(t, "call_1", ojson.GetBytes(got.Input, "2.call_id").String())
 	assert.Equal(t, "function_call_output", ojson.GetBytes(got.Input, "3.type").String())
+	assert.True(t, ojson.GetBytes(got.Tools, "0.strict").Bool())
 }
 
 func TestChatCompletionsRequestToResponsesRequestImageDetail(t *testing.T) {
@@ -57,7 +69,7 @@ func TestChatCompletionsRequestToResponsesRequestImageDetail(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+			got, err := ChatCompletionsRequestToResponsesRequestWithContext(context.Background(), &dto.GeneralOpenAIRequest{
 				Model: "gpt-test",
 				Messages: []dto.Message{{Role: "user", Content: []any{
 					map[string]any{"type": "image_url", "image_url": tt.imageURL},
@@ -74,7 +86,7 @@ func TestChatCompletionsRequestToResponsesRequestImageDetail(t *testing.T) {
 func TestChatCompletionsRequestToResponsesRequestPreservesPromptCacheKey(t *testing.T) {
 	t.Run("present", func(t *testing.T) {
 		key := "session-\"quoted\"\\path\n世界"
-		got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+		got, err := ChatCompletionsRequestToResponsesRequestWithContext(context.Background(), &dto.GeneralOpenAIRequest{
 			Model:          "gpt-test",
 			Messages:       []dto.Message{{Role: "user", Content: "hello"}},
 			PromptCacheKey: key,
@@ -91,7 +103,7 @@ func TestChatCompletionsRequestToResponsesRequestPreservesPromptCacheKey(t *test
 	})
 
 	t.Run("absent", func(t *testing.T) {
-		got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+		got, err := ChatCompletionsRequestToResponsesRequestWithContext(context.Background(), &dto.GeneralOpenAIRequest{
 			Model:    "gpt-test",
 			Messages: []dto.Message{{Role: "user", Content: "hello"}},
 		})
@@ -124,7 +136,7 @@ func TestChatCompletionsRequestToResponsesRequestPreservesQwenThinkingBudget(t *
 				},
 			}
 
-			got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), req)
+			got, err := ChatCompletionsRequestToResponsesRequestWithContext(context.Background(), req)
 			require.NoError(t, err)
 			assert.Equal(t, tt.budget, got.ThinkingBudget)
 
@@ -140,12 +152,78 @@ func TestChatCompletionsRequestToResponsesRequestPreservesQwenThinkingBudget(t *
 }
 
 func TestChatCompletionsRequestToResponsesRequestRejectsMultipleChoices(t *testing.T) {
-	_, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+	_, err := ChatCompletionsRequestToResponsesRequestWithContext(context.Background(), &dto.GeneralOpenAIRequest{
 		Model: "gpt-test",
 		N:     lo.ToPtr(2),
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "n>1")
+}
+
+func TestChatCompletionsRequestToResponsesRequestDropsUntrustedAssistantReasoning(t *testing.T) {
+	reasoning := "inspect the inputs"
+	assistant := assistantMessageWithTool("I will call lookup.", "call_1", "lookup", `{"q":"x"}`)
+	assistant.ReasoningContent = &reasoning
+
+	got, err := ChatCompletionsRequestToResponsesRequest(&dto.GeneralOpenAIRequest{
+		Model:    "gpt-test",
+		Messages: []dto.Message{assistant},
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, "assistant", ojson.GetBytes(got.Input, "0.role").String())
+	assert.Equal(t, "I will call lookup.", ojson.GetBytes(got.Input, "0.content").String())
+	assert.Equal(t, "function_call", ojson.GetBytes(got.Input, "1.type").String())
+	assert.False(t, ojson.GetBytes(got.Input, `#(type=="reasoning")`).Exists())
+	assert.Equal(t, "lookup", ojson.GetBytes(got.Tools, "0.name").String())
+	assert.Empty(t, got.ToolChoice)
+	assert.Empty(t, got.ParallelToolCalls)
+}
+
+func TestChatCompletionsRequestToResponsesRequestLinksLegacyFunctionResult(t *testing.T) {
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"model":"gpt-test",
+		"messages":[
+			{"role":"assistant","content":null,"function_call":{"name":"lookup","arguments":"{\"q\":\"x\"}"}},
+			{"role":"function","name":"lookup","content":"found"}
+		]
+	}`), &req))
+
+	got, err := ChatCompletionsRequestToResponsesRequest(&req)
+	require.NoError(t, err)
+	assert.Equal(t, "function_call", ojson.GetBytes(got.Input, "1.type").String())
+	assert.Equal(t, "call_0", ojson.GetBytes(got.Input, "1.call_id").String())
+	assert.Equal(t, "lookup", ojson.GetBytes(got.Input, "1.name").String())
+	assert.Equal(t, "function_call_output", ojson.GetBytes(got.Input, "2.type").String())
+	assert.Equal(t, "call_0", ojson.GetBytes(got.Input, "2.call_id").String())
+	assert.Equal(t, "found", ojson.GetBytes(got.Input, "2.output").String())
+}
+
+func TestChatCompletionsRequestToResponsesRequestRejectsUnmatchedLegacyFunctionResult(t *testing.T) {
+	_, err := ChatCompletionsRequestToResponsesRequest(&dto.GeneralOpenAIRequest{
+		Model: "gpt-test",
+		Messages: []dto.Message{{
+			Role:    "function",
+			Content: "orphaned result",
+		}},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing tool_call_id")
+}
+
+func TestChatCompletionsRequestToResponsesRequestPreservesSystemWhitespace(t *testing.T) {
+	got, err := ChatCompletionsRequestToResponsesRequest(&dto.GeneralOpenAIRequest{
+		Model: "gpt-test",
+		Messages: []dto.Message{
+			{Role: "system", Content: "  first  "},
+			{Role: "developer", Content: "\tsecond\n"},
+		},
+	})
+	require.NoError(t, err)
+	var instructions string
+	require.NoError(t, kitutil.Unmarshal(got.Instructions, &instructions))
+	assert.Equal(t, "  first  \n\n\tsecond\n", instructions)
 }
 
 func TestChatCompletionsRequestToResponsesRequestPreservesPenalties(t *testing.T) {
@@ -179,7 +257,7 @@ func TestChatCompletionsRequestToResponsesRequestPreservesPenalties(t *testing.T
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+			got, err := ChatCompletionsRequestToResponsesRequestWithContext(context.Background(), &dto.GeneralOpenAIRequest{
 				Model:            "gpt-test",
 				Messages:         []dto.Message{{Role: "user", Content: "hello"}},
 				FrequencyPenalty: tt.frequency,

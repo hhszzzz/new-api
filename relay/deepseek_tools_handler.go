@@ -13,8 +13,8 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -24,7 +24,7 @@ import (
 // /v1/alpha/search: the raw body is forwarded, the response is returned
 // unchanged, and the call is billed at the routing name's request price with
 // no tokens.
-func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
+func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *hosttypes.NewAPIError) {
 	info.InitChannelMeta(c)
 
 	switch info.ChannelType {
@@ -36,31 +36,31 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 		// Provider plugin channels serve the paths of their relay routes.
 		if info.ApiType != constant.APITypeProviderPlugin {
 			// Allow retry onto another channel that may support this endpoint.
-			return types.NewError(
+			return hosttypes.NewError(
 				fmt.Errorf("channel does not support %s", c.Request.URL.Path),
-				types.ErrorCodeInvalidRequest,
+				hosttypes.ErrorCodeInvalidRequest,
 			)
 		}
 	}
 
 	request, ok := info.Request.(*dto.DeepSeekToolsRequest)
 	if !ok {
-		return types.NewErrorWithStatusCode(
+		return hosttypes.NewErrorWithStatusCode(
 			fmt.Errorf("invalid request type, expected *dto.DeepSeekToolsRequest, got %T", info.Request),
-			types.ErrorCodeInvalidRequest,
+			hosttypes.ErrorCodeInvalidRequest,
 			http.StatusBadRequest,
-			types.ErrOptionWithSkipRetry(),
+			hosttypes.ErrOptionWithSkipRetry(),
 		)
 	}
 
 	err := helper.ModelMappedHelper(c, info, request)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+		return hosttypes.NewError(err, hosttypes.ErrorCodeChannelModelMappedError, hosttypes.ErrOptionWithSkipRetry())
 	}
 
 	jsonData, err := buildAlphaSearchRequestBody(request.RawBody, info.OriginModelName, info.UpstreamModelName)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		return hosttypes.NewError(err, hosttypes.ErrorCodeConvertRequestFailed, hosttypes.ErrOptionWithSkipRetry())
 	}
 
 	if jsonData, newAPIError = requestplugin.Outbound(c, info, jsonData); newAPIError != nil {
@@ -79,26 +79,26 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 	logger.LogDebug(c, "requestBody: %s", jsonData)
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		return hosttypes.NewError(err, hosttypes.ErrorCodeConvertRequestFailed, hosttypes.ErrOptionWithSkipRetry())
 	}
 	defer closer.Close()
 
 	adaptor := GetAdaptor(info.ApiType)
 	if adaptor == nil {
-		return types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
+		return hosttypes.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), hosttypes.ErrorCodeInvalidApiType, hosttypes.ErrOptionWithSkipRetry())
 	}
 	adaptor.Init(info)
 
 	resp, err := adaptor.DoRequest(c, info, body)
 	if err != nil {
-		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+		return hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
 	}
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
-	httpResp, ok := resp.(*http.Response)
-	if !ok || httpResp == nil {
-		return types.NewOpenAIError(errors.New("invalid http response"), types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+	if resp == nil || resp.WebSocket != nil || resp.Response == nil || resp.Response.Body == nil {
+		return hosttypes.NewOpenAIError(errors.New("invalid http response"), hosttypes.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
 	}
+	httpResp := resp.Response
 	defer httpResp.Body.Close()
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
@@ -109,7 +109,7 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 
 	responseBody, err := io.ReadAll(httpResp.Body)
 	if err != nil {
-		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
+		return hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError, hosttypes.ErrOptionWithSkipRetry())
 	}
 	service.IOCopyBytesGracefully(c, httpResp, responseBody)
 

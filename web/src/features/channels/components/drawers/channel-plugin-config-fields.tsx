@@ -63,8 +63,10 @@ export function ChannelPluginConfigFields(
     return toRequestPluginConfigDraft(props.schema, { ...values, ...config })
   }, [typed, config, props.schema])
   const errors = useMemo(
-    () => fromRequestPluginConfigDraft(props.schema, draft).errors,
-    [props.schema, draft]
+    () =>
+      fromRequestPluginConfigDraft(props.schema, draft, '', config ?? {})
+        .errors,
+    [config, props.schema, draft]
   )
 
   return (

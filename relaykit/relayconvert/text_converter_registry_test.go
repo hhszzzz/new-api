@@ -56,19 +56,17 @@ func TestLookupBuiltinTextConverters(t *testing.T) {
 			respAlias: responseConverterClaudeToResponses,
 		},
 		{
-			id:      requestConverterGeminiToClaude,
-			from:    types.RelayFormatGemini,
-			to:      types.RelayFormatClaude,
-			quality: TextConverterQualityDiscouraged,
+			id:         requestConverterGeminiToClaude,
+			from:       types.RelayFormatGemini,
+			to:         types.RelayFormatClaude,
+			quality:    TextConverterQualityDiscouraged,
+			respDirect: true,
 			reqSteps: []string{
 				ConverterGeminiContentToOpenAIChat,
 				ConverterOpenAIChatToClaudeMessages,
 			},
-			respSteps: []string{
-				ConverterGeminiContentToOpenAIChat,
-				ConverterOpenAIChatToClaudeMessages,
-			},
-			respAlias: responseConverterGeminiToClaude,
+			respAlias:    responseConverterGeminiToClaude,
+			streamDirect: true,
 		},
 		{
 			id:      requestConverterGeminiToResponses,

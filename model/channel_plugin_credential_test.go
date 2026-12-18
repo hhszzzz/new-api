@@ -143,6 +143,64 @@ func TestUpdateChannelLocked(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestPluginBalanceSnapshotCheckDoesNotWriteMalformedSettings(t *testing.T) {
+	truncateTables(t)
+	setting, otherSettings := "{broken", "{also-broken"
+	channel := Channel{
+		Type:          constant.ChannelTypeTaskPlugin,
+		Name:          "malformed plugin settings",
+		Key:           "key",
+		Status:        common.ChannelStatusEnabled,
+		Setting:       &setting,
+		OtherSettings: otherSettings,
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+
+	called := false
+	detail, err := UpdateChannelBalanceDetailForPluginChannel(&channel, func(*ChannelBalanceDetail) (*ChannelBalanceDetail, *float64) {
+		called = true
+		return &ChannelBalanceDetail{}, nil
+	})
+	require.NoError(t, err)
+	assert.False(t, called, "a balance result for an unparseable plugin configuration is stale")
+	assert.Nil(t, detail)
+
+	var stored Channel
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, setting, *stored.Setting)
+	assert.Equal(t, otherSettings, stored.OtherSettings)
+	assert.Empty(t, stored.OtherInfo)
+}
+
+func TestPluginBalanceSnapshotAcceptsInheritedAggregateBaseURL(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&ChannelAggregate{}))
+	aggregate := ChannelAggregate{Name: "plugin-balance", BaseURL: "https://aggregate.example"}
+	require.NoError(t, DB.Create(&aggregate).Error)
+	setting := `{"task_plugin_key":"balance-plugin"}`
+	channel := Channel{
+		Type:                    constant.ChannelTypeTaskPlugin,
+		Name:                    "inherited plugin URL",
+		Key:                     "credential",
+		Status:                  common.ChannelStatusEnabled,
+		AggregateId:             &aggregate.Id,
+		InheritAggregateBaseURL: true,
+		Setting:                 &setting,
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+	require.NoError(t, HydrateChannelAggregateSnapshots([]*Channel{&channel}))
+	assert.Equal(t, "https://aggregate.example", channel.GetBaseURL())
+
+	amount := 4.5
+	detail, err := UpdateChannelBalanceDetailForPluginChannel(&channel, func(*ChannelBalanceDetail) (*ChannelBalanceDetail, *float64) {
+		return &ChannelBalanceDetail{BalanceResult: jsplugin.BalanceResult{Amount: &amount, Currency: "USD"}}, &amount
+	})
+	require.NoError(t, err)
+	require.NotNil(t, detail, "the balance query matches the channel's effective inherited URL")
+	require.NotNil(t, detail.Amount)
+	assert.Equal(t, amount, *detail.Amount)
+}
+
 func TestProviderChannelSelectionFollowsRelayRoutes(t *testing.T) {
 	truncateTables(t)
 	registerModelTestPlugin(t, dualPluginSource, "select-dual")
@@ -161,6 +219,12 @@ func TestProviderChannelSelectionFollowsRelayRoutes(t *testing.T) {
 	ordinary := func(path string) []dto.ChannelFilter {
 		return []dto.ChannelFilter{{Kind: dto.FilterTaskPluginIdentity, RequestPath: path}}
 	}
+	selectWithFilters := func(modelName, path string, filters []dto.ChannelFilter) (*Channel, error) {
+		return GetChannelInPoolWithFilter("default", modelName, 0, path, nil, func(channel *Channel) bool {
+			matches, _ := ChannelSatisfiesFilters(channel, modelName, filters)
+			return matches
+		})
+	}
 
 	for _, memoryCache := range []bool{false, true} {
 		common.MemoryCacheEnabled = memoryCache
@@ -175,7 +239,7 @@ func TestProviderChannelSelectionFollowsRelayRoutes(t *testing.T) {
 			{model: "served", path: "/v1/embeddings"},
 			{model: "served"},
 		} {
-			selected, err := GetChannel("default", tc.model, 0, ordinary(tc.path))
+			selected, err := selectWithFilters(tc.model, tc.path, ordinary(tc.path))
 			require.NoError(t, err)
 			if tc.want == "" {
 				assert.Nil(t, selected, "memory cache %v: %s %s", memoryCache, tc.path, tc.model)
@@ -184,7 +248,7 @@ func TestProviderChannelSelectionFollowsRelayRoutes(t *testing.T) {
 			require.NotNil(t, selected, "memory cache %v: %s %s", memoryCache, tc.path, tc.model)
 			assert.Equal(t, tc.want, selected.Name, "a task-only plugin channel never serves the relay")
 		}
-		selected, err := GetChannel("default", "served", 0, identityFilters("select-task", nil))
+		selected, err := selectWithFilters("served", "", identityFilters("select-task", nil))
 		require.NoError(t, err)
 		require.NotNil(t, selected)
 		assert.Equal(t, "task", selected.Name, "task requests keep their own plugin's channels")
@@ -232,7 +296,7 @@ export const meta = {apiVersion: 1, key: "%KEY%", name: "Toggles", version: "1.0
 	for _, memoryCache := range []bool{false, true} {
 		common.MemoryCacheEnabled = memoryCache
 		InitChannelCache()
-		selected, err := GetChannel("default", "m", 0, []dto.ChannelFilter{{Kind: dto.FilterTaskPluginIdentity, RequestPath: "/v1/responses"}})
+		selected, err := GetChannel("default", "m", 0, "/v1/responses")
 		require.NoError(t, err)
 		require.NotNil(t, selected, "memory cache %v", memoryCache)
 		assert.Equal(t, "on", selected.Name, "memory cache %v", memoryCache)
@@ -351,7 +415,7 @@ func TestScheduledChannelLockedStatus(t *testing.T) {
 				Models: fmt.Sprintf("scheduled-%v", memoryCache), Group: "default", AutoBan: &autoBan}
 			require.NoError(t, channel.Insert())
 			InitChannelCache()
-			selected, err := GetRandomSatisfiedChannel("default", channel.Models, 0, nil)
+			selected, err := GetRandomSatisfiedChannel("default", channel.Models, 0, "")
 			require.NoError(t, err)
 			assert.Nil(t, selected)
 
@@ -366,7 +430,7 @@ func TestScheduledChannelLockedStatus(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "new", cached.Key)
 			assert.Equal(t, common.ChannelStatusEnabled, cached.Status)
-			selected, err = GetRandomSatisfiedChannel("default", channel.Models, 0, nil)
+			selected, err = GetRandomSatisfiedChannel("default", channel.Models, 0, "")
 			require.NoError(t, err)
 			require.NotNil(t, selected, "re-enabled channels immediately return to selection")
 			assert.Equal(t, channel.Id, selected.Id)
@@ -394,7 +458,7 @@ func TestScheduledChannelLockedStatus(t *testing.T) {
 				return nil
 			})
 			require.NoError(t, err)
-			selected, err = GetRandomSatisfiedChannel("default", channel.Models, 0, nil)
+			selected, err = GetRandomSatisfiedChannel("default", channel.Models, 0, "")
 			require.NoError(t, err)
 			assert.Nil(t, selected, "disabled channels immediately leave selection")
 			stored, err = GetChannelById(channel.Id, true)
@@ -418,6 +482,26 @@ func TestScheduledChannelLockedStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScheduledChannelReenableNormalizesLegacyGroupWhitespace(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	autoBan := 1
+	channel := Channel{Type: constant.ChannelTypeTaskPlugin, Name: "legacy groups", Key: "key", Status: common.ChannelStatusAutoDisabled,
+		Models: "legacy-model", Group: "default, default ", AutoBan: &autoBan}
+	require.NoError(t, DB.Create(&channel).Error)
+	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "legacy-model", ChannelId: channel.Id, Enabled: true}).Error)
+	InitChannelCache()
+
+	_, err := UpdateScheduledChannelLocked(context.Background(), channel.Id, func(stored *Channel) error {
+		require.True(t, SetScheduledChannelKeyStatus(stored, 0, common.ChannelStatusEnabled, ""))
+		return nil
+	})
+	require.NoError(t, err)
+	selected, err := GetRandomSatisfiedChannel("default", "legacy-model", 0, "")
+	require.NoError(t, err)
+	require.NotNil(t, selected, "legacy whitespace in Group cannot put a reenabled channel under a different cache key")
+	assert.Equal(t, channel.Id, selected.Id)
 }
 
 func TestScheduledChannelLockedMultiKey(t *testing.T) {
@@ -451,7 +535,7 @@ func TestScheduledChannelLockedMultiKey(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
-	selected, err := GetRandomSatisfiedChannel("default", channel.Models, 0, nil)
+	selected, err := GetRandomSatisfiedChannel("default", channel.Models, 0, "")
 	require.NoError(t, err)
 	assert.Nil(t, selected)
 	stored, err = UpdateScheduledChannelLocked(context.Background(), channel.Id, func(stored *Channel) error {
@@ -462,7 +546,7 @@ func TestScheduledChannelLockedMultiKey(t *testing.T) {
 	assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
 	assert.Equal(t, common.ChannelStatusManuallyDisabled, stored.ChannelInfo.MultiKeyStatusList[1])
 	assert.Equal(t, common.ChannelStatusAutoDisabled, stored.ChannelInfo.MultiKeyStatusList[2])
-	selected, err = GetRandomSatisfiedChannel("default", channel.Models, 0, nil)
+	selected, err = GetRandomSatisfiedChannel("default", channel.Models, 0, "")
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	key, index, keyErr := selected.GetNextEnabledKey()

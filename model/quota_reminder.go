@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -31,7 +32,16 @@ func GetSettledUserQuota(userId int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return quota + pendingBatchUpdateDelta(BatchUpdateTypeUserQuota, userId), nil
+	pending := pendingBatchUpdateDelta(BatchUpdateTypeUserQuota, userId)
+	if pending > 0 && quota > math.MaxInt-pending {
+		common.SysError(common.LogText("settled wallet quota overflow for user %d; saturating at %d", userId, math.MaxInt))
+		return math.MaxInt, nil
+	}
+	if pending < 0 && quota < math.MinInt-pending {
+		common.SysError(common.LogText("settled wallet quota underflow for user %d; saturating at %d", userId, math.MinInt))
+		return math.MinInt, nil
+	}
+	return quota + pending, nil
 }
 
 // ClaimWalletQuotaReminder updates the low-balance reminder latch for userId.

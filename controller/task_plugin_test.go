@@ -82,6 +82,22 @@ func cleanupTaskPluginControllerRuntime(t *testing.T, key string) {
 	})
 }
 
+func TestCommunityInstallReportDoesNotFollowRedirects(t *testing.T) {
+	redirectedRequest := make(chan struct{}, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		redirectedRequest <- struct{}{}
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", target.URL)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+
+	require.False(t, postCommunityPluginInstall(redirect.URL, []byte(`{"gateway":"private-id"}`)))
+	assert.Empty(t, redirectedRequest, "a redirect must not forward the gateway identifier")
+}
+
 func TestDeleteThirdPartyPluginReportsAssociatedChannelsAndInFlightTasks(t *testing.T) {
 	setupTaskPluginControllerTest(t)
 	loaded, err := jsplugin.DefaultRegistry.Register(lifecyclePluginSource, jsplugin.Options{})
@@ -262,7 +278,7 @@ func TestDisableFactoryPluginRespectsInUseGuard(t *testing.T) {
 
 	recorder := postTaskPluginStatus(t, key, "", `{"enabled":false}`)
 	assert.Contains(t, recorder.Body.String(), `"success":false`)
-	assert.Contains(t, recorder.Body.String(), "task plugin is still in use")
+	assert.Contains(t, recorder.Body.String(), "Task plugin is still in use")
 	assert.Empty(t, setting.GetTaskPluginDisabledFactoryKeys())
 	_, ok := jsplugin.DefaultRegistry.Get(key)
 	assert.True(t, ok)
@@ -400,7 +416,7 @@ func TestUploadTaskPluginAcceptsSourcesUpToEightMiB(t *testing.T) {
 
 	rejected := upload(accepted + strings.Repeat("x", 6<<20))
 	assert.Contains(t, rejected.Body.String(), `"success":false`)
-	assert.Contains(t, rejected.Body.String(), "plugin source exceeds 8 MiB")
+	assert.Contains(t, rejected.Body.String(), "Plugin source exceeds 8 MiB")
 	_, err = model.GetTaskPluginVersion("large-source", "2.0.0")
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }
@@ -516,6 +532,59 @@ export function validateConfig(config) { if (config.limit === 13) throw new Erro
 	instances := request_plugin_setting.GetInstances()
 	require.Len(t, instances, 1)
 	assert.JSONEq(t, `{"limit":3}`, string(instances[0].Config))
+}
+
+func TestNativeRequestPluginsAppearAsRequestPluginsOnly(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	get := func(handler gin.HandlerFunc, target string, result any) {
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		context.Request = httptest.NewRequest(http.MethodGet, target, nil)
+		handler(context)
+		require.Contains(t, recorder.Body.String(), `"success":true`)
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), result))
+	}
+	type nativeOption struct {
+		Key            string   `json:"key"`
+		Transform      bool     `json:"transform"`
+		TransformHooks []string `json:"transform_hooks"`
+		NativeHooks    []string `json:"native_hooks"`
+	}
+	var options struct {
+		Data []nativeOption `json:"data"`
+	}
+	get(GetTaskPluginOptions, "/api/task_plugin_options", &options)
+	byKey := make(map[string]nativeOption, len(options.Data))
+	for _, option := range options.Data {
+		byKey[option.Key] = option
+	}
+	nativeKeys := map[string]struct{}{}
+	for key, hooks := range map[string][]string{
+		"protocol-policy":   {jsplugin.NativeHookCandidate},
+		"client-policy":     {jsplugin.NativeHookCandidate},
+		"prompt-audit":      {jsplugin.NativeHookPromptInput, jsplugin.NativeHookPromptOutput, jsplugin.NativeHookPromptRecord},
+		"prompt-wordlists":  {jsplugin.NativeHookPromptInput},
+		"distribution-risk": {jsplugin.NativeHookRelay},
+	} {
+		nativeKeys[key] = struct{}{}
+		option, exists := byKey[key]
+		require.True(t, exists, "native request plugin %s must be discoverable", key)
+		assert.True(t, option.Transform)
+		assert.Empty(t, option.TransformHooks, "host hooks are not JavaScript stage hooks")
+		assert.Equal(t, hooks, option.NativeHooks)
+	}
+	var pluginsList struct {
+		Data []struct {
+			Meta struct {
+				Key string `json:"key"`
+			} `json:"meta"`
+		} `json:"data"`
+	}
+	get(ListTaskPlugins, "/api/plugin/task", &pluginsList)
+	for _, plugin := range pluginsList.Data {
+		_, native := nativeKeys[plugin.Meta.Key]
+		assert.False(t, native, "native request plugins stay out of the source manager")
+	}
 }
 
 func TestGetTaskPluginOptionsIncludesDescriptionUsageSchemaIconBaseURLAndChannelTypes(t *testing.T) {
@@ -1264,7 +1333,7 @@ func TestTaskPluginRuntimeSurvivesDatabaseSyncFailure(t *testing.T) {
 	require.True(t, response.Success)
 	assert.Equal(t, generation, response.Data.CurrentGeneration)
 	assert.Equal(t, syncedRevision, response.Data.DatabaseRevision)
-	assert.Equal(t, "database snapshot unavailable", response.Data.DatabaseError)
+	assert.Equal(t, "Database snapshot unavailable", response.Data.DatabaseError)
 	assert.Equal(t, "failed", response.Data.LastRebuild.Status)
 	assert.Equal(t, syncedRevision, response.Data.LastRebuild.DatabaseRevision)
 	assert.Contains(t, response.Data.LastRebuild.Error, "sync task plugins")
@@ -1758,7 +1827,7 @@ func TestUploadTaskPluginSourceSha256(t *testing.T) {
 			key:       "sha256-mismatch",
 			withHash:  true,
 			hash:      "deadbeef",
-			wantError: "plugin source sha256 mismatch",
+			wantError: "Plugin source SHA-256 does not match",
 		},
 		{
 			name:        "absent field unchanged",
@@ -1881,12 +1950,12 @@ func TestUpdateTaskPluginMarketplaceSourcesValidation(t *testing.T) {
 		{
 			name:    "empty name",
 			body:    `[{"name":"","index_url":"https://example.com/index.json"}]`,
-			wantErr: "marketplace source name is required",
+			wantErr: "Marketplace source name is required",
 		},
 		{
 			name:    "invalid URL",
 			body:    `[{"name":"Local","index_url":"not-a-url"}]`,
-			wantErr: "marketplace source index_url must be an absolute http(s) URL",
+			wantErr: "Marketplace source index_url must be an absolute http(s) URL",
 		},
 	}
 	for _, testCase := range tests {
@@ -2072,7 +2141,7 @@ export function parseTaskResult() { return {}; }`,
 	// An older console still sends required; the plugin decides failures now.
 	code, body := call(UpdateRequestPluginInstances, http.MethodPut, `{"instances":[
 		{"name":" First ","plugin":"rp-api","enabled":true,"required":true,"global":true},
-		{"id":"rp_keepme1","name":"Second","plugin":"rp-api","groups":["vip"],"models":[" gpt-4o ","gpt-4o","claude"],"config":{"limit":5}},
+		{"id":"rp_keepme1","name":"Second","plugin":"rp-api","groups":[" vip ","vip"],"models":[" gpt-4o ","gpt-4o","claude"],"config":{"limit":5}},
 		{"name":"Gone","plugin":"missing"}]}`)
 	require.Equal(t, http.StatusOK, code, body)
 	assert.NotContains(t, body, `"required"`)
@@ -2088,6 +2157,7 @@ export function parseTaskResult() { return {}; }`,
 	assert.Equal(t, "First", instances[0].Name)
 	assert.JSONEq(t, `{"limit":3}`, string(instances[0].Config))
 	assert.Equal(t, []string{}, instances[0].Groups)
+	assert.Equal(t, []string{"vip"}, instances[1].Groups)
 	// Models are trimmed and listed once; none means every model.
 	assert.Equal(t, []string{}, instances[0].Models)
 	assert.Contains(t, body, `"models":[]`)

@@ -17,8 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 // Re-export all library functions
+export * from './admission'
 export * from './channel-actions'
+export * from './channel-batch'
+export * from './channel-batch-merge'
 export * from './channel-field-update'
+export * from './channel-schedule'
 export * from './advanced-custom'
 export * from './channel-form-errors'
 export * from './channel-form'
@@ -26,6 +30,7 @@ export * from './channel-type-config'
 export * from './channel-utils'
 export * from './multi-key-utils'
 export * from './model-mapping-validation'
+export * from './protocol-capabilities'
 export * from './model-mapping-rules'
 export * from './model-naming-patterns'
 export * from './model-categories'

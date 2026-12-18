@@ -27,6 +27,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
+import { localizedPluginName } from '@/features/task-plugins/lib/plugin-name'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -67,7 +68,7 @@ function tellLoginDialog(message: unknown) {
  * server, then passes the next step to the login dialog in the other tab.
  */
 export function PluginLoginCallback(props: { pluginKey: string }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const user = useAuthStore((s) => s.auth.user)
   const canBind = hasPermission(
     user,
@@ -84,7 +85,10 @@ export function PluginLoginCallback(props: { pluginKey: string }) {
   const plugin: PluginIconInput = optionsQuery.data?.find(
     (item) => item.key === props.pluginKey
   ) ?? { key: props.pluginKey }
-  const name = plugin.name || plugin.key
+  const name = localizedPluginName(
+    { ...plugin, name: plugin.name || plugin.key },
+    i18n.language
+  )
 
   const [params] = useState(readCallbackParams)
   const [result, setResult] = useState<CallbackResult>({ status: 'pending' })
@@ -103,7 +107,11 @@ export function PluginLoginCallback(props: { pluginKey: string }) {
     submitPluginLoginCallback(props.pluginKey, params)
       .then((data) => {
         setResult({ status: 'received', step: data.step })
-        tellLoginDialog({ channel_id: data.channel_id, step: data.step })
+        tellLoginDialog({
+          channel_id: data.channel_id,
+          state: params.state,
+          step: data.step,
+        })
       })
       .catch((error: unknown) => {
         setResult({ status: 'failed', error })

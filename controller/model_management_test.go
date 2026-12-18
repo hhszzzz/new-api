@@ -64,7 +64,10 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	require.NoError(t, model.InitDB())
 	database = model.DB
 	model.LOG_DB = database
-	require.NoError(t, database.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.Channel{}, &model.Ability{}, &model.Option{}, &model.User{}, &model.AuditLog{}))
+	require.NoError(t, database.AutoMigrate(
+		&model.Model{}, &model.Vendor{}, &model.Channel{}, &model.Ability{}, &model.Option{}, &model.User{}, &model.Redemption{}, &model.AuditLog{},
+		&model.UserGroupMembership{}, &model.UserModelPermission{}, &model.UserModelBlock{},
+	))
 	for _, value := range restoreRatios {
 		require.NoError(t, value.restore("{}"))
 	}
@@ -110,9 +113,9 @@ func modelManagementRequest(t *testing.T, handler gin.HandlerFunc, method, path 
 }
 
 func TestModelPricingConversionDatabaseMatrix(t *testing.T) {
-	previousQuota := common.QuotaPerUnit
-	common.QuotaPerUnit = 500000
-	t.Cleanup(func() { common.QuotaPerUnit = previousQuota })
+	previousQuota := common.GetQuotaPerUnit()
+	require.NoError(t, common.SetQuotaPerUnit(500000))
+	t.Cleanup(func() { require.NoError(t, common.SetQuotaPerUnit(previousQuota)) })
 	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
 		t.Run(dialect.kind, func(t *testing.T) {
 			if dialect.env != "" && os.Getenv(dialect.env) == "" {
@@ -1342,10 +1345,11 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 					for i := range channels {
 						require.NoError(t, db.Create(&channels[i]).Error)
 						require.NoError(t, channels[i].UpdateAbilities(db))
+						require.NoError(t, db.First(&channels[i], channels[i].Id).Error)
 					}
 					common.MemoryCacheEnabled = true
 					model.InitChannelCache()
-					cached, err := model.GetRandomSatisfiedChannel("default", name, 0, nil)
+					cached, err := model.GetRandomSatisfiedChannel("default", name, 0, "")
 					require.NoError(t, err)
 					require.NotNil(t, cached)
 					baseline, err := model.GetModelPricingSnapshot([]string{name})
@@ -1385,7 +1389,7 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 						require.NoError(t, db.First(&after, original.Id).Error)
 						assert.Equal(t, original, after)
 					}
-					cached, err = model.GetRandomSatisfiedChannel("default", name, 0, nil)
+					cached, err = model.GetRandomSatisfiedChannel("default", name, 0, "")
 					require.NoError(t, err)
 					require.NotNil(t, cached)
 					recorder := modelManagementRequest(t, BatchDeleteModelMeta, http.MethodPost, "/api/models/delete", body, &response)
@@ -1414,10 +1418,10 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 						}
 					}
 					for _, group := range []string{"default", "vip", "last-model-group"} {
-						cached, _ = model.GetRandomSatisfiedChannel(group, name, 0, nil)
+						cached, _ = model.GetRandomSatisfiedChannel(group, name, 0, "")
 						assert.Nil(t, cached)
 					}
-					cached, err = model.GetRandomSatisfiedChannel("default", name+"-keep", 0, nil)
+					cached, err = model.GetRandomSatisfiedChannel("default", name+"-keep", 0, "")
 					require.NoError(t, err)
 					require.NotNil(t, cached)
 					pricingAfter, err := model.GetModelPricingSnapshot([]string{name, second.ModelName})

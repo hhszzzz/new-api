@@ -18,7 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { FormProvider, useForm } from 'react-hook-form'
+import {
+  FormProvider,
+  useForm,
+  useFormContext,
+  useWatch,
+} from 'react-hook-form'
 import { afterEach, expect, test, vi } from 'vitest'
 
 import { fromRequestPluginConfigDraft } from '@/features/task-plugins/lib/request-plugins'
@@ -60,10 +65,8 @@ const schema: RequestPluginConfigSchema = {
 
 const models = ['gpt-5', 'claude-opus-4-7', 'custom-model']
 
-let form: ReturnType<typeof useForm<ChannelFormValues>>
-
 function Harness(props: { config?: Record<string, unknown> }) {
-  form = useForm<ChannelFormValues>({
+  const form = useForm<ChannelFormValues>({
     defaultValues: {
       ...CHANNEL_FORM_DEFAULT_VALUES,
       plugin_config: props.config ?? {},
@@ -76,16 +79,31 @@ function Harness(props: { config?: Record<string, unknown> }) {
         schema={schema}
         models={models}
       />
+      <SavedConfigOutput />
     </FormProvider>
+  )
+}
+
+function SavedConfigOutput() {
+  const { control } = useFormContext<ChannelFormValues>()
+  const pluginConfig = useWatch({ control, name: 'plugin_config' })
+  const pluginConfigDraft = useWatch({ control, name: 'plugin_config_draft' })
+  const saved = pluginConfigDraft
+    ? fromRequestPluginConfigDraft(
+        schema,
+        pluginConfigDraft,
+        '',
+        pluginConfig ?? {}
+      ).config
+    : pluginConfig
+  return (
+    <output data-testid='saved-config'>{JSON.stringify(saved ?? {})}</output>
   )
 }
 
 /** What the channel would save, as the drawer converts it on submit. */
 function savedConfig() {
-  const draft = form.getValues('plugin_config_draft')
-  return draft
-    ? fromRequestPluginConfigDraft(schema, draft).config
-    : form.getValues('plugin_config')
+  return JSON.parse(screen.getByTestId('saved-config').textContent || '{}')
 }
 
 afterEach(() => {

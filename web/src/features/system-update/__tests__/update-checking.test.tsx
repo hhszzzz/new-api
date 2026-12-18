@@ -158,7 +158,14 @@ describe('administrator update entry', () => {
       </>,
       { wrapper: Wrapper }
     )
-    const buttons = await screen.findAllByRole('button', {
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole('button', {
+          name: /New version available: v1\.0\.0-rc\.36/,
+        })
+      ).toHaveLength(2)
+    )
+    const buttons = screen.getAllByRole('button', {
       name: /New version available: v1\.0\.0-rc\.36/,
     })
     expect(buttons).toHaveLength(2)

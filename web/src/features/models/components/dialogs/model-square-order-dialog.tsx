@@ -53,7 +53,7 @@ import {
   SEGMENTED_SWITCH_ITEM_CLASS,
 } from '@/features/task-plugins/components/plugin-kind-switch'
 import { toIntlLocale } from '@/i18n/languages'
-import { formatCompactNumber } from '@/lib/format'
+import { formatCompactNumber, formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { requireServerSuccess } from '@/lib/server-error-message'
@@ -440,7 +440,9 @@ export function ModelSquareOrderDialog(props: ModelSquareOrderDialogProps) {
             )}
             {hasUsage && hiddenCount > 0 && (
               <p className='text-muted-foreground text-sm'>
-                {t('And {{count}} more models', { count: hiddenCount })}
+                {t('And {{count}} more models', {
+                  count: formatNumber(hiddenCount, locale),
+                })}
               </p>
             )}
           </div>

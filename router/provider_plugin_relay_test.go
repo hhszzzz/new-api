@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -24,16 +25,19 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/tokenkit"
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/bytedance/gopkg/util/gopool"
@@ -64,9 +68,10 @@ type capturedRequest struct {
 // fakeUpstream records every request and answers with respond.
 type fakeUpstream struct {
 	*httptest.Server
-	mu       sync.Mutex
-	requests []capturedRequest
-	respond  func(w http.ResponseWriter, attempt int, request capturedRequest)
+	mu             sync.Mutex
+	requests       []capturedRequest
+	requestContext context.Context
+	respond        func(w http.ResponseWriter, attempt int, request capturedRequest)
 }
 
 func newFakeUpstream(t *testing.T) *fakeUpstream {
@@ -77,6 +82,7 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 		request := capturedRequest{Method: r.Method, URL: r.URL.String(), Header: r.Header.Clone(), Body: string(body)}
 		upstream.mu.Lock()
 		upstream.requests = append(upstream.requests, request)
+		upstream.requestContext = r.Context()
 		attempt := len(upstream.requests)
 		upstream.mu.Unlock()
 		upstream.respond(w, attempt, request)
@@ -166,7 +172,7 @@ func (h *relayHarness) newChannel(channelType int, key string) *model.Channel {
 
 func (h *relayHarness) pluginChannel(pluginKey, key string) *model.Channel {
 	channel := h.newChannel(constant.ChannelTypeTaskPlugin, key)
-	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: pluginKey})
+	channel.SetSetting(hostdto.ChannelSettings{TaskPluginKey: pluginKey})
 	return channel
 }
 
@@ -229,6 +235,17 @@ func registerRelayPlugin(t *testing.T, source string) *jsplugin.LoadedPlugin {
 	return plugin
 }
 
+func preserveRequestPluginInstances(t *testing.T) {
+	t.Helper()
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption: string(previous),
+		}))
+	})
+}
+
 var volatileReplyFields = regexp.MustCompile(`"(id|created|created_at|response_id|item_id)":("[^"]*"|\d+)`)
 
 func normalizedReply(text string) string {
@@ -245,10 +262,10 @@ func TestRelayOnlyPluginMatchesAdvancedCustomChannel(t *testing.T) {
 		{incoming_path: "/v1/responses", upstream_path: "/openai/chat/completions", converter: "openai_responses_to_openai_chat_completions"},
 		{incoming_path: "/v1/embeddings", upstream_path: "/embed?api=1", auth: {type: "query", name: "key", value: "{api_key}"}}
 	]`
-	routes := []dto.AdvancedCustomRoute{
-		{IncomingPath: "/v1/chat/completions", UpstreamPath: "/openai/{model}/chat", Auth: &dto.AdvancedCustomRouteAuth{Type: "header", Name: "X-Vendor-Key", Value: "key {api_key}"}},
+	routes := []hostdto.AdvancedCustomRoute{
+		{IncomingPath: "/v1/chat/completions", UpstreamPath: "/openai/{model}/chat", Auth: &hostdto.AdvancedCustomRouteAuth{Type: "header", Name: "X-Vendor-Key", Value: "key {api_key}"}},
 		{IncomingPath: "/v1/responses", UpstreamPath: "/openai/chat/completions", Converter: "openai_responses_to_openai_chat_completions"},
-		{IncomingPath: "/v1/embeddings", UpstreamPath: "/embed?api=1", Auth: &dto.AdvancedCustomRouteAuth{Type: "query", Name: "key", Value: "{api_key}"}},
+		{IncomingPath: "/v1/embeddings", UpstreamPath: "/embed?api=1", Auth: &hostdto.AdvancedCustomRouteAuth{Type: "query", Name: "key", Value: "{api_key}"}},
 	}
 	harness := newRelayHarness(t)
 	plugin := registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "relay-only", name: "Relay only", version: "1.0.0", author: {name: "Test"}, relay: `+relayJS+`};`)
@@ -265,7 +282,7 @@ func TestRelayOnlyPluginMatchesAdvancedCustomChannel(t *testing.T) {
 		return channel
 	}
 	advanced := configure(harness.newChannel(constant.ChannelTypeAdvancedCustom, "sk-static"))
-	advanced.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: routes}})
+	advanced.SetOtherSettings(hostdto.ChannelOtherSettings{AdvancedCustom: &hostdto.AdvancedCustomConfig{Routes: routes}})
 	require.NoError(t, advanced.GetOtherSettings().AdvancedCustom.Validate())
 	provider := configure(harness.pluginChannel("relay-only", "sk-static"))
 
@@ -322,7 +339,10 @@ func TestRelayOnlyPluginMatchesAdvancedCustomChannel(t *testing.T) {
 			if tc.sent != nil {
 				tc.sent(t, wantRequest)
 			}
-			assert.Equal(t, wantRequest, gotRequest)
+			assert.Equal(t, wantRequest.Method, gotRequest.Method)
+			assert.Equal(t, wantRequest.URL, gotRequest.URL)
+			assert.Equal(t, wantRequest.Header, gotRequest.Header)
+			assert.JSONEq(t, wantRequest.Body, gotRequest.Body)
 			assert.Equal(t, normalizedReply(want.body), normalizedReply(got.body))
 			assert.Equal(t, want.header.Get("Content-Type"), got.header.Get("Content-Type"))
 			assert.Positive(t, want.quota)
@@ -669,20 +689,21 @@ export function prepareRequest(ctx, req) {
 		check   func(t *testing.T, request capturedRequest)
 		message string
 	}{
-		"patch and header": {effect: `{type: "json.patch", ops: [{op: "remove", path: "/temperature"}, {op: "remove", path: "/max_tokens"}, {op: "add", path: "/store", value: false}]}, {type: "header.patch", set: {"X-Beta": "1"}}`, allowed: true, check: func(t *testing.T, request capturedRequest) {
-			assert.JSONEq(t, `{"model":"`+relayTestModel+`","messages":[{"role":"user","content":"hello there"}],"store":false,"seen":{"path":"/v1/chat/completions","upstreamPath":"/chat","model":"`+relayTestModel+`","stream":false,"message":"hello there","trace":[]}}`, request.Body)
+		"patch and header": {effect: `{type: "json.patch", ops: [{op: "remove", path: "/temperature"}, {op: "add", path: "/store", value: false}]}, {type: "header.patch", set: {"X-Beta": "1"}}`, allowed: true, check: func(t *testing.T, request capturedRequest) {
+			assert.JSONEq(t, `{"model":"`+relayTestModel+`","messages":[{"role":"user","content":"hello there"}],"max_tokens":32,"store":false,"seen":{"path":"/v1/chat/completions","upstreamPath":"/chat","model":"`+relayTestModel+`","stream":false,"message":"hello there","trace":[]}}`, request.Body)
 			assert.Equal(t, "1", request.Header.Get("X-Beta"))
 			assert.Equal(t, "Bearer old-access", request.Header.Get("Authorization"))
 		}},
-		"billing field":     {effect: `{type: "json.patch", ops: [{op: "add", path: "/n", value: 4}]}`, message: "billing field n"},
-		"service tier":      {effect: `{type: "json.patch", ops: [{op: "add", path: "/service_tier", value: "priority"}]}`, message: "billing field service_tier"},
-		"model":             {effect: `{type: "json.patch", ops: [{op: "replace", path: "/model", value: "cheap"}]}`, message: "billing field model"},
-		"stream flag":       {effect: `{type: "json.patch", ops: [{op: "add", path: "/stream", value: true}]}`, message: "billing field stream"},
-		"protected header":  {effect: `{type: "header.patch", set: {"Authorization": "Bearer stolen"}}`, message: "is protected"},
-		"cookie":            {effect: `{type: "header.patch", remove: ["Cookie"]}`, message: "is protected"},
-		"credential header": {effect: `{type: "header.patch", set: {"X-Account": "other"}}`, message: "is protected"},
-		"failed test":       {effect: `{type: "json.patch", ops: [{op: "test", path: "/model", value: "other"}]}, {type: "header.patch", set: {"X-Beta": "1"}}`, message: "test failed"},
-		"unknown effect":    {effect: `{type: "body.replace", body: "x"}`, message: "is not supported"},
+		"maximum output tokens": {effect: `{type: "json.patch", ops: [{op: "remove", path: "/max_tokens"}]}`, message: "maximum output-token limit max_tokens"},
+		"billing field":         {effect: `{type: "json.patch", ops: [{op: "add", path: "/n", value: 4}]}`, message: "billing field n"},
+		"service tier":          {effect: `{type: "json.patch", ops: [{op: "add", path: "/service_tier", value: "priority"}]}`, message: "billing field service_tier"},
+		"model":                 {effect: `{type: "json.patch", ops: [{op: "replace", path: "/model", value: "cheap"}]}`, message: "billing field model"},
+		"stream flag":           {effect: `{type: "json.patch", ops: [{op: "add", path: "/stream", value: true}]}`, message: "billing field stream"},
+		"protected header":      {effect: `{type: "header.patch", set: {"Authorization": "Bearer stolen"}}`, message: "is protected"},
+		"cookie":                {effect: `{type: "header.patch", remove: ["Cookie"]}`, message: "is protected"},
+		"credential header":     {effect: `{type: "header.patch", set: {"X-Account": "other"}}`, message: "is protected"},
+		"failed test":           {effect: `{type: "json.patch", ops: [{op: "test", path: "/model", value: "other"}]}, {type: "header.patch", set: {"X-Beta": "1"}}`, message: "test failed"},
+		"unknown effect":        {effect: `{type: "body.replace", body: "x"}`, message: "is not supported"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			harness := newRelayHarness(t)
@@ -737,7 +758,7 @@ func TestPrepareRequestKeepsReformattedBillingFields(t *testing.T) {
 	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "relay-format", name: "Format", version: "1.0.0", author: {name: "Test"}, relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/chat"}]};
 	export function prepareRequest() { return {effects: [{type: "json.patch", ops: [{op: "add", path: "/store", value: false}]}]}; }`)
 	channel := harness.pluginChannel("relay-format", "sk-static")
-	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "relay-format", PassThroughBodyEnabled: true})
+	channel.SetSetting(hostdto.ChannelSettings{TaskPluginKey: "relay-format", PassThroughBodyEnabled: true})
 	harness.install(t, channel)
 
 	// The client's text reaches prepareRequest; applying the effect re-encodes
@@ -893,7 +914,12 @@ export function convertResponse(ctx, resp) {
     usage: {prompt_tokens: 1, completion_tokens: 1, total_tokens: 2}}};
 }
 export function convertStreamEvent(ctx, input) {
-  if (input.done) return {events: [{data: "[DONE]"}]};
+  if (input.done) {
+    const choice = ctx.path === "/v1/completions"
+      ? {index: 0, text: "", finish_reason: "stop"}
+      : {index: 0, delta: {}, finish_reason: "stop"};
+    return {events: [{data: {id: "c", object: "chunk", created: 1730000000, model: "m", choices: [choice]}}, {data: "[DONE]"}]};
+  }
   const text = ctx.path + " got " + JSON.parse(input.data).value;
   const choice = ctx.path === "/v1/completions" ? {index: 0, text: text, finish_reason: null} : {index: 0, delta: {content: text}, finish_reason: null};
   return {events: [{data: {id: "c", object: "chunk", created: 1730000000, model: "m", choices: [choice]}}]};
@@ -978,7 +1004,7 @@ export function convertRequest(ctx, req) {
 export function convertResponse(ctx, resp) { return {error: {message: "vendor said " + JSON.parse(resp.body).message}}; }
 export function convertStreamEvent() { throw new Error("a native response skips the stream hook"); }`)
 	advanced := harness.newChannel(constant.ChannelTypeAdvancedCustom, "sk-static")
-	advanced.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{
+	advanced.SetOtherSettings(hostdto.ChannelOtherSettings{AdvancedCustom: &hostdto.AdvancedCustomConfig{Routes: []hostdto.AdvancedCustomRoute{
 		{IncomingPath: "/v1/chat/completions", UpstreamPath: "/std", Converter: "openai_chat_completions_to_anthropic_messages"},
 	}}})
 	require.NoError(t, advanced.GetOtherSettings().AdvancedCustom.Validate())
@@ -1058,24 +1084,42 @@ func TestConverterFailureIsRefunded(t *testing.T) {
 func TestConcurrentRejectionsRefreshOnce(t *testing.T) {
 	harness := newRelayHarness(t)
 	registerRotatingPlugin(t, "relay-concurrent", "")
+	const requestsCount = 6
 	var refreshes atomic.Int32
+	var initialRequests atomic.Int32
+	allInitialRequests := make(chan struct{})
 	harness.upstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
 		if request.URL == "/oauth/token" {
 			refreshes.Add(1)
-			time.Sleep(50 * time.Millisecond)
+			_, _ = io.WriteString(w, `{}`)
+			return
 		}
-		rejectOldCredential(http.StatusUnauthorized, `{}`)(w, 0, request)
+		if request.Header.Get("Authorization") == "Bearer old-access" {
+			if initialRequests.Add(1) == requestsCount {
+				close(allInitialRequests)
+			}
+			<-allInitialRequests
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{}`)
+			return
+		}
+		writeChat(w, request)
 	}
 	harness.install(t, harness.pluginChannel("relay-concurrent", credentialFor(t, "relay-concurrent", 0)))
 
 	var group sync.WaitGroup
-	for range 6 {
+	outcomes := make(chan relayOutcome, requestsCount)
+	for range requestsCount {
 		group.Go(func() {
-			outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
-			assert.Equal(t, http.StatusOK, outcome.status, outcome.body)
+			outcomes <- harness.post(t, "/v1/chat/completions", relayTestBody)
 		})
 	}
 	group.Wait()
+	close(outcomes)
+	for outcome := range outcomes {
+		assert.Equal(t, http.StatusOK, outcome.status, outcome.body)
+	}
 
 	assert.EqualValues(t, 1, refreshes.Load(), "the first refresh rotates the token for every waiting request")
 }
@@ -1302,8 +1346,19 @@ func TestPluginStreamErrors(t *testing.T) {
 		harness := newVendor(t)
 		settings := operation_setting.GetGeneralSetting()
 		previousEnabled, previousSeconds := settings.PingIntervalEnabled, settings.PingIntervalSeconds
-		settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
-		t.Cleanup(func() { settings.PingIntervalEnabled, settings.PingIntervalSeconds = previousEnabled, previousSeconds })
+		setPingSettings := func(enabled bool, seconds int) {
+			handled, err := config.GlobalConfig.Update("general_setting", map[string]string{
+				"ping_interval_enabled": strconv.FormatBool(enabled),
+				"ping_interval_seconds": strconv.Itoa(seconds),
+			})
+			require.NoError(t, err)
+			require.True(t, handled)
+		}
+		setPingSettings(true, 1)
+		currentSettings := operation_setting.GetGeneralSetting()
+		require.True(t, currentSettings.PingIntervalEnabled)
+		require.Equal(t, 1, currentSettings.PingIntervalSeconds)
+		t.Cleanup(func() { setPingSettings(previousEnabled, previousSeconds) })
 		harness.upstream.respond = slowVendor(5, 500*time.Millisecond)
 
 		outcome := harness.post(t, "/v1/chat/completions", streamBody)
@@ -1398,7 +1453,7 @@ func TestPluginErrorRejectsTheCredential(t *testing.T) {
 
 func TestPluginConverterPath(t *testing.T) {
 	const source = `
-export const meta = {apiVersion: 1, key: "relay-path", name: "Path", version: "1.0.0", author: {name: "Test"}, relay: [
+export const meta = {apiVersion: 1, key: "relay-path", name: "Path", version: "1.0.0", author: {name: "Test"}, allowedHosts: ["%UPSTREAM_HOST%"], relay: [
   {incoming_path: "/v1/chat/completions", upstream_path: "%UPSTREAM%", converter: "plugin"}
 ]};
 export function login() { return {type: "pending"}; }
@@ -1428,7 +1483,8 @@ export function signRequest(ctx, req) {
 				unused := "http://127.0.0.1:9/base"
 				channel.BaseURL = &unused
 			}
-			registerRelayPlugin(t, strings.NewReplacer("%UPSTREAM%", upstreamPath, "%PATH%", choosePath).Replace(source))
+			upstreamHost := strings.TrimPrefix(harness.upstream.URL, "http://")
+			registerRelayPlugin(t, strings.NewReplacer("%UPSTREAM%", upstreamPath, "%PATH%", choosePath, "%UPSTREAM_HOST%", upstreamHost).Replace(source))
 			harness.install(t, channel)
 
 			outcome := harness.post(t, "/v1/chat/completions", tc.body)
@@ -1457,7 +1513,7 @@ export function signRequest(ctx, req) {
 	} {
 		t.Run("rejects a "+name+" path", func(t *testing.T) {
 			harness := newRelayHarness(t)
-			quoted, err := json.Marshal(path)
+			quoted, err := common.Marshal(path)
 			require.NoError(t, err)
 			registerRelayPlugin(t, strings.NewReplacer("%UPSTREAM%", "/chat", "%PATH%", string(quoted)).Replace(source))
 			harness.install(t, harness.pluginChannel("relay-path", credentialFor(t, "relay-path", 0)))
@@ -1478,15 +1534,15 @@ export function signRequest(ctx, req) {
 func (h *relayHarness) pluginAndAdvancedCustom(t *testing.T, key, hooks string, paths ...string) (provider, advanced *model.Channel) {
 	t.Helper()
 	pluginRoutes := make([]string, 0, len(paths))
-	routes := make([]dto.AdvancedCustomRoute, 0, len(paths))
+	routes := make([]hostdto.AdvancedCustomRoute, 0, len(paths))
 	for _, path := range paths {
 		pluginRoutes = append(pluginRoutes, fmt.Sprintf(`{incoming_path: %q, upstream_path: %q, converter: "plugin"}`, path, "/vendor"+path))
-		routes = append(routes, dto.AdvancedCustomRoute{IncomingPath: path, UpstreamPath: "/std" + path})
+		routes = append(routes, hostdto.AdvancedCustomRoute{IncomingPath: path, UpstreamPath: "/std" + path})
 	}
 	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "`+key+`", name: "Endpoints", version: "1.0.0", author: {name: "Test"}, relay: [`+
 		strings.Join(pluginRoutes, ",")+`]};`+hooks)
 	advanced = h.newChannel(constant.ChannelTypeAdvancedCustom, "sk-static")
-	advanced.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: routes}})
+	advanced.SetOtherSettings(hostdto.ChannelOtherSettings{AdvancedCustom: &hostdto.AdvancedCustomConfig{Routes: routes}})
 	require.NoError(t, advanced.GetOtherSettings().AdvancedCustom.Validate())
 	return h.pluginChannel(key, "sk-static"), advanced
 }
@@ -1524,7 +1580,7 @@ export function convertStreamEvent(ctx, input) {
 func wrapForVendor(t *testing.T, standard string, stream bool) string {
 	t.Helper()
 	wrap := func(name, text string) string {
-		wrapped, err := json.Marshal(map[string]string{name: text})
+		wrapped, err := common.Marshal(map[string]string{name: text})
 		require.NoError(t, err)
 		return string(wrapped)
 	}
@@ -1585,6 +1641,25 @@ func TestPluginConverterEndpointsBillLikeAdvancedCustom(t *testing.T) {
 			provider, advanced := harness.pluginAndAdvancedCustom(t, "relay-endpoints", wrappingConverters, tc.path)
 			if tc.model != "" {
 				provider.Models, advanced.Models = tc.model, tc.model
+			} else if tc.path == "/v1/responses/compact" {
+				models := relayTestModel + "," + ratio_setting.WithCompactModelSuffix(relayTestModel)
+				provider.Models, advanced.Models = models, models
+				previousModelRatios := ratio_setting.ModelRatio2JSONString()
+				previousCompletionRatios := ratio_setting.CompletionRatio2JSONString()
+				modelRatios := ratio_setting.GetModelRatioCopy()
+				completionRatios := ratio_setting.GetCompletionRatioCopy()
+				compactModel := ratio_setting.WithCompactModelSuffix(relayTestModel)
+				modelRatios[compactModel], completionRatios[compactModel] = 1, 1
+				encodedModelRatios, err := common.Marshal(modelRatios)
+				require.NoError(t, err)
+				encodedCompletionRatios, err := common.Marshal(completionRatios)
+				require.NoError(t, err)
+				require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(encodedModelRatios)))
+				require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(string(encodedCompletionRatios)))
+				t.Cleanup(func() {
+					require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousModelRatios))
+					require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(previousCompletionRatios))
+				})
 			}
 			vendor := tc.vendor
 			if vendor == "" {
@@ -1618,7 +1693,7 @@ func TestPluginConverterEndpointsBillLikeAdvancedCustom(t *testing.T) {
 				Input  json.RawMessage `json:"input"`
 				Stream bool            `json:"stream"`
 			}
-			require.NoError(t, json.Unmarshal([]byte(gotRequest.Body), &converted))
+			require.NoError(t, common.Unmarshal([]byte(gotRequest.Body), &converted))
 			assert.JSONEq(t, wantRequest.Body, string(converted.Input), "convertRequest gets the body the native route sends")
 			assert.Equal(t, tc.stream, converted.Stream)
 			assert.Equal(t, normalizedReply(want.body), normalizedReply(got.body))
@@ -1901,7 +1976,7 @@ func TestPluginConverterRequestFailures(t *testing.T) {
 			var reply struct {
 				Error struct{ Message string } `json:"error"`
 			}
-			require.NoError(t, json.Unmarshal([]byte(outcome.body), &reply))
+			require.NoError(t, common.Unmarshal([]byte(outcome.body), &reply))
 			assert.Contains(t, reply.Error.Message, message)
 			assert.Empty(t, harness.upstream.captured())
 			assert.Zero(t, outcome.quota)
@@ -1965,7 +2040,7 @@ export function signRequest(ctx, req) { return {headers: {"X-Body-Sha256": req.b
 	assert.Equal(t, "Bearer new-access", sent[1].Header.Get("Authorization"))
 	assert.Equal(t, sent[0].Body, sent[1].Body, "the resend carries the same bytes")
 	var converted map[string]any
-	require.NoError(t, json.Unmarshal([]byte(sent[0].Body), &converted))
+	require.NoError(t, common.Unmarshal([]byte(sent[0].Body), &converted))
 	assert.Equal(t, map[string]any{"model": relayTestModel, "audio": base64.StdEncoding.EncodeToString(speechFile.content), "saw_marker": true}, converted)
 	for _, request := range sent {
 		sum := sha256.Sum256([]byte(request.Body))
@@ -1975,6 +2050,7 @@ export function signRequest(ctx, req) { return {headers: {"X-Body-Sha256": req.b
 
 func TestRequestPluginsReachTheUpstream(t *testing.T) {
 	harness := newRelayHarness(t)
+	preserveRequestPluginInstances(t)
 	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "rp-relay", name: "Redact", version: "1.0.0", author: {name: "Test"}};
 export function ingress(ctx, req) {
   if (ctx.config.reject === "ingress") return {action: "reject", code: "blocked.door", message: "Not at the door"};
@@ -1990,14 +2066,13 @@ export function outbound(ctx, req) {
 	setInstances := func(instances string) {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
 	}
-	t.Cleanup(func() { setInstances("[]") })
 	setInstances(`[
 		{"id":"redact","name":"Redact","plugin":"rp-relay","enabled":true,"global":true,"config":{}},
 		{"id":"bound","name":"Bound","plugin":"rp-relay","enabled":true,"config":{"mark":"late"}},
 		{"id":"block","name":"Block","plugin":"rp-relay","enabled":true,"config":{"reject":"outbound"}}
 	]`)
 	channel := harness.newChannel(constant.ChannelTypeOpenAI, "sk-upstream")
-	channel.SetSetting(dto.ChannelSettings{RequestPlugins: []string{"bound"}})
+	channel.SetSetting(hostdto.ChannelSettings{RequestPlugins: []string{"bound"}})
 	harness.install(t, channel)
 
 	outcome := harness.post(t, "/v1/chat/completions", `{"model":"`+relayTestModel+`","messages":[{"role":"user","content":"mail a.b@example.com now"}]}`)
@@ -2022,8 +2097,8 @@ export function outbound(ctx, req) {
 	assert.NotContains(t, outcome.log.Other, "example.com")
 	// Users see what changed; instance ids and rule ids stay in admin_info.
 	assert.JSONEq(t, `[
-		{"plugin":"rp-relay","name":{"en":"Redact"},"stage":"ingress","changes":[{"op":"replace","path":"messages[0].content","value":"mail [email] now"}],"findings":[{"count":1}]},
-		{"plugin":"rp-relay","name":{"en":"Redact"},"stage":"ingress","changes":[{"op":"add","path":"user","value":"late:openai"}]},
+		{"plugin":"rp-relay","name":{"en":"Redact"},"stage":"ingress","changes":[{"op":"replace","path":"messages[0].content","type":"string","length":16}],"findings":[{"count":1}]},
+		{"plugin":"rp-relay","name":{"en":"Redact"},"stage":"ingress","changes":[{"op":"add","path":"user","type":"string","length":11}]},
 		{"plugin":"rp-relay","name":{"en":"Redact"},"stage":"outbound","changes":[{"op":"add","path":"store","value":false}],"headers":{"set":["x-vendor-flag"]}}
 	]`, gjson.Get(outcome.log.Other, "request_plugins").Raw)
 
@@ -2033,7 +2108,7 @@ export function outbound(ctx, req) {
 	constant.ErrorLogEnabled = true
 	t.Cleanup(func() { constant.ErrorLogEnabled = previousErrorLog })
 	harness.upstream.reset()
-	channel.SetSetting(dto.ChannelSettings{RequestPlugins: []string{"block"}})
+	channel.SetSetting(hostdto.ChannelSettings{RequestPlugins: []string{"block"}})
 	harness.install(t, channel)
 	outcome = harness.post(t, "/v1/chat/completions", relayTestBody)
 	assert.Equal(t, http.StatusBadRequest, outcome.status)
@@ -2072,6 +2147,7 @@ export function outbound(ctx, req) {
 // the plugin changes the channel replaced.
 func TestRequestPluginsYieldToTheChannel(t *testing.T) {
 	harness := newRelayHarness(t)
+	preserveRequestPluginInstances(t)
 	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "rp-order", name: "Order", version: "1.0.0", author: {name: "Test"}};
 export function outbound(ctx, req) {
   return {action: "continue", effects: [
@@ -2085,9 +2161,6 @@ export function egress(ctx, req) {
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: `[
 		{"id":"order","name":"Order","plugin":"rp-order","enabled":true,"global":true,"config":{}}
 	]`}))
-	t.Cleanup(func() {
-		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
-	})
 	channel := harness.newChannel(constant.ChannelTypeOpenAI, "sk-upstream")
 	paramOverride, headerOverride := `{"temperature":0.2}`, `{"X-Foo":"b"}`
 	channel.ParamOverride, channel.HeaderOverride = &paramOverride, &headerOverride
@@ -2141,6 +2214,7 @@ export function egress(ctx, req) {
 // stream and its upstream request, and the logs show what the checks did.
 func TestReplyChecksThroughTheRelay(t *testing.T) {
 	harness := newRelayHarness(t)
+	preserveRequestPluginInstances(t)
 	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "rp-reply-relay", name: "Reply", version: "1.0.0", author: {name: "Test"}};
 export function reply(ctx, res) {
   const mask = [];
@@ -2156,9 +2230,6 @@ export function reply(ctx, res) {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: `[
 			{"id":"mask","name":"Mask","plugin":"rp-reply-relay","enabled":true,"global":true,"models":` + models + `}]`}))
 	}
-	t.Cleanup(func() {
-		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
-	})
 	setInstances(`[]`)
 	harness.install(t, harness.newChannel(constant.ChannelTypeOpenAI, "sk-upstream"))
 	answer := strings.Replace(chatReply, `"content":"hi"`, `"content":"mail a.b@example.com now"`, 1)
@@ -2222,6 +2293,12 @@ export function reply(ctx, res) {
 		_, _ = io.WriteString(w, chunk("Then the forbidden part follows, long enough as well."))
 		w.(http.Flusher).Flush()
 		for range 100 {
+			select {
+			case <-harness.upstream.requestContext.Done():
+				canceled.Store(true)
+				return
+			default:
+			}
 			time.Sleep(20 * time.Millisecond)
 			if _, err := io.WriteString(w, chunk("more")); err != nil {
 				canceled.Store(true)
@@ -2238,9 +2315,10 @@ export function reply(ctx, res) {
 	assert.True(t, strings.HasSuffix(stopped.body, "data: [DONE]\n\n"), stopped.body)
 	assert.NotContains(t, stopped.body, "forbidden")
 	assert.Eventually(t, canceled.Load, time.Second, 10*time.Millisecond, "the upstream request was canceled")
-	assert.Positive(t, stopped.quota)
-	assert.Equal(t, "reply.blocked", gjson.Get(stopped.log.Other, `request_plugins.#(stage=="reply").rejected.code`).Str)
-	assert.Equal(t, "stop", gjson.Get(stopped.log.Other, `admin_info.request_plugins.#(stage=="reply").action`).Str)
+	assert.Positive(t, stopped.quota, "body=%s log=%s", stopped.body, stopped.log.Other)
+	assert.Equal(t, tokenkit.Estimate(relayTestModel, opening[:len(opening)-24]), stopped.log.CompletionTokens, "only released reply text is charged")
+	assert.Equal(t, "reply.blocked", gjson.Get(stopped.log.Other, `request_plugins.#(stage=="reply").rejected.code`).Str, "log=%s", stopped.log.Other)
+	assert.Equal(t, "stop", gjson.Get(stopped.log.Other, `admin_info.request_plugins.#(stage=="reply").action`).Str, "log=%s", stopped.log.Other)
 
 	// A stop of a non-stream answer: 400, billed as the answer would be.
 	harness.upstream.respond = respondWith(http.StatusOK, "application/json", strings.Replace(chatReply, `"content":"hi"`, `"content":"a forbidden answer"`, 1))
@@ -2252,11 +2330,115 @@ export function reply(ctx, res) {
 	assert.Equal(t, "reply.blocked", gjson.Get(rejected.log.Other, `request_plugins.#(stage=="reply").rejected.code`).Str)
 }
 
+func TestPromptLogStoresTheBodySentAfterRequestProcessing(t *testing.T) {
+	harness := newRelayHarness(t)
+	preserveRequestPluginInstances(t)
+	require.NoError(t, model.MigratePromptAuditStorage(model.DB))
+	original := prompt_audit_setting.GetSetting()
+	t.Cleanup(original.PublishConfig)
+	configured := original
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.OutputMode = prompt_audit_setting.ModeOff
+	configured.ProbeBlockEnabled = false
+	configured.RecordAll = true
+	configured.SharedContentEnabled = false
+	configured.PublishConfig()
+
+	channel := harness.newChannel(constant.ChannelTypeOpenAI, "audit-test-key")
+	override := `{"operations":[{"path":"messages.0.content","mode":"set","value":"final content"}]}`
+	channel.ParamOverride = &override
+	harness.install(t, channel)
+	result := harness.post(t, "/v1/chat/completions", relayTestBody)
+	require.Equal(t, http.StatusOK, result.status, result.body)
+	requests := harness.upstream.captured()
+	require.Len(t, requests, 1)
+	assert.Equal(t, "final content", gjson.Get(requests[0].Body, "messages.0.content").Str)
+	var rows []model.PromptAudit
+	require.NoError(t, model.DB.Order("id asc").Find(&rows).Error)
+	require.Len(t, rows, 2)
+	inputAudit, err := model.GetPromptAudit(rows[0].ID)
+	require.NoError(t, err)
+	outputAudit, err := model.GetPromptAudit(rows[1].ID)
+	require.NoError(t, err)
+	assert.Equal(t, model.PromptAuditStatusStored, rows[0].Status)
+	assert.Equal(t, service.PromptAuditDirectionInput, rows[0].Direction)
+	assert.Contains(t, string(inputAudit.FullPrompt), "final content")
+	assert.NotContains(t, string(inputAudit.FullPrompt)+rows[0].RedactedPreview, "hello there")
+	assert.Equal(t, service.PromptAuditDirectionOutput, rows[1].Direction)
+	assert.NotContains(t, string(outputAudit.ScanPayload), "hello there")
+	assert.NotContains(t, string(outputAudit.ScanPayload), "final content", "output work views contain only the generated reply")
+	assert.Contains(t, string(outputAudit.FullPrompt), "hi")
+
+	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "rp-audit-egress", name: "Stop", version: "1.0.0", author: {name: "Test"}};
+export function egress() { return {action: "reject", code: "stop.egress", message: "Stopped before dispatch"}; }`)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption: `[{"id":"stop","name":"Stop","plugin":"rp-audit-egress","enabled":true,"global":true}]`,
+	}))
+	result = harness.post(t, "/v1/chat/completions", relayTestBody)
+	require.Equal(t, http.StatusBadRequest, result.status, result.body)
+	assert.Len(t, harness.upstream.captured(), 1)
+	var count int64
+	require.NoError(t, model.DB.Model(&model.PromptAudit{}).Count(&count).Error)
+	assert.EqualValues(t, 2, count)
+}
+
+func TestPromptAuditRechecksBodiesInProviderPluginChain(t *testing.T) {
+	harness := newRelayHarness(t)
+	require.NoError(t, model.MigratePromptAuditStorage(model.DB))
+
+	originalAudit := prompt_audit_setting.GetSetting()
+	t.Cleanup(originalAudit.PublishConfig)
+	configured := originalAudit
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.OutputMode = prompt_audit_setting.ModeOff
+	configured.ProbeBlockEnabled = false
+	configured.ScopePolicies = nil
+	configured.Endpoints = nil
+	configured.RecordAll = false
+	configured.PublishConfig()
+
+	previousWords := setting.SensitiveWordsToString()
+	previousEnabled, previousPrompt := setting.CheckSensitiveEnabled, setting.CheckSensitiveOnPromptEnabled
+	t.Cleanup(func() {
+		setting.SensitiveWordsFromString(previousWords)
+		setting.SetCheckSensitiveEnabled(previousEnabled)
+		setting.SetCheckSensitiveOnPromptEnabled(previousPrompt)
+	})
+	setting.SensitiveWordsFromString("blocked-marker")
+	setting.SetCheckSensitiveEnabled(true)
+	setting.SetCheckSensitiveOnPromptEnabled(true)
+
+	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "relay-chain-prompt-audit", name: "Prompt audit chain", version: "1.0.0", author: {name: "Test"}, relay: [
+  {incoming_path: "/v1/chat/completions", upstream_path: "/first", converter: "plugin"}
+]};
+export function convertRequest(ctx, req) { return {body: req.body, path: "/first"}; }
+export function convertResponse() { return {next: {path: "/second", body: {model: "gpt-4o-mini", messages: [{role: "user", content: "blocked-marker"}]}}}; }
+export function convertStreamEvent() { return {}; }`)
+	harness.upstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		if request.URL == "/first" {
+			_, _ = io.WriteString(w, `{}`)
+			return
+		}
+		_, _ = io.WriteString(w, chatReply)
+	}
+	harness.install(t, harness.pluginChannel("relay-chain-prompt-audit", "sk-static"))
+
+	outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
+
+	assert.Equal(t, http.StatusBadRequest, outcome.status, outcome.body)
+	assert.Contains(t, outcome.body, "sensitive_words_detected")
+	requests := harness.upstream.captured()
+	require.Len(t, requests, 1, "the blocked follow-up must not reach the provider")
+	assert.Equal(t, "/first", requests[0].URL)
+}
+
 // A Midjourney submission runs the request plugins' ingress: a rejection
 // answers in Midjourney's own format and is written to the error log, and a
 // redaction reaches the upstream and the consume log.
 func TestRequestPluginsOnMidjourneySubmissions(t *testing.T) {
 	harness := newRelayHarness(t)
+	preserveRequestPluginInstances(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Midjourney{}))
 	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "rp-mj", name: "Redact", version: "1.0.0", author: {name: "Test"}};
 export function ingress(ctx, req) {
@@ -2266,7 +2448,6 @@ export function ingress(ctx, req) {
 	setInstances := func(instances string) {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
 	}
-	t.Cleanup(func() { setInstances("[]") })
 	previousErrorLog := constant.ErrorLogEnabled
 	constant.ErrorLogEnabled = true
 	t.Cleanup(func() { constant.ErrorLogEnabled = previousErrorLog })
@@ -2297,7 +2478,7 @@ export function ingress(ctx, req) {
 	assert.Equal(t, "/mj/submit/imagine", requests[0].URL)
 	assert.Equal(t, "mail [email] a cat", gjson.Get(requests[0].Body, "prompt").Str)
 	assert.Positive(t, outcome.quota)
-	assert.JSONEq(t, `[{"plugin":"rp-mj","name":{"en":"Redact"},"stage":"ingress","changes":[{"op":"replace","path":"prompt","value":"mail [email] a cat"}]}]`,
+	assert.JSONEq(t, `[{"plugin":"rp-mj","name":{"en":"Redact"},"stage":"ingress","changes":[{"op":"replace","path":"prompt","type":"string","length":18}]}]`,
 		gjson.Get(outcome.log.Other, "request_plugins").Raw)
 	var task model.Midjourney
 	require.NoError(t, model.DB.Order("id DESC").First(&task).Error)

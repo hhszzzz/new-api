@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Topics of the data each node keeps a copy of in memory. A write to that
@@ -56,8 +57,17 @@ func BumpSyncTopic(topic string) {
 // node that loaded the topic after seeing a task then also has every write
 // whose task is older.
 func bumpSyncTopic(tx *gorm.DB, topic string) error {
-	var newest SystemTask
-	if err := lockForUpdate(tx).Select("id").Where("type = ?", SyncTaskType(topic)).Order("id desc").Limit(1).Find(&newest).Error; err != nil {
+	// A SELECT FOR UPDATE of the newest sync task cannot serialize the first
+	// bump on PostgreSQL: with no row yet, there is nothing to lock. Reserve a
+	// stable per-topic lock row so the first and every later bump use the same
+	// lock order before inserting their revision.
+	taskType := SyncTaskType(topic)
+	lock := SystemTaskLock{Type: taskType, LockedBy: "sync-topic", LockedUntil: 1<<63 - 1}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&lock).Error; err != nil {
+		return err
+	}
+	var locked SystemTaskLock
+	if err := lockForUpdate(tx).Select("type").Where("type = ?", taskType).First(&locked).Error; err != nil {
 		return err
 	}
 	return addSyncTask(tx, topic)

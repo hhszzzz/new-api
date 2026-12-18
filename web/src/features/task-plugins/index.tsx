@@ -48,6 +48,7 @@ import { PluginsTable } from './components/plugins-table'
 import { UploadDialog } from './components/upload-dialog'
 import type { PluginKind } from './lib/plugin-kinds'
 import { localizedPluginName } from './lib/plugin-name'
+import { resolvePluginParts } from './lib/plugin-parts'
 import type { TaskPluginListItem } from './types'
 
 const route = getRouteApi('/_authenticated/task-plugins/')
@@ -209,7 +210,11 @@ export function TaskPlugins() {
             </p>
             <ul className='list-disc pl-5'>
               {(pluginsQuery.data ?? [])
-                .filter((plugin) => plugin.source === 'override')
+                .filter((plugin) => plugin.source !== 'factory')
+                .filter((plugin) => {
+                  const parts = resolvePluginParts(plugin)
+                  return parts.task || parts.provider
+                })
                 .map((plugin) => (
                   <li key={plugin.meta.key}>
                     {localizedPluginName(plugin.meta, i18n.language)} (

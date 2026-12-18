@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next'
 
 import { PublicLayout } from '@/components/layout'
 import { PageTransition } from '@/components/page-transition'
+import { useModelStatus } from '@/features/performance-metrics/hooks/use-model-status'
 
 import {
   LoadingSkeleton,
@@ -32,14 +33,18 @@ import {
   ModelCardGrid,
   ModelDetailsDrawer,
 } from './components'
-import { EXCLUDED_GROUPS, VIEW_MODES } from './constants'
+import { EXCLUDED_GROUPS, FILTER_ALL, VIEW_MODES } from './constants'
 import { useFilters } from './hooks/use-filters'
 import { usePricingData } from './hooks/use-pricing-data'
+import { filterModelsByStatus } from './lib/filters'
 
 export function Pricing() {
   const { t } = useTranslation()
   const [selectedModelName, setSelectedModelName] = useState<string | null>(
     null
+  )
+  const [detailsTab, setDetailsTab] = useState<'overview' | 'performance'>(
+    'overview'
   )
 
   const {
@@ -63,6 +68,7 @@ export function Pricing() {
     quotaTypeFilter,
     endpointTypeFilter,
     tagFilter,
+    statusFilter,
     tokenUnit,
     viewMode,
     showRechargePrice,
@@ -73,10 +79,11 @@ export function Pricing() {
     setQuotaTypeFilter,
     setEndpointTypeFilter,
     setTagFilter,
+    setStatusFilter,
     setTokenUnit,
     setViewMode,
     setShowRechargePrice,
-    filteredModels,
+    filteredModels: catalogModels,
     hasActiveFilters,
     activeFilterCount,
     availableTags,
@@ -84,7 +91,29 @@ export function Pricing() {
     clearSearch,
   } = useFilters(models || [], modelOrder)
 
+  const selectedGroup = groupFilter === FILTER_ALL ? undefined : groupFilter
+  const statusQuery = useModelStatus({ group: selectedGroup })
+  const statusSnapshot = statusQuery.data?.data
+  const statusMap = useMemo(
+    () =>
+      statusSnapshot
+        ? new Map(
+            statusSnapshot.models.map((model) => [model.model_name, model])
+          )
+        : undefined,
+    [statusSnapshot]
+  )
+  const filteredModels = useMemo(
+    () => filterModelsByStatus(catalogModels, statusMap, statusFilter, sortBy),
+    [catalogModels, statusMap, statusFilter, sortBy]
+  )
+
   const handleModelClick = useCallback((modelName: string) => {
+    setDetailsTab('overview')
+    setSelectedModelName(modelName)
+  }, [])
+  const handlePerformanceClick = useCallback((modelName: string) => {
+    setDetailsTab('performance')
     setSelectedModelName(modelName)
   }, [])
 
@@ -125,20 +154,45 @@ export function Pricing() {
     if (viewMode === VIEW_MODES.CARD) {
       return (
         <ModelCardGrid
+          key={[
+            searchInput,
+            sortBy,
+            vendorFilter,
+            groupFilter,
+            quotaTypeFilter,
+            endpointTypeFilter,
+            tagFilter,
+            statusFilter,
+          ].join('\u0000')}
           models={filteredModels}
+          onOpenPerformance={handlePerformanceClick}
           onModelClick={handleModelClick}
           priceRate={priceRate}
           usdExchangeRate={usdExchangeRate}
           tokenUnit={tokenUnit}
           showRechargePrice={showRechargePrice}
           selectedGroup={groupFilter}
+          availableGroups={
+            availableGroups.length > 0 ? availableGroups : undefined
+          }
         />
       )
     }
 
     return (
       <PricingTable
+        key={[
+          searchInput,
+          sortBy,
+          vendorFilter,
+          groupFilter,
+          quotaTypeFilter,
+          endpointTypeFilter,
+          tagFilter,
+          statusFilter,
+        ].join('\u0000')}
         models={filteredModels}
+        onOpenPerformance={handlePerformanceClick}
         priceRate={priceRate}
         usdExchangeRate={usdExchangeRate}
         tokenUnit={tokenUnit}
@@ -152,56 +206,26 @@ export function Pricing() {
   if (isLoading) {
     return (
       <PublicLayout showMainContainer={false}>
-        <div className='mx-auto w-full max-w-[1800px] px-3 pt-16 pb-8 sm:px-6 sm:pt-20 sm:pb-10 xl:px-8'>
+        <main className='mx-auto w-full max-w-[1800px] px-3 pt-16 pb-8 sm:px-6 sm:pt-20 sm:pb-10 xl:px-8'>
+          <h1 className='sr-only'>{t('Model Square')}</h1>
           <LoadingSkeleton viewMode={viewMode} />
-        </div>
+        </main>
       </PublicLayout>
     )
   }
 
   return (
     <PublicLayout showMainContainer={false}>
-      <div className='relative'>
-        <div
-          aria-hidden
-          className='pointer-events-none absolute inset-x-0 top-0 h-[600px] opacity-20 dark:opacity-[0.10]'
-          style={{
-            background: [
-              'radial-gradient(ellipse 60% 50% at 20% 20%, oklch(0.72 0.18 250 / 80%) 0%, transparent 70%)',
-              'radial-gradient(ellipse 50% 40% at 80% 15%, oklch(0.65 0.15 200 / 60%) 0%, transparent 70%)',
-              'radial-gradient(ellipse 40% 35% at 50% 70%, oklch(0.70 0.12 280 / 40%) 0%, transparent 70%)',
-            ].join(', '),
-            maskImage:
-              'linear-gradient(to bottom, black 40%, transparent 100%)',
-            WebkitMaskImage:
-              'linear-gradient(to bottom, black 40%, transparent 100%)',
-          }}
-        />
-        <PageTransition className='relative mx-auto w-full max-w-[1800px] px-3 pt-16 pb-8 sm:px-6 sm:pt-20 sm:pb-10 xl:px-8'>
-          <header className='mx-auto mb-5 max-w-3xl pt-5 text-center sm:mb-10 sm:pt-10'>
-            <h1 className='text-[clamp(2rem,5.5vw,3.5rem)] leading-[1.15] font-bold tracking-tight'>
-              {t('Model Square')}
-            </h1>
-            <p className='text-muted-foreground/80 mt-3 text-sm sm:mt-4 sm:text-base'>
-              {t('This site currently has {{count}} models enabled', {
-                count: models?.length || 0,
-              })}
-            </p>
-            <p className='text-muted-foreground/60 mx-auto mt-2 max-w-2xl text-xs leading-relaxed sm:text-sm'>
-              {t(
-                'Discover curated AI models, compare pricing and capabilities, and choose the right model for every scenario.'
-              )}
-            </p>
-            <SearchBar
-              value={searchInput}
-              onChange={setSearchInput}
-              onClear={clearSearch}
-              placeholder={t(
-                'Search model name, provider, endpoint, or tag...'
-              )}
-              className='mx-auto mt-4 max-w-2xl sm:mt-6'
-            />
-          </header>
+      <PageTransition className='mx-auto w-full max-w-[1800px] px-3 pt-16 pb-8 sm:px-6 sm:pt-20 sm:pb-10 xl:px-8'>
+        <main>
+          <h1 className='sr-only'>{t('Model Square')}</h1>
+          <SearchBar
+            value={searchInput}
+            onChange={setSearchInput}
+            onClear={clearSearch}
+            placeholder={t('Search model name, provider, endpoint, or tag...')}
+            className='mx-auto mb-4 max-w-2xl'
+          />
 
           <div className='grid gap-4 xl:grid-cols-[280px_minmax(0,1fr)]'>
             <PricingSidebar
@@ -210,11 +234,14 @@ export function Pricing() {
               vendorFilter={vendorFilter}
               groupFilter={groupFilter}
               tagFilter={tagFilter}
+              statusFilter={statusFilter}
+              statusAvailable={Boolean(statusSnapshot)}
               onQuotaTypeChange={setQuotaTypeFilter}
               onEndpointTypeChange={setEndpointTypeFilter}
               onVendorChange={setVendorFilter}
               onGroupChange={setGroupFilter}
               onTagChange={setTagFilter}
+              onStatusChange={setStatusFilter}
               vendors={vendors || []}
               groups={availableGroups}
               groupRatios={groupRatio}
@@ -225,7 +252,7 @@ export function Pricing() {
               className='hover-scrollbar sticky top-20 hidden max-h-[calc(100dvh-6rem)] self-start overflow-y-auto xl:block'
             />
 
-            <main className='min-w-0 space-y-4'>
+            <div className='min-w-0 space-y-4'>
               <PricingToolbar
                 filteredCount={filteredModels.length}
                 totalCount={models?.length}
@@ -242,11 +269,14 @@ export function Pricing() {
                 vendorFilter={vendorFilter}
                 groupFilter={groupFilter}
                 tagFilter={tagFilter}
+                statusFilter={statusFilter}
+                statusAvailable={Boolean(statusSnapshot)}
                 onQuotaTypeChange={setQuotaTypeFilter}
                 onEndpointTypeChange={setEndpointTypeFilter}
                 onVendorChange={setVendorFilter}
                 onGroupChange={setGroupFilter}
                 onTagChange={setTagFilter}
+                onStatusChange={setStatusFilter}
                 vendors={vendors || []}
                 groups={availableGroups}
                 groupRatios={groupRatio}
@@ -257,34 +287,51 @@ export function Pricing() {
                 onClearFilters={clearFilters}
               />
 
+              {statusQuery.isError && (
+                <p role='status' className='text-muted-foreground text-xs'>
+                  {statusSnapshot
+                    ? t(
+                        'Performance update failed; showing the last available data.'
+                      )
+                    : t(
+                        'Performance data is currently unavailable. Model browsing is still available.'
+                      )}
+                </p>
+              )}
               {renderPricingContent()}
-            </main>
+            </div>
           </div>
+        </main>
 
-          {selectedModel && (
-            <ModelDetailsDrawer
-              open={Boolean(selectedModel)}
-              onOpenChange={(open) => {
-                if (!open) setSelectedModelName(null)
-              }}
-              model={selectedModel}
-              groupRatio={groupRatio || {}}
-              usableGroup={usableGroup || {}}
-              endpointMap={
-                (endpointMap as Record<
-                  string,
-                  { path?: string; method?: string }
-                >) || {}
-              }
-              autoGroups={autoGroups || []}
-              priceRate={priceRate ?? 1}
-              usdExchangeRate={usdExchangeRate ?? 1}
-              tokenUnit={tokenUnit}
-              showRechargePrice={showRechargePrice}
-            />
-          )}
-        </PageTransition>
-      </div>
+        {selectedModel && (
+          <ModelDetailsDrawer
+            key={`${selectedModel.model_name}:${detailsTab}`}
+            initialTab={detailsTab}
+            selectedGroup={selectedGroup}
+            statusSnapshot={statusSnapshot}
+            statusError={statusQuery.isError}
+            statusLoading={statusQuery.isPending}
+            open={Boolean(selectedModel)}
+            onOpenChange={(open) => {
+              if (!open) setSelectedModelName(null)
+            }}
+            model={selectedModel}
+            groupRatio={groupRatio || {}}
+            usableGroup={usableGroup || {}}
+            endpointMap={
+              (endpointMap as Record<
+                string,
+                { path?: string; method?: string }
+              >) || {}
+            }
+            autoGroups={autoGroups || []}
+            priceRate={priceRate ?? 1}
+            usdExchangeRate={usdExchangeRate ?? 1}
+            tokenUnit={tokenUnit}
+            showRechargePrice={showRechargePrice}
+          />
+        )}
+      </PageTransition>
     </PublicLayout>
   )
 }

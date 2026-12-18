@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useEffect, useMemo } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -28,6 +28,7 @@ import {
   FormLabel,
 } from '@/components/ui/form'
 import { Switch } from '@/components/ui/switch'
+import { RESOURCE_MODULES } from '@/lib/sidebar-resources-registry'
 
 import {
   SettingsControlChildren,
@@ -77,10 +78,25 @@ export function SidebarModulesSection({
       title: t('Personal area'),
       description: t('Wallet management and personal preferences.'),
     },
+    resources: {
+      title: t('Resources'),
+      description: t('Account pool, model diagnostics, and extension tools.'),
+    },
     admin: {
       title: t('Admin area'),
       description: t('Global configuration and administrative tools.'),
     },
+  }
+
+  const resourceModuleMeta: Record<
+    string,
+    { title: string; description: string }
+  > = {}
+  for (const mod of RESOURCE_MODULES) {
+    resourceModuleMeta[mod.id] = {
+      title: t(mod.titleKey),
+      description: t(mod.descriptionKey),
+    }
   }
 
   const moduleMeta: Record<
@@ -137,6 +153,7 @@ export function SidebarModulesSection({
         description: t('Manage your security settings and account access'),
       },
     },
+    resources: resourceModuleMeta,
     admin: {
       channel: {
         title: t('Channels'),
@@ -162,6 +179,22 @@ export function SidebarModulesSection({
         title: t('Subscription Management'),
         description: t('Manage subscription plans and pricing.'),
       },
+      requestProcessing: {
+        title: t('Request plugins'),
+        description: t(
+          'Manage request processing plugins and transformations.'
+        ),
+      },
+      promptAudit: {
+        title: t('Prompt audit'),
+        description: t('Review prompt risks and configure audit enforcement.'),
+      },
+      distributionRisk: {
+        title: t('Distribution risk'),
+        description: t(
+          'Change detection settings and review distribution risk events.'
+        ),
+      },
     },
   }
   const formDefaults = useMemo(() => config, [config])
@@ -169,6 +202,9 @@ export function SidebarModulesSection({
   const form = useForm<SidebarFormValues>({
     defaultValues: formDefaults,
   })
+  const watchedModules = useWatch({ control: form.control }) as
+    | SidebarModulesAdminConfig
+    | undefined
 
   useEffect(() => {
     form.reset(formDefaults)
@@ -261,8 +297,7 @@ export function SidebarModulesSection({
                                 checked={Boolean(field.value)}
                                 onCheckedChange={field.onChange}
                                 disabled={
-                                  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                                  !form.watch(`${sectionKey}.enabled` as any)
+                                  !watchedModules?.[sectionKey]?.enabled
                                 }
                               />
                             </FormControl>

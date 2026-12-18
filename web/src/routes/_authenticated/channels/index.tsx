@@ -30,7 +30,9 @@ const channelsSearchSchema = z.object({
   status: z.array(z.string()).optional().catch([]),
   type: z.array(z.string()).optional().catch([]),
   group: z.array(z.string()).optional().catch([]),
+  aggregate_id: z.array(z.string()).optional().catch([]),
   model: z.string().optional().catch(''),
+  edit: z.number().optional().catch(undefined),
 })
 
 export const Route = createFileRoute('/_authenticated/channels/')({

@@ -62,12 +62,14 @@ func encode(writer io.Writer, event CustomEvent) error {
 }
 
 func writeData(w stringWriter, data any) error {
-	if _, err := dataReplacer.WriteString(w, fmt.Sprint(data)); err != nil {
+	content := fmt.Sprint(data)
+	if _, err := dataReplacer.WriteString(w, content); err != nil {
 		return err
 	}
-	if strings.HasPrefix(data.(string), "data") {
-		_, err := w.writeString("\n\n")
-		return err
+	if strings.HasPrefix(content, "data") {
+		if _, err := w.writeString("\n\n"); err != nil {
+			return err
+		}
 	}
 	return nil
 }

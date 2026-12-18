@@ -9,6 +9,7 @@ import (
 
 	"github.com/Calcium-Ion/go-epay/epay"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -29,7 +30,7 @@ func SubscriptionRequestEpay(c *gin.Context) {
 
 	var req SubscriptionEpayPayRequest
 	if err := c.ShouldBindJSON(&req); err != nil || req.PlanId <= 0 {
-		common.ApiErrorT(c, "Invalid parameters")
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 
@@ -38,16 +39,16 @@ func SubscriptionRequestEpay(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if !plan.Enabled {
-		common.ApiErrorT(c, "Subscription plan is not enabled")
+	if err := model.ValidateSubscriptionPlanPurchase(plan); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 	if plan.PriceAmount < 0.01 {
-		common.ApiErrorT(c, "Plan amount is too low")
+		common.ApiErrorI18n(c, i18n.MsgPaymentAmountTooLow)
 		return
 	}
 	if !operation_setting.ContainsPayMethod(req.PaymentMethod) {
-		common.ApiErrorT(c, "Payment method does not exist")
+		common.ApiErrorI18n(c, i18n.MsgPaymentMethodNotExists)
 		return
 	}
 
@@ -59,7 +60,7 @@ func SubscriptionRequestEpay(c *gin.Context) {
 			return
 		}
 		if count >= int64(plan.MaxPurchasePerUser) {
-			common.ApiErrorT(c, "Purchase limit for this plan has been reached")
+			common.ApiErrorI18n(c, i18n.MsgSubscriptionPurchaseMax)
 			return
 		}
 	}
@@ -67,12 +68,12 @@ func SubscriptionRequestEpay(c *gin.Context) {
 	callBackAddress := service.GetCallbackAddress()
 	returnUrl, err := url.Parse(callBackAddress + "/api/subscription/epay/return")
 	if err != nil {
-		common.ApiErrorT(c, "Callback URL configuration error")
+		common.ApiErrorI18n(c, i18n.MsgPaymentCallbackError)
 		return
 	}
 	notifyUrl, err := url.Parse(callBackAddress + "/api/subscription/epay/notify")
 	if err != nil {
-		common.ApiErrorT(c, "Callback URL configuration error")
+		common.ApiErrorI18n(c, i18n.MsgPaymentCallbackError)
 		return
 	}
 
@@ -81,7 +82,7 @@ func SubscriptionRequestEpay(c *gin.Context) {
 
 	client := GetEpayClient()
 	if client == nil {
-		common.ApiErrorT(c, "Payment information has not been configured by administrator")
+		common.ApiErrorI18n(c, i18n.MsgPaymentNotConfigured)
 		return
 	}
 
@@ -96,7 +97,7 @@ func SubscriptionRequestEpay(c *gin.Context) {
 		Status:          common.TopUpStatusPending,
 	}
 	if err := order.Insert(); err != nil {
-		common.ApiErrorT(c, "Failed to create order")
+		common.ApiErrorI18n(c, i18n.MsgPaymentCreateFailed)
 		return
 	}
 	uri, params, err := client.Purchase(&epay.PurchaseArgs{
@@ -110,7 +111,7 @@ func SubscriptionRequestEpay(c *gin.Context) {
 	})
 	if err != nil {
 		_ = model.ExpireSubscriptionOrder(tradeNo, model.PaymentProviderEpay)
-		common.ApiErrorT(c, "Failed to start payment")
+		common.ApiErrorI18n(c, i18n.MsgPaymentStartFailed)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "success", "data": params, "url": uri})

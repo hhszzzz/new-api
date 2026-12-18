@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"gorm.io/gorm"
 )
@@ -48,6 +49,42 @@ func HasCheckedInToday(userId int) (bool, error) {
 	return count > 0, err
 }
 
+// EffectiveCheckinPolicy resolves the per-user check-in override against the
+// global setting. allowed reports whether this user may check in at all; the
+// returned quota range is the one the next check-in will draw from.
+func EffectiveCheckinPolicy(userId int) (allowed bool, minQuota, maxQuota int, err error) {
+	setting := operation_setting.GetCheckinSetting()
+	minQuota, maxQuota = setting.MinQuota, setting.MaxQuota
+
+	var override struct {
+		CheckinEnabled  *bool
+		CheckinMinQuota *int
+		CheckinMaxQuota *int
+	}
+	if err = DB.Model(&User{}).
+		Select("checkin_enabled", "checkin_min_quota", "checkin_max_quota").
+		Where("id = ?", userId).
+		Take(&override).Error; err != nil {
+		return false, 0, 0, err
+	}
+	if override.CheckinEnabled != nil && !*override.CheckinEnabled {
+		return false, 0, 0, nil
+	}
+	if override.CheckinMinQuota != nil {
+		minQuota = *override.CheckinMinQuota
+	}
+	if override.CheckinMaxQuota != nil {
+		maxQuota = *override.CheckinMaxQuota
+	}
+	if minQuota < 0 {
+		minQuota = 0
+	}
+	if maxQuota < minQuota {
+		maxQuota = minQuota
+	}
+	return true, minQuota, maxQuota, nil
+}
+
 // UserCheckin 执行用户签到
 // MySQL 和 PostgreSQL 使用事务保证原子性
 // SQLite 不支持嵌套事务，使用顺序操作 + 手动回滚
@@ -56,6 +93,13 @@ func UserCheckin(userId int) (*Checkin, error) {
 	if !setting.Enabled {
 		return nil, common.NewMessage("Check-in feature is not enabled")
 	}
+	allowed, minQuota, maxQuota, err := EffectiveCheckinPolicy(userId)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, i18n.NewError(i18n.MsgCheckinUserRestricted, nil)
+	}
 
 	// 检查今天是否已签到
 	hasChecked, err := HasCheckedInToday(userId)
@@ -63,13 +107,25 @@ func UserCheckin(userId int) (*Checkin, error) {
 		return nil, err
 	}
 	if hasChecked {
-		return nil, common.NewMessage("Already checked in today")
+		return nil, i18n.NewError(i18n.MsgCheckinAlreadyToday, nil)
 	}
 
 	// 计算随机额度奖励
-	quotaAwarded := setting.MinQuota
-	if setting.MaxQuota > setting.MinQuota {
-		quotaAwarded = setting.MinQuota + rand.Intn(setting.MaxQuota-setting.MinQuota+1)
+	quotaAwarded := minQuota
+	if maxQuota > minQuota {
+		quotaAwarded = minQuota + rand.Intn(maxQuota-minQuota+1)
+	}
+	headroom, capped, err := giftQuotaHeadroom(DB, userId)
+	if err != nil {
+		return nil, err
+	}
+	if capped {
+		if headroom <= 0 {
+			return nil, i18n.NewError(i18n.MsgCheckinQuotaCapReached, nil)
+		}
+		if quotaAwarded > headroom {
+			quotaAwarded = headroom
+		}
 	}
 
 	today := time.Now().Format("2006-01-02")
@@ -96,13 +152,13 @@ func userCheckinWithTransaction(checkin *Checkin, userId int, quotaAwarded int) 
 		// 步骤1: 创建签到记录
 		// 数据库有唯一约束 (user_id, checkin_date)，可以防止并发重复签到
 		if err := tx.Create(checkin).Error; err != nil {
-			return common.NewMessage("Check-in failed, please try again later")
+			return i18n.NewError(i18n.MsgCheckinFailed, nil)
 		}
 
 		// 步骤2: 在事务中增加用户额度
 		if err := tx.Model(&User{}).Where("id = ?", userId).
 			Update("quota", gorm.Expr("quota + ?", quotaAwarded)).Error; err != nil {
-			return common.NewMessage("Check-in failed: quota update error")
+			return i18n.NewError(i18n.MsgCheckinQuotaFailed, nil)
 		}
 
 		return nil
@@ -126,7 +182,7 @@ func userCheckinWithoutTransaction(checkin *Checkin, userId int, quotaAwarded in
 	// 步骤1: 创建签到记录
 	// 数据库有唯一约束 (user_id, checkin_date)，可以防止并发重复签到
 	if err := DB.Create(checkin).Error; err != nil {
-		return nil, common.NewMessage("Check-in failed, please try again later")
+		return nil, i18n.NewError(i18n.MsgCheckinFailed, nil)
 	}
 
 	// 步骤2: 增加用户额度
@@ -134,7 +190,7 @@ func userCheckinWithoutTransaction(checkin *Checkin, userId int, quotaAwarded in
 	if err := IncreaseUserQuota(userId, quotaAwarded, true); err != nil {
 		// 如果增加额度失败，需要回滚签到记录
 		DB.Delete(checkin)
-		return nil, common.NewMessage("Check-in failed: quota update error")
+		return nil, i18n.NewError(i18n.MsgCheckinQuotaFailed, nil)
 	}
 	rearmWalletQuotaReminderIfRecovered(userId)
 

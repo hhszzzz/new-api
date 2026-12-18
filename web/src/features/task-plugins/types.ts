@@ -263,6 +263,7 @@ export type TaskPluginListItem = TaskPluginParts & {
   skipped_routes?: string[]
   /** The request processing stage hooks, in request order. */
   transform_hooks?: string[] | null
+  native_hooks?: string[] | null
 }
 
 export type TaskPluginUsage = {
@@ -282,6 +283,7 @@ export type TaskPluginDetail = TaskPluginParts & {
   pricing_issues?: ModelPricingIssue[]
   /** The request processing stage hooks, in request order. */
   transform_hooks?: string[] | null
+  native_hooks?: string[] | null
 }
 
 /**

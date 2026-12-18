@@ -1,14 +1,50 @@
 package model_setting
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/setting/config"
 )
+
+const (
+	DefaultProtocolBridgeStateTTLSeconds = 3600
+	DefaultProtocolBridgeMaxStateTurns   = 128
+	DefaultProtocolBridgeMaxStateBytes   = 4 * 1024 * 1024
+
+	MinProtocolBridgeStateTTLSeconds = 60
+	MaxProtocolBridgeStateTTLSeconds = 24 * 60 * 60
+	MinProtocolBridgeMaxStateTurns   = 1
+	MaxProtocolBridgeMaxStateTurns   = 512
+	MinProtocolBridgeMaxStateBytes   = 64 * 1024
+	MaxProtocolBridgeMaxStateBytes   = 128 * 1024 * 1024
+)
+
+type ProtocolBridgePolicy struct {
+	Enabled                bool `json:"enabled"`
+	DefaultAllowConversion bool `json:"default_allow_conversion"`
+	StateTTLSeconds        int  `json:"state_ttl_seconds"`
+	MaxStateTurns          int  `json:"max_state_turns"`
+	MaxStateBytes          int  `json:"max_state_bytes"`
+}
+
+func (p ProtocolBridgePolicy) Validate() error {
+	if p.StateTTLSeconds < MinProtocolBridgeStateTTLSeconds || p.StateTTLSeconds > MaxProtocolBridgeStateTTLSeconds {
+		return fmt.Errorf("protocol_bridge_policy.state_ttl_seconds must be between %d and %d", MinProtocolBridgeStateTTLSeconds, MaxProtocolBridgeStateTTLSeconds)
+	}
+	if p.MaxStateTurns < MinProtocolBridgeMaxStateTurns || p.MaxStateTurns > MaxProtocolBridgeMaxStateTurns {
+		return fmt.Errorf("protocol_bridge_policy.max_state_turns must be between %d and %d", MinProtocolBridgeMaxStateTurns, MaxProtocolBridgeMaxStateTurns)
+	}
+	if p.MaxStateBytes < MinProtocolBridgeMaxStateBytes || p.MaxStateBytes > MaxProtocolBridgeMaxStateBytes {
+		return fmt.Errorf("protocol_bridge_policy.max_state_bytes must be between %d and %d", MinProtocolBridgeMaxStateBytes, MaxProtocolBridgeMaxStateBytes)
+	}
+	return nil
+}
 
 type ChatCompletionsToResponsesPolicy struct {
 	Enabled       bool     `json:"enabled"`
@@ -42,6 +78,8 @@ type GlobalSettings struct {
 	// family whitelist but whose names already end in an effort word.
 	EffortTailModelIDs               []string                         `json:"effort_tail_model_ids"`
 	ChatCompletionsToResponsesPolicy ChatCompletionsToResponsesPolicy `json:"chat_completions_to_responses_policy"`
+	ProtocolBridgePolicy             ProtocolBridgePolicy             `json:"protocol_bridge_policy"`
+	ProtocolPolicy                   *hostdto.ProtocolPolicy          `json:"protocol_policy,omitempty"`
 }
 
 // 默认配置
@@ -62,6 +100,13 @@ var defaultOpenaiSettings = GlobalSettings{
 		Enabled:     false,
 		AllChannels: true,
 	},
+	ProtocolBridgePolicy: ProtocolBridgePolicy{
+		Enabled:                false,
+		DefaultAllowConversion: false,
+		StateTTLSeconds:        DefaultProtocolBridgeStateTTLSeconds,
+		MaxStateTurns:          DefaultProtocolBridgeMaxStateTurns,
+		MaxStateBytes:          DefaultProtocolBridgeMaxStateBytes,
+	},
 }
 
 // 全局实例
@@ -76,6 +121,31 @@ func GetGlobalSettings() *GlobalSettings {
 	return &globalSettings
 }
 
+func (s *GlobalSettings) ValidateConfig() error {
+	if s.ProtocolPolicy != nil {
+		return s.ProtocolPolicy.Validate()
+	}
+	return s.ProtocolBridgePolicy.Validate()
+}
+
+func (s *GlobalSettings) EffectiveProtocolPolicy() hostdto.ProtocolPolicy {
+	if s.ProtocolPolicy != nil {
+		return *s.ProtocolPolicy
+	}
+	policy := hostdto.DefaultProtocolPolicy()
+	policy.StateTTLSeconds = s.ProtocolBridgePolicy.StateTTLSeconds
+	policy.MaxStateTurns = s.ProtocolBridgePolicy.MaxStateTurns
+	policy.MaxStateBytes = s.ProtocolBridgePolicy.MaxStateBytes
+	if s.PassThroughRequestEnabled {
+		policy.RequestMode = hostdto.ProtocolRequestPassthrough
+	}
+	if !s.ProtocolBridgePolicy.Enabled {
+		policy.StateScope = hostdto.ProtocolStateDisabled
+	}
+	return policy
+}
+
+// ShouldPreserveThinkingSuffix 判断模型是否配置为保留 thinking/-nothinking/-low/-high/-medium 后缀
 const thinkingBlacklistRegexPrefix = "re:"
 
 type thinkingBlacklistCompiled struct {

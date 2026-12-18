@@ -1,10 +1,14 @@
 package controller
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	"github.com/go-playground/validator/v10"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,17 +18,40 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/account_pool_setting"
+	"github.com/QuantumNous/new-api/setting/group_rate_limit_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/resource_modules"
 
 	"github.com/QuantumNous/new-api/constant"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
+
+// userValidationError explains the first rejected user field in the caller's
+// language; the validator's own text is meant for developers.
+func userValidationError(err error) error {
+	var fieldErrors validator.ValidationErrors
+	if errors.As(err, &fieldErrors) && len(fieldErrors) > 0 {
+		field := fieldErrors[0]
+		switch field.StructField() {
+		case "Username":
+			return i18n.NewError(i18n.MsgSetupUsernameTooLong, map[string]any{"Max": field.Param()})
+		case "Password":
+			return i18n.NewError(i18n.MsgUserPasswordLength, map[string]any{"Min": common.MinAccountPasswordLength, "Max": common.MaxAccountPasswordLength})
+		case "DisplayName":
+			return i18n.NewError(i18n.MsgUserDisplayNameTooLong, map[string]any{"Max": field.Param()})
+		case "Email":
+			return i18n.NewError(i18n.MsgUserEmailTooLong, map[string]any{"Max": field.Param()})
+		}
+	}
+	return i18n.NewError(i18n.MsgUserInputInvalid, map[string]any{"Error": err.Error()})
+}
 
 type LoginRequest struct {
 	Username          string `json:"username"`
@@ -243,10 +270,20 @@ func Register(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	var user model.User
-	if err := common.DecodeJson(c.Request.Body, &user); err != nil {
+	var request struct {
+		model.User
+		RegistrationCode string `json:"registration_code"`
+	}
+	err = common.DecodeJson(c.Request.Body, &request)
+	if err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
+	}
+	user := request.User
+	registrationCode := strings.TrimSpace(request.RegistrationCode)
+	registrationCodesRequired := false
+	if rateLimitSettings := group_rate_limit_setting.GetSettingSnapshot(); rateLimitSettings != nil {
+		registrationCodesRequired = rateLimitSettings.RegistrationCodeRequired
 	}
 	user.Username = strings.TrimSpace(user.Username)
 	user.Email = model.NormalizeEmail(user.Email)
@@ -255,10 +292,11 @@ func Register(c *gin.Context) {
 		return
 	}
 	if err := common.Validate.Struct(&user); err != nil {
-		common.ApiErrorT(c, "Invalid input {{error}}", map[string]any{"error": err.Error()})
+		common.ApiError(c, userValidationError(err))
 		return
 	}
 	verifiedEmail := ""
+	registrationIdentityExists := false
 	if requireEmail {
 		if user.Email == "" || user.VerificationCode == "" {
 			common.ApiErrorT(c, "Email verification is enabled, please enter email address and verification code")
@@ -270,21 +308,49 @@ func Register(c *gin.Context) {
 		}
 		if err := model.EnsureEmailAvailable(user.Email, 0); err != nil {
 			if errors.Is(err, model.ErrEmailAlreadyTaken) {
-				common.ApiErrorT(c, "Email address is already in use")
+				if registrationCodesRequired {
+					registrationIdentityExists = true
+				} else {
+					common.ApiErrorT(c, "Email address is already in use")
+					return
+				}
+			} else if registrationCodesRequired {
+				common.SysLog(common.LogText("registration email availability check failed: %v", err))
+				common.ApiErrorT(c, "Registration failed, please try again")
+				return
+			} else {
+				common.ApiErrorT(c, "Database error, please contact the administrator")
 				return
 			}
-			common.ApiErrorT(c, "Database error, please contact the administrator")
-			return
 		}
 		verifiedEmail = user.Email
 	}
 	exist, err := model.CheckUserExistOrDeleted(user.Username, verifiedEmail)
 	if err != nil {
-		common.ApiErrorT(c, "Database error, please contact the administrator")
 		common.SysLog(common.LogText("CheckUserExistOrDeleted error: %v", err))
+		if registrationCodesRequired {
+			common.ApiErrorT(c, "Registration failed, please try again")
+		} else {
+			common.ApiErrorT(c, "Database error, please contact the administrator")
+		}
 		return
 	}
-	if exist {
+	if registrationCodesRequired {
+		if len(registrationCode) > maxRegistrationCodeLength {
+			common.ApiErrorT(c, "Registration failed, please try again")
+			return
+		}
+		registrationCodeUsable, err := model.IsRegistrationCodeUsable(model.RedemptionCodeDigest(registrationCode))
+		if err != nil {
+			common.SysLog(common.LogText("registration code validation failed: %v", err))
+			common.ApiErrorT(c, "Registration failed, please try again")
+			return
+		}
+		if registrationIdentityExists || exist || !registrationCodeUsable {
+			common.ApiErrorT(c, "Registration failed, please try again")
+			return
+		}
+	} else if exist {
 		common.ApiErrorT(c, "Username already exists or has been deleted")
 		return
 	}
@@ -303,7 +369,16 @@ func Register(c *gin.Context) {
 		InviterId:   inviterId,
 		Role:        common.RoleCommonUser, // 明确设置角色为普通用户
 	}
-	if err := cleanUser.Insert(inviterId); err != nil {
+	if registrationCodesRequired {
+		err = cleanUser.InsertWithRegistrationCode(model.RedemptionCodeDigest(registrationCode), inviterId)
+	} else {
+		err = cleanUser.Insert(inviterId)
+	}
+	if err != nil {
+		if registrationCodesRequired {
+			common.ApiErrorT(c, "Registration failed, please try again")
+			return
+		}
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
 			common.ApiErrorT(c, "Email address is already in use")
 			return
@@ -337,10 +412,17 @@ func Register(c *gin.Context) {
 			RemainQuota:        500000, // 示例额度
 			UnlimitedQuota:     true,
 			ModelLimitsEnabled: false,
+			Group:              "default",
 		}
 		token.AllowUserQuotaQuery = true
 		if setting.DefaultUseAutoGroup {
 			token.Group = "auto"
+			if err := token.SetAutoGroups(service.GetUserAutoGroups(cleanUser.Groups)); err != nil {
+				common.ApiErrorT(c, "Failed to configure Auto groups for the default token")
+				return
+			}
+		} else if len(cleanUser.Groups) > 0 {
+			token.Group = cleanUser.Groups[0]
 		}
 		if err := token.Insert(); err != nil {
 			common.ApiErrorT(c, "Failed to create default token")
@@ -450,9 +532,8 @@ func TransferAffQuota(c *gin.Context) {
 		return
 	}
 	err = user.TransferAffQuotaToQuota(tran.Quota)
-	var message *common.Message
-	if errors.As(err, &message) {
-		common.ApiError(c, err)
+	if err != nil {
+		common.ApiErrorI18n(c, i18n.MsgUserTransferFailed, map[string]any{"Error": common.ErrorMessage(c, err)})
 		return
 	}
 	if err != nil {
@@ -472,7 +553,8 @@ func GetAffCode(c *gin.Context) {
 	if user.AffCode == "" {
 		user.AffCode = common.GetRandomString(4)
 		if err := user.Update(false); err != nil {
-			common.ApiError(c, err)
+			common.SysError("failed to save generated aff code for user " + strconv.Itoa(user.Id) + ": " + err.Error())
+			common.ApiErrorI18n(c, i18n.MsgUpdateFailed)
 			return
 		}
 	}
@@ -496,7 +578,7 @@ func GetSelf(c *gin.Context) {
 	// The authenticated role is loaded from GetUserCache. It should equal the
 	// row role, but use it for capabilities so GetSelf and login/refresh remain
 	// consistent with the authorization decision made for this request.
-	permissions := calculateUserPermissions(userRole)
+	permissions := calculateUserPermissions(userRole, user.Groups)
 	permissions["admin_permissions"] = authz.Capabilities(id, userRole)
 	responseData["permissions"] = permissions
 
@@ -513,41 +595,50 @@ func GetSelf(c *gin.Context) {
 // administrator-only remarks.
 func buildSelfUserData(user *model.User) map[string]any {
 	userSetting := user.GetSetting()
-	permissions := calculateUserPermissions(user.Role)
+	permissions := calculateUserPermissions(user.Role, user.Groups)
 	permissions["admin_permissions"] = authz.Capabilities(user.Id, user.Role)
 	return map[string]any{
-		"id":                user.Id,
-		"username":          user.Username,
-		"display_name":      user.DisplayName,
-		"has_password":      user.HasPassword,
-		"role":              user.Role,
-		"status":            user.Status,
-		"email":             user.Email,
-		"github_id":         user.GitHubId,
-		"discord_id":        user.DiscordId,
-		"oidc_id":           user.OidcId,
-		"wechat_id":         user.WeChatId,
-		"telegram_id":       user.TelegramId,
-		"group":             user.Group,
-		"quota":             user.Quota,
-		"used_quota":        user.UsedQuota,
-		"request_count":     user.RequestCount,
-		"aff_code":          user.AffCode,
-		"aff_count":         user.AffCount,
-		"aff_quota":         user.AffQuota,
-		"aff_history_quota": user.AffHistoryQuota,
-		"inviter_id":        user.InviterId,
-		"linux_do_id":       user.LinuxDOId,
-		"setting":           user.Setting,
-		"stripe_customer":   user.StripeCustomer,
-		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
-		"permissions":       permissions,
+		"id":                      user.Id,
+		"username":                user.Username,
+		"display_name":            user.DisplayName,
+		"role":                    user.Role,
+		"status":                  user.Status,
+		"email":                   user.Email,
+		"github_id":               user.GitHubId,
+		"discord_id":              user.DiscordId,
+		"oidc_id":                 user.OidcId,
+		"wechat_id":               user.WeChatId,
+		"telegram_id":             user.TelegramId,
+		"group":                   user.Group,
+		"groups":                  user.Groups,
+		"topup_group":             user.TopupGroup,
+		"model_limits_enabled":    user.ModelLimitsEnabled,
+		"model_limits":            user.ModelLimits,
+		"model_blocklist_enabled": user.ModelBlocklistEnabled,
+		"model_blocklist":         user.ModelBlocklist,
+		"quota":                   user.Quota,
+		"used_quota":              user.UsedQuota,
+		"request_count":           user.RequestCount,
+		"aff_code":                user.AffCode,
+		"aff_count":               user.AffCount,
+		"aff_quota":               user.AffQuota,
+		"aff_history_quota":       user.AffHistoryQuota,
+		"inviter_id":              user.InviterId,
+		"linux_do_id":             user.LinuxDOId,
+		"setting":                 user.Setting,
+		"stripe_customer":         user.StripeCustomer,
+		"sidebar_modules":         userSetting.SidebarModules, // 正确提取sidebar_modules字段
+		"permissions":             permissions,
+		"has_password":            user.HasPassword,
 	}
 }
 
 // 计算用户权限的辅助函数
-func calculateUserPermissions(userRole int) map[string]any {
+func calculateUserPermissions(userRole int, userGroups []string) map[string]any {
 	permissions := map[string]any{}
+	resources := resource_modules.EvaluateAll(userRole, userGroups)
+	permissions["resources"] = resources
+	permissions["account_pool"] = resources[account_pool_setting.ConfigName].Enabled
 
 	// 根据用户角色计算权限
 	if userRole == common.RoleRootUser {
@@ -601,6 +692,9 @@ func generateDefaultSidebarConfig(userRole int) string {
 		"personal": true,
 	}
 
+	// 资源区域 - 由已注册的资源模块动态生成
+	defaultConfig["resources"] = resource_modules.DefaultSidebarConfig()
+
 	// 管理员区域 - 根据角色决定
 	if userRole == common.RoleAdminUser {
 		// 管理员可以访问管理员区域，但不能访问系统设置
@@ -645,33 +739,596 @@ func GetUserModels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	groups := service.GetUserUsableGroups(user.Group)
+	groups := service.GetAuthorizedUserGroups(user.Groups)
 	group := c.Query("group")
 	var groupsToQuery []string
 	switch {
 	case group == "":
-		for g := range groups {
-			groupsToQuery = append(groupsToQuery, g)
+		// Start with the administrator-defined membership order, then include
+		// every additional group granted by the usable-group rules. Maps do not
+		// provide stable iteration order, so the remaining names are sorted.
+		seenGroups := make(map[string]struct{}, len(groups))
+		for _, userGroup := range user.Groups {
+			if _, ok := groups[userGroup]; ok {
+				groupsToQuery = append(groupsToQuery, userGroup)
+				seenGroups[userGroup] = struct{}{}
+			}
 		}
+		for _, autoGroup := range service.GetUserAutoGroups(user.Groups) {
+			if _, ok := groups[autoGroup]; ok {
+				if _, seen := seenGroups[autoGroup]; !seen {
+					groupsToQuery = append(groupsToQuery, autoGroup)
+					seenGroups[autoGroup] = struct{}{}
+				}
+			}
+		}
+		remainingGroups := make([]string, 0, len(groups)-len(groupsToQuery))
+		for authorizedGroup := range groups {
+			if _, seen := seenGroups[authorizedGroup]; !seen {
+				remainingGroups = append(remainingGroups, authorizedGroup)
+			}
+		}
+		sort.Strings(remainingGroups)
+		groupsToQuery = append(groupsToQuery, remainingGroups...)
 	case group == "auto":
 		if _, ok := groups[group]; ok {
-			groupsToQuery = service.GetUserAutoGroup(user.Group)
+			groupsToQuery = service.GetUserAutoGroups(user.Groups)
 		}
 	default:
 		if _, ok := groups[group]; ok {
 			groupsToQuery = []string{group}
 		}
 	}
+	var models []string
+	if client := strings.TrimSpace(c.Query("client")); client != "" {
+		models = service.GetGroupsEnabledModelsForClient(groupsToQuery, client, func(group, modelName string, channel *model.Channel) bool {
+			return middleware.RequestPluginChannelAllowsClient(c, channel, group, modelName, client)
+		})
+	} else {
+		models = service.GetGroupsEnabledModels(groupsToQuery)
+	}
+	if user.Role != common.RoleRootUser {
+		routeSources, routeErr := model.GetEnabledUserModelRouteSources(user.Id, groupsToQuery)
+		if routeErr == nil && len(routeSources) > 0 {
+			seen := make(map[string]struct{}, len(models)+len(routeSources))
+			for _, modelName := range models {
+				seen[modelName] = struct{}{}
+			}
+			for _, modelName := range routeSources {
+				if _, exists := seen[modelName]; !exists {
+					models = append(models, modelName)
+					seen[modelName] = struct{}{}
+				}
+			}
+		}
+	}
+	if user.Role != common.RoleRootUser && user.ModelLimitsEnabled {
+		allowed := make(map[string]struct{}, len(user.ModelLimits))
+		for _, modelName := range user.ModelLimits {
+			modelName = strings.TrimSpace(modelName)
+			if modelName == "" {
+				continue
+			}
+			allowed[modelName] = struct{}{}
+			allowed[ratio_setting.FormatMatchingModelName(modelName)] = struct{}{}
+		}
+		filtered := make([]string, 0, len(models))
+		for _, modelName := range models {
+			matchName := ratio_setting.FormatMatchingModelName(modelName)
+			if _, ok := allowed[modelName]; ok {
+				filtered = append(filtered, modelName)
+			} else if _, ok := allowed[matchName]; ok {
+				filtered = append(filtered, modelName)
+			}
+		}
+		models = filtered
+	}
+	if user.Role != common.RoleRootUser && user.ModelBlocklistEnabled {
+		blocked := make(map[string]struct{}, len(user.ModelBlocklist))
+		for _, modelName := range user.ModelBlocklist {
+			modelName = strings.TrimSpace(modelName)
+			if modelName == "" {
+				continue
+			}
+			blocked[modelName] = struct{}{}
+			blocked[ratio_setting.FormatMatchingModelName(modelName)] = struct{}{}
+		}
+		filtered := make([]string, 0, len(models))
+		for _, modelName := range models {
+			matchName := ratio_setting.FormatMatchingModelName(modelName)
+			if _, denied := blocked[modelName]; denied {
+				continue
+			}
+			if _, denied := blocked[matchName]; denied {
+				continue
+			}
+			filtered = append(filtered, modelName)
+		}
+		models = filtered
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    service.GetGroupsEnabledModels(groupsToQuery),
+		"data":    models,
 	})
 }
 
+func GetUserPolicy(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	user, err := model.GetUserById(id, false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !canManageTargetRole(c.GetInt("role"), user.Role) {
+		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
+		return
+	}
+	common.ApiSuccess(c, model.UserPolicyUpdate{
+		Groups:                user.Groups,
+		PrimaryGroup:          user.Group,
+		TopupGroup:            user.TopupGroup,
+		ModelLimitsEnabled:    user.ModelLimitsEnabled,
+		ModelLimits:           user.ModelLimits,
+		ModelBlocklistEnabled: user.ModelBlocklistEnabled,
+		ModelBlocklist:        user.ModelBlocklist,
+		CheckinEnabled:        user.CheckinEnabled,
+		CheckinMinQuota:       user.CheckinMinQuota,
+		CheckinMaxQuota:       user.CheckinMaxQuota,
+		QuotaCap:              user.QuotaCap,
+		RpmLimit:              user.RpmLimit,
+		ConcurrencyLimit:      user.ConcurrencyLimit,
+		StreamTpsLimit:        user.StreamTpsLimit,
+		FirstTokenDelayMs:     user.FirstTokenDelayMs,
+	})
+}
+
+func decodeManagedUserMutation(c *gin.Context) (model.User, map[string]json.RawMessage, error) {
+	var raw map[string]json.RawMessage
+	if err := common.DecodeJson(c.Request.Body, &raw); err != nil {
+		return model.User{}, nil, err
+	}
+	payload, err := common.Marshal(raw)
+	if err != nil {
+		return model.User{}, nil, err
+	}
+	var user model.User
+	if err := common.Unmarshal(payload, &user); err != nil {
+		return model.User{}, nil, err
+	}
+	return user, raw, nil
+}
+
+func userPolicyFromMutation(user model.User, raw map[string]json.RawMessage, fallback *model.UserPolicyUpdate) (*model.UserPolicyUpdate, error) {
+	_, hasGroups := raw["groups"]
+	_, hasPrimaryGroup := raw["primary_group"]
+	_, hasLegacyGroup := raw["group"]
+	_, hasTopupGroup := raw["topup_group"]
+	_, hasModelLimitsEnabled := raw["model_limits_enabled"]
+	_, hasModelLimits := raw["model_limits"]
+	_, hasModelBlocklistEnabled := raw["model_blocklist_enabled"]
+	_, hasModelBlocklist := raw["model_blocklist"]
+	_, hasCheckinEnabled := raw["checkin_enabled"]
+	_, hasCheckinMinQuota := raw["checkin_min_quota"]
+	_, hasCheckinMaxQuota := raw["checkin_max_quota"]
+	_, hasQuotaCap := raw["quota_cap"]
+	_, hasRpmLimit := raw["rpm_limit"]
+	_, hasConcurrencyLimit := raw["concurrency_limit"]
+	_, hasStreamTpsLimit := raw["stream_tps_limit"]
+	_, hasFirstTokenDelayMs := raw["first_token_delay_ms"]
+	if !hasGroups && !hasPrimaryGroup && !hasLegacyGroup && !hasTopupGroup && !hasModelLimitsEnabled && !hasModelLimits && !hasModelBlocklistEnabled && !hasModelBlocklist &&
+		!hasCheckinEnabled && !hasCheckinMinQuota && !hasCheckinMaxQuota && !hasQuotaCap && !hasRpmLimit && !hasConcurrencyLimit && !hasStreamTpsLimit && !hasFirstTokenDelayMs {
+		return nil, nil
+	}
+
+	update := model.UserPolicyUpdate{
+		Groups:                append([]string(nil), user.Groups...),
+		PrimaryGroup:          user.Group,
+		TopupGroup:            user.TopupGroup,
+		ModelLimitsEnabled:    user.ModelLimitsEnabled,
+		ModelLimits:           append([]string(nil), user.ModelLimits...),
+		ModelBlocklistEnabled: user.ModelBlocklistEnabled,
+		ModelBlocklist:        append([]string(nil), user.ModelBlocklist...),
+		CheckinEnabled:        user.CheckinEnabled,
+		CheckinMinQuota:       user.CheckinMinQuota,
+		CheckinMaxQuota:       user.CheckinMaxQuota,
+		QuotaCap:              user.QuotaCap,
+		RpmLimit:              user.RpmLimit,
+		ConcurrencyLimit:      user.ConcurrencyLimit,
+		StreamTpsLimit:        user.StreamTpsLimit,
+		FirstTokenDelayMs:     user.FirstTokenDelayMs,
+	}
+	if hasRpmLimit {
+		if err := common.Unmarshal(raw["rpm_limit"], &update.RpmLimit); err != nil {
+			return nil, err
+		}
+	}
+	if hasConcurrencyLimit {
+		if err := common.Unmarshal(raw["concurrency_limit"], &update.ConcurrencyLimit); err != nil {
+			return nil, err
+		}
+	}
+	if hasStreamTpsLimit {
+		if err := common.Unmarshal(raw["stream_tps_limit"], &update.StreamTpsLimit); err != nil {
+			return nil, err
+		}
+	}
+	if hasFirstTokenDelayMs {
+		if err := common.Unmarshal(raw["first_token_delay_ms"], &update.FirstTokenDelayMs); err != nil {
+			return nil, err
+		}
+	}
+	if !hasGroups {
+		switch {
+		case hasLegacyGroup:
+			var group string
+			if err := common.Unmarshal(raw["group"], &group); err != nil {
+				return nil, err
+			}
+			update.Groups = []string{group}
+		case fallback != nil:
+			update.Groups = append([]string(nil), fallback.Groups...)
+		default:
+			group := strings.TrimSpace(user.Group)
+			if group == "" || group == "auto" {
+				registeredGroups, err := model.GetGroupNames()
+				if err != nil {
+					return nil, err
+				}
+				if len(registeredGroups) == 0 {
+					return nil, common.NewMessage("No user groups are configured for new accounts")
+				}
+				group = registeredGroups[0]
+			}
+			update.Groups = []string{group}
+		}
+	}
+	for index := range update.Groups {
+		update.Groups[index] = strings.TrimSpace(update.Groups[index])
+	}
+	if hasPrimaryGroup {
+		if err := common.Unmarshal(raw["primary_group"], &update.PrimaryGroup); err != nil {
+			return nil, err
+		}
+	} else if hasGroups && hasLegacyGroup {
+		// New clients may keep sending the legacy `group` field alongside the
+		// multi-group list. In that shape it identifies the explicit primary
+		// group; when it is the only policy field it remains the old single-group
+		// replacement handled above.
+		if err := common.Unmarshal(raw["group"], &update.PrimaryGroup); err != nil {
+			return nil, err
+		}
+	} else if hasLegacyGroup {
+		// A legacy single-group update replaces both the primary membership and
+		// its implicit top-up group when the former choices are no longer valid.
+		if err := common.Unmarshal(raw["group"], &update.PrimaryGroup); err != nil {
+			return nil, err
+		}
+	} else if !hasPrimaryGroup && fallback != nil {
+		update.PrimaryGroup = fallback.PrimaryGroup
+		if !service.UserHasGroup(update.Groups, update.PrimaryGroup) {
+			update.PrimaryGroup = ""
+		}
+	}
+	if !hasTopupGroup && fallback != nil {
+		update.TopupGroup = fallback.TopupGroup
+		if !service.UserHasGroup(update.Groups, update.TopupGroup) {
+			update.TopupGroup = ""
+		}
+	}
+	if !hasModelLimitsEnabled && fallback != nil {
+		update.ModelLimitsEnabled = fallback.ModelLimitsEnabled
+	}
+	if !hasModelLimits && fallback != nil {
+		update.ModelLimits = append([]string(nil), fallback.ModelLimits...)
+	}
+	if !hasModelBlocklistEnabled && fallback != nil {
+		update.ModelBlocklistEnabled = fallback.ModelBlocklistEnabled
+	}
+	if !hasModelBlocklist && fallback != nil {
+		update.ModelBlocklist = append([]string(nil), fallback.ModelBlocklist...)
+	}
+	if !hasCheckinEnabled && fallback != nil {
+		update.CheckinEnabled = fallback.CheckinEnabled
+	}
+	if !hasCheckinMinQuota && fallback != nil {
+		update.CheckinMinQuota = fallback.CheckinMinQuota
+	}
+	if !hasCheckinMaxQuota && fallback != nil {
+		update.CheckinMaxQuota = fallback.CheckinMaxQuota
+	}
+	if !hasQuotaCap && fallback != nil {
+		update.QuotaCap = fallback.QuotaCap
+	}
+	if !hasRpmLimit && fallback != nil {
+		update.RpmLimit = fallback.RpmLimit
+	}
+	if !hasConcurrencyLimit && fallback != nil {
+		update.ConcurrencyLimit = fallback.ConcurrencyLimit
+	}
+	if !hasStreamTpsLimit && fallback != nil {
+		update.StreamTpsLimit = fallback.StreamTpsLimit
+	}
+	if !hasFirstTokenDelayMs && fallback != nil {
+		update.FirstTokenDelayMs = fallback.FirstTokenDelayMs
+	}
+
+	allowUnassigned := fallback != nil && len(fallback.Groups) == 0 && strings.TrimSpace(user.Group) == ""
+	normalized, err := normalizeUserPolicyUpdate(update, allowUnassigned)
+	if err != nil {
+		return nil, err
+	}
+	return &normalized, nil
+}
+
+func normalizeUserPolicyUpdate(update model.UserPolicyUpdate, allowUnassigned bool) (model.UserPolicyUpdate, error) {
+	seenGroups := make(map[string]struct{}, len(update.Groups))
+	groups := make([]string, 0, len(update.Groups))
+	for _, group := range update.Groups {
+		group = strings.TrimSpace(group)
+		if group == "" || group == "auto" || !ratio_setting.ContainsGroupRatio(group) {
+			return model.UserPolicyUpdate{}, common.NewMessage("Invalid user group: {{group}}", map[string]any{"group": group})
+		}
+		if _, exists := seenGroups[group]; exists {
+			continue
+		}
+		seenGroups[group] = struct{}{}
+		groups = append(groups, group)
+	}
+	if len(groups) == 0 {
+		if !allowUnassigned {
+			return model.UserPolicyUpdate{}, common.NewMessage("Select at least one user group")
+		}
+		update.Groups = []string{}
+		update.PrimaryGroup = ""
+		update.TopupGroup = ""
+	} else {
+		update.PrimaryGroup = strings.TrimSpace(update.PrimaryGroup)
+		if update.PrimaryGroup == "" {
+			update.PrimaryGroup = groups[0]
+		}
+		if !service.UserHasGroup(groups, update.PrimaryGroup) {
+			return model.UserPolicyUpdate{}, common.NewMessage("The default group must be one of the selected groups")
+		}
+		// Keep the primary membership first so legacy reads of users.group and
+		// older token fallback behavior remain deterministic.
+		orderedGroups := make([]string, 0, len(groups))
+		orderedGroups = append(orderedGroups, update.PrimaryGroup)
+		for _, group := range groups {
+			if group != update.PrimaryGroup {
+				orderedGroups = append(orderedGroups, group)
+			}
+		}
+		update.Groups = orderedGroups
+		update.TopupGroup = strings.TrimSpace(update.TopupGroup)
+		if update.TopupGroup == "" {
+			update.TopupGroup = update.PrimaryGroup
+		}
+		if !ratio_setting.ContainsGroupRatio(update.TopupGroup) || !service.UserHasGroup(groups, update.TopupGroup) {
+			// Older clients still send a stored top-up group even though the
+			// current editor derives it from the primary group. If the user
+			// removes that old membership, fall back to the valid primary group.
+			update.TopupGroup = update.PrimaryGroup
+		}
+	}
+
+	publicModels := make(map[string]struct{})
+	for _, pricing := range model.GetPricing() {
+		publicModels[pricing.ModelName] = struct{}{}
+	}
+	models, err := normalizeUserPolicyModels(update.ModelLimits, publicModels)
+	if err != nil {
+		return model.UserPolicyUpdate{}, err
+	}
+	blockedModels, err := normalizeUserPolicyModels(update.ModelBlocklist, publicModels)
+	if err != nil {
+		return model.UserPolicyUpdate{}, err
+	}
+	update.ModelLimits = models
+	update.ModelBlocklist = blockedModels
+	if err := validateUserCheckinOverride(update.CheckinMinQuota, update.CheckinMaxQuota); err != nil {
+		return model.UserPolicyUpdate{}, err
+	}
+	if err := validateUserQuotaCap(update.QuotaCap); err != nil {
+		return model.UserPolicyUpdate{}, err
+	}
+	if err := validateUserRateLimit(i18n.MsgUserLimitNameRPM, update.RpmLimit); err != nil {
+		return model.UserPolicyUpdate{}, err
+	}
+	if err := validateUserRateLimit(i18n.MsgUserLimitNameConcurrency, update.ConcurrencyLimit); err != nil {
+		return model.UserPolicyUpdate{}, err
+	}
+	if err := validateUserRateLimit(i18n.MsgUserLimitNameStreamTPS, update.StreamTpsLimit); err != nil {
+		return model.UserPolicyUpdate{}, err
+	}
+	if err := validateUserRateLimit(i18n.MsgUserLimitNameFirstTokenDelay, update.FirstTokenDelayMs); err != nil {
+		return model.UserPolicyUpdate{}, err
+	}
+	return update, nil
+}
+
+// maxUserCheckinQuotaOverride bounds admin-set per-user check-in rewards so a
+// typo cannot approach the 32-bit quota columns.
+const maxUserCheckinQuotaOverride = 1_000_000_000
+
+// maxUserQuotaCap keeps the balance cap inside the 32-bit quota column range.
+const maxUserQuotaCap = 2_000_000_000
+
+const maxUserRateLimit = 2_147_483_647
+
+func validateUserRateLimit(name i18n.Key, limit *int) error {
+	if limit == nil {
+		return nil
+	}
+	if *limit < 1 || *limit > maxUserRateLimit {
+		return i18n.NewError(i18n.MsgUserRateLimitRange, map[string]any{"Name": name, "Max": maxUserRateLimit})
+	}
+	return nil
+}
+
+func userRateLimitAudit(raw map[string]json.RawMessage, update *model.UserPolicyUpdate) map[string]any {
+	if update == nil {
+		return nil
+	}
+	entries := make(map[string]any)
+	add := func(key string, value *int) {
+		if _, exists := raw[key]; !exists {
+			return
+		}
+		entry := map[string]any{"mode": "clear"}
+		if value != nil {
+			entry["mode"] = "custom"
+			entry["value"] = *value
+		}
+		entries[key] = entry
+	}
+	add("rpm_limit", update.RpmLimit)
+	add("concurrency_limit", update.ConcurrencyLimit)
+	add("stream_tps_limit", update.StreamTpsLimit)
+	add("first_token_delay_ms", update.FirstTokenDelayMs)
+	if len(entries) == 0 {
+		return nil
+	}
+	return entries
+}
+
+func validateUserQuotaCap(cap *int) error {
+	if cap == nil {
+		return nil
+	}
+	if *cap < 0 {
+		return i18n.NewError(i18n.MsgUserQuotaCapNegative, nil)
+	}
+	if *cap > maxUserQuotaCap {
+		return i18n.NewError(i18n.MsgUserQuotaCapTooLarge, map[string]any{"Max": maxUserQuotaCap})
+	}
+	return nil
+}
+
+func validateUserCheckinOverride(minQuota, maxQuota *int) error {
+	if (minQuota == nil) != (maxQuota == nil) {
+		return i18n.NewError(i18n.MsgUserCheckinQuotaPairRequired, nil)
+	}
+	if minQuota == nil {
+		return nil
+	}
+	if *minQuota < 0 || *maxQuota < 0 {
+		return i18n.NewError(i18n.MsgUserCheckinQuotaNegative, nil)
+	}
+	if *maxQuota < *minQuota {
+		return i18n.NewError(i18n.MsgUserCheckinQuotaMaxBelowMin, nil)
+	}
+	if *maxQuota > maxUserCheckinQuotaOverride {
+		return i18n.NewError(i18n.MsgUserCheckinQuotaTooLarge, map[string]any{"Max": maxUserCheckinQuotaOverride})
+	}
+	return nil
+}
+
+func normalizeUserPolicyModels(models []string, publicModels map[string]struct{}) ([]string, error) {
+	seenModels := make(map[string]struct{}, len(models))
+	normalized := make([]string, 0, len(models))
+	for _, modelName := range models {
+		modelName = strings.TrimSpace(modelName)
+		if _, exists := publicModels[modelName]; !exists {
+			return nil, i18n.NewError(i18n.MsgUserModelNotPublic, map[string]any{"Model": modelName})
+		}
+		if _, exists := seenModels[modelName]; exists {
+			continue
+		}
+		seenModels[modelName] = struct{}{}
+		normalized = append(normalized, modelName)
+	}
+	return normalized, nil
+}
+
+func UpdateUserPolicy(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	user, err := model.GetUserById(id, false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !canManageTargetRole(c.GetInt("role"), user.Role) {
+		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
+		return
+	}
+	var raw map[string]json.RawMessage
+	if err := common.DecodeJson(c.Request.Body, &raw); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	payload, err := common.Marshal(raw)
+	if err != nil {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	var update model.UserPolicyUpdate
+	if err := common.Unmarshal(payload, &update); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	if _, exists := raw["model_blocklist_enabled"]; !exists {
+		update.ModelBlocklistEnabled = user.ModelBlocklistEnabled
+	}
+	if _, exists := raw["model_blocklist"]; !exists {
+		update.ModelBlocklist = append([]string(nil), user.ModelBlocklist...)
+	}
+	if _, exists := raw["checkin_enabled"]; !exists {
+		update.CheckinEnabled = user.CheckinEnabled
+	}
+	if _, exists := raw["checkin_min_quota"]; !exists {
+		update.CheckinMinQuota = user.CheckinMinQuota
+	}
+	if _, exists := raw["checkin_max_quota"]; !exists {
+		update.CheckinMaxQuota = user.CheckinMaxQuota
+	}
+	if _, exists := raw["quota_cap"]; !exists {
+		update.QuotaCap = user.QuotaCap
+	}
+	if _, exists := raw["rpm_limit"]; !exists {
+		update.RpmLimit = user.RpmLimit
+	}
+	if _, exists := raw["concurrency_limit"]; !exists {
+		update.ConcurrencyLimit = user.ConcurrencyLimit
+	}
+	if _, exists := raw["stream_tps_limit"]; !exists {
+		update.StreamTpsLimit = user.StreamTpsLimit
+	}
+	if _, exists := raw["first_token_delay_ms"]; !exists {
+		update.FirstTokenDelayMs = user.FirstTokenDelayMs
+	}
+	update, err = normalizeUserPolicyUpdate(update, len(user.Groups) == 0 && strings.TrimSpace(user.Group) == "")
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.ReplaceUserPolicy(id, update); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordManageAuditFor(c, id, "user.policy.update", map[string]any{
+		"groups":                  update.Groups,
+		"primary_group":           update.PrimaryGroup,
+		"topup_group":             update.TopupGroup,
+		"model_limits_enabled":    update.ModelLimitsEnabled,
+		"model_limit_count":       len(update.ModelLimits),
+		"model_blocklist_enabled": update.ModelBlocklistEnabled,
+		"model_blocklist_count":   len(update.ModelBlocklist),
+		"rate_limits":             userRateLimitAudit(raw, &update),
+	})
+	common.ApiSuccess(c, nil)
+}
+
 func UpdateUser(c *gin.Context) {
-	var updatedUser model.User
-	err := common.DecodeJson(c.Request.Body, &updatedUser)
+	updatedUser, rawMutation, err := decodeManagedUserMutation(c)
 	if err != nil || updatedUser.Id == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
@@ -682,7 +1339,7 @@ func UpdateUser(c *gin.Context) {
 		return
 	}
 	if err := common.Validate.StructExcept(&updatedUser, "Password"); err != nil {
-		common.ApiErrorT(c, "Invalid input {{error}}", map[string]any{"error": err.Error()})
+		common.ApiError(c, userValidationError(err))
 		return
 	}
 	originUser, err := model.GetUserById(updatedUser.Id, false)
@@ -699,6 +1356,34 @@ func UpdateUser(c *gin.Context) {
 	if !canManageTargetRole(myRole, originUser.Role) {
 		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 		return
+	}
+	originPolicy := model.UserPolicyUpdate{
+		Groups:                append([]string(nil), originUser.Groups...),
+		PrimaryGroup:          originUser.Group,
+		TopupGroup:            originUser.TopupGroup,
+		ModelLimitsEnabled:    originUser.ModelLimitsEnabled,
+		ModelLimits:           append([]string(nil), originUser.ModelLimits...),
+		ModelBlocklistEnabled: originUser.ModelBlocklistEnabled,
+		ModelBlocklist:        append([]string(nil), originUser.ModelBlocklist...),
+		CheckinEnabled:        originUser.CheckinEnabled,
+		CheckinMinQuota:       originUser.CheckinMinQuota,
+		CheckinMaxQuota:       originUser.CheckinMaxQuota,
+		QuotaCap:              originUser.QuotaCap,
+		RpmLimit:              originUser.RpmLimit,
+		ConcurrencyLimit:      originUser.ConcurrencyLimit,
+		StreamTpsLimit:        originUser.StreamTpsLimit,
+		FirstTokenDelayMs:     originUser.FirstTokenDelayMs,
+	}
+	policyUpdate, err := userPolicyFromMutation(updatedUser, rawMutation, &originPolicy)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	// The membership table is authoritative. Keep EditWithTx from writing a
+	// legacy group value that could diverge from the policy transaction below.
+	updatedUser.Group = originUser.Group
+	if updatedUser.Password == "$I_LOVE_U" {
+		updatedUser.Password = "" // rollback to what it should be
 	}
 	updatePassword := updatedUser.Password != ""
 	auditParams := map[string]any{
@@ -718,8 +1403,20 @@ func UpdateUser(c *gin.Context) {
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
+		if policyUpdate != nil {
+			// Match the group -> user -> membership lock order used by group
+			// rename/delete before EditWithTx acquires the user row for writing.
+			if err := model.LockRegisteredGroupsWithTx(tx, policyUpdate.Groups...); err != nil {
+				return err
+			}
+		}
 		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
 			return err
+		}
+		if policyUpdate != nil {
+			if _, err := model.ReplaceUserPolicyWithTx(tx, updatedUser.Id, *policyUpdate); err != nil {
+				return err
+			}
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
 		authzTouched = touched
@@ -741,11 +1438,25 @@ func UpdateUser(c *gin.Context) {
 			return
 		}
 	}
-	if err := model.PublishUserAuthCache(updatedUser.Id); err != nil {
+	if policyUpdate != nil {
+		if err := model.PublishUserPolicyCache(updatedUser.Id); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if err := model.InvalidateUserTokensCache(updatedUser.Id); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	} else if err := model.PublishUserAuthCache(updatedUser.Id); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	recordManageAuditFor(c, updatedUser.Id, "user.update", auditParams)
+	recordManageAuditFor(c, updatedUser.Id, "user.update", map[string]any{
+		"username":       originUser.Username,
+		"id":             updatedUser.Id,
+		"policy_updated": policyUpdate != nil,
+		"rate_limits":    userRateLimitAudit(rawMutation, policyUpdate),
+	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -795,7 +1506,7 @@ func AdminClearUserBinding(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
-		"message": "success",
+		"message": common.TranslateMessage(c, i18n.MsgOperationSuccess),
 	})
 }
 
@@ -1018,31 +1729,34 @@ func DeleteSelf(c *gin.Context) {
 }
 
 func CreateUser(c *gin.Context) {
-	var user model.User
-	err := common.DecodeJson(c.Request.Body, &user)
+	user, rawMutation, err := decodeManagedUserMutation(c)
 	user.Username = strings.TrimSpace(user.Username)
 	if err != nil || user.Username == "" || user.Password == "" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
 	if err := common.Validate.Struct(&user); err != nil {
-		common.ApiErrorT(c, "Invalid input {{error}}", map[string]any{"error": err.Error()})
-		return
-	}
-	if !common.IsValidateRole(user.Role) {
-		common.ApiErrorT(c, "Invalid parameters")
+		common.ApiError(c, userValidationError(err))
 		return
 	}
 	if user.DisplayName == "" {
 		user.DisplayName = user.Username
+	}
+	if !common.IsValidateRole(user.Role) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
 	}
 	myRole := c.GetInt("role")
 	if user.Role >= myRole {
 		common.ApiErrorT(c, "Cannot create users with permission level equal to or higher than yourself")
 		return
 	}
+	policyUpdate, err := userPolicyFromMutation(user, rawMutation, nil)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	auditParams := map[string]any{"role": user.Role}
-	// Creating an administrator grants privilege just like promoting one.
 	if user.Role >= common.RoleAdminUser {
 		authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserCreate, service.AdminUserCreateContext{Role: user.Role})
 		if authorization == nil {
@@ -1056,11 +1770,20 @@ func CreateUser(c *gin.Context) {
 		Password:    user.Password,
 		DisplayName: user.DisplayName,
 		Role:        user.Role, // 保持管理员设置的角色
+		Group:       user.Group,
+	}
+	if policyUpdate != nil {
+		cleanUser.Group = policyUpdate.PrimaryGroup
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := cleanUser.InsertWithTx(tx, 0); err != nil {
 			return err
+		}
+		if policyUpdate != nil {
+			if _, err := model.ReplaceUserPolicyWithTx(tx, cleanUser.Id, *policyUpdate); err != nil {
+				return err
+			}
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, cleanUser.Id, cleanUser.Role, user.AdminPermissions)
 		authzTouched = touched
@@ -1076,9 +1799,21 @@ func CreateUser(c *gin.Context) {
 			return
 		}
 	}
+	if policyUpdate != nil {
+		if err := model.PublishUserPolicyCache(cleanUser.Id); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if err := model.InvalidateUserTokensCache(cleanUser.Id); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	cleanUser.FinishInsert(0)
 
 	auditParams["username"] = cleanUser.Username
+	auditParams["policy_updated"] = policyUpdate != nil
+	auditParams["rate_limits"] = userRateLimitAudit(rawMutation, policyUpdate)
 	recordManageAuditFor(c, cleanUser.Id, "user.create", auditParams)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1095,7 +1830,7 @@ func updateAdminPermissionsForUserInTx(c *gin.Context, tx *gorm.DB, userID int, 
 		return false, nil
 	}
 	if c.GetInt("role") != common.RoleRootUser {
-		return false, fmt.Errorf("only root can update admin permissions")
+		return false, errors.New(i18n.T(c, i18n.MsgUserAdminPermissionRootOnly))
 	}
 	if userRole < common.RoleAdminUser {
 		return true, authz.ClearUserAuthorizationInTx(tx, userID)
@@ -1157,7 +1892,8 @@ func ManageUser(c *gin.Context) {
 		}
 		revokedAccessTokens, err := user.Delete()
 		if err != nil {
-			common.ApiError(c, err)
+			common.SysError("failed to delete user " + strconv.Itoa(user.Id) + ": " + err.Error())
+			common.ApiErrorI18n(c, i18n.MsgDeleteFailed)
 			return
 		}
 		// 删除用户后，强制清理 Redis 中所有该用户令牌的缓存，
@@ -1324,17 +2060,27 @@ func TopUp(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	quota, err := model.Redeem(req.Key, id)
+	result, err := model.RedeemRedemptionCode(req.Key, id)
 	if err != nil {
+		// The quota cap is the user's own account state, so surfacing it leaks
+		// nothing about the redemption code itself (the code stays unused).
+		if errors.Is(err, model.ErrQuotaCapExceeded) {
+			common.ApiErrorI18n(c, i18n.MsgUserRedeemQuotaCapExceeded)
+			return
+		}
 		// 不向用户暴露兑换失败的细分原因，避免攻击者根据错误类型判断兑换码状态。
 		common.ApiErrorT(c, "Redemption failed, please try again later")
-		logger.LogError(c, common.LogText("failed to redeem key %s for user %d: %s", req.Key, id, err.Error()))
+		logger.LogError(c, common.LogText("failed to redeem a code for user %d: %s", id, err.Error()))
 		return
+	}
+	var data any = result
+	if result.Type == model.RedemptionTypeBalance {
+		data = result.Quota
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    quota,
+		"data":    data,
 	})
 }
 
@@ -1353,6 +2099,7 @@ type UpdateUserSettingRequest struct {
 	ChannelNotifyEnabled             *bool   `json:"channel_notify_enabled,omitempty"`
 	AcceptUnsetModelRatioModel       bool    `json:"accept_unset_model_ratio_model"`
 	RecordIpLog                      bool    `json:"record_ip_log"`
+	HideFromRankings                 *bool   `json:"hide_from_rankings,omitempty"`
 }
 
 func UpdateUserSetting(c *gin.Context) {
@@ -1363,8 +2110,8 @@ func UpdateUserSetting(c *gin.Context) {
 	}
 
 	// 验证预警类型
-	if req.QuotaWarningType != dto.NotifyTypeEmail && req.QuotaWarningType != dto.NotifyTypeWebhook && req.QuotaWarningType != dto.NotifyTypeBark && req.QuotaWarningType != dto.NotifyTypeGotify {
-		common.ApiErrorT(c, "Invalid warning type")
+	if req.QuotaWarningType != hostdto.NotifyTypeEmail && req.QuotaWarningType != hostdto.NotifyTypeWebhook && req.QuotaWarningType != hostdto.NotifyTypeBark && req.QuotaWarningType != hostdto.NotifyTypeGotify {
+		common.ApiErrorI18n(c, i18n.MsgSettingInvalidType)
 		return
 	}
 
@@ -1375,7 +2122,7 @@ func UpdateUserSetting(c *gin.Context) {
 	}
 
 	// 如果是webhook类型,验证webhook地址
-	if req.QuotaWarningType == dto.NotifyTypeWebhook {
+	if req.QuotaWarningType == hostdto.NotifyTypeWebhook {
 		if req.WebhookUrl == "" {
 			common.ApiErrorT(c, "Webhook URL cannot be empty")
 			return
@@ -1388,7 +2135,7 @@ func UpdateUserSetting(c *gin.Context) {
 	}
 
 	// 如果是邮件类型，验证邮箱地址
-	if req.QuotaWarningType == dto.NotifyTypeEmail && req.NotificationEmail != "" {
+	if req.QuotaWarningType == hostdto.NotifyTypeEmail && req.NotificationEmail != "" {
 		// 验证邮箱格式
 		if !strings.Contains(req.NotificationEmail, "@") {
 			common.ApiErrorT(c, "Invalid email address")
@@ -1397,7 +2144,7 @@ func UpdateUserSetting(c *gin.Context) {
 	}
 
 	// 如果是Bark类型，验证Bark URL
-	if req.QuotaWarningType == dto.NotifyTypeBark {
+	if req.QuotaWarningType == hostdto.NotifyTypeBark {
 		if req.BarkUrl == "" {
 			common.ApiErrorT(c, "Bark push URL cannot be empty")
 			return
@@ -1415,7 +2162,7 @@ func UpdateUserSetting(c *gin.Context) {
 	}
 
 	// 如果是Gotify类型，验证Gotify URL和Token
-	if req.QuotaWarningType == dto.NotifyTypeGotify {
+	if req.QuotaWarningType == hostdto.NotifyTypeGotify {
 		if req.GotifyUrl == "" {
 			common.ApiErrorT(c, "Gotify server URL cannot be empty")
 			return
@@ -1452,7 +2199,10 @@ func UpdateUserSetting(c *gin.Context) {
 	if req.QuotaWarningEnabled != nil {
 		settings.QuotaWarningEnabled = req.QuotaWarningEnabled
 	}
-	if user.Role >= common.RoleAdminUser {
+	if req.HideFromRankings != nil {
+		settings.HideFromRankings = *req.HideFromRankings
+	}
+	if c.GetInt("role") >= common.RoleAdminUser {
 		if req.UpstreamModelUpdateNotifyEnabled != nil {
 			settings.UpstreamModelUpdateNotifyEnabled = *req.UpstreamModelUpdateNotifyEnabled
 		}
@@ -1461,20 +2211,26 @@ func UpdateUserSetting(c *gin.Context) {
 		}
 	}
 
-	// 只保留所选通知方式的配置，其他方式的配置清空
-	settings.WebhookUrl, settings.WebhookSecret = "", ""
-	settings.NotificationEmail = ""
-	settings.BarkUrl = ""
-	settings.GotifyUrl, settings.GotifyToken, settings.GotifyPriority = "", "", 0
-	switch req.QuotaWarningType {
-	case dto.NotifyTypeWebhook:
+	// 如果是webhook类型,添加webhook相关设置
+	if req.QuotaWarningType == hostdto.NotifyTypeWebhook {
 		settings.WebhookUrl = req.WebhookUrl
-		settings.WebhookSecret = req.WebhookSecret
-	case dto.NotifyTypeEmail:
+		if req.WebhookSecret != "" {
+			settings.WebhookSecret = req.WebhookSecret
+		}
+	}
+
+	// 如果提供了通知邮箱，添加到设置中
+	if req.QuotaWarningType == hostdto.NotifyTypeEmail && req.NotificationEmail != "" {
 		settings.NotificationEmail = req.NotificationEmail
-	case dto.NotifyTypeBark:
+	}
+
+	// 如果是Bark类型，添加Bark URL到设置中
+	if req.QuotaWarningType == hostdto.NotifyTypeBark {
 		settings.BarkUrl = req.BarkUrl
-	case dto.NotifyTypeGotify:
+	}
+
+	// 如果是Gotify类型，添加Gotify配置到设置中
+	if req.QuotaWarningType == hostdto.NotifyTypeGotify {
 		settings.GotifyUrl = req.GotifyUrl
 		settings.GotifyToken = req.GotifyToken
 		// Gotify优先级范围0-10，超出范围则使用默认值5
@@ -1490,6 +2246,40 @@ func UpdateUserSetting(c *gin.Context) {
 		common.ApiErrorT(c, "Update failed")
 		return
 	}
+	if req.HideFromRankings != nil {
+		service.InvalidateRankingsCache()
+	}
 
 	common.ApiSuccessT(c, "Settings updated", nil)
+}
+
+// UpdateUserRadarAutoEffort replaces the caller's radar auto-effort preference.
+// It is separate from UpdateUserSetting because the payload is a nested object
+// rather than one of that endpoint's flat fields.
+func UpdateUserRadarAutoEffort(c *gin.Context) {
+	var request hostdto.RadarAutoEffortSetting
+	if err := c.ShouldBindJSON(&request); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	normalized, err := hostdto.NormalizeRadarAutoEffortSetting(request)
+	if err != nil {
+		common.ApiErrorI18n(c, i18n.MsgUserInputInvalid, map[string]any{"Error": err.Error()})
+		return
+	}
+
+	userId := c.GetInt("id")
+	user, err := model.GetUserById(userId, true)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	setting := user.GetSetting()
+	setting.RadarAutoEffort = normalized
+	if err := model.UpdateUserSetting(user.Id, setting); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgUpdateFailed)
+		return
+	}
+
+	common.ApiSuccessI18n(c, i18n.MsgSettingSaved, nil)
 }

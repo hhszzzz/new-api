@@ -18,14 +18,58 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
-import { RequestProcessing } from '@/features/request-processing'
+import { RequestPluginInstances } from '@/features/request-plugins'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/request-processing/')({
   beforeLoad: () => {
     const { auth } = useAuthStore.getState()
-    if (auth.user?.role !== ROLE.SUPER_ADMIN) throw redirect({ to: '/403' })
+    const user = auth.user
+    if (user?.role === ROLE.SUPER_ADMIN) return
+
+    const canReadPromptAudit = hasPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
+      ADMIN_PERMISSION_ACTIONS.READ
+    )
+    const canManagePromptAudit = hasPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
+      ADMIN_PERMISSION_ACTIONS.MANAGE
+    )
+    if (canReadPromptAudit || canManagePromptAudit) {
+      throw redirect({
+        to: canReadPromptAudit ? '/prompt-audit' : '/prompt-audit/settings',
+        replace: true,
+      })
+    }
+
+    const canReadDistributionRisk = hasPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK,
+      ADMIN_PERMISSION_ACTIONS.READ
+    )
+    const canManageDistributionRisk = hasPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK,
+      ADMIN_PERMISSION_ACTIONS.MANAGE
+    )
+    if (canReadDistributionRisk || canManageDistributionRisk) {
+      throw redirect({
+        to: canReadDistributionRisk
+          ? '/distribution-risk'
+          : '/distribution-risk/settings',
+        replace: true,
+      })
+    }
+
+    throw redirect({ to: '/403' })
   },
-  component: RequestProcessing,
+  component: RequestPluginInstances,
 })

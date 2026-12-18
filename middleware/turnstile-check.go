@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/gin-gonic/gin"
 )
 
@@ -16,6 +17,10 @@ var turnstileClient = &http.Client{
 	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	},
+}
+
+type turnstileCheckResponse struct {
+	Success bool `json:"success"`
 }
 
 func TurnstileCheck() gin.HandlerFunc {
@@ -28,13 +33,12 @@ func TurnstileCheck() gin.HandlerFunc {
 			return
 		}
 		token := strings.TrimSpace(c.Query("turnstile"))
-		if token == "" {
-			common.ApiErrorT(c, "Turnstile token is empty")
-			c.Abort()
-			return
-		}
-		if !verifyTurnstile(c, secret, token) {
-			common.ApiErrorT(c, "Turnstile verification failed, please refresh and try again!")
+		if token == "" || !verifyTurnstile(c, secret, token) {
+			message := i18n.T(c, i18n.MsgTurnstileVerifyFailed)
+			if token == "" {
+				message = i18n.T(c, i18n.MsgTurnstileTokenEmpty)
+			}
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": message})
 			c.Abort()
 			return
 		}
@@ -43,14 +47,10 @@ func TurnstileCheck() gin.HandlerFunc {
 }
 
 func verifyTurnstile(c *gin.Context, secret, token string) bool {
-	if strings.TrimSpace(secret) == "" || len(token) > 2048 {
+	if strings.TrimSpace(secret) == "" || len(token) > 2048 || c == nil || c.Request == nil {
 		return false
 	}
-	form := url.Values{
-		"secret":   {secret},
-		"response": {token},
-		"remoteip": {c.ClientIP()},
-	}
+	form := url.Values{"secret": {secret}, "response": {token}, "remoteip": {c.ClientIP()}}
 	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost,
 		"https://challenges.cloudflare.com/turnstile/v0/siteverify", strings.NewReader(form.Encode()))
 	if err != nil {
@@ -67,8 +67,6 @@ func verifyTurnstile(c *gin.Context, secret, token string) bool {
 		common.SysError(common.LogText("Turnstile verification returned HTTP %d", resp.StatusCode))
 		return false
 	}
-	var result struct {
-		Success bool `json:"success"`
-	}
+	var result turnstileCheckResponse
 	return common.DecodeJsonBody(io.LimitReader(resp.Body, 64<<10), &result) == nil && result.Success
 }

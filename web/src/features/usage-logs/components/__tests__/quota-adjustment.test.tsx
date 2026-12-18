@@ -63,9 +63,10 @@ vi.hoisted(() => {
 afterAll(() => vi.unstubAllGlobals())
 
 function QuotaLogPreview(props: { log: UsageLog }) {
+  // eslint-disable-next-line react/incompatible-library -- TanStack Table manages its own state; this instance is not compiler-memoized.
   const table = useReactTable({
     data: [props.log],
-    columns: useCommonLogsColumns(false, false),
+    columns: useCommonLogsColumns(false, false, false),
     getCoreRowModel: getCoreRowModel(),
   })
   const cell = table
@@ -79,7 +80,8 @@ function QuotaLogPreview(props: { log: UsageLog }) {
       {flexRender(cell.column.columnDef.cell, cell.getContext())}
       <DetailsDialog
         log={props.log}
-        isAdmin={false}
+        isAdminView={false}
+        canViewModelRoute={false}
         isRoot={false}
         open
         onOpenChange={() => undefined}

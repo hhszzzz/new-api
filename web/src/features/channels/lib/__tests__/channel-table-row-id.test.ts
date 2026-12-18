@@ -19,7 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import type { Channel } from '../../types'
-import { getChannelTableRowId, type TagRow } from '../channel-utils'
+import {
+  getChannelTableRowId,
+  type ChannelAggregateRow,
+  type TagRow,
+} from '../channel-utils'
 
 function channel(id: number): Channel {
   return { id } as Channel
@@ -38,13 +42,20 @@ describe('channel table row identity', () => {
     expect(afterUpdate).toEqual(['channel:202', 'channel:101', 'channel:303'])
   })
 
-  test('uses separate namespaces for tag and channel rows', () => {
+  test('uses separate namespaces for aggregate, tag, and channel rows', () => {
     const tagRow = {
       id: '202' as unknown as number,
       tag: '202',
       children: [channel(202)],
     } as TagRow
+    const aggregateRow = {
+      id: -202,
+      key: 'aggregate:202',
+      row_kind: 'channel_aggregate',
+      children: [channel(202)],
+    } as ChannelAggregateRow
 
+    expect(getChannelTableRowId(aggregateRow)).toBe('aggregate:202')
     expect(getChannelTableRowId(tagRow)).toBe('tag:202')
     expect(getChannelTableRowId(channel(202))).toBe('channel:202')
   })

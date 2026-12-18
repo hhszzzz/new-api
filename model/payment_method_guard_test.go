@@ -193,9 +193,9 @@ func createEpayTestOrder(t *testing.T, userId int, tradeNo string, provider stri
 func TestRechargeEpayCreditsQuotaExactlyOnce(t *testing.T) {
 	truncateTables(t)
 
-	oldQuotaPerUnit := common.QuotaPerUnit
-	common.QuotaPerUnit = 500000
-	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
+	require.NoError(t, common.SetQuotaPerUnit(500000))
+	t.Cleanup(func() { require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit)) })
 
 	user := insertUserForPaymentGuardTest(t, 501, 0)
 	order := createEpayTestOrder(t, user.Id, "EPAYTESTONCE", PaymentProviderEpay, common.TopUpStatusPending)
@@ -220,9 +220,9 @@ func TestRechargeEpayKeepsRedisAndDatabaseCreditInSync(t *testing.T) {
 	truncateTables(t)
 	useUserCacheMiniRedis(t)
 
-	oldQuotaPerUnit := common.QuotaPerUnit
-	common.QuotaPerUnit = 5
-	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
+	require.NoError(t, common.SetQuotaPerUnit(5))
+	t.Cleanup(func() { require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit)) })
 
 	user := insertUserForPaymentGuardTest(t, 502, 7)
 	require.NoError(t, populateUserCache(*user))
@@ -247,9 +247,9 @@ func TestRechargeEpayKeepsRedisAndDatabaseCreditInSync(t *testing.T) {
 func TestRechargeEpayUpdatesPaymentMethodToActual(t *testing.T) {
 	truncateTables(t)
 
-	oldQuotaPerUnit := common.QuotaPerUnit
-	common.QuotaPerUnit = 500000
-	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
+	require.NoError(t, common.SetQuotaPerUnit(500000))
+	t.Cleanup(func() { require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit)) })
 
 	user := insertUserForPaymentGuardTest(t, 503, 0)
 	order := createEpayTestOrder(t, user.Id, "EPAYTESTMETHOD", PaymentProviderEpay, common.TopUpStatusPending)
@@ -267,9 +267,9 @@ func TestRechargeEpayUpdatesPaymentMethodToActual(t *testing.T) {
 func TestRechargeEpayRejectsForeignAndNonPendingOrders(t *testing.T) {
 	truncateTables(t)
 
-	oldQuotaPerUnit := common.QuotaPerUnit
-	common.QuotaPerUnit = 500000
-	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
+	require.NoError(t, common.SetQuotaPerUnit(500000))
+	t.Cleanup(func() { require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit)) })
 
 	user := insertUserForPaymentGuardTest(t, 504, 7)
 
@@ -296,9 +296,9 @@ func TestRechargeEpayRejectsForeignAndNonPendingOrders(t *testing.T) {
 func TestRechargeEpayRejectsQuotaOverflowBeforeCompletingOrder(t *testing.T) {
 	truncateTables(t)
 
-	oldQuotaPerUnit := common.QuotaPerUnit
-	common.QuotaPerUnit = float64(common.MaxWalletQuota + 1)
-	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
+	require.NoError(t, common.SetQuotaPerUnit(float64(common.MaxWalletQuota+1)))
+	t.Cleanup(func() { require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit)) })
 
 	user := insertUserForPaymentGuardTest(t, 505, 3)
 	order := createEpayTestOrder(t, user.Id, "EPAYTESTOVERFLOW", PaymentProviderEpay, common.TopUpStatusPending)
@@ -310,9 +310,9 @@ func TestRechargeEpayRejectsQuotaOverflowBeforeCompletingOrder(t *testing.T) {
 }
 
 func TestRechargeEpayEnforcesFinalWalletQuotaLimit(t *testing.T) {
-	oldQuotaPerUnit := common.QuotaPerUnit
-	common.QuotaPerUnit = 500000
-	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
+	require.NoError(t, common.SetQuotaPerUnit(500000))
+	t.Cleanup(func() { require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit)) })
 
 	testCases := []struct {
 		name         string

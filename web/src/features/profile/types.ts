@@ -93,9 +93,39 @@ export interface UserProfile {
 export type NotifyType = 'email' | 'webhook' | 'bark' | 'gotify'
 
 /**
+ * Strategy used to pick the reasoning tier that replaces the client's own tier.
+ */
+export type RadarAutoEffortPolicy =
+  | 'highest_iq'
+  | 'iq_per_cost'
+  | 'min_iq_delta'
+
+/**
+ * Per-model switch of the radar auto-effort preference.
+ */
+export interface RadarAutoEffortModel {
+  enabled: boolean
+  /** Optional per-model strategy override. */
+  policy?: RadarAutoEffortPolicy
+}
+
+/**
+ * User preference that replaces an explicitly selected reasoning tier with the
+ * tier the model radar scores best. Keyed by radar model name.
+ */
+export interface RadarAutoEffortSetting {
+  /** User-level strategy; defaults to highest_iq when unset. */
+  policy?: RadarAutoEffortPolicy
+  /** Minimum IQ gap for the min_iq_delta strategy; defaults to 5. */
+  min_iq_delta?: number
+  models?: Record<string, RadarAutoEffortModel>
+}
+
+/**
  * Parsed user settings
  */
 export interface UserSettings {
+  record_ip_log?: boolean
   /** Notification type */
   notify_type?: NotifyType
   /** Quota warning threshold in quota units; 0 or absent uses the site default */
@@ -118,14 +148,16 @@ export interface UserSettings {
   gotify_priority?: number
   /** Accept unset model ratio model */
   accept_unset_model_ratio_model?: boolean
-  /** Record IP log */
-  record_ip_log?: boolean
   /** Receive upstream model update notifications (admin only) */
   upstream_model_update_notify_enabled?: boolean
   /** Receive channel notifications (admin only); absent means on for root only */
   channel_notify_enabled?: boolean
+  /** Omit this user's usage from the public user leaderboard. */
+  hide_from_rankings?: boolean
   /** Preferred interface/API response language */
   language?: string
+  /** Model-radar driven reasoning tier override */
+  radar_auto_effort?: RadarAutoEffortSetting
 }
 
 /**
@@ -154,6 +186,7 @@ export interface EmailBindingFlow extends AccountSecurityResult {
  * User settings update request
  */
 export interface UpdateUserSettingsRequest {
+  record_ip_log?: boolean
   notify_type?: string
   quota_warning_threshold?: number
   quota_warning_enabled?: boolean
@@ -165,9 +198,9 @@ export interface UpdateUserSettingsRequest {
   gotify_token?: string
   gotify_priority?: number
   accept_unset_model_ratio_model?: boolean
-  record_ip_log?: boolean
   upstream_model_update_notify_enabled?: boolean
   channel_notify_enabled?: boolean
+  hide_from_rankings?: boolean
 }
 
 /**

@@ -20,11 +20,14 @@ import { SystemBehaviorSection } from '../general/system-behavior-section'
 import { EmailSettingsSection } from '../integrations/email-settings-section'
 import { MonitoringSettingsSection } from '../integrations/monitoring-settings-section'
 import { WorkerSettingsSection } from '../integrations/worker-settings-section'
+import { LogDiagnosticSettingsSection } from '../maintenance/log-diagnostic-settings-section'
 import { LogSettingsSection } from '../maintenance/log-settings-section'
 import { PerformanceSection } from '../maintenance/performance-section'
 import { UpdateCheckerSection } from '../maintenance/update-checker-section'
 import type { OperationsSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { AccountPoolSettingsSection } from './account-pool-settings-section'
+import { ModelLabSettingsSection } from './model-lab-settings-section'
 
 const OPERATIONS_SECTIONS = [
   {
@@ -115,6 +118,22 @@ const OPERATIONS_SECTIONS = [
     ),
   },
   {
+    id: 'diagnostics',
+    titleKey: 'Log Diagnostics',
+    build: (settings: OperationsSettings) => (
+      <LogDiagnosticSettingsSection
+        defaultValues={{
+          'log_diagnostic_setting.record_ip':
+            settings['log_diagnostic_setting.record_ip'] ?? false,
+          'log_diagnostic_setting.record_headers':
+            settings['log_diagnostic_setting.record_headers'] ?? false,
+          'log_diagnostic_setting.extra_headers':
+            settings['log_diagnostic_setting.extra_headers'] ?? [],
+        }}
+      />
+    ),
+  },
+  {
     id: 'performance',
     titleKey: 'Performance',
     build: (settings: OperationsSettings) => (
@@ -139,6 +158,16 @@ const OPERATIONS_SECTIONS = [
         }}
       />
     ),
+  },
+  {
+    id: 'account-pool',
+    titleKey: 'Account Pool',
+    build: (_settings: OperationsSettings) => <AccountPoolSettingsSection />,
+  },
+  {
+    id: 'model-lab',
+    titleKey: 'Model Lab',
+    build: (_settings: OperationsSettings) => <ModelLabSettingsSection />,
   },
   {
     id: 'update-checker',

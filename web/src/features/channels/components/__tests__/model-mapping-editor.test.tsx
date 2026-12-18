@@ -199,6 +199,11 @@ test('a draft request with only the upstream name focuses the request field, and
     expect(requestFields[1]).toHaveFocus()
   })
   expect(screen.getByDisplayValue('up-1')).toBeVisible()
+  await waitFor(() =>
+    expect(
+      screen.getAllByRole('combobox', { name: 'Request Model Name' })[1]
+    ).toHaveFocus()
+  )
 
   view.rerender(
     <ModelMappingEditor

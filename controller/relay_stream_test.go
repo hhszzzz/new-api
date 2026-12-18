@@ -21,12 +21,24 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func setRelayKeepAliveSettingForTest(t *testing.T, enabled bool, seconds int) {
+	t.Helper()
+	handled, err := config.GlobalConfig.Update("general_setting", map[string]string{
+		"ping_interval_enabled": strconv.FormatBool(enabled),
+		"ping_interval_seconds": strconv.Itoa(seconds),
+	})
+	require.NoError(t, err)
+	require.True(t, handled)
+}
 
 func TestRelayKeepAliveDuringImagePreparation(t *testing.T) {
 	settings := operation_setting.GetGeneralSetting()
@@ -36,10 +48,10 @@ func TestRelayKeepAliveDuringImagePreparation(t *testing.T) {
 	previousFetchSettings := *fetchSettings
 	fetchSettings.AllowPrivateIp = true
 	fetchSettings.AllowedPorts = []string{"1-65535"}
-	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
+	setRelayKeepAliveSettingForTest(t, true, 1)
 	constant.CountToken, constant.GetMediaToken = true, true
 	t.Cleanup(func() {
-		settings.PingIntervalEnabled, settings.PingIntervalSeconds = previousEnabled, previousInterval
+		setRelayKeepAliveSettingForTest(t, previousEnabled, previousInterval)
 		constant.CountToken, constant.GetMediaToken = previousCount, previousMedia
 		*fetchSettings = previousFetchSettings
 	})
@@ -172,8 +184,8 @@ func TestRelayKeepAliveAcrossUpstreamRetries(t *testing.T) {
 func TestRelayKeepAlivePreservesValidationErrors(t *testing.T) {
 	settings := operation_setting.GetGeneralSetting()
 	previousEnabled := settings.PingIntervalEnabled
-	settings.PingIntervalEnabled = true
-	t.Cleanup(func() { settings.PingIntervalEnabled = previousEnabled })
+	setRelayKeepAliveSettingForTest(t, true, settings.PingIntervalSeconds)
+	t.Cleanup(func() { setRelayKeepAliveSettingForTest(t, previousEnabled, settings.PingIntervalSeconds) })
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-20250514","stream":true}`))
@@ -238,10 +250,11 @@ func TestStreamKeepAlivePreservesFastHTTPFailures(t *testing.T) {
 func TestRelayKeepAliveHonorsStreamSettings(t *testing.T) {
 	settings := operation_setting.GetGeneralSetting()
 	previousEnabled := settings.PingIntervalEnabled
+	previousInterval := settings.PingIntervalSeconds
 	previousCount, previousMedia, previousNonStreamMedia := constant.CountToken, constant.GetMediaToken, constant.GetMediaTokenNotStream
 	constant.CountToken, constant.GetMediaToken, constant.GetMediaTokenNotStream = true, true, true
 	t.Cleanup(func() {
-		settings.PingIntervalEnabled = previousEnabled
+		setRelayKeepAliveSettingForTest(t, previousEnabled, previousInterval)
 		constant.CountToken, constant.GetMediaToken, constant.GetMediaTokenNotStream = previousCount, previousMedia, previousNonStreamMedia
 	})
 	for _, test := range []struct {
@@ -254,7 +267,7 @@ func TestRelayKeepAliveHonorsStreamSettings(t *testing.T) {
 		{name: "fast streaming failure", enabled: true, stream: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			settings.PingIntervalEnabled = test.enabled
+			setRelayKeepAliveSettingForTest(t, test.enabled, previousInterval)
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			body := `{"model":"claude-sonnet-4-20250514","max_tokens":16,"stream":` + strconv.FormatBool(test.stream) + `,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"!"}}]}]}`
@@ -262,9 +275,15 @@ func TestRelayKeepAliveHonorsStreamSettings(t *testing.T) {
 			c.Request.Header.Set("Content-Type", "application/json")
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-sonnet-4-20250514")
 			Relay(c, types.RelayFormatClaude)
+			require.NotContains(t, recorder.Body.String(), ": PING")
+			if test.stream {
+				require.Equal(t, http.StatusOK, recorder.Code)
+				require.Contains(t, recorder.Header().Get("Content-Type"), "text/event-stream")
+				require.Contains(t, recorder.Body.String(), "event: error\n")
+				return
+			}
 			require.Equal(t, http.StatusInternalServerError, recorder.Code)
 			require.Contains(t, recorder.Header().Get("Content-Type"), "application/json")
-			require.NotContains(t, recorder.Body.String(), ": PING")
 			var response map[string]any
 			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 			require.Equal(t, "error", response["type"])
@@ -282,8 +301,8 @@ func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
 			require.NoError(t, helper.PingData(c))
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://provider.example")
 			common.SetContextKey(c, constant.ContextKeyUpstreamRequestOrigin, "https://provider.example")
-			apiError := types.NewErrorWithStatusCode(errors.New("upstream rejected input at https://provider.example/v1/messages"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest)
-			helper.StreamErrorData(c, format, apiError)
+			apiError := hosttypes.NewErrorWithStatusCode(errors.New("upstream rejected input at https://provider.example/v1/messages"), hosttypes.ErrorCodeBadResponseStatusCode, http.StatusBadRequest)
+			writeRelayErrorResponse(c, format, apiError, &relaycommon.RelayInfo{IsStream: true}, nil)
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
 			require.Contains(t, recorder.Body.String(), "upstream rejected input")

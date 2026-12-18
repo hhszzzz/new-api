@@ -118,6 +118,20 @@ func (p *LoadedPlugin) ConfigURLHosts(config json.RawMessage) []string {
 	return p.Meta.ConfigSchema.root.urlHosts(value, nil)
 }
 
+// ChannelConfigURLHosts returns the hosts, with their ports, of the channel's
+// non-empty channelConfig url values. Channel relay routes may name these
+// administrator-configured origins with {config.<name>}.
+func (p *LoadedPlugin) ChannelConfigURLHosts(config json.RawMessage) []string {
+	if p.Meta.ChannelConfig == nil || len(config) == 0 {
+		return nil
+	}
+	var value any
+	if err := unmarshalJSON(config, &value); err != nil {
+		return nil
+	}
+	return p.Meta.ChannelConfig.root.urlHosts(value, nil)
+}
+
 func (f *configField) urlHosts(value any, hosts []string) []string {
 	switch f.Type {
 	case "string":
@@ -179,6 +193,9 @@ func (p *LoadedPlugin) ValidateConfig(config json.RawMessage) (json.RawMessage, 
 		if validated, err = marshalJSON(value); err != nil {
 			return nil, err
 		}
+	}
+	if native, ok := p.Native.(NativeRequestPluginHandler); ok {
+		return native.ValidateConfig(validated)
 	}
 	if !p.Engine.HasExport("validateConfig") {
 		return validated, nil
@@ -464,7 +481,8 @@ func (s *ConfigSchema) KeywordFields() []string {
 // field of meta.channelConfig.
 func decodeConfigField(value gjson.Result, subject string, depth int, channel bool) (*configField, error) {
 	if depth > maxConfigSchemaDepth {
-		return nil, fmt.Errorf("%s nests deeper than %d levels", strings.SplitN(subject, ".", 2)[0], maxConfigSchemaDepth)
+		name, _, _ := strings.Cut(subject, ".")
+		return nil, fmt.Errorf("%s nests deeper than %d levels", name, maxConfigSchemaDepth)
 	}
 	if !value.IsObject() {
 		return nil, fmt.Errorf("%s must be an object", subject)

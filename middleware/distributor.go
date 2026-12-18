@@ -3,9 +3,11 @@ package middleware
 import (
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,13 +20,16 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/clientpolicy"
+	"github.com/QuantumNous/new-api/service/protocolstate"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 )
+
+var ErrChannelOutsideSchedule = errors.New("channel is outside its scheduled availability")
 
 type ModelRequest struct {
 	Model string `json:"model"`
@@ -36,7 +41,7 @@ func Distribute() func(c *gin.Context) {
 		var channel *model.Channel
 		defer func() {
 			if c.Writer.Status() >= 400 {
-				service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("request rejected"), types.ErrorCodeInvalidRequest, c.Writer.Status(), types.ErrOptionWithSkipRetry()))
+				service.RecordRequestPolicyTermination(c, hosttypes.NewErrorWithStatusCode(errors.New("request rejected"), hosttypes.ErrorCodeInvalidRequest, c.Writer.Status(), hosttypes.ErrOptionWithSkipRetry()))
 			}
 		}()
 		requestPath := common.NormalizeRelayPath(c.Request.URL.Path)
@@ -46,98 +51,330 @@ func Distribute() func(c *gin.Context) {
 			RequestPath: requestPath,
 		})
 		service.AppendTaskPluginIdentityFilter(c, c.GetString("expected_task_plugin_key"))
+		channelId, ok := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId)
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
 		if err != nil {
-			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
+			abortWithProtocolMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
-		_, pinned, _ := constraints.ResolvedPin()
-		if !pinned {
-			// Select a channel for the user
-			// check token model mapping
-			modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
-			if modelLimitEnable {
-				s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
-				if !ok {
-					// token model limit is empty, all models are not allowed
-					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenNoModelAccess))
-					return
-				}
-				var tokenModelLimit map[string]bool
-				tokenModelLimit, ok = s.(map[string]bool)
-				if !ok {
-					tokenModelLimit = map[string]bool{}
-				}
-				if !TokenModelLimitAllows(tokenModelLimit, modelRequest.Model) {
-					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": modelRequest.Model}))
+		if modelRequest.Model != "" {
+			matchName := ratio_setting.FormatMatchingModelName(modelRequest.Model)
+			if common.GetContextKeyBool(c, constant.ContextKeyUserModelLimitEnabled) {
+				allowed, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyUserModelLimit)
+				if !allowed[matchName] {
+					abortWithProtocolMessage(
+						c,
+						http.StatusNotFound,
+						i18n.T(c, i18n.MsgDistributorModelNotAccessible),
+						hosttypes.ErrorCodeModelNotFound,
+					)
 					return
 				}
 			}
-
-			if shouldSelectChannel {
-				if modelRequest.Model == "" {
-					abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
+			if common.GetContextKeyBool(c, constant.ContextKeyUserModelBlocklistEnabled) {
+				blocked, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyUserModelBlocklist)
+				if blocked[matchName] {
+					abortWithProtocolMessage(
+						c,
+						http.StatusNotFound,
+						i18n.T(c, i18n.MsgDistributorModelNotAccessible),
+						hosttypes.ErrorCodeModelNotFound,
+					)
 					return
 				}
-				// check path is /pg/chat/completions
-				if strings.HasPrefix(c.Request.URL.Path, "/pg/chat/completions") {
-					usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
-					playgroundRequest := &dto.PlayGroundRequest{}
-					err = common.UnmarshalBodyReusable(c, playgroundRequest)
-					if err != nil {
-						abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidPlayground, map[string]any{"Error": err.Error()}))
-						return
-					}
-					if playgroundRequest.Group != "" {
-						if !service.GroupInUserUsableGroups(usingGroup, playgroundRequest.Group) && playgroundRequest.Group != usingGroup {
-							abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
-							return
-						}
-						common.SetContextKey(c, constant.ContextKeyUsingGroup, playgroundRequest.Group)
-					}
+			}
+			if common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
+				allowed, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
+				if !TokenModelLimitAllows(allowed, modelRequest.Model) {
+					abortWithProtocolMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": modelRequest.Model}))
+					return
 				}
 			}
 		}
-		if pinned || shouldSelectChannel {
-			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
-			var selectErr *service.ChannelSelectError
-			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned {
-				if selected, ok := value.(taskPluginEndpointSelection); ok && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {
-					if matches, _ := model.ChannelSatisfiesFilters(selected.Channel, modelRequest.Model, constraints.Filters); matches {
-						channel = selected.Channel
-					}
-				}
+		userGroups := common.GetContextKeyStringSlice(c, constant.ContextKeyUserGroups)
+		usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+		if usingGroup == "" && len(userGroups) > 0 {
+			usingGroup = userGroups[0]
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, usingGroup)
+		}
+		if shouldSelectChannel && strings.HasPrefix(c.Request.URL.Path, "/pg/chat/completions") {
+			playgroundRequest := &dto.PlayGroundRequest{}
+			err = common.UnmarshalBodyReusable(c, playgroundRequest)
+			if err != nil {
+				abortWithProtocolMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidPlayground, map[string]any{"Error": err.Error()}))
+				return
 			}
-			if channel == nil {
-				channel, _, selectErr = service.SelectChannelForRequest(c, modelRequest.Model, &service.RetryParam{
-					Ctx:         c,
-					ModelName:   modelRequest.Model,
-					TokenGroup:  usingGroup,
-					RequestPath: requestPath,
-					Retry:       common.GetPointer(0),
-				})
+			if playgroundRequest.Group != "" {
+				if !service.GroupInUserUsableGroupsForGroups(userGroups, playgroundRequest.Group) {
+					abortWithProtocolMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
+					return
+				}
+				usingGroup = playgroundRequest.Group
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, usingGroup)
 			}
-			if selectErr != nil {
-				if selectErr.FilterKind == taskdto.FilterTaskPluginIdentity {
-					logTaskPluginChannelDecision(c, selectErr.Channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
-				}
-				message := selectErr.Message
-				if selectErr.NoAvailableChannel {
-					message = noAvailableChannelMessage(c, usingGroup, modelRequest.Model, selectErr.MessageID)
-				} else if selectErr.MessageID != "" {
-					message = i18n.T(c, selectErr.MessageID, selectErr.Params)
-				}
-				abortWithOpenAiMessage(c, selectErr.StatusCode, message, selectErr.Code)
+		}
+		if usingGroup != "auto" && !groupAllowsRequestClient(c, usingGroup) {
+			abortWithProtocolMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
+			return
+		}
+
+		// Resolve the user-specific route before channel selection so every
+		// configured user receives strict target-model/channel-pool selection.
+		_, hasResolvedPin, _ := constraints.ResolvedPin()
+		if (shouldSelectChannel || ok || hasResolvedPin) && modelRequest.Model != "" {
+			if _, routeErr := applyUserModelRoute(c, modelRequest.Model, usingGroup); routeErr != nil {
+				abortWithProtocolMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorUserModelRouteUnavailable))
 				return
 			}
 		}
+		var protocolBinding *protocolstate.SelectionBinding
+		if shouldSelectChannel && modelRequest.Model != "" {
+			storage, storageErr := common.GetBodyStorage(c)
+			if storageErr != nil {
+				abortWithProtocolMessage(c, http.StatusBadRequest, storageErr.Error(), hosttypes.ErrorCodeInvalidRequest)
+				return
+			}
+			body, bytesErr := storage.Bytes()
+			if bytesErr != nil {
+				abortWithProtocolMessage(c, http.StatusBadRequest, bytesErr.Error(), hosttypes.ErrorCodeInvalidRequest)
+				return
+			}
+			protocolBinding, err = protocolstate.ResolveSelectionBinding(c, c.Request.URL.Path, modelRequest.Model, body)
+			if err != nil {
+				abortWithProtocolMessage(c, http.StatusBadRequest, err.Error(), hosttypes.ErrorCodeInvalidRequest)
+				return
+			}
+			if protocolBinding != nil {
+				common.SetContextKey(c, constant.ContextKeyProtocolStateBinding, protocolBinding)
+			}
+		}
+		if pin, found, overridden := constraints.ResolvedPin(); found {
+			for _, lost := range overridden {
+				logger.LogWarn(c, fmt.Sprintf(
+					"channel pin overridden: winning_source=%s winning_channel_id=%d overridden_source=%s overridden_channel_id=%d",
+					pin.Source, pin.ChannelId, lost.Source, lost.ChannelId,
+				))
+			}
+			channel, err = model.CacheGetChannel(pin.ChannelId)
+			if err != nil {
+				if pin.Source == taskdto.PinSourceOriginTask {
+					abortWithProtocolMessage(c, http.StatusBadRequest, "origin_task_channel_disabled", hosttypes.ErrorCode("origin_task_channel_disabled"))
+				} else {
+					abortWithProtocolMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidChannelId))
+				}
+				return
+			}
+			if channel.Status != common.ChannelStatusEnabled || !channel.IsSchedulableAt(time.Now()) {
+				if pin.Source == taskdto.PinSourceOriginTask {
+					abortWithProtocolMessage(c, http.StatusBadRequest, "origin_task_channel_disabled", hosttypes.ErrorCode("origin_task_channel_disabled"))
+				} else {
+					abortWithProtocolMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelDisabled))
+				}
+				return
+			}
+			if allowed, kind := model.ChannelSatisfiesFilters(channel, modelRequest.Model, constraints.Filters); !allowed {
+				if kind == taskdto.FilterTaskPluginIdentity {
+					logTaskPluginChannelDecision(c, channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
+				}
+				abortWithProtocolMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorNoAvailableChannel, map[string]any{
+					"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
+					"Model": modelRequest.Model,
+				}), hosttypes.ErrorCode(kind))
+				return
+			}
+			if err := validateSelectedRouteChannel(c, channel, c.Request.URL.Path); err != nil {
+				abortWithProtocolMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelOutsideUserRoute))
+				return
+			}
+		} else if ok {
+			id, err := strconv.Atoi(channelId.(string))
+			if err != nil {
+				abortWithProtocolMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidChannelId))
+				return
+			}
+			channel, err = model.GetChannelById(id, true)
+			if err != nil {
+				abortWithProtocolMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidChannelId))
+				return
+			}
+			if !channel.IsSchedulableAt(time.Now()) {
+				abortWithProtocolMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelDisabled))
+				return
+			}
+			if err := validateSelectedRouteChannel(c, channel, c.Request.URL.Path); err != nil {
+				abortWithProtocolMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelOutsideUserRoute))
+				return
+			}
+		} else {
+			// Select a channel for the user.
+			if shouldSelectChannel {
+				if modelRequest.Model == "" {
+					abortWithProtocolMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
+					return
+				}
+				selectionModel := routeSelectionModel(c, modelRequest.Model)
+				selectionGroup := routeSelectionGroup(c, usingGroup)
+				candidateFilter := BuildChannelCandidateFilter(c, selectionModel, selectionGroup)
+				candidateClassifier := BuildChannelCandidateClassifier(c, selectionModel, selectionGroup)
+				if protocolBinding != nil && protocolBinding.ChannelID > 0 {
+					bound, boundErr := model.CacheGetChannel(protocolBinding.ChannelID)
+					if boundErr == nil && bound != nil && bound.IsSchedulableAt(time.Now()) &&
+						(candidateFilter == nil || candidateFilter(bound)) &&
+						channelMatchesCandidateClassifier(bound, candidateClassifier) &&
+						channelSupportsRequestPath(bound, requestPath, selectionModel) &&
+						channelPassesFilters(bound, selectionModel, constraints.Filters) {
+						resolvedGroup, groupUsable := resolveAffinitySelectionGroup(c, selectionGroup, selectionModel, bound.Id)
+						if routeChannelAllowed(c, bound.Id) && groupUsable {
+							channel = bound
+							commitRouteSelectionGroup(c, selectionGroup, resolvedGroup)
+						}
+					}
+				}
+				if channel == nil {
+					if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists {
+						if selected, ok := value.(taskPluginEndpointSelection); ok &&
+							selected.Model == modelRequest.Model && selected.Channel != nil &&
+							selected.Model == selectionModel && selected.Channel.IsSchedulableAt(time.Now()) &&
+							(candidateFilter == nil || candidateFilter(selected.Channel)) &&
+							channelMatchesCandidateClassifier(selected.Channel, candidateClassifier) &&
+							channelSupportsRequestPath(selected.Channel, requestPath, selectionModel) &&
+							channelPassesFilters(selected.Channel, selectionModel, constraints.Filters) &&
+							routeChannelAllowed(c, selected.Channel.Id) {
+							resolvedGroup, groupUsable := resolveAffinitySelectionGroup(c, selectionGroup, selectionModel, selected.Channel.Id)
+							if groupUsable {
+								channel = selected.Channel
+								commitRouteSelectionGroup(c, selectionGroup, resolvedGroup)
+							}
+						}
+					}
+				}
+				if channel == nil {
+					var selectErr *service.ChannelSelectError
+					channel, _, selectErr = service.SelectChannelForRequest(c, selectionModel, &service.RetryParam{
+						Ctx: c, ModelName: selectionModel, TokenGroup: selectionGroup,
+						RequestPath: requestPath, AllowedChannelIds: routeSelectionChannelIds(c),
+						AllowedGroups: routeSelectionExecutionGroups(c), CandidateFilter: candidateFilter,
+						CandidateClassifier: candidateClassifier, Retry: common.GetPointer(0),
+						ClientGroupFilter: func(candidateGroup string) bool {
+							return RequestPluginGroupAllowsClient(c, candidateGroup, selectionModel, "")
+						},
+						ClientChannelFilter: func(candidateGroup string, candidate *model.Channel) bool {
+							return RequestPluginChannelAllowsClient(c, candidate, candidateGroup, selectionModel, "")
+						},
+					})
+					if selectErr != nil {
+						message := selectErr.Message
+						if selectErr.MessageID != "" {
+							message = i18n.T(c, selectErr.MessageID, selectErr.Params)
+						}
+						if selectErr.NoAvailableChannel {
+							message = noAvailableChannelMessage(c, usingGroup, modelRequest.Model, selectErr.MessageID)
+						}
+						if selectErr.FilterKind == taskdto.FilterTaskPluginIdentity {
+							logTaskPluginChannelDecision(c, selectErr.Channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
+						}
+						abortWithProtocolMessage(c, selectErr.StatusCode, message, selectErr.Code)
+						return
+					}
+				}
+
+			}
+		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
+		if channel != nil {
+			if allowed, kind := model.ChannelSatisfiesFilters(channel, modelRequest.Model, constraints.Filters); !allowed {
+				if kind == taskdto.FilterTaskPluginIdentity {
+					logTaskPluginChannelDecision(c, channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
+				}
+				abortWithProtocolMessage(c, http.StatusServiceUnavailable, noAvailableChannelMessage(c, common.GetContextKeyString(c, constant.ContextKeyUsingGroup), modelRequest.Model, i18n.MsgDistributorNoAvailableChannel), hosttypes.ErrorCodeModelNotFound)
+				return
+			}
+			if setupErr := SetupContextForSelectedChannel(c, channel, modelRequest.Model, true); setupErr != nil {
+				abortWithProtocolMessage(c, setupErr.StatusCode, setupErr.Error(), setupErr.GetErrorCode())
+				return
+			}
+		}
+		// Prompt inspection runs after channel selection so a channel-level
+		// exemption can apply to automatically routed requests too. It still runs
+		// before the handler, so no inspected prompt reaches the upstream provider.
+		promptAuditCleanup, promptAuditAllowed := inspectPromptBeforeDistribution(c, modelRequest)
+		if promptAuditCleanup != nil {
+			defer promptAuditCleanup()
+		}
+		if !promptAuditAllowed {
+			return
+		}
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)
 		}
 	}
+}
+
+func channelPassesFilters(channel *model.Channel, modelName string, filters []taskdto.ChannelFilter) bool {
+	allowed, _ := model.ChannelSatisfiesFilters(channel, modelName, filters)
+	return allowed
+}
+
+func channelMatchesCandidateClassifier(channel *model.Channel, classifier model.ChannelCandidateClassifier) bool {
+	if channel == nil {
+		return false
+	}
+	if classifier == nil {
+		return true
+	}
+	class := classifier(channel)
+	return class == model.ChannelCandidateNative || class == model.ChannelCandidateConvertible
+}
+
+// resolveAffinitySelectionGroup preserves cross-group selection semantics for an
+// affinity hit. Multi-group routes use their configured order; ordinary auto
+// tokens use the user's usable auto groups.
+func resolveAffinitySelectionGroup(c *gin.Context, selectionGroup, selectionModel string, channelId int) (string, bool) {
+	if selectionGroup != "auto" {
+		return selectionGroup, groupAllowsRequestClient(c, selectionGroup) && model.IsChannelEnabledForGroupModel(selectionGroup, selectionModel, channelId)
+	}
+
+	selectionGroups := routeSelectionExecutionGroups(c)
+	if len(selectionGroups) > 0 {
+		for _, group := range selectionGroups {
+			if groupAllowsRequestClient(c, group) && model.IsChannelEnabledForGroupModel(group, selectionModel, channelId) {
+				return group, true
+			}
+		}
+		return "", false
+	}
+
+	userGroups := common.GetContextKeyStringSlice(c, constant.ContextKeyUserGroups)
+	if len(userGroups) == 0 {
+		if userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup); userGroup != "" {
+			userGroups = []string{userGroup}
+		}
+	}
+	for _, group := range service.GetRequestAutoGroupsForGroups(c, userGroups) {
+		if groupAllowsRequestClient(c, group) && model.IsChannelEnabledForGroupModel(group, selectionModel, channelId) {
+			return group, true
+		}
+	}
+	return "", false
+}
+
+// channelSupportsRequestPath reports whether a channel can serve the request path.
+// Only Advanced Custom (type 58) channels are path-checked; all other channel types
+// always pass. A type-58 channel is usable only when one of its routes matches.
+func channelSupportsRequestPath(channel *model.Channel, requestPath string, requestModel string) bool {
+	if channel == nil {
+		return false
+	}
+	if channel.Type != constant.ChannelTypeAdvancedCustom {
+		return true
+	}
+	config := channel.GetOtherSettings().AdvancedCustom
+	if config == nil {
+		return false
+	}
+	_, matched := channel.MatchAdvancedCustomRoute(requestPath, requestModel, config)
+	return matched
 }
 
 // noAvailableChannelMessage logs candidate plugin keys under the request ID.
@@ -178,7 +415,6 @@ func channelMatchesExpectedTaskPlugin(c *gin.Context, channel *model.Channel, ex
 	if channel.Type == constant.ChannelTypeTaskPlugin || channel.Type == constant.ChannelTypeNewAPI {
 		return channel.GetSetting().BindsTaskPlugin(expected)
 	}
-
 	if c == nil {
 		return false
 	}
@@ -443,11 +679,11 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 			}
 			midjourneyModel, mjErr, success := service.GetMjRequestModel(relayMode, &midjourneyRequest)
 			if mjErr != nil {
-				return nil, false, fmt.Errorf("%s", mjErr.Description)
+				return nil, false, errors.New(i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": mjErr.Description}))
 			}
 			if midjourneyModel == "" {
 				if !success {
-					return nil, false, fmt.Errorf("%s", i18n.T(c, i18n.MsgDistributorInvalidParseModel))
+					return nil, false, errors.New(i18n.T(c, i18n.MsgDistributorInvalidParseModel))
 				} else {
 					// task fetch, task fetch by condition, notify
 					shouldSelectChannel = false
@@ -456,10 +692,27 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 			modelRequest.Model = midjourneyModel
 		}
 		c.Set("relay_mode", relayMode)
+	} else if strings.Contains(c.Request.URL.Path, "/suno/") {
+		relayMode := relayconstant.Path2RelaySuno(c.Request.Method, c.Request.URL.Path)
+		if relayMode == relayconstant.RelayModeSunoFetch ||
+			relayMode == relayconstant.RelayModeSunoFetchByID {
+			shouldSelectChannel = false
+		} else {
+			modelName := service.CoverTaskActionToModelName(constant.TaskPlatformSuno, c.Param("action"))
+			modelRequest.Model = modelName
+		}
+		c.Set("platform", string(constant.TaskPlatformSuno))
+		c.Set("relay_mode", relayMode)
 	} else if strings.Contains(c.Request.URL.Path, "/v1/videos/") && strings.HasSuffix(c.Request.URL.Path, "/remix") {
 		relayMode := relayconstant.RelayModeVideoSubmit
 		c.Set("relay_mode", relayMode)
 		shouldSelectChannel = false
+		// Remix requests do not carry a model. Read the trusted origin task
+		// before the model-limit check so a user's allowlist cannot be bypassed.
+		modelRequest.Model, err = getTaskOriginModelName(c)
+		if err != nil {
+			return nil, false, err
+		}
 	} else if strings.Contains(c.Request.URL.Path, "/v1/videos") {
 		//curl https://api.openai.com/v1/videos \
 		//  -H "Authorization: Bearer $OPENAI_API_KEY" \
@@ -479,7 +732,10 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		} else if c.Request.Method == http.MethodGet {
 			relayMode = relayconstant.RelayModeVideoFetchByID
 			shouldSelectChannel = false
-			modelRequest.Model = getTaskOriginModelName(c)
+			modelRequest.Model, err = getTaskOriginModelName(c)
+			if err != nil {
+				return nil, false, err
+			}
 		}
 		c.Set("relay_mode", relayMode)
 	} else if strings.Contains(c.Request.URL.Path, "/v1/video/generations") {
@@ -494,7 +750,10 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		} else if c.Request.Method == http.MethodGet {
 			relayMode = relayconstant.RelayModeVideoFetchByID
 			shouldSelectChannel = false
-			modelRequest.Model = getTaskOriginModelName(c)
+			modelRequest.Model, err = getTaskOriginModelName(c)
+			if err != nil {
+				return nil, false, err
+			}
 		}
 		if _, ok := c.Get("relay_mode"); !ok {
 			c.Set("relay_mode", relayMode)
@@ -580,6 +839,9 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		common.SetContextKey(c, constant.ContextKeyTokenGroup, modelRequest.Group)
 	}
 
+	if strings.HasPrefix(c.Request.URL.Path, "/v1/responses/compact") && modelRequest.Model != "" {
+		modelRequest.Model = ratio_setting.WithCompactModelSuffix(modelRequest.Model)
+	}
 	return &modelRequest, shouldSelectChannel, nil
 }
 
@@ -601,36 +863,55 @@ func TokenModelLimitAllows(limit map[string]bool, model string) bool {
 // 当 token 启用「可用模型限制」时，下游 modelLimitEnable 校验会因
 // modelRequest.Model 为空而误报 "This token has no access to model"。
 // 从已存储的任务记录中回填 OriginModelName 即可让校验走在正确的模型上。
-func getTaskOriginModelName(c *gin.Context) string {
-	if !common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
-		return ""
+func getTaskOriginModelName(c *gin.Context) (string, error) {
+	isRemix := strings.Contains(c.Request.URL.Path, "/v1/videos/") && strings.HasSuffix(c.Request.URL.Path, "/remix")
+	if !isRemix && !common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) &&
+		!common.GetContextKeyBool(c, constant.ContextKeyUserModelLimitEnabled) &&
+		!common.GetContextKeyBool(c, constant.ContextKeyUserModelBlocklistEnabled) {
+		return "", nil
 	}
 
 	taskId := c.Param("task_id")
 	if taskId == "" {
-		return ""
+		taskId = c.Param("video_id")
+	}
+	if taskId == "" {
+		// jimeng adapter
+		taskId = c.GetString("task_id")
+	}
+	if taskId == "" {
+		return "", nil
 	}
 
 	userId := c.GetInt("id")
-	if task, exist, err := model.GetByTaskId(userId, taskId); err == nil && exist && task != nil {
-		return task.Properties.OriginModelName
+	if task, exist, err := model.GetByTaskId(userId, taskId); err != nil {
+		return "", err
+	} else if exist && task != nil {
+		return task.Properties.OriginModelName, nil
 	}
-	return ""
+	return "", nil
 }
 
-func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, modelName string) *types.NewAPIError {
+func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, modelName string, enforceSchedule bool) *hosttypes.NewAPIError {
 	c.Set("original_model", modelName) // for retry
 	expectedPlugin := c.GetString("expected_task_plugin_key")
 	if channel == nil {
 		logTaskPluginChannelDecision(c, nil, modelName, "channel_rejected", "nil_channel")
-		return types.NewError(errors.New("channel is nil"), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		return hosttypes.NewError(errors.New("channel is nil"), hosttypes.ErrorCodeGetChannelFailed, hosttypes.ErrOptionWithSkipRetry())
+	}
+	if enforceSchedule && !channel.Schedule.IsAvailableAt(time.Now()) {
+		return hosttypes.NewErrorWithStatusCode(
+			ErrChannelOutsideSchedule,
+			hosttypes.ErrorCodeGetChannelFailed,
+			http.StatusServiceUnavailable,
+		)
 	}
 	if expectedPlugin != "" && !channelMatchesExpectedTaskPlugin(c, channel, expectedPlugin) {
 		logTaskPluginChannelDecision(c, channel, modelName, "channel_rejected", "identity_mismatch")
-		return types.NewError(
+		return hosttypes.NewError(
 			errors.New("selected channel does not match the pinned task plugin"),
-			types.ErrorCodeGetChannelFailed,
-			types.ErrOptionWithSkipRetry(),
+			hosttypes.ErrorCodeGetChannelFailed,
+			hosttypes.ErrOptionWithSkipRetry(),
 		)
 	}
 	if index, matched := pinnedEndpointCandidateForChannel(c, channel, expectedPlugin); matched {
@@ -672,6 +953,49 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 			)
 		}
 	}
+	selectionModel := routeSelectionModel(c, modelName)
+	selectionGroup := routeSelectionGroup(c, common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
+	if selectionGroup == "auto" {
+		resolvedGroup := common.GetContextKeyString(c, constant.ContextKeyAutoGroup)
+		if resolvedGroup != "" && (!groupAllowsRequestClient(c, resolvedGroup) ||
+			!model.IsChannelEnabledForGroupModel(resolvedGroup, selectionModel, channel.Id)) {
+			resolvedGroup = ""
+		}
+		if resolvedGroup == "" {
+			var groupUsable bool
+			resolvedGroup, groupUsable = resolveAffinitySelectionGroup(c, "auto", selectionModel, channel.Id)
+			if !groupUsable {
+				return hosttypes.NewErrorWithStatusCode(
+					fmt.Errorf("selected channel is not available in an allowed auto group"),
+					hosttypes.ErrorCodeInvalidRequest,
+					http.StatusForbidden,
+					hosttypes.ErrOptionWithSkipRetry(),
+				)
+			}
+		}
+		commitRouteSelectionGroup(c, "auto", resolvedGroup)
+		selectionGroup = resolvedGroup
+	}
+	if selectionGroup != "" && !groupAllowsRequestClient(c, selectionGroup) {
+		return hosttypes.NewErrorWithStatusCode(
+			fmt.Errorf("group %s does not accept requests from %s", selectionGroup, clientpolicy.DisplayName(requestClient(c))),
+			hosttypes.ErrorCodeInvalidRequest,
+			http.StatusForbidden,
+			hosttypes.ErrOptionWithSkipRetry(),
+		)
+	}
+	if err := applySelectedChannelCompatibility(c, channel, selectionModel); err != nil {
+		return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeInvalidRequest, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
+	}
+	// A retry reuses the Gin context. Clear provider-specific values before
+	// installing the newly selected channel so URL, header, and adaptor state
+	// cannot leak from the previous attempt.
+	common.SetContextKey(c, constant.ContextKeyChannelOrganization, "")
+	common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, 0)
+	c.Set("api_version", "")
+	c.Set("region", "")
+	c.Set("plugin", "")
+	c.Set("bot_id", "")
 	common.SetContextKey(c, constant.ContextKeyChannelId, channel.Id)
 	common.SetContextKey(c, constant.ContextKeyChannelName, channel.Name)
 	common.SetContextKey(c, constant.ContextKeyChannelType, channel.Type)
@@ -685,7 +1009,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 		generation := jsplugin.DefaultRegistry.Generation()
 		if plugin, ok := generation.Get(channel.GetSetting().TaskPluginKey); ok && plugin.Meta.HasProviderPart() {
 			providerPlugin = jsplugin.PinnedPlugin{Generation: generation, Plugin: plugin}
-			otherSettings.AdvancedCustom = plugin.Meta.ChannelRelayConfig(plugin.ChannelConfigFor(otherSettings.PluginConfig), otherSettings.PluginRoutes)
+			otherSettings.AdvancedCustom = model.ChannelRelayConfigFromPlugin(plugin, otherSettings.PluginConfig, otherSettings.PluginRoutes)
 		}
 	}
 	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, otherSettings)
@@ -715,7 +1039,8 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyChannelModelMapping, channel.GetModelMapping())
 	common.SetContextKey(c, constant.ContextKeyChannelStatusCodeMapping, channel.GetStatusCodeMapping())
 
-	key, index, newAPIError := channel.GetNextEnabledKey()
+	selectedGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	key, index, newAPIError := channel.GetNextEnabledKeyForModel(selectedGroup, modelName, time.Now())
 	if newAPIError != nil {
 		return newAPIError
 	}

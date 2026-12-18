@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Download } from 'lucide-react'
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -33,15 +33,18 @@ import { getTaskPlugin } from '../api'
 import {
   findMarketplaceVersion,
   marketplaceSourceKind,
+  resolvePluginSourceUrl,
   type InstallState,
 } from '../lib/marketplace'
 import {
-  downloadMarketplaceRelease,
   installMarketplaceRelease,
   invalidateMarketplaceInstalls,
   marketplaceErrorMessage,
 } from '../lib/marketplace-install'
 import { toastPluginChange } from '../lib/plugin-change-toast'
+import { fetchPluginIconDataUri } from '../lib/plugin-icon-file'
+import { readPluginSourceParts } from '../lib/plugin-meta-preview'
+import { computeSourceSha256, fetchPluginSourceText } from '../lib/plugin-url'
 import type { MarketplacePlugin, MarketplaceSource } from '../types'
 import { CommunityPluginReach } from './community-plugin-reach'
 import { JavaScriptViewer } from './javascript-viewer'
@@ -114,11 +117,63 @@ function MarketplaceInstallContent(
     enabled: Boolean(entry),
     retry: false,
     meta: { errorToast: false },
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!entry) throw new Error('missing marketplace entry')
-      return downloadMarketplaceRelease(target.source, target.plugin, entry)
+      const url = resolvePluginSourceUrl(target.source.index_url, entry.path)
+      if (!url) {
+        throw new Error(
+          t('The source gives an invalid address for this plugin.')
+        )
+      }
+      const text = await fetchPluginSourceText(url, undefined, signal)
+      // Computed for display only. The upload request carries the index hash and
+      // the server re-hashes what it received, so a tampered browser cannot pass
+      // a mismatched source off as verified.
+      const digest = await computeSourceSha256(text)
+      return { url, text, digest }
     },
   })
+
+  // The logo is cosmetic and must not hold the verified plugin source or
+  // install action behind a slow third-party file host.
+  const iconQuery = useQuery({
+    queryKey: [
+      'task-plugin-marketplace-icon',
+      target.source.index_url,
+      pluginKey,
+      target.plugin.iconFile?.path,
+      target.plugin.iconFile?.sha256,
+    ],
+    enabled: Boolean(target.plugin.iconFile),
+    retry: false,
+    meta: { errorToast: false },
+    queryFn: async ({ signal }) => {
+      const iconFile = target.plugin.iconFile
+      if (!iconFile) return null
+      const url = resolvePluginSourceUrl(target.source.index_url, iconFile.path)
+      if (!url) return null
+      return fetchPluginIconDataUri(url, {
+        sha256: iconFile.sha256,
+        signal,
+      })
+    },
+  })
+
+  const sourceParts = useMemo(
+    () =>
+      sourceQuery.data
+        ? readPluginSourceParts(sourceQuery.data.text)
+        : undefined,
+    [sourceQuery.data]
+  )
+  // The marketplace index is untrusted metadata. Do not promise that a plugin
+  // lacks channel credentials until its downloaded source confirms its hooks.
+  const requestProcessingOnly = Boolean(
+    sourceQuery.data &&
+    sourceParts?.transform &&
+    !sourceParts.task &&
+    !sourceParts.provider
+  )
 
   // The installed source is the diff baseline for an upgrade.
   const installedQuery = useQuery({
@@ -138,7 +193,10 @@ function MarketplaceInstallContent(
       ) {
         throw new Error('source not fetched')
       }
-      return installMarketplaceRelease(target.source, entry, sourceQuery.data)
+      return installMarketplaceRelease(target.source, entry, {
+        ...sourceQuery.data,
+        icon: iconQuery.data ?? null,
+      })
     },
     onSettled: () => invalidateMarketplaceInstalls(queryClient, [pluginKey]),
     onSuccess: (detail) => {
@@ -203,7 +261,7 @@ function MarketplaceInstallContent(
           <PluginIcon
             plugin={{
               ...target.plugin,
-              iconSrc: sourceQuery.data?.icon ?? undefined,
+              iconSrc: iconQuery.data ?? undefined,
             }}
             size={36}
           />
@@ -388,26 +446,28 @@ function MarketplaceInstallContent(
         </TabsContent>
       </Tabs>
 
-      {sourceKind === 'official' && (
-        <Alert className='border-amber-500/20 bg-amber-500/5 py-2 [&>svg]:text-amber-600 dark:[&>svg]:text-amber-400'>
-          <AlertTriangle />
-          <AlertDescription className='text-foreground/80 text-xs leading-relaxed'>
-            {t(
-              'Plugins can access channel credentials. Review the source and differences before installing.'
-            )}
-          </AlertDescription>
-        </Alert>
-      )}
       <PluginIntegrityCheck
         compact
         expected={entry?.sha256}
         digest={sourceQuery.data?.digest}
         isLoading={sourceQuery.isFetching}
       />
+      <Alert className='border-amber-500/20 bg-amber-500/5 py-2 [&>svg]:text-amber-600 dark:[&>svg]:text-amber-400'>
+        <AlertTriangle />
+        <AlertDescription className='text-foreground/80 text-xs leading-relaxed'>
+          {requestProcessingOnly
+            ? t(
+                'Request processing plugins can read or modify request data. They do not receive channel credentials.'
+              )
+            : t(
+                'Plugins can access channel credentials. Review the source and differences before installing.'
+              )}
+        </AlertDescription>
+      </Alert>
       {sourceKind === 'community' && (
         <p className='text-muted-foreground text-xs'>
           {t(
-            'Installing sends the plugin name, its version and a random ID of this gateway to newapi.ai to count installs.'
+            'Installing sends the plugin key, its version and a random ID of this gateway to newapi.ai, or to newapi.pro if newapi.ai cannot be reached, to count installs.'
           )}
         </p>
       )}

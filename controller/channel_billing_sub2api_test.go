@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -153,7 +154,8 @@ func TestUpdateStandardChannelBalanceRoutesSub2API(t *testing.T) {
 	defer server.Close()
 
 	channel := newSub2APITestChannel(t, server.URL)
-	result, err := updateChannelBalance(channel)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	result, err := updateChannelBalance(c, channel)
 	require.NoError(t, err)
 	assert.InDelta(t, 77.7, result.Balance, 1e-9)
 }

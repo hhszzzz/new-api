@@ -35,6 +35,7 @@ func init() {
 			}
 		}
 	}
+	registerNativeRequestPlugins()
 }
 
 // Source returns the embedded factory source for a task plugin key.

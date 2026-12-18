@@ -17,15 +17,17 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
-	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -51,15 +53,15 @@ const (
 // replyEndpoint reports the endpoints reply checks cover: Chat Completions,
 // Responses, Claude Messages and Gemini generateContent and
 // streamGenerateContent.
-func replyEndpoint(format types.RelayFormat, mode int, path string) bool {
+func replyEndpoint(format relaytypes.RelayFormat, mode int, path string) bool {
 	switch format {
-	case types.RelayFormatOpenAI:
+	case relaytypes.RelayFormatOpenAI:
 		return mode == relayconstant.RelayModeChatCompletions
-	case types.RelayFormatOpenAIResponses:
+	case relaytypes.RelayFormatOpenAIResponses:
 		return mode == relayconstant.RelayModeResponses
-	case types.RelayFormatClaude:
+	case relaytypes.RelayFormatClaude:
 		return true
-	case types.RelayFormatGemini:
+	case relaytypes.RelayFormatGemini:
 		return strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent")
 	}
 	return false
@@ -73,12 +75,12 @@ func replyEndpoint(format types.RelayFormat, mode int, path string) bool {
 // the attempt succeeded. Without a matching instance, or on an endpoint the
 // checks do not cover, the response path stays as it is and the function
 // does nothing.
-func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo) func() {
+func Reply(c *gin.Context, format relaytypes.RelayFormat, info *relaycommon.RelayInfo) func() {
 	plan := planOf(c)
 	if plan == nil || info == nil {
 		return func() {}
 	}
-	setting, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	setting, _ := common.GetContextKeyType[hostdto.ChannelSettings](c, constant.ContextKeyChannelSetting)
 	group := requestGroup(c)
 	channelType := 0
 	if info.ChannelMeta != nil {
@@ -87,7 +89,7 @@ func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo
 	// The attempt's channel and settled group may bring report instances.
 	// Their capture goes below this check, so a report gets what the client
 	// got. A Realtime session reports each response itself.
-	if format != types.RelayFormatOpenAIRealtime {
+	if format != relaytypes.RelayFormatOpenAIRealtime {
 		plan.capture(c, group, info.OriginModelName, channelType, setting.RequestPlugins)
 	}
 	if !plan.replies || !replyEndpoint(format, info.RelayMode, c.Request.URL.Path) {
@@ -248,8 +250,9 @@ func (r *replyCheck) add(output *replyOutput, text string) {
 // markUnchecked records every instance as unable to read the answer.
 func (r *replyCheck) markUnchecked() {
 	for _, target := range r.targets {
+		target.unchecked = true
 		if target.action == "" {
-			target.action, target.unchecked = "unchecked", true
+			target.action = "unchecked"
 		}
 	}
 }
@@ -416,7 +419,7 @@ func (r *replyCheck) callTarget(target *replyTarget, outputs []jsplugin.ReplyOut
 	}
 	if result.Action == "stop" {
 		target.action, target.rejected = "stop", result.Code
-	} else if target.action == "" {
+	} else if target.action == "" || target.action == "unchecked" {
 		target.action = "continue"
 	}
 	return result, nil
@@ -594,7 +597,7 @@ type replyField struct {
 
 // answerFields reads the answer texts of a non-stream body in format. It
 // returns false when the host cannot read the answer.
-func (r *replyCheck) answerFields(format types.RelayFormat, body []byte) ([]replyField, bool) {
+func (r *replyCheck) answerFields(format relaytypes.RelayFormat, body []byte) ([]replyField, bool) {
 	answer := gjson.ParseBytes(body)
 	if !answer.IsObject() {
 		return nil, false
@@ -602,7 +605,7 @@ func (r *replyCheck) answerFields(format types.RelayFormat, body []byte) ([]repl
 	var fields []replyField
 	readable := true
 	switch format {
-	case types.RelayFormatOpenAI:
+	case relaytypes.RelayFormatOpenAI:
 		choices := answer.Get("choices")
 		if !choices.IsArray() {
 			return nil, false
@@ -618,7 +621,7 @@ func (r *replyCheck) answerFields(format types.RelayFormat, body []byte) ([]repl
 				readable = readable && !content.Exists()
 			}
 		}
-	case types.RelayFormatOpenAIResponses:
+	case relaytypes.RelayFormatOpenAIResponses:
 		items := answer.Get("output")
 		if !items.IsArray() {
 			return nil, false
@@ -633,7 +636,7 @@ func (r *replyCheck) answerFields(format types.RelayFormat, body []byte) ([]repl
 				}
 			}
 		}
-	case types.RelayFormatClaude:
+	case relaytypes.RelayFormatClaude:
 		blocks := answer.Get("content")
 		if !blocks.IsArray() {
 			return nil, false
@@ -643,7 +646,7 @@ func (r *replyCheck) answerFields(format types.RelayFormat, body []byte) ([]repl
 				fields = append(fields, replyField{output: r.output(k), path: fmt.Sprintf("content.%d.text", k), text: text.Str, present: true})
 			}
 		}
-	case types.RelayFormatGemini:
+	case relaytypes.RelayFormatGemini:
 		for j, candidate := range answer.Get("candidates").Array() {
 			fields = append(fields, geminiFields(r, candidate, j)...)
 		}
@@ -677,7 +680,11 @@ func geminiFields(r *replyCheck, candidate gjson.Result, position int) []replyFi
 // final. It returns the answer to send, nil when an instance stopped it; an
 // answer the host cannot read is returned as it is and recorded as
 // unchecked.
-func (r *replyCheck) whole(format types.RelayFormat, body []byte) []byte {
+func (r *replyCheck) whole(format relaytypes.RelayFormat, body []byte) []byte {
+	if !gjson.ValidBytes(body) {
+		r.markUnchecked()
+		return body
+	}
 	fields, readable := r.answerFields(format, body)
 	if !readable {
 		r.markUnchecked()
@@ -770,7 +777,7 @@ type replyWriter struct {
 	gin.ResponseWriter
 	c      *gin.Context
 	info   *relaycommon.RelayInfo
-	format types.RelayFormat
+	format relaytypes.RelayFormat
 	check  *replyCheck
 	parent context.Context
 	cancel context.CancelFunc
@@ -782,6 +789,12 @@ type replyWriter struct {
 	buffer  []byte
 	queue   []*replyEvent
 	stopped bool
+	// responsesSequence is the last sequence number written to a Responses
+	// stream. Reply checks can synthesize delta events when a full-text event
+	// is the first text for an output, so sequence numbers are assigned when
+	// events leave the queue rather than when the handler writes them.
+	responsesSequence     int
+	responsesSequenceSeen bool
 	// socket is set on a WebSocket, where each event is one message: it
 	// sends one to the client. info is then nil when the session keeps the
 	// steps and the record itself.
@@ -986,9 +999,9 @@ func (w *replyWriter) targetPlugin(instance string) string {
 }
 
 // replyErrorBody is an error as the client's format writes it.
-func replyErrorBody(c *gin.Context, format types.RelayFormat, apiErr *types.NewAPIError) gin.H {
+func replyErrorBody(c *gin.Context, format relaytypes.RelayFormat, apiErr *types.NewAPIError) gin.H {
 	upstreamURLs := common.UpstreamAddresses(c)
-	if format == types.RelayFormatClaude {
+	if format == relaytypes.RelayFormatClaude {
 		return gin.H{"type": "error", "error": apiErr.ToClaudeError(upstreamURLs...)}
 	}
 	return gin.H{"error": apiErr.ToOpenAIError(upstreamURLs...)}
@@ -1041,12 +1054,14 @@ func (w *replyWriter) event(block []byte) {
 	var ends []*replyOutput
 	if !endAll && gjson.Valid(payload) {
 		parsed := gjson.Parse(payload)
-		if w.format == types.RelayFormatClaude && parsed.Get("type").Str == "ping" {
+		if w.format == relaytypes.RelayFormatClaude && parsed.Get("type").Str == "ping" {
 			w.out(block)
 			return
 		}
 		event.data = []byte(payload)
 		event.fields, event.full, ends, endAll = w.eventFields(parsed)
+	} else if payload != "" && !endAll {
+		w.check.markUnchecked()
 	}
 	w.take(event, ends, endAll)
 }
@@ -1150,7 +1165,7 @@ func (w *replyWriter) out(data []byte) {
 func (w *replyWriter) eventFields(data gjson.Result) (fields, full []replyField, ends []*replyOutput, endAll bool) {
 	r := w.check
 	switch w.format {
-	case types.RelayFormatOpenAI:
+	case relaytypes.RelayFormatOpenAI:
 		if data.Get("choices").Exists() {
 			w.chunk = data
 		}
@@ -1171,7 +1186,7 @@ func (w *replyWriter) eventFields(data gjson.Result) (fields, full []replyField,
 				ends = append(ends, output)
 			}
 		}
-	case types.RelayFormatOpenAIResponses:
+	case relaytypes.RelayFormatOpenAIResponses:
 		switch data.Get("type").Str {
 		case "response.output_text.delta":
 			output := r.part(int(data.Get("output_index").Int()), int(data.Get("content_index").Int()))
@@ -1199,9 +1214,9 @@ func (w *replyWriter) eventFields(data gjson.Result) (fields, full []replyField,
 			}
 			endAll = true
 		}
-	case types.RelayFormatOpenAIRealtime:
+	case relaytypes.RelayFormatOpenAIRealtime:
 		fields, full, endAll = r.realtimeFields(data)
-	case types.RelayFormatClaude:
+	case relaytypes.RelayFormatClaude:
 		index := int(data.Get("index").Int())
 		switch data.Get("type").Str {
 		case "content_block_start":
@@ -1225,7 +1240,7 @@ func (w *replyWriter) eventFields(data gjson.Result) (fields, full []replyField,
 		case "message_delta", "message_stop":
 			endAll = true
 		}
-	case types.RelayFormatGemini:
+	case relaytypes.RelayFormatGemini:
 		for j, candidate := range data.Get("candidates").Array() {
 			candidateFields := geminiFields(r, candidate, j)
 			for _, field := range candidateFields {
@@ -1397,6 +1412,9 @@ func (w *replyWriter) emit(event *replyEvent) {
 			}
 		}
 	}
+	if w.format == relaytypes.RelayFormatOpenAIResponses && gjson.ValidBytes(data) {
+		data = w.sequenceResponsesEvent(data)
+	}
 	if bytes.Equal(data, event.data) {
 		w.out(event.raw)
 		return
@@ -1441,22 +1459,25 @@ func (w *replyWriter) deltaEvent(output *replyOutput, text string) []byte {
 	var name string
 	var data any
 	switch w.format {
-	case types.RelayFormatOpenAI:
+	case relaytypes.RelayFormatOpenAI:
 		data = gin.H{"id": w.chunk.Get("id").Value(), "object": "chat.completion.chunk", "created": w.chunk.Get("created").Value(), "model": w.chunk.Get("model").Value(),
 			"choices": []gin.H{{"index": output.index, "delta": gin.H{"content": text}, "finish_reason": nil}}}
-	case types.RelayFormatOpenAIResponses:
+	case relaytypes.RelayFormatOpenAIResponses:
 		name = "response.output_text.delta"
 		data = gin.H{"type": name, "item_id": output.itemID, "output_index": output.outputIndex, "content_index": output.contentIndex, "delta": text}
-	case types.RelayFormatOpenAIRealtime:
+	case relaytypes.RelayFormatOpenAIRealtime:
 		data = gin.H{"type": cmp.Or(output.deltaName, "response.output_text.delta"), "event_id": "event_" + common.GetUUID(), "response_id": output.responseID,
 			"item_id": output.itemID, "output_index": output.outputIndex, "content_index": output.contentIndex, "delta": text}
-	case types.RelayFormatClaude:
+	case relaytypes.RelayFormatClaude:
 		name = "content_block_delta"
 		data = gin.H{"type": name, "index": output.index, "delta": gin.H{"type": "text_delta", "text": text}}
 	default:
 		data = gin.H{"candidates": []gin.H{{"index": output.index, "content": gin.H{"role": "model", "parts": []gin.H{{"text": text}}}}}}
 	}
 	encoded, _ := common.Marshal(data)
+	if w.format == relaytypes.RelayFormatOpenAIResponses && gjson.ValidBytes(encoded) {
+		encoded = w.sequenceResponsesEvent(encoded)
+	}
 	if w.socket != nil {
 		return encoded
 	}
@@ -1466,22 +1487,74 @@ func (w *replyWriter) deltaEvent(output *replyOutput, text string) []byte {
 	return []byte("data: " + string(encoded) + "\n\n")
 }
 
-// stopStream ends a stopped stream: an error event in the client's format, as
-// mid-stream errors are written, and then nothing more. Canceling the request
-// context makes the handler end and settle as for a client that went away
-// right after the error. On a WebSocket the session does both.
+func (w *replyWriter) sequenceResponsesEvent(data []byte) []byte {
+	sequence := gjson.GetBytes(data, "sequence_number")
+	if sequence.Type == gjson.Number {
+		value := int(sequence.Int())
+		if !w.responsesSequenceSeen || value > w.responsesSequence {
+			w.responsesSequence, w.responsesSequenceSeen = value, true
+			return data
+		}
+	}
+	if w.responsesSequenceSeen {
+		w.responsesSequence++
+	} else {
+		w.responsesSequence, w.responsesSequenceSeen = 0, true
+	}
+	if next, err := sjson.SetBytes(data, "sequence_number", w.responsesSequence); err == nil {
+		return next
+	}
+	return data
+}
+
+// stopStream ends a stopped stream with an error event in the client's format
+// and no more output. Canceling the request context ends the upstream attempt;
+// the released partial answer remains available for settlement. On a WebSocket
+// the session does both.
 func (w *replyWriter) stopStream() {
 	w.stopped, w.queue, w.buffer = true, nil, nil
+	if w.info != nil {
+		if w.info.StreamStatus == nil {
+			w.info.StreamStatus = relaycommon.NewStreamStatus()
+		}
+		w.info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, nil)
+		if w.mode == replyStream && w.check != nil {
+			var released strings.Builder
+			for _, index := range w.check.order {
+				if output := w.check.outputs[index]; output != nil {
+					released.WriteString(output.released.String())
+				}
+			}
+			w.info.ReplyPluginStopped = true
+			w.info.ReplyPluginReleasedText = released.String()
+		}
+	}
 	if w.socket != nil {
 		// The session ends the response and sends the error.
 		w.sync()
 		return
 	}
 	apiErr := w.stopError()
-	encoded, _ := common.Marshal(replyErrorBody(w.c, w.format, apiErr))
-	if w.format == types.RelayFormatClaude {
+	if w.format == relaytypes.RelayFormatOpenAIResponses {
+		openAIErr := apiErr.ToOpenAIError(common.UpstreamAddresses(w.c)...)
+		sequenceNumber := w.nextResponsesSequenceNumber()
+		code := openAIErr.Code
+		if code == nil {
+			code = "server_error"
+		}
+		var param any
+		if openAIErr.Param != "" {
+			param = openAIErr.Param
+		}
+		payload, _ := common.Marshal(relaydto.ResponsesErrorEvent{
+			Type: "error", Code: code, Message: openAIErr.Message, Param: param, SequenceNumber: sequenceNumber,
+		})
+		_, _ = w.ResponseWriter.Write([]byte("event: error\ndata: " + string(payload) + "\n\n"))
+	} else if w.format == relaytypes.RelayFormatClaude {
+		encoded, _ := common.Marshal(replyErrorBody(w.c, w.format, apiErr))
 		_, _ = w.ResponseWriter.Write([]byte("event: error\ndata: " + string(encoded) + "\n\n"))
 	} else {
+		encoded, _ := common.Marshal(replyErrorBody(w.c, w.format, apiErr))
 		_, _ = w.ResponseWriter.Write([]byte("data: " + string(encoded) + "\n\ndata: [DONE]\n\n"))
 	}
 	w.ResponseWriter.Flush()
@@ -1504,6 +1577,15 @@ func (w *replyWriter) sync() {
 
 // endStream ends the outputs of a stream: the instances read the rest of the
 // text, and every event waiting goes out.
+func (w *replyWriter) nextResponsesSequenceNumber() int {
+	if w.responsesSequenceSeen {
+		w.responsesSequence++
+	} else {
+		w.responsesSequence, w.responsesSequenceSeen = 0, true
+	}
+	return w.responsesSequence
+}
+
 func (w *replyWriter) endStream() {
 	var batch []*replyOutput
 	for _, index := range w.check.order {
@@ -1519,6 +1601,7 @@ func (w *replyWriter) endStream() {
 	}
 	w.drain(true)
 	if len(w.buffer) > 0 {
+		w.check.markUnchecked()
 		w.out(w.buffer)
 		w.buffer = nil
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -26,9 +28,10 @@ import (
 
 func GetTopUpInfo(c *gin.Context) {
 	complianceConfirmed := operation_setting.IsPaymentComplianceConfirmed()
+	paymentSetting := operation_setting.GetPaymentSetting()
 
 	// 获取支付方式
-	payMethods := operation_setting.PayMethods
+	payMethods := operation_setting.GetPayMethods()
 	if !complianceConfirmed {
 		payMethods = []map[string]string{}
 	}
@@ -49,7 +52,7 @@ func GetTopUpInfo(c *gin.Context) {
 				"name":      "Stripe",
 				"type":      "stripe",
 				"color":     "#635BFF",
-				"min_topup": strconv.Itoa(setting.StripeMinTopUp),
+				"min_topup": strconv.FormatInt(getTopUpMinimum(setting.StripeMinTopUp), 10),
 			}
 			payMethods = append(payMethods, stripeMethod)
 		}
@@ -71,7 +74,7 @@ func GetTopUpInfo(c *gin.Context) {
 				"name":      "Waffo Pancake",
 				"type":      model.PaymentMethodWaffoPancake,
 				"color":     "#F97316",
-				"min_topup": strconv.Itoa(setting.WaffoPancakeMinTopUp),
+				"min_topup": strconv.FormatInt(getTopUpMinimum(setting.WaffoPancakeMinTopUp), 10),
 			})
 		}
 	}
@@ -92,7 +95,7 @@ func GetTopUpInfo(c *gin.Context) {
 				"name":      "Waffo (Global Payment)",
 				"type":      model.PaymentMethodWaffo,
 				"color":     "#3B82F6",
-				"min_topup": strconv.Itoa(setting.WaffoMinTopUp),
+				"min_topup": strconv.FormatInt(getTopUpMinimum(setting.WaffoMinTopUp), 10),
 			}
 			payMethods = append(payMethods, waffoMethod)
 		}
@@ -115,12 +118,12 @@ func GetTopUpInfo(c *gin.Context) {
 		}(),
 		"creem_products":          setting.CreemProducts,
 		"pay_methods":             payMethods,
-		"min_topup":               operation_setting.MinTopUp,
-		"stripe_min_topup":        setting.StripeMinTopUp,
-		"waffo_min_topup":         setting.WaffoMinTopUp,
-		"waffo_pancake_min_topup": setting.WaffoPancakeMinTopUp,
-		"amount_options":          operation_setting.GetPaymentSetting().AmountOptions,
-		"discount":                operation_setting.GetPaymentSetting().AmountDiscount,
+		"min_topup":               getTopUpMinimum(operation_setting.GetMinTopUp()),
+		"stripe_min_topup":        getTopUpMinimum(setting.StripeMinTopUp),
+		"waffo_min_topup":         getTopUpMinimum(setting.WaffoMinTopUp),
+		"waffo_pancake_min_topup": getTopUpMinimum(setting.WaffoPancakeMinTopUp),
+		"amount_options":          paymentSetting.AmountOptions,
+		"discount":                paymentSetting.AmountDiscount,
 		"topup_link":              common.TopUpLink,
 	}
 	common.ApiSuccess(c, data)
@@ -133,6 +136,12 @@ type EpayRequest struct {
 
 type AmountRequest struct {
 	Amount int64 `json:"amount"`
+}
+
+type topUpQuote struct {
+	PayMoney     float64
+	Quota        int
+	LegacyAmount int64
 }
 
 func GetEpayClient() *epay.Client {
@@ -171,66 +180,132 @@ func epayCallbackPartnerMatches(client *epay.Client, params map[string]string) b
 	return params["pid"] == expectedPID
 }
 
-func getPayMoney(amount int64, group string) float64 {
-	dAmount := decimal.NewFromInt(amount)
-	// 充值金额以“展示类型”为准：
-	// - USD/CNY: 前端传 amount 为金额单位；TOKENS: 前端传 tokens，需要换成 USD 金额
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		dQuotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
-		dAmount = dAmount.Div(dQuotaPerUnit)
+func calculateTopUpPayMoney(amount decimal.Decimal, discountKey int64, displayType string, quotaPerUnit float64) (float64, error) {
+	if !amount.IsPositive() {
+		return 0, i18n.NewError(i18n.MsgTopupAmountMustBePositive, nil)
+	}
+	if displayType == operation_setting.QuotaDisplayTypeTokens {
+		amount = amount.Div(decimal.NewFromFloat(quotaPerUnit))
 	}
 
-	topupGroupRatio := common.GetTopupGroupRatio(group)
-	if topupGroupRatio == 0 {
-		topupGroupRatio = 1
+	price := operation_setting.GetPrice()
+	if price <= 0 || math.IsNaN(price) || math.IsInf(price, 0) {
+		return 0, i18n.NewError(i18n.MsgTopupPriceConfigInvalid, nil)
 	}
-
-	dTopupGroupRatio := decimal.NewFromFloat(topupGroupRatio)
-	dPrice := decimal.NewFromFloat(operation_setting.Price)
-	// apply optional preset discount by the original request amount (if configured), default 1.0
 	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok {
-		if ds > 0 {
-			discount = ds
+	if configured, ok := operation_setting.GetTopUpDiscount(int(discountKey)); ok {
+		if math.IsNaN(configured) || math.IsInf(configured, 0) {
+			return 0, i18n.NewError(i18n.MsgTopupDiscountConfigInvalid, nil)
+		}
+		if configured > 0 {
+			discount = configured
 		}
 	}
-	dDiscount := decimal.NewFromFloat(discount)
 
-	payMoney := dAmount.Mul(dPrice).Mul(dTopupGroupRatio).Mul(dDiscount)
+	payMoney := amount.
+		Mul(decimal.NewFromFloat(price)).
+		Mul(decimal.NewFromFloat(discount)).
+		InexactFloat64()
+	if payMoney <= 0 || payMoney > float64(math.MaxInt64)/100 || math.IsNaN(payMoney) || math.IsInf(payMoney, 0) {
+		return 0, i18n.NewError(i18n.MsgTopupAmountConfigInvalid, nil)
+	}
+	return payMoney, nil
+}
 
-	return payMoney.InexactFloat64()
+func getUnifiedTopupPayMoney(amount float64) float64 {
+	if amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return 0
+	}
+	payMoney, err := calculateTopUpPayMoney(
+		decimal.NewFromFloat(amount),
+		int64(amount),
+		operation_setting.GetQuotaDisplayType(),
+		common.GetQuotaPerUnit(),
+	)
+	if err != nil {
+		return 0
+	}
+	return payMoney
+}
+
+func quoteTopUp(amount int64) (topUpQuote, error) {
+	if amount <= 0 {
+		return topUpQuote{}, i18n.NewError(i18n.MsgTopupAmountMustBePositive, nil)
+	}
+
+	displayType := operation_setting.GetQuotaDisplayType()
+	quotaPerUnit := common.GetQuotaPerUnit()
+	dAmount := decimal.NewFromInt(amount)
+	dBaseAmount := dAmount
+	quotaDecimal := dAmount.Mul(decimal.NewFromFloat(quotaPerUnit))
+	if displayType == operation_setting.QuotaDisplayTypeTokens {
+		dBaseAmount = dAmount.Div(decimal.NewFromFloat(quotaPerUnit))
+		quotaDecimal = dAmount
+	}
+
+	quota, err := common.WalletQuotaFromDecimalStrict(quotaDecimal)
+	if err != nil || quota <= 0 {
+		if maxAmount := getMaxTopUpAmount(); maxAmount > 0 && amount > maxAmount {
+			return topUpQuote{}, i18n.NewError(i18n.MsgTopupAmountAboveMax, map[string]any{"Max": maxAmount})
+		}
+		return topUpQuote{}, i18n.NewError(i18n.MsgTopupAmountOutOfRange, nil)
+	}
+	legacyAmount := dBaseAmount.Truncate(0)
+	if legacyAmount.LessThan(decimal.NewFromInt(1)) || legacyAmount.GreaterThan(decimal.NewFromInt(math.MaxInt64)) {
+		return topUpQuote{}, i18n.NewError(i18n.MsgTopupAmountOutOfRange, nil)
+	}
+	payMoney, err := calculateTopUpPayMoney(dAmount, amount, displayType, quotaPerUnit)
+	if err != nil {
+		return topUpQuote{}, err
+	}
+
+	return topUpQuote{
+		PayMoney:     payMoney,
+		Quota:        quota,
+		LegacyAmount: legacyAmount.IntPart(),
+	}, nil
+}
+
+// getPayMoney keeps the historical helper signature for callers and tests.
+// Group-based top-up pricing is retired; the group parameter is ignored.
+func getPayMoney(amount int64, _ string) float64 {
+	return getUnifiedTopupPayMoney(float64(amount))
+}
+
+func getTopUpMinimum(minTopUp int) int64 {
+	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
+		quota, err := common.WalletQuotaFromDecimalStrict(
+			decimal.NewFromInt(int64(minTopUp)).Mul(decimal.NewFromFloat(common.GetQuotaPerUnit())),
+		)
+		if err != nil {
+			return int64(common.MaxWalletQuota)
+		}
+		return int64(quota)
+	}
+	return int64(minTopUp)
 }
 
 func getMinTopup() int64 {
-	minTopup := operation_setting.MinTopUp
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		dMinTopup := decimal.NewFromInt(int64(minTopup))
-		dQuotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
-		quota, err := common.WalletQuotaFromDecimalStrict(dMinTopup.Mul(dQuotaPerUnit))
-		if err != nil {
-			return common.MaxWalletQuota
-		}
-		minTopup = quota
-	}
-	return int64(minTopup)
+	return getTopUpMinimum(operation_setting.GetMinTopUp())
 }
 
 func getTopUpQuota(amount int64) (int, error) {
 	quota := decimal.NewFromInt(amount)
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		quotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
+		quotaPerUnit := decimal.NewFromFloat(common.GetQuotaPerUnit())
 		quota = decimal.NewFromInt(quota.Div(quotaPerUnit).IntPart()).Mul(quotaPerUnit)
 	} else {
-		quota = quota.Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+		quota = quota.Mul(decimal.NewFromFloat(common.GetQuotaPerUnit()))
 	}
 	return common.WalletQuotaFromDecimalStrict(quota)
 }
 
 func getMaxTopUpAmount() int64 {
-	if common.QuotaPerUnit <= 0 {
+	quotaPerUnitValue := common.GetQuotaPerUnit()
+	if quotaPerUnitValue <= 0 {
 		return 0
 	}
-	quotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
+	quotaPerUnit := decimal.NewFromFloat(quotaPerUnitValue)
 	maxStoredAmount := decimal.NewFromInt(common.MaxWalletQuota).
 		Div(quotaPerUnit).
 		Floor()
@@ -247,10 +322,10 @@ func getMaxTopUpAmount() int64 {
 func validateCreditedQuota(quota decimal.Decimal) (int, error) {
 	value, err := common.WalletQuotaFromDecimalStrict(quota)
 	if err != nil {
-		return 0, common.NewMessage("Top-up quota exceeds the range the system can represent")
+		return 0, i18n.NewError(i18n.MsgTopupQuotaOutOfRange, nil)
 	}
 	if value <= 0 {
-		return 0, common.NewMessage("Top-up quota must be greater than 0")
+		return 0, i18n.NewError(i18n.MsgTopupQuotaMustBePositive, nil)
 	}
 	return value, nil
 }
@@ -262,9 +337,9 @@ func validateTopUpQuota(amount int64) (int, error) {
 	}
 	maxAmount := getMaxTopUpAmount()
 	if maxAmount > 0 && amount > maxAmount {
-		return 0, common.NewMessage("Top-up amount cannot exceed {{max}}", map[string]any{"max": maxAmount})
+		return 0, i18n.NewError(i18n.MsgTopupAmountAboveMax, map[string]any{"Max": maxAmount})
 	}
-	return 0, common.NewMessage("Invalid top-up amount")
+	return 0, i18n.NewError(i18n.MsgTopupInvalidQuota, nil)
 }
 
 // paymentError answers payment endpoints in their {"message": "error",
@@ -280,13 +355,28 @@ func paymentError(c *gin.Context, err error) {
 	c.JSON(http.StatusOK, body)
 }
 
+// topUpCapacityError turns a wallet-capacity check failure into a message for
+// the caller; unexpected (database) errors stay in the server log.
+func topUpCapacityError(err error) error {
+	switch {
+	case errors.Is(err, model.ErrTopUpQuotaLimitExceeded):
+		return i18n.NewError(i18n.MsgTopupQuotaLimitExceeded, nil)
+	case errors.Is(err, model.ErrInvalidTopUpQuota):
+		return i18n.NewError(i18n.MsgTopupInvalidQuota, nil)
+	}
+	common.SysError("failed to check top-up quota capacity: " + err.Error())
+	return i18n.NewError(i18n.MsgDatabaseError, nil)
+}
+
 func rejectInvalidCreditedQuota(c *gin.Context, userId int, quota decimal.Decimal) bool {
 	creditedQuota, err := validateCreditedQuota(quota)
 	if err == nil {
-		err = model.ValidateTopUpQuotaCapacity(userId, creditedQuota)
+		if err = model.ValidateTopUpQuotaCapacity(userId, creditedQuota); err != nil {
+			err = topUpCapacityError(err)
+		}
 	}
 	if err != nil {
-		paymentError(c, err)
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.ErrorMessage(c, err)})
 		return true
 	}
 	return false
@@ -295,10 +385,20 @@ func rejectInvalidCreditedQuota(c *gin.Context, userId int, quota decimal.Decima
 func rejectInvalidTopUpQuota(c *gin.Context, userId int, amount int64) bool {
 	creditedQuota, err := validateTopUpQuota(amount)
 	if err == nil {
-		err = model.ValidateTopUpQuotaCapacity(userId, creditedQuota)
+		if err = model.ValidateTopUpQuotaCapacity(userId, creditedQuota); err != nil {
+			err = topUpCapacityError(err)
+		}
 	}
 	if err != nil {
-		paymentError(c, err)
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.ErrorMessage(c, err)})
+		return true
+	}
+	return false
+}
+
+func rejectInvalidTopUpQuote(c *gin.Context, userID int, quote topUpQuote) bool {
+	if err := model.ValidateTopUpQuotaCapacity(userID, quote.Quota); err != nil {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.ErrorMessage(c, topUpCapacityError(err))})
 		return true
 	}
 	return false
@@ -308,31 +408,29 @@ func RequestEpay(c *gin.Context) {
 	var req EpayRequest
 	err := c.ShouldBindJSON(&req)
 	if err != nil {
-		paymentError(c, common.NewMessage("Invalid parameters"))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgInvalidParams)})
 		return
 	}
 	if req.Amount < getMinTopup() {
-		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": getMinTopup()}))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgTopupAmountBelowMin, map[string]any{"Min": getMinTopup()})})
 		return
 	}
+	quote, err := quoteTopUp(req.Amount)
 	id := c.GetInt("id")
-	if rejectInvalidTopUpQuota(c, id, req.Amount) {
-		return
-	}
-
-	group, err := model.GetUserGroup(id, true)
 	if err != nil {
-		paymentError(c, common.NewMessage("Failed to get the user group"))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.ErrorMessage(c, err)})
 		return
 	}
-	payMoney := getPayMoney(req.Amount, group)
-	if payMoney < 0.01 {
-		paymentError(c, common.NewMessage("Payment amount is too low"))
+	if rejectInvalidTopUpQuote(c, id, quote) {
+		return
+	}
+	if quote.PayMoney < 0.01 {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgTopupAmountTooLow)})
 		return
 	}
 
 	if !operation_setting.ContainsPayMethod(req.PaymentMethod) {
-		paymentError(c, common.NewMessage("Payment method does not exist"))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgPaymentMethodNotExists)})
 		return
 	}
 
@@ -343,46 +441,44 @@ func RequestEpay(c *gin.Context) {
 	tradeNo = fmt.Sprintf("USR%dNO%s", id, tradeNo)
 	client := GetEpayClient()
 	if client == nil {
-		paymentError(c, common.NewMessage("Payment information has not been configured by administrator"))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgPaymentNotConfigured)})
 		return
-	}
-	uri, params, err := client.Purchase(&epay.PurchaseArgs{
-		Type:           req.PaymentMethod,
-		ServiceTradeNo: tradeNo,
-		Name:           fmt.Sprintf("TUC%d", req.Amount),
-		Money:          strconv.FormatFloat(payMoney, 'f', 2, 64),
-		Device:         epay.PC,
-		NotifyUrl:      notifyUrl,
-		ReturnUrl:      returnUrl,
-	})
-	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Epay failed to start payment user_id=%d trade_no=%s payment_method=%s amount=%d error=%q", id, tradeNo, req.PaymentMethod, req.Amount, err.Error()))
-		paymentError(c, common.NewMessage("Failed to start payment"))
-		return
-	}
-	amount := req.Amount
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		dAmount := decimal.NewFromInt(int64(amount))
-		dQuotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
-		amount = dAmount.Div(dQuotaPerUnit).IntPart()
 	}
 	topUp := &model.TopUp{
 		UserId:          id,
-		Amount:          amount,
-		Money:           payMoney,
+		Amount:          quote.LegacyAmount,
+		Quota:           int64(quote.Quota),
+		Money:           quote.PayMoney,
 		TradeNo:         tradeNo,
 		PaymentMethod:   req.PaymentMethod,
 		PaymentProvider: model.PaymentProviderEpay,
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
-	err = topUp.Insert()
-	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Epay failed to create top-up order user_id=%d trade_no=%s payment_method=%s amount=%d error=%q", id, tradeNo, req.PaymentMethod, req.Amount, err.Error()))
-		paymentError(c, common.NewMessage("Failed to create order"))
+	if err = topUp.Insert(); err != nil {
+		logger.LogError(c.Request.Context(), fmt.Sprintf("易支付 创建充值订单失败 user_id=%d trade_no=%s payment_method=%s amount=%d error=%q", id, tradeNo, req.PaymentMethod, req.Amount, err.Error()))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgPaymentCreateFailed)})
 		return
 	}
-	logger.LogInfo(c.Request.Context(), common.LogText("Epay top-up order created user_id=%d trade_no=%s payment_method=%s amount=%d money=%.2f uri=%q params=%q", id, tradeNo, req.PaymentMethod, req.Amount, payMoney, uri, common.GetJsonString(params)))
+	uri, params, err := client.Purchase(&epay.PurchaseArgs{
+		Type:           req.PaymentMethod,
+		ServiceTradeNo: tradeNo,
+		Name:           fmt.Sprintf("TUC%d", req.Amount),
+		Money:          strconv.FormatFloat(quote.PayMoney, 'f', 2, 64),
+		Device:         epay.PC,
+		NotifyUrl:      notifyUrl,
+		ReturnUrl:      returnUrl,
+	})
+	if err != nil {
+		topUp.Status = common.TopUpStatusFailed
+		if updateErr := topUp.Update(); updateErr != nil {
+			logger.LogError(c.Request.Context(), fmt.Sprintf("易支付 标记失败订单状态失败 trade_no=%s error=%q", tradeNo, updateErr.Error()))
+		}
+		logger.LogError(c.Request.Context(), fmt.Sprintf("易支付 拉起支付失败 user_id=%d trade_no=%s payment_method=%s amount=%d error=%q", id, tradeNo, req.PaymentMethod, req.Amount, err.Error()))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgPaymentStartFailed)})
+		return
+	}
+	logger.LogInfo(c.Request.Context(), fmt.Sprintf("易支付 充值订单创建成功 user_id=%d trade_no=%s payment_method=%s amount=%d money=%.2f uri=%q params=%q", id, tradeNo, req.PaymentMethod, req.Amount, quote.PayMoney, uri, common.GetJsonString(params)))
 	c.JSON(http.StatusOK, gin.H{"message": "success", "data": params, "url": uri})
 }
 
@@ -473,55 +569,40 @@ func EpayNotify(c *gin.Context) {
 	}
 	verifyInfo, err := client.Verify(params)
 	if err != nil || !verifyInfo.VerifyStatus {
-		if _, writeErr := c.Writer.Write([]byte("fail")); writeErr != nil {
-			logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to write response path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), writeErr.Error()))
-		}
 		if err != nil {
 			logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook signature verification failed path=%q client_ip=%s verify_error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
 		} else {
 			logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook signature verification failed path=%q client_ip=%s verify_status=false", c.Request.RequestURI, c.ClientIP()))
 		}
+		if _, writeErr := c.Writer.Write([]byte("fail")); writeErr != nil {
+			logger.LogError(c.Request.Context(), fmt.Sprintf("易支付 webhook 响应写入失败 path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), writeErr.Error()))
+		}
 		return
 	}
 	if !epayCallbackPartnerMatches(client, params) {
+		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook partner id mismatch path=%q client_ip=%s callback_pid=%q", c.Request.RequestURI, c.ClientIP(), params["pid"]))
 		if _, writeErr := c.Writer.Write([]byte("fail")); writeErr != nil {
 			logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to write response path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), writeErr.Error()))
 		}
-		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook partner id mismatch path=%q client_ip=%s callback_pid=%q", c.Request.RequestURI, c.ClientIP(), params["pid"]))
 		return
 	}
 	logger.LogInfo(c.Request.Context(), common.LogText("Epay webhook signature verified trade_no=%s callback_type=%s trade_status=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP(), common.GetJsonString(verifyInfo)))
 
-	if verifyInfo.TradeStatus == epay.StatusTradeSuccess {
-		// 进程内锁只是优化；重复/并发回调的正确性由 RechargeEpay 的
-		// 数据库行锁 + 事务内状态校验保证（多实例部署下同样安全）。
-		LockOrder(verifyInfo.ServiceTradeNo)
-		defer UnlockOrder(verifyInfo.ServiceTradeNo)
-		alreadyDone, err := model.RechargeEpay(verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP())
-		if err != nil {
-			switch {
-			case errors.Is(err, model.ErrTopUpNotFound):
-				logger.LogWarn(c.Request.Context(), common.LogText("Epay callback order not found trade_no=%s callback_type=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP(), common.GetJsonString(verifyInfo)))
-			case errors.Is(err, model.ErrPaymentMethodMismatch):
-				logger.LogWarn(c.Request.Context(), common.LogText("Epay order payment gateway mismatch trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
-			case errors.Is(err, model.ErrTopUpStatusInvalid):
-				logger.LogWarn(c.Request.Context(), common.LogText("Epay order status invalid trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
-			default:
-				logger.LogError(c.Request.Context(), common.LogText("Epay top-up processing failed trade_no=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, c.ClientIP(), err.Error()))
-			}
-			if _, writeErr := c.Writer.Write([]byte("fail")); writeErr != nil {
-				logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to write response trade_no=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, c.ClientIP(), writeErr.Error()))
-			}
-			return
-		}
-		if alreadyDone {
-			logger.LogInfo(c.Request.Context(), common.LogText("Epay duplicate callback ignored trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
-		} else {
-			logger.LogInfo(c.Request.Context(), common.LogText("Epay top-up succeeded trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
-		}
-	} else {
-		logger.LogInfo(c.Request.Context(), common.LogText("Epay webhook ignored event trade_no=%s callback_type=%s trade_status=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP(), common.GetJsonString(verifyInfo)))
+	if verifyInfo.TradeStatus != epay.StatusTradeSuccess {
+		logger.LogInfo(c.Request.Context(), fmt.Sprintf("易支付 webhook 忽略事件 trade_no=%s callback_type=%s trade_status=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP(), common.GetJsonString(verifyInfo)))
+		_, _ = c.Writer.Write([]byte("success"))
+		return
 	}
+	logger.LogInfo(c.Request.Context(), fmt.Sprintf("易支付 webhook 验签成功 trade_no=%s callback_type=%s trade_status=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP(), common.GetJsonString(verifyInfo)))
+
+	LockOrder(verifyInfo.ServiceTradeNo)
+	defer UnlockOrder(verifyInfo.ServiceTradeNo)
+	if _, err := model.RechargeEpayVerified(verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.Money, c.ClientIP()); err != nil {
+		logger.LogError(c.Request.Context(), fmt.Sprintf("易支付 充值处理失败 trade_no=%s callback_type=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP(), err.Error()))
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+	logger.LogInfo(c.Request.Context(), fmt.Sprintf("易支付 充值成功 trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
 	if _, writeErr := c.Writer.Write([]byte("success")); writeErr != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to write response trade_no=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, c.ClientIP(), writeErr.Error()))
 	}
@@ -531,29 +612,28 @@ func RequestAmount(c *gin.Context) {
 	var req AmountRequest
 	err := c.ShouldBindJSON(&req)
 	if err != nil {
-		paymentError(c, common.NewMessage("Invalid parameters"))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgInvalidParams)})
 		return
 	}
 
 	if req.Amount < getMinTopup() {
-		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": getMinTopup()}))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgTopupAmountBelowMin, map[string]any{"Min": getMinTopup()})})
 		return
 	}
+	quote, err := quoteTopUp(req.Amount)
 	id := c.GetInt("id")
-	if rejectInvalidTopUpQuota(c, id, req.Amount) {
-		return
-	}
-	group, err := model.GetUserGroup(id, true)
 	if err != nil {
-		paymentError(c, common.NewMessage("Failed to get the user group"))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.ErrorMessage(c, err)})
 		return
 	}
-	payMoney := getPayMoney(req.Amount, group)
-	if payMoney <= 0.01 {
-		paymentError(c, common.NewMessage("Payment amount is too low"))
+	if rejectInvalidTopUpQuote(c, id, quote) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "success", "data": strconv.FormatFloat(payMoney, 'f', 2, 64)})
+	if quote.PayMoney <= 0.01 {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgTopupAmountTooLow)})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "success", "data": strconv.FormatFloat(quote.PayMoney, 'f', 2, 64)})
 }
 
 func GetUserTopUps(c *gin.Context) {
@@ -614,7 +694,7 @@ type AdminCompleteTopupRequest struct {
 func AdminCompleteTopUp(c *gin.Context) {
 	var req AdminCompleteTopupRequest
 	if err := c.ShouldBindJSON(&req); err != nil || req.TradeNo == "" {
-		common.ApiErrorT(c, "Invalid parameters")
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 

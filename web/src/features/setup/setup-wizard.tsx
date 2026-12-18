@@ -329,23 +329,28 @@ export function SetupWizard() {
               {STEPS.map((step, index) => {
                 const isActive = currentStep === index
                 const isCompleted = currentStep > index
+                let stepClassName = 'border-muted bg-card'
+                let indicatorClassName =
+                  'border-muted-foreground/40 text-muted-foreground'
+                if (isActive) {
+                  stepClassName = 'border-primary ring-primary/20 ring-2'
+                  indicatorClassName =
+                    'border-primary bg-primary text-primary-foreground'
+                } else if (isCompleted) {
+                  stepClassName = 'border-primary/40 bg-primary/5'
+                  indicatorClassName =
+                    'border-primary bg-primary text-primary-foreground'
+                }
                 return (
                   <li
                     key={step.titleKey}
-                    className={cn('rounded-xl border p-3', {
-                      'border-primary ring-primary/20 ring-2': isActive,
-                      'border-primary/40 bg-primary/5':
-                        !isActive && isCompleted,
-                      'border-muted bg-card': !isActive && !isCompleted,
-                    })}
+                    className={cn('rounded-xl border p-3', stepClassName)}
                   >
                     <div className='flex items-start gap-3'>
                       <span
                         className={cn(
                           'flex size-6 items-center justify-center rounded-md border text-xs font-semibold',
-                          isActive || isCompleted
-                            ? 'border-primary bg-primary text-primary-foreground'
-                            : 'border-muted-foreground/40 text-muted-foreground'
+                          indicatorClassName
                         )}
                       >
                         {index + 1}

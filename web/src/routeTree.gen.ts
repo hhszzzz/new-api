@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as authRouteRouteImport } from './routes/(auth)/route'
 import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/route'
+import { Route as MaintenanceRouteImport } from './routes/maintenance'
 import { Route as PrivacyPolicyRouteImport } from './routes/privacy-policy'
 import { Route as UserAgreementRouteImport } from './routes/user-agreement'
 import { Route as authForgotPasswordRouteImport } from './routes/(auth)/forgot-password'
@@ -27,25 +28,43 @@ import { Route as errors404RouteImport } from './routes/(errors)/404'
 import { Route as errors500RouteImport } from './routes/(errors)/500'
 import { Route as errors503RouteImport } from './routes/(errors)/503'
 import { Route as AuthenticatedChat2linkRouteImport } from './routes/_authenticated/chat2link'
+import { Route as AuthenticatedDistributionRiskRouteImport } from './routes/_authenticated/distribution-risk'
 import { Route as AuthenticatedSystemSettingsRouteRouteImport } from './routes/_authenticated/system-settings/route'
 import { Route as AboutIndexRouteImport } from './routes/about/index'
+import { Route as CustomNavIdRouteImport } from './routes/custom/$navId'
+import { Route as ModelRadarIndexRouteImport } from './routes/model-radar/index'
+import { Route as ModelStatusIndexRouteImport } from './routes/model-status/index'
 import { Route as OauthProviderRouteImport } from './routes/oauth/$provider'
 import { Route as PricingIndexRouteImport } from './routes/pricing/index'
 import { Route as RankingsIndexRouteImport } from './routes/rankings/index'
 import { Route as SetupIndexRouteImport } from './routes/setup/index'
 import { Route as authUserResetRouteImport } from './routes/(auth)/user/reset'
+import { Route as AuthenticatedAccountPoolIndexRouteImport } from './routes/_authenticated/account-pool/index'
 import { Route as AuthenticatedChannelsIndexRouteImport } from './routes/_authenticated/channels/index'
+import { Route as AuthenticatedChannelsAdmissionRouteImport } from './routes/_authenticated/channels/admission'
 import { Route as AuthenticatedChatChatIdRouteImport } from './routes/_authenticated/chat/$chatId'
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
+import { Route as AuthenticatedDegradationTestIndexRouteImport } from './routes/_authenticated/degradation-test/index'
+import { Route as AuthenticatedDistributionRiskSettingsRouteImport } from './routes/_authenticated/distribution-risk_.settings'
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
+import { Route as AuthenticatedFingerprintTestIndexRouteImport } from './routes/_authenticated/fingerprint-test/index'
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
 import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenticated/models/index'
 import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authenticated/models/$section'
 import { Route as AuthenticatedPlaygroundIndexRouteImport } from './routes/_authenticated/playground/index'
 import { Route as AuthenticatedProfileIndexRouteImport } from './routes/_authenticated/profile/index'
+import { Route as AuthenticatedPromptAuditIndexRouteImport } from './routes/_authenticated/prompt-audit/index'
+import { Route as AuthenticatedPromptAuditSettingsRouteImport } from './routes/_authenticated/prompt-audit/settings'
+import { Route as AuthenticatedPromptAuditStorageRouteImport } from './routes/_authenticated/prompt-audit/storage'
+import { Route as AuthenticatedPromptAuditWordlistsRouteImport } from './routes/_authenticated/prompt-audit/wordlists'
 import { Route as AuthenticatedRedemptionCodesIndexRouteImport } from './routes/_authenticated/redemption-codes/index'
 import { Route as AuthenticatedRequestProcessingIndexRouteImport } from './routes/_authenticated/request-processing/index'
+import { Route as AuthenticatedRequestProcessingClientPolicyRouteImport } from './routes/_authenticated/request-processing/client-policy'
+import { Route as AuthenticatedRequestProcessingPromptAuditRouteImport } from './routes/_authenticated/request-processing/prompt-audit'
+import { Route as AuthenticatedRequestProcessingProtocolsRouteImport } from './routes/_authenticated/request-processing/protocols'
+import { Route as AuthenticatedRequestProcessingRiskDetectionRouteImport } from './routes/_authenticated/request-processing/risk-detection'
+import { Route as AuthenticatedRequestProcessingWordlistsRouteImport } from './routes/_authenticated/request-processing/wordlists'
 import { Route as AuthenticatedSecurityIndexRouteImport } from './routes/_authenticated/security/index'
 import { Route as AuthenticatedSubscriptionsIndexRouteImport } from './routes/_authenticated/subscriptions/index'
 import { Route as AuthenticatedSystemInfoIndexRouteImport } from './routes/_authenticated/system-info/index'
@@ -86,6 +105,11 @@ const authRouteRoute = authRouteRouteImport.update({
 } as any)
 const AuthenticatedRouteRoute = AuthenticatedRouteRouteImport.update({
   id: '/_authenticated',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MaintenanceRoute = MaintenanceRouteImport.update({
+  id: '/maintenance',
+  path: '/maintenance',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PrivacyPolicyRoute = PrivacyPolicyRouteImport.update({
@@ -163,6 +187,12 @@ const AuthenticatedChat2linkRoute = AuthenticatedChat2linkRouteImport.update({
   path: '/chat2link',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedDistributionRiskRoute =
+  AuthenticatedDistributionRiskRouteImport.update({
+    id: '/distribution-risk',
+    path: '/distribution-risk',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedSystemSettingsRouteRoute =
   AuthenticatedSystemSettingsRouteRouteImport.update({
     id: '/system-settings',
@@ -172,6 +202,21 @@ const AuthenticatedSystemSettingsRouteRoute =
 const AboutIndexRoute = AboutIndexRouteImport.update({
   id: '/about/',
   path: '/about/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const CustomNavIdRoute = CustomNavIdRouteImport.update({
+  id: '/custom/$navId',
+  path: '/custom/$navId',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ModelRadarIndexRoute = ModelRadarIndexRouteImport.update({
+  id: '/model-radar/',
+  path: '/model-radar/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ModelStatusIndexRoute = ModelStatusIndexRouteImport.update({
+  id: '/model-status/',
+  path: '/model-status/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OauthProviderRoute = OauthProviderRouteImport.update({
@@ -199,10 +244,22 @@ const authUserResetRoute = authUserResetRouteImport.update({
   path: '/user/reset',
   getParentRoute: () => authRouteRoute,
 } as any)
+const AuthenticatedAccountPoolIndexRoute =
+  AuthenticatedAccountPoolIndexRouteImport.update({
+    id: '/account-pool/',
+    path: '/account-pool/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedChannelsIndexRoute =
   AuthenticatedChannelsIndexRouteImport.update({
     id: '/channels/',
     path: '/channels/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedChannelsAdmissionRoute =
+  AuthenticatedChannelsAdmissionRouteImport.update({
+    id: '/channels/admission',
+    path: '/channels/admission',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedChatChatIdRoute = AuthenticatedChatChatIdRouteImport.update({
@@ -222,10 +279,28 @@ const AuthenticatedDashboardSectionRoute =
     path: '/dashboard/$section',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedDegradationTestIndexRoute =
+  AuthenticatedDegradationTestIndexRouteImport.update({
+    id: '/degradation-test/',
+    path: '/degradation-test/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedDistributionRiskSettingsRoute =
+  AuthenticatedDistributionRiskSettingsRouteImport.update({
+    id: '/distribution-risk_/settings',
+    path: '/distribution-risk/settings',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedErrorsErrorRoute =
   AuthenticatedErrorsErrorRouteImport.update({
     id: '/errors/$error',
     path: '/errors/$error',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedFingerprintTestIndexRoute =
+  AuthenticatedFingerprintTestIndexRouteImport.update({
+    id: '/fingerprint-test/',
+    path: '/fingerprint-test/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedKeysIndexRoute = AuthenticatedKeysIndexRouteImport.update({
@@ -257,6 +332,30 @@ const AuthenticatedProfileIndexRoute =
     path: '/profile/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedPromptAuditIndexRoute =
+  AuthenticatedPromptAuditIndexRouteImport.update({
+    id: '/prompt-audit/',
+    path: '/prompt-audit/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedPromptAuditSettingsRoute =
+  AuthenticatedPromptAuditSettingsRouteImport.update({
+    id: '/prompt-audit/settings',
+    path: '/prompt-audit/settings',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedPromptAuditStorageRoute =
+  AuthenticatedPromptAuditStorageRouteImport.update({
+    id: '/prompt-audit/storage',
+    path: '/prompt-audit/storage',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedPromptAuditWordlistsRoute =
+  AuthenticatedPromptAuditWordlistsRouteImport.update({
+    id: '/prompt-audit/wordlists',
+    path: '/prompt-audit/wordlists',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedRedemptionCodesIndexRoute =
   AuthenticatedRedemptionCodesIndexRouteImport.update({
     id: '/redemption-codes/',
@@ -267,6 +366,36 @@ const AuthenticatedRequestProcessingIndexRoute =
   AuthenticatedRequestProcessingIndexRouteImport.update({
     id: '/request-processing/',
     path: '/request-processing/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedRequestProcessingClientPolicyRoute =
+  AuthenticatedRequestProcessingClientPolicyRouteImport.update({
+    id: '/request-processing/client-policy',
+    path: '/request-processing/client-policy',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedRequestProcessingPromptAuditRoute =
+  AuthenticatedRequestProcessingPromptAuditRouteImport.update({
+    id: '/request-processing/prompt-audit',
+    path: '/request-processing/prompt-audit',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedRequestProcessingProtocolsRoute =
+  AuthenticatedRequestProcessingProtocolsRouteImport.update({
+    id: '/request-processing/protocols',
+    path: '/request-processing/protocols',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedRequestProcessingRiskDetectionRoute =
+  AuthenticatedRequestProcessingRiskDetectionRouteImport.update({
+    id: '/request-processing/risk-detection',
+    path: '/request-processing/risk-detection',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedRequestProcessingWordlistsRoute =
+  AuthenticatedRequestProcessingWordlistsRouteImport.update({
+    id: '/request-processing/wordlists',
+    path: '/request-processing/wordlists',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedSecurityIndexRoute =
@@ -438,6 +567,7 @@ const AuthenticatedOauthPluginKeyCallbackRoute =
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/maintenance': typeof MaintenanceRoute
   '/privacy-policy': typeof PrivacyPolicyRoute
   '/user-agreement': typeof UserAgreementRoute
   '/system-settings': typeof AuthenticatedSystemSettingsRouteRouteWithChildren
@@ -454,24 +584,42 @@ export interface FileRoutesByFullPath {
   '/500': typeof errors500Route
   '/503': typeof errors503Route
   '/chat2link': typeof AuthenticatedChat2linkRoute
+  '/distribution-risk': typeof AuthenticatedDistributionRiskRoute
+  '/custom/$navId': typeof CustomNavIdRoute
   '/oauth/$provider': typeof OauthProviderRoute
   '/about/': typeof AboutIndexRoute
+  '/model-radar/': typeof ModelRadarIndexRoute
+  '/model-status/': typeof ModelStatusIndexRoute
   '/pricing/': typeof PricingIndexRoute
   '/rankings/': typeof RankingsIndexRoute
   '/setup/': typeof SetupIndexRoute
   '/user/reset': typeof authUserResetRoute
+  '/channels/admission': typeof AuthenticatedChannelsAdmissionRoute
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
+  '/distribution-risk/settings': typeof AuthenticatedDistributionRiskSettingsRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/prompt-audit/settings': typeof AuthenticatedPromptAuditSettingsRoute
+  '/prompt-audit/storage': typeof AuthenticatedPromptAuditStorageRoute
+  '/prompt-audit/wordlists': typeof AuthenticatedPromptAuditWordlistsRoute
+  '/request-processing/client-policy': typeof AuthenticatedRequestProcessingClientPolicyRoute
+  '/request-processing/prompt-audit': typeof AuthenticatedRequestProcessingPromptAuditRoute
+  '/request-processing/protocols': typeof AuthenticatedRequestProcessingProtocolsRoute
+  '/request-processing/risk-detection': typeof AuthenticatedRequestProcessingRiskDetectionRoute
+  '/request-processing/wordlists': typeof AuthenticatedRequestProcessingWordlistsRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
+  '/account-pool/': typeof AuthenticatedAccountPoolIndexRoute
   '/channels/': typeof AuthenticatedChannelsIndexRoute
   '/dashboard/': typeof AuthenticatedDashboardIndexRoute
+  '/degradation-test/': typeof AuthenticatedDegradationTestIndexRoute
+  '/fingerprint-test/': typeof AuthenticatedFingerprintTestIndexRoute
   '/keys/': typeof AuthenticatedKeysIndexRoute
   '/models/': typeof AuthenticatedModelsIndexRoute
   '/playground/': typeof AuthenticatedPlaygroundIndexRoute
   '/profile/': typeof AuthenticatedProfileIndexRoute
+  '/prompt-audit/': typeof AuthenticatedPromptAuditIndexRoute
   '/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
   '/request-processing/': typeof AuthenticatedRequestProcessingIndexRoute
   '/security/': typeof AuthenticatedSecurityIndexRoute
@@ -503,6 +651,7 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/maintenance': typeof MaintenanceRoute
   '/privacy-policy': typeof PrivacyPolicyRoute
   '/user-agreement': typeof UserAgreementRoute
   '/forgot-password': typeof authForgotPasswordRoute
@@ -518,24 +667,42 @@ export interface FileRoutesByTo {
   '/500': typeof errors500Route
   '/503': typeof errors503Route
   '/chat2link': typeof AuthenticatedChat2linkRoute
+  '/distribution-risk': typeof AuthenticatedDistributionRiskRoute
+  '/custom/$navId': typeof CustomNavIdRoute
   '/oauth/$provider': typeof OauthProviderRoute
   '/about': typeof AboutIndexRoute
+  '/model-radar': typeof ModelRadarIndexRoute
+  '/model-status': typeof ModelStatusIndexRoute
   '/pricing': typeof PricingIndexRoute
   '/rankings': typeof RankingsIndexRoute
   '/setup': typeof SetupIndexRoute
   '/user/reset': typeof authUserResetRoute
+  '/channels/admission': typeof AuthenticatedChannelsAdmissionRoute
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
+  '/distribution-risk/settings': typeof AuthenticatedDistributionRiskSettingsRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/prompt-audit/settings': typeof AuthenticatedPromptAuditSettingsRoute
+  '/prompt-audit/storage': typeof AuthenticatedPromptAuditStorageRoute
+  '/prompt-audit/wordlists': typeof AuthenticatedPromptAuditWordlistsRoute
+  '/request-processing/client-policy': typeof AuthenticatedRequestProcessingClientPolicyRoute
+  '/request-processing/prompt-audit': typeof AuthenticatedRequestProcessingPromptAuditRoute
+  '/request-processing/protocols': typeof AuthenticatedRequestProcessingProtocolsRoute
+  '/request-processing/risk-detection': typeof AuthenticatedRequestProcessingRiskDetectionRoute
+  '/request-processing/wordlists': typeof AuthenticatedRequestProcessingWordlistsRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
+  '/account-pool': typeof AuthenticatedAccountPoolIndexRoute
   '/channels': typeof AuthenticatedChannelsIndexRoute
   '/dashboard': typeof AuthenticatedDashboardIndexRoute
+  '/degradation-test': typeof AuthenticatedDegradationTestIndexRoute
+  '/fingerprint-test': typeof AuthenticatedFingerprintTestIndexRoute
   '/keys': typeof AuthenticatedKeysIndexRoute
   '/models': typeof AuthenticatedModelsIndexRoute
   '/playground': typeof AuthenticatedPlaygroundIndexRoute
   '/profile': typeof AuthenticatedProfileIndexRoute
+  '/prompt-audit': typeof AuthenticatedPromptAuditIndexRoute
   '/redemption-codes': typeof AuthenticatedRedemptionCodesIndexRoute
   '/request-processing': typeof AuthenticatedRequestProcessingIndexRoute
   '/security': typeof AuthenticatedSecurityIndexRoute
@@ -570,6 +737,7 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/(auth)': typeof authRouteRouteWithChildren
   '/_authenticated': typeof AuthenticatedRouteRouteWithChildren
+  '/maintenance': typeof MaintenanceRoute
   '/privacy-policy': typeof PrivacyPolicyRoute
   '/user-agreement': typeof UserAgreementRoute
   '/_authenticated/system-settings': typeof AuthenticatedSystemSettingsRouteRouteWithChildren
@@ -586,24 +754,42 @@ export interface FileRoutesById {
   '/(errors)/500': typeof errors500Route
   '/(errors)/503': typeof errors503Route
   '/_authenticated/chat2link': typeof AuthenticatedChat2linkRoute
+  '/_authenticated/distribution-risk': typeof AuthenticatedDistributionRiskRoute
+  '/custom/$navId': typeof CustomNavIdRoute
   '/oauth/$provider': typeof OauthProviderRoute
   '/about/': typeof AboutIndexRoute
+  '/model-radar/': typeof ModelRadarIndexRoute
+  '/model-status/': typeof ModelStatusIndexRoute
   '/pricing/': typeof PricingIndexRoute
   '/rankings/': typeof RankingsIndexRoute
   '/setup/': typeof SetupIndexRoute
   '/(auth)/user/reset': typeof authUserResetRoute
+  '/_authenticated/channels/admission': typeof AuthenticatedChannelsAdmissionRoute
   '/_authenticated/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/_authenticated/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
+  '/_authenticated/distribution-risk_/settings': typeof AuthenticatedDistributionRiskSettingsRoute
   '/_authenticated/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/_authenticated/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/_authenticated/prompt-audit/settings': typeof AuthenticatedPromptAuditSettingsRoute
+  '/_authenticated/prompt-audit/storage': typeof AuthenticatedPromptAuditStorageRoute
+  '/_authenticated/prompt-audit/wordlists': typeof AuthenticatedPromptAuditWordlistsRoute
+  '/_authenticated/request-processing/client-policy': typeof AuthenticatedRequestProcessingClientPolicyRoute
+  '/_authenticated/request-processing/prompt-audit': typeof AuthenticatedRequestProcessingPromptAuditRoute
+  '/_authenticated/request-processing/protocols': typeof AuthenticatedRequestProcessingProtocolsRoute
+  '/_authenticated/request-processing/risk-detection': typeof AuthenticatedRequestProcessingRiskDetectionRoute
+  '/_authenticated/request-processing/wordlists': typeof AuthenticatedRequestProcessingWordlistsRoute
   '/_authenticated/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
+  '/_authenticated/account-pool/': typeof AuthenticatedAccountPoolIndexRoute
   '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
   '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
+  '/_authenticated/degradation-test/': typeof AuthenticatedDegradationTestIndexRoute
+  '/_authenticated/fingerprint-test/': typeof AuthenticatedFingerprintTestIndexRoute
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
   '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
   '/_authenticated/playground/': typeof AuthenticatedPlaygroundIndexRoute
   '/_authenticated/profile/': typeof AuthenticatedProfileIndexRoute
+  '/_authenticated/prompt-audit/': typeof AuthenticatedPromptAuditIndexRoute
   '/_authenticated/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
   '/_authenticated/request-processing/': typeof AuthenticatedRequestProcessingIndexRoute
   '/_authenticated/security/': typeof AuthenticatedSecurityIndexRoute
@@ -637,6 +823,7 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/maintenance'
     | '/privacy-policy'
     | '/user-agreement'
     | '/system-settings'
@@ -653,24 +840,42 @@ export interface FileRouteTypes {
     | '/500'
     | '/503'
     | '/chat2link'
+    | '/distribution-risk'
+    | '/custom/$navId'
     | '/oauth/$provider'
     | '/about/'
+    | '/model-radar/'
+    | '/model-status/'
     | '/pricing/'
     | '/rankings/'
     | '/setup/'
     | '/user/reset'
+    | '/channels/admission'
     | '/chat/$chatId'
     | '/dashboard/$section'
+    | '/distribution-risk/settings'
     | '/errors/$error'
     | '/models/$section'
+    | '/prompt-audit/settings'
+    | '/prompt-audit/storage'
+    | '/prompt-audit/wordlists'
+    | '/request-processing/client-policy'
+    | '/request-processing/prompt-audit'
+    | '/request-processing/protocols'
+    | '/request-processing/risk-detection'
+    | '/request-processing/wordlists'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
+    | '/account-pool/'
     | '/channels/'
     | '/dashboard/'
+    | '/degradation-test/'
+    | '/fingerprint-test/'
     | '/keys/'
     | '/models/'
     | '/playground/'
     | '/profile/'
+    | '/prompt-audit/'
     | '/redemption-codes/'
     | '/request-processing/'
     | '/security/'
@@ -702,6 +907,7 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/maintenance'
     | '/privacy-policy'
     | '/user-agreement'
     | '/forgot-password'
@@ -717,24 +923,42 @@ export interface FileRouteTypes {
     | '/500'
     | '/503'
     | '/chat2link'
+    | '/distribution-risk'
+    | '/custom/$navId'
     | '/oauth/$provider'
     | '/about'
+    | '/model-radar'
+    | '/model-status'
     | '/pricing'
     | '/rankings'
     | '/setup'
     | '/user/reset'
+    | '/channels/admission'
     | '/chat/$chatId'
     | '/dashboard/$section'
+    | '/distribution-risk/settings'
     | '/errors/$error'
     | '/models/$section'
+    | '/prompt-audit/settings'
+    | '/prompt-audit/storage'
+    | '/prompt-audit/wordlists'
+    | '/request-processing/client-policy'
+    | '/request-processing/prompt-audit'
+    | '/request-processing/protocols'
+    | '/request-processing/risk-detection'
+    | '/request-processing/wordlists'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
+    | '/account-pool'
     | '/channels'
     | '/dashboard'
+    | '/degradation-test'
+    | '/fingerprint-test'
     | '/keys'
     | '/models'
     | '/playground'
     | '/profile'
+    | '/prompt-audit'
     | '/redemption-codes'
     | '/request-processing'
     | '/security'
@@ -768,6 +992,7 @@ export interface FileRouteTypes {
     | '/'
     | '/(auth)'
     | '/_authenticated'
+    | '/maintenance'
     | '/privacy-policy'
     | '/user-agreement'
     | '/_authenticated/system-settings'
@@ -784,24 +1009,42 @@ export interface FileRouteTypes {
     | '/(errors)/500'
     | '/(errors)/503'
     | '/_authenticated/chat2link'
+    | '/_authenticated/distribution-risk'
+    | '/custom/$navId'
     | '/oauth/$provider'
     | '/about/'
+    | '/model-radar/'
+    | '/model-status/'
     | '/pricing/'
     | '/rankings/'
     | '/setup/'
     | '/(auth)/user/reset'
+    | '/_authenticated/channels/admission'
     | '/_authenticated/chat/$chatId'
     | '/_authenticated/dashboard/$section'
+    | '/_authenticated/distribution-risk_/settings'
     | '/_authenticated/errors/$error'
     | '/_authenticated/models/$section'
+    | '/_authenticated/prompt-audit/settings'
+    | '/_authenticated/prompt-audit/storage'
+    | '/_authenticated/prompt-audit/wordlists'
+    | '/_authenticated/request-processing/client-policy'
+    | '/_authenticated/request-processing/prompt-audit'
+    | '/_authenticated/request-processing/protocols'
+    | '/_authenticated/request-processing/risk-detection'
+    | '/_authenticated/request-processing/wordlists'
     | '/_authenticated/usage-logs/$section'
     | '/_authenticated/usage-logs/audit'
+    | '/_authenticated/account-pool/'
     | '/_authenticated/channels/'
     | '/_authenticated/dashboard/'
+    | '/_authenticated/degradation-test/'
+    | '/_authenticated/fingerprint-test/'
     | '/_authenticated/keys/'
     | '/_authenticated/models/'
     | '/_authenticated/playground/'
     | '/_authenticated/profile/'
+    | '/_authenticated/prompt-audit/'
     | '/_authenticated/redemption-codes/'
     | '/_authenticated/request-processing/'
     | '/_authenticated/security/'
@@ -836,6 +1079,7 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   authRouteRoute: typeof authRouteRouteWithChildren
   AuthenticatedRouteRoute: typeof AuthenticatedRouteRouteWithChildren
+  MaintenanceRoute: typeof MaintenanceRoute
   PrivacyPolicyRoute: typeof PrivacyPolicyRoute
   UserAgreementRoute: typeof UserAgreementRoute
   errors401Route: typeof errors401Route
@@ -843,8 +1087,11 @@ export interface RootRouteChildren {
   errors404Route: typeof errors404Route
   errors500Route: typeof errors500Route
   errors503Route: typeof errors503Route
+  CustomNavIdRoute: typeof CustomNavIdRoute
   OauthProviderRoute: typeof OauthProviderRoute
   AboutIndexRoute: typeof AboutIndexRoute
+  ModelRadarIndexRoute: typeof ModelRadarIndexRoute
+  ModelStatusIndexRoute: typeof ModelStatusIndexRoute
   PricingIndexRoute: typeof PricingIndexRoute
   RankingsIndexRoute: typeof RankingsIndexRoute
   SetupIndexRoute: typeof SetupIndexRoute
@@ -863,7 +1110,7 @@ declare module '@tanstack/react-router' {
     '/(auth)': {
       id: '/(auth)'
       path: ''
-      fullPath: ''
+      fullPath: '/'
       preLoaderRoute: typeof authRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
@@ -872,6 +1119,13 @@ declare module '@tanstack/react-router' {
       path: ''
       fullPath: '/'
       preLoaderRoute: typeof AuthenticatedRouteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/maintenance': {
+      id: '/maintenance'
+      path: '/maintenance'
+      fullPath: '/maintenance'
+      preLoaderRoute: typeof MaintenanceRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/privacy-policy': {
@@ -979,6 +1233,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedChat2linkRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/distribution-risk': {
+      id: '/_authenticated/distribution-risk'
+      path: '/distribution-risk'
+      fullPath: '/distribution-risk'
+      preLoaderRoute: typeof AuthenticatedDistributionRiskRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/system-settings': {
       id: '/_authenticated/system-settings'
       path: '/system-settings'
@@ -991,6 +1252,27 @@ declare module '@tanstack/react-router' {
       path: '/about'
       fullPath: '/about/'
       preLoaderRoute: typeof AboutIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/custom/$navId': {
+      id: '/custom/$navId'
+      path: '/custom/$navId'
+      fullPath: '/custom/$navId'
+      preLoaderRoute: typeof CustomNavIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/model-radar/': {
+      id: '/model-radar/'
+      path: '/model-radar'
+      fullPath: '/model-radar/'
+      preLoaderRoute: typeof ModelRadarIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/model-status/': {
+      id: '/model-status/'
+      path: '/model-status'
+      fullPath: '/model-status/'
+      preLoaderRoute: typeof ModelStatusIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/oauth/$provider': {
@@ -1028,11 +1310,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof authUserResetRouteImport
       parentRoute: typeof authRouteRoute
     }
+    '/_authenticated/account-pool/': {
+      id: '/_authenticated/account-pool/'
+      path: '/account-pool'
+      fullPath: '/account-pool/'
+      preLoaderRoute: typeof AuthenticatedAccountPoolIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/channels/': {
       id: '/_authenticated/channels/'
       path: '/channels'
       fullPath: '/channels/'
       preLoaderRoute: typeof AuthenticatedChannelsIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/channels/admission': {
+      id: '/_authenticated/channels/admission'
+      path: '/channels/admission'
+      fullPath: '/channels/admission'
+      preLoaderRoute: typeof AuthenticatedChannelsAdmissionRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/chat/$chatId': {
@@ -1056,11 +1352,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedDashboardSectionRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/degradation-test/': {
+      id: '/_authenticated/degradation-test/'
+      path: '/degradation-test'
+      fullPath: '/degradation-test/'
+      preLoaderRoute: typeof AuthenticatedDegradationTestIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/distribution-risk_/settings': {
+      id: '/_authenticated/distribution-risk_/settings'
+      path: '/distribution-risk/settings'
+      fullPath: '/distribution-risk/settings'
+      preLoaderRoute: typeof AuthenticatedDistributionRiskSettingsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/errors/$error': {
       id: '/_authenticated/errors/$error'
       path: '/errors/$error'
       fullPath: '/errors/$error'
       preLoaderRoute: typeof AuthenticatedErrorsErrorRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/fingerprint-test/': {
+      id: '/_authenticated/fingerprint-test/'
+      path: '/fingerprint-test'
+      fullPath: '/fingerprint-test/'
+      preLoaderRoute: typeof AuthenticatedFingerprintTestIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/keys/': {
@@ -1098,6 +1415,34 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedProfileIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/prompt-audit/': {
+      id: '/_authenticated/prompt-audit/'
+      path: '/prompt-audit'
+      fullPath: '/prompt-audit/'
+      preLoaderRoute: typeof AuthenticatedPromptAuditIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/prompt-audit/settings': {
+      id: '/_authenticated/prompt-audit/settings'
+      path: '/prompt-audit/settings'
+      fullPath: '/prompt-audit/settings'
+      preLoaderRoute: typeof AuthenticatedPromptAuditSettingsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/prompt-audit/storage': {
+      id: '/_authenticated/prompt-audit/storage'
+      path: '/prompt-audit/storage'
+      fullPath: '/prompt-audit/storage'
+      preLoaderRoute: typeof AuthenticatedPromptAuditStorageRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/prompt-audit/wordlists': {
+      id: '/_authenticated/prompt-audit/wordlists'
+      path: '/prompt-audit/wordlists'
+      fullPath: '/prompt-audit/wordlists'
+      preLoaderRoute: typeof AuthenticatedPromptAuditWordlistsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/redemption-codes/': {
       id: '/_authenticated/redemption-codes/'
       path: '/redemption-codes'
@@ -1110,6 +1455,41 @@ declare module '@tanstack/react-router' {
       path: '/request-processing'
       fullPath: '/request-processing/'
       preLoaderRoute: typeof AuthenticatedRequestProcessingIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/request-processing/client-policy': {
+      id: '/_authenticated/request-processing/client-policy'
+      path: '/request-processing/client-policy'
+      fullPath: '/request-processing/client-policy'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingClientPolicyRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/request-processing/prompt-audit': {
+      id: '/_authenticated/request-processing/prompt-audit'
+      path: '/request-processing/prompt-audit'
+      fullPath: '/request-processing/prompt-audit'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingPromptAuditRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/request-processing/protocols': {
+      id: '/_authenticated/request-processing/protocols'
+      path: '/request-processing/protocols'
+      fullPath: '/request-processing/protocols'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingProtocolsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/request-processing/risk-detection': {
+      id: '/_authenticated/request-processing/risk-detection'
+      path: '/request-processing/risk-detection'
+      fullPath: '/request-processing/risk-detection'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingRiskDetectionRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/request-processing/wordlists': {
+      id: '/_authenticated/request-processing/wordlists'
+      path: '/request-processing/wordlists'
+      fullPath: '/request-processing/wordlists'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingWordlistsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/security/': {
@@ -1403,18 +1783,33 @@ const AuthenticatedSystemSettingsRouteRouteWithChildren =
 interface AuthenticatedRouteRouteChildren {
   AuthenticatedSystemSettingsRouteRoute: typeof AuthenticatedSystemSettingsRouteRouteWithChildren
   AuthenticatedChat2linkRoute: typeof AuthenticatedChat2linkRoute
+  AuthenticatedDistributionRiskRoute: typeof AuthenticatedDistributionRiskRoute
+  AuthenticatedChannelsAdmissionRoute: typeof AuthenticatedChannelsAdmissionRoute
   AuthenticatedChatChatIdRoute: typeof AuthenticatedChatChatIdRoute
   AuthenticatedDashboardSectionRoute: typeof AuthenticatedDashboardSectionRoute
+  AuthenticatedDistributionRiskSettingsRoute: typeof AuthenticatedDistributionRiskSettingsRoute
   AuthenticatedErrorsErrorRoute: typeof AuthenticatedErrorsErrorRoute
   AuthenticatedModelsSectionRoute: typeof AuthenticatedModelsSectionRoute
+  AuthenticatedPromptAuditSettingsRoute: typeof AuthenticatedPromptAuditSettingsRoute
+  AuthenticatedPromptAuditStorageRoute: typeof AuthenticatedPromptAuditStorageRoute
+  AuthenticatedPromptAuditWordlistsRoute: typeof AuthenticatedPromptAuditWordlistsRoute
+  AuthenticatedRequestProcessingClientPolicyRoute: typeof AuthenticatedRequestProcessingClientPolicyRoute
+  AuthenticatedRequestProcessingPromptAuditRoute: typeof AuthenticatedRequestProcessingPromptAuditRoute
+  AuthenticatedRequestProcessingProtocolsRoute: typeof AuthenticatedRequestProcessingProtocolsRoute
+  AuthenticatedRequestProcessingRiskDetectionRoute: typeof AuthenticatedRequestProcessingRiskDetectionRoute
+  AuthenticatedRequestProcessingWordlistsRoute: typeof AuthenticatedRequestProcessingWordlistsRoute
   AuthenticatedUsageLogsSectionRoute: typeof AuthenticatedUsageLogsSectionRoute
   AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
+  AuthenticatedAccountPoolIndexRoute: typeof AuthenticatedAccountPoolIndexRoute
   AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
   AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
+  AuthenticatedDegradationTestIndexRoute: typeof AuthenticatedDegradationTestIndexRoute
+  AuthenticatedFingerprintTestIndexRoute: typeof AuthenticatedFingerprintTestIndexRoute
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
   AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
   AuthenticatedPlaygroundIndexRoute: typeof AuthenticatedPlaygroundIndexRoute
   AuthenticatedProfileIndexRoute: typeof AuthenticatedProfileIndexRoute
+  AuthenticatedPromptAuditIndexRoute: typeof AuthenticatedPromptAuditIndexRoute
   AuthenticatedRedemptionCodesIndexRoute: typeof AuthenticatedRedemptionCodesIndexRoute
   AuthenticatedRequestProcessingIndexRoute: typeof AuthenticatedRequestProcessingIndexRoute
   AuthenticatedSecurityIndexRoute: typeof AuthenticatedSecurityIndexRoute
@@ -1431,18 +1826,42 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedSystemSettingsRouteRoute:
     AuthenticatedSystemSettingsRouteRouteWithChildren,
   AuthenticatedChat2linkRoute: AuthenticatedChat2linkRoute,
+  AuthenticatedDistributionRiskRoute: AuthenticatedDistributionRiskRoute,
+  AuthenticatedChannelsAdmissionRoute: AuthenticatedChannelsAdmissionRoute,
   AuthenticatedChatChatIdRoute: AuthenticatedChatChatIdRoute,
   AuthenticatedDashboardSectionRoute: AuthenticatedDashboardSectionRoute,
+  AuthenticatedDistributionRiskSettingsRoute:
+    AuthenticatedDistributionRiskSettingsRoute,
   AuthenticatedErrorsErrorRoute: AuthenticatedErrorsErrorRoute,
   AuthenticatedModelsSectionRoute: AuthenticatedModelsSectionRoute,
+  AuthenticatedPromptAuditSettingsRoute: AuthenticatedPromptAuditSettingsRoute,
+  AuthenticatedPromptAuditStorageRoute: AuthenticatedPromptAuditStorageRoute,
+  AuthenticatedPromptAuditWordlistsRoute:
+    AuthenticatedPromptAuditWordlistsRoute,
+  AuthenticatedRequestProcessingClientPolicyRoute:
+    AuthenticatedRequestProcessingClientPolicyRoute,
+  AuthenticatedRequestProcessingPromptAuditRoute:
+    AuthenticatedRequestProcessingPromptAuditRoute,
+  AuthenticatedRequestProcessingProtocolsRoute:
+    AuthenticatedRequestProcessingProtocolsRoute,
+  AuthenticatedRequestProcessingRiskDetectionRoute:
+    AuthenticatedRequestProcessingRiskDetectionRoute,
+  AuthenticatedRequestProcessingWordlistsRoute:
+    AuthenticatedRequestProcessingWordlistsRoute,
   AuthenticatedUsageLogsSectionRoute: AuthenticatedUsageLogsSectionRoute,
   AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
+  AuthenticatedAccountPoolIndexRoute: AuthenticatedAccountPoolIndexRoute,
   AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,
   AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
+  AuthenticatedDegradationTestIndexRoute:
+    AuthenticatedDegradationTestIndexRoute,
+  AuthenticatedFingerprintTestIndexRoute:
+    AuthenticatedFingerprintTestIndexRoute,
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
   AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
   AuthenticatedPlaygroundIndexRoute: AuthenticatedPlaygroundIndexRoute,
   AuthenticatedProfileIndexRoute: AuthenticatedProfileIndexRoute,
+  AuthenticatedPromptAuditIndexRoute: AuthenticatedPromptAuditIndexRoute,
   AuthenticatedRedemptionCodesIndexRoute:
     AuthenticatedRedemptionCodesIndexRoute,
   AuthenticatedRequestProcessingIndexRoute:
@@ -1465,6 +1884,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   authRouteRoute: authRouteRouteWithChildren,
   AuthenticatedRouteRoute: AuthenticatedRouteRouteWithChildren,
+  MaintenanceRoute: MaintenanceRoute,
   PrivacyPolicyRoute: PrivacyPolicyRoute,
   UserAgreementRoute: UserAgreementRoute,
   errors401Route: errors401Route,
@@ -1472,8 +1892,11 @@ const rootRouteChildren: RootRouteChildren = {
   errors404Route: errors404Route,
   errors500Route: errors500Route,
   errors503Route: errors503Route,
+  CustomNavIdRoute: CustomNavIdRoute,
   OauthProviderRoute: OauthProviderRoute,
   AboutIndexRoute: AboutIndexRoute,
+  ModelRadarIndexRoute: ModelRadarIndexRoute,
+  ModelStatusIndexRoute: ModelStatusIndexRoute,
   PricingIndexRoute: PricingIndexRoute,
   RankingsIndexRoute: RankingsIndexRoute,
   SetupIndexRoute: SetupIndexRoute,

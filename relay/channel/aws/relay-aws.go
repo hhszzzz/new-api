@@ -1,8 +1,8 @@
 package aws
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -17,12 +18,12 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 
-	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
@@ -67,118 +68,101 @@ func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
 
-	awsSecret := strings.Split(info.ApiKey, "|")
 	var client *bedrockruntime.Client
-	switch len(awsSecret) {
-	case 2:
-		apiKey := awsSecret[0]
-		region := awsSecret[1]
+	if info.ChannelOtherSettings.AwsKeyType == hostdto.AwsKeyTypeApiKey {
+		apiKey, region, err := parseBedrockAPIKey(info.ApiKey)
+		if err != nil {
+			return nil, err
+		}
 		client = bedrockruntime.New(bedrockruntime.Options{
 			Region:                  region,
 			BearerAuthTokenProvider: bearer.StaticTokenProvider{Token: bearer.Token{Value: apiKey}},
+			AuthSchemePreference:    []string{"httpBearerAuth"},
 			HTTPClient:              httpClient,
 		})
-	case 3:
-		ak := awsSecret[0]
-		sk := awsSecret[1]
-		region := awsSecret[2]
+	} else {
+		awsSecret := strings.SplitN(info.ApiKey, "|", 3)
+		if len(awsSecret) != 3 || strings.TrimSpace(awsSecret[0]) == "" || strings.TrimSpace(awsSecret[1]) == "" || strings.TrimSpace(awsSecret[2]) == "" {
+			return nil, errors.New("invalid aws secret key, should be in format of <access-key>|<secret-key>|<region>")
+		}
+		ak := strings.TrimSpace(awsSecret[0])
+		sk := strings.TrimSpace(awsSecret[1])
+		region := strings.TrimSpace(awsSecret[2])
 		client = bedrockruntime.New(bedrockruntime.Options{
 			Region:      region,
 			Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(ak, sk, "")),
 			HTTPClient:  httpClient,
 		})
-	default:
-		return nil, errors.New("invalid aws secret key")
 	}
 
 	return client, nil
 }
 
 func doAwsClientRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor, requestBody io.Reader) (any, error) {
-	awsCli, err := newAwsClient(c, info)
-	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeChannelAwsClientError)
-	}
-	a.AwsClient = awsCli
-
-	// 获取对应的AWS模型ID
-	awsModelId := getAwsModelID(info.UpstreamModelName)
-
-	awsRegionPrefix := getAwsRegionPrefix(awsCli.Options().Region)
-	canCrossRegion := awsModelCanCrossRegion(awsModelId, awsRegionPrefix)
-	if canCrossRegion {
-		awsModelId = awsModelCrossRegion(awsModelId, awsRegionPrefix)
-	}
-
-	// init empty request.header
-	requestHeader := http.Header{}
-	a.SetupRequestHeader(c, &requestHeader, info)
-	headerOverride, err := channel.ResolveHeaderOverride(info, c)
-	if err != nil {
+	if err := prepareAwsRequest(c, info, a, requestBody); err != nil {
 		return nil, err
 	}
-	for key, value := range headerOverride {
-		requestHeader.Set(key, value)
+	return nil, nil
+}
+
+func prepareAwsRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor, requestBody io.Reader) error {
+	awsClient, err := newAwsClient(c, info)
+	if err != nil {
+		return hosttypes.NewError(err, hosttypes.ErrorCodeChannelAwsClientError)
 	}
-
-	if isNovaModel(awsModelId) {
-		var novaReq *NovaRequest
-		err = common.DecodeJson(requestBody, &novaReq)
-		if err != nil {
-			return nil, types.NewError(errors.Wrap(err, "decode nova request fail"), types.ErrorCodeBadRequestBody)
-		}
-
-		// 使用InvokeModel API，但使用Nova格式的请求体
-		awsReq := &bedrockruntime.InvokeModelInput{
-			ModelId:     aws.String(awsModelId),
-			Accept:      aws.String("application/json"),
-			ContentType: aws.String("application/json"),
-		}
-
-		reqBody, err := common.Marshal(novaReq)
-		if err != nil {
-			return nil, types.NewError(errors.Wrap(err, "marshal nova request"), types.ErrorCodeBadResponseBody)
-		}
-		awsReq.Body = reqBody
-		a.AwsReq = awsReq
-		return nil, nil
-	} else {
-		awsClaudeReq, err := formatRequest(requestBody, requestHeader)
-		if err != nil {
-			return nil, types.NewError(errors.Wrap(err, "format aws request fail"), types.ErrorCodeBadRequestBody)
-		}
-
-		if info.IsStream {
-			awsReq := &bedrockruntime.InvokeModelWithResponseStreamInput{
-				ModelId:     aws.String(awsModelId),
-				Accept:      aws.String("application/json"),
-				ContentType: aws.String("application/json"),
-			}
-			awsReq.Body, err = buildAwsRequestBody(c, info, awsClaudeReq)
-			if err != nil {
-				return nil, types.NewError(errors.Wrap(err, "marshal aws request fail"), types.ErrorCodeBadRequestBody)
-			}
-			a.AwsReq = awsReq
-			return nil, nil
-		} else {
-			awsReq := &bedrockruntime.InvokeModelInput{
-				ModelId:     aws.String(awsModelId),
-				Accept:      aws.String("application/json"),
-				ContentType: aws.String("application/json"),
-			}
-			awsReq.Body, err = buildAwsRequestBody(c, info, awsClaudeReq)
-			if err != nil {
-				return nil, types.NewError(errors.Wrap(err, "marshal aws request fail"), types.ErrorCodeBadRequestBody)
-			}
-			a.AwsReq = awsReq
-			return nil, nil
-		}
+	a.AwsClient = awsClient
+	awsModelID := resolveAwsModelID(info.UpstreamModelName, awsClient.Options().Region)
+	requestHeader, err := buildAwsRequestHeader(c, info, a)
+	if err != nil {
+		return err
 	}
+	a.IsNova = isNovaModel(awsModelID)
+	if a.IsNova {
+		var novaRequest *NovaRequest
+		if err := common.DecodeJson(requestBody, &novaRequest); err != nil {
+			return hosttypes.NewError(errors.Wrap(err, "decode nova request fail"), hosttypes.ErrorCodeBadRequestBody)
+		}
+		body, err := common.Marshal(novaRequest)
+		if err != nil {
+			return hosttypes.NewError(errors.Wrap(err, "marshal nova request"), hosttypes.ErrorCodeBadResponseBody)
+		}
+		input := &bedrockruntime.InvokeModelInput{ModelId: aws.String(awsModelID), Accept: aws.String("application/json"), ContentType: aws.String("application/json"), Body: body}
+		a.InvokeInput, a.AwsReq = input, input
+		return nil
+	}
+	claudeRequest, err := formatRequest(requestBody, requestHeader)
+	if err != nil {
+		return hosttypes.NewError(errors.Wrap(err, "format aws request fail"), hosttypes.ErrorCodeBadRequestBody)
+	}
+	body, err := buildAwsRequestBody(c, info, claudeRequest)
+	if err != nil {
+		return hosttypes.NewError(errors.Wrap(err, "marshal aws request fail"), hosttypes.ErrorCodeBadRequestBody)
+	}
+	if info.IsStream {
+		input := &bedrockruntime.InvokeModelWithResponseStreamInput{ModelId: aws.String(awsModelID), Accept: aws.String("application/json"), ContentType: aws.String("application/json"), Body: body}
+		a.StreamInput, a.AwsReq = input, input
+		return nil
+	}
+	input := &bedrockruntime.InvokeModelInput{ModelId: aws.String(awsModelID), Accept: aws.String("application/json"), ContentType: aws.String("application/json"), Body: body}
+	a.InvokeInput, a.AwsReq = input, input
+	return nil
+}
+
+func buildAwsRequestHeader(c *gin.Context, info *relaycommon.RelayInfo, adaptor *Adaptor) (http.Header, error) {
+	requestHeader := http.Header{}
+	if err := adaptor.SetupRequestHeader(c, &requestHeader, info); err != nil {
+		return nil, err
+	}
+	request := &http.Request{Header: requestHeader}
+	if err := channel.ApplyHeaderOverride(info, c, request); err != nil {
+		return nil, err
+	}
+	return request.Header, nil
 }
 
 // buildAwsRequestBody prepares the payload for AWS requests, applying passthrough rules when enabled.
 func buildAwsRequestBody(c *gin.Context, info *relaycommon.RelayInfo, awsClaudeReq any) ([]byte, error) {
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	if info.ShouldPassThroughBody() {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return nil, errors.Wrap(err, "get request body for pass-through fail")
@@ -230,6 +214,115 @@ func getAwsModelID(requestModel string) string {
 		return awsModelIDName
 	}
 	return requestModel
+}
+
+func resolveAwsModelID(requestModel, region string) string {
+	modelID := getAwsModelID(requestModel)
+	regionPrefix := getAwsRegionPrefix(region)
+	if awsModelCanCrossRegion(modelID, regionPrefix) {
+		return awsModelCrossRegion(modelID, regionPrefix)
+	}
+	return modelID
+}
+
+func decodeNovaResponse(c *gin.Context, info *relaycommon.RelayInfo, body []byte) (*http.Response, *hosttypes.NewAPIError) {
+	var novaResponse struct {
+		Output struct {
+			Message struct {
+				Content []NovaContent `json:"content"`
+			} `json:"message"`
+		} `json:"output"`
+		Usage struct {
+			InputTokens           int `json:"inputTokens"`
+			OutputTokens          int `json:"outputTokens"`
+			TotalTokens           int `json:"totalTokens"`
+			CacheReadInputTokens  int `json:"cacheReadInputTokenCount"`
+			CacheWriteInputTokens int `json:"cacheWriteInputTokenCount"`
+		} `json:"usage"`
+		StopReason string `json:"stopReason"`
+	}
+	if err := common.Unmarshal(body, &novaResponse); err != nil {
+		return nil, hosttypes.NewError(errors.Wrap(err, "unmarshal nova response"), hosttypes.ErrorCodeBadResponseBody)
+	}
+	if len(novaResponse.Output.Message.Content) == 0 {
+		return nil, hosttypes.NewError(errors.New("nova response contains no content"), hosttypes.ErrorCodeBadResponseBody)
+	}
+
+	var content strings.Builder
+	toolCalls := make([]dto.ToolCallResponse, 0)
+	for _, block := range novaResponse.Output.Message.Content {
+		content.WriteString(block.Text)
+		if block.ToolUse == nil {
+			continue
+		}
+		if strings.TrimSpace(block.ToolUse.ToolUseID) == "" || strings.TrimSpace(block.ToolUse.Name) == "" {
+			return nil, hosttypes.NewError(errors.New("nova response contains a tool call without an id or name"), hosttypes.ErrorCodeBadResponseBody)
+		}
+		arguments, err := common.Marshal(block.ToolUse.Input)
+		if err != nil {
+			return nil, hosttypes.NewError(errors.Wrap(err, "marshal nova tool input"), hosttypes.ErrorCodeBadResponseBody)
+		}
+		if block.ToolUse.Input == nil {
+			arguments = []byte("{}")
+		}
+		toolCalls = append(toolCalls, dto.ToolCallResponse{
+			ID:   block.ToolUse.ToolUseID,
+			Type: "function",
+			Function: dto.FunctionResponse{
+				Name:      block.ToolUse.Name,
+				Arguments: string(arguments),
+			},
+		})
+	}
+
+	finishReason := "stop"
+	switch strings.ToLower(strings.TrimSpace(novaResponse.StopReason)) {
+	case "max_tokens":
+		finishReason = "length"
+	case "tool_use":
+		finishReason = "tool_calls"
+	case "content_filtered", "guardrail_intervened":
+		finishReason = "content_filter"
+	}
+	if len(toolCalls) > 0 {
+		finishReason = "tool_calls"
+	}
+	message := dto.Message{Role: "assistant"}
+	if content.Len() > 0 {
+		message.Content = content.String()
+	}
+	if len(toolCalls) > 0 {
+		message.SetToolCalls(toolCalls)
+	}
+	response := dto.OpenAITextResponse{
+		Id:      helper.GetResponseID(c),
+		Object:  "chat.completion",
+		Created: common.GetTimestamp(),
+		Model:   info.PublicResponseModelName(),
+		Choices: []dto.OpenAITextResponseChoice{{
+			Index:        0,
+			Message:      message,
+			FinishReason: finishReason,
+		}},
+		Usage: dto.Usage{
+			PromptTokens:     novaResponse.Usage.InputTokens,
+			CompletionTokens: novaResponse.Usage.OutputTokens,
+			TotalTokens:      novaResponse.Usage.TotalTokens,
+			PromptTokensDetails: dto.InputTokenDetails{
+				CachedTokens:         novaResponse.Usage.CacheReadInputTokens,
+				CachedCreationTokens: novaResponse.Usage.CacheWriteInputTokens,
+			},
+		},
+	}
+	responseBody, err := common.Marshal(response)
+	if err != nil {
+		return nil, hosttypes.NewError(errors.Wrap(err, "marshal nova chat response"), hosttypes.ErrorCodeBadResponseBody)
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(responseBody)),
+	}, nil
 }
 
 func awsHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (*types.NewAPIError, *dto.Usage) {
@@ -350,9 +443,7 @@ func handleNovaRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) 
 	var novaResp struct {
 		Output struct {
 			Message struct {
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
+				Content []NovaContent `json:"content"`
 			} `json:"message"`
 		} `json:"output"`
 		Usage struct {
@@ -362,8 +453,11 @@ func handleNovaRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) 
 		} `json:"usage"`
 	}
 
-	if err := json.Unmarshal(awsResp.Body, &novaResp); err != nil {
+	if err := common.Unmarshal(awsResp.Body, &novaResp); err != nil {
 		return types.NewError(errors.Wrap(err, "unmarshal nova response"), types.ErrorCodeBadResponseBody), nil
+	}
+	if len(novaResp.Output.Message.Content) == 0 {
+		return types.NewError(errors.New("nova response contains no content"), types.ErrorCodeBadResponseBody), nil
 	}
 
 	// 构造OpenAI格式响应

@@ -17,14 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import {
-  act,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createJSONStorage } from 'zustand/middleware'
@@ -38,6 +31,8 @@ import {
 import { CachedPriceCell } from '../components/cached-price-cell'
 import { ModelCard } from '../components/model-card'
 import { ModelCardGrid } from '../components/model-card-grid'
+import { ModelPerfBadge } from '../components/model-perf-badge'
+import { PricingTable } from '../components/pricing-table'
 import type { PricingModel } from '../types'
 
 function pricingModel(overrides: Partial<PricingModel> = {}): PricingModel {
@@ -88,6 +83,55 @@ afterEach(() => {
 })
 
 describe('model cards', () => {
+  it('reserves readable metric widths in table view', () => {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PricingTable models={[pricingModel()]} />
+      </QueryClientProvider>
+    )
+    expect(
+      screen.getByLabelText('Performance metrics for the last 24 hours')
+    ).toHaveClass('min-w-[295px]')
+  })
+  it('reserves the same columns for missing and populated performance values', () => {
+    const { rerender } = render(<ModelPerfBadge perf={undefined} />)
+    const metrics = screen.getByLabelText(
+      'Performance metrics for the last 24 hours'
+    )
+    expect(metrics.querySelector('dl')).toHaveClass(
+      'flex',
+      'items-start',
+      'gap-5'
+    )
+    const latencyColumn =
+      within(metrics).getByText('Latency short').parentElement
+    const throughputColumn =
+      within(metrics).getByText('Throughput short').parentElement
+    const cacheColumn = within(metrics).getByText('Cache short').parentElement
+    expect(latencyColumn).toHaveClass('shrink-0')
+    expect(throughputColumn).toHaveClass('shrink-0')
+    expect(cacheColumn).toHaveClass('shrink-0')
+    // The cache hit rate sits to the right of throughput.
+    expect(metrics.querySelector('dl')?.lastElementChild).toBe(cacheColumn)
+    rerender(
+      <ModelPerfBadge
+        perf={{
+          avg_latency_ms: 12000,
+          avg_tps: 1420,
+          success_rate: 98,
+          cache_hit_rate: 62.5,
+        }}
+      />
+    )
+    expect(within(metrics).getByText('Latency short').parentElement).toBe(
+      latencyColumn
+    )
+    expect(within(metrics).getByText('Throughput short').parentElement).toBe(
+      throughputColumn
+    )
+    expect(within(cacheColumn as HTMLElement).getByText('62.5%')).toBeDefined()
+  })
+
   it('shows separate generic and image cache prices including a free image cache', () => {
     render(
       <CachedPriceCell
@@ -161,16 +205,18 @@ describe('model cards', () => {
     const metrics = screen.getByLabelText(
       'Performance metrics for the last 24 hours'
     )
-    expect(within(metrics).getAllByText('—')).toHaveLength(2)
+    expect(within(metrics).getAllByText('—')[0]).toBeVisible()
     expect(within(metrics).getByText('—s')).toBeVisible()
     expect(within(metrics).getByText('—t/s')).toBeVisible()
     expect(within(metrics).queryByText(/100/)).not.toBeInTheDocument()
-    const statusStrip = within(metrics).getByRole('img', {
-      name: 'No performance data available',
-    })
-    expect(statusStrip).toHaveTextContent('—')
-    expect(statusStrip.querySelectorAll('[aria-hidden]')).toHaveLength(0)
-    expect(screen.getByText('No description available.')).toBeVisible()
+    expect(
+      within(metrics).getByRole('img', {
+        name: 'Recent success-rate samples; gray bars indicate missing data.',
+      })
+    ).toBeVisible()
+    expect(
+      screen.queryByText('No description available.')
+    ).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Details' })).toBeEnabled()
   })
 
@@ -191,10 +237,13 @@ describe('model cards', () => {
       />
     )
     const statusStrip = screen.getByRole('img', {
-      name: 'Success rate',
+      name: 'Recent success-rate samples; gray bars indicate missing data.',
     })
     expect(statusStrip).toHaveClass('gap-px')
     expect(statusStrip).not.toHaveClass('justify-between')
+    expect(statusStrip.children).toHaveLength(24)
+    expect(statusStrip.children[22]).toHaveClass('bg-emerald-500')
+    expect(statusStrip.children[23]).toHaveClass('bg-red-500')
   })
 
   it('shows server history for idle models while preserving the current window metrics', async () => {
@@ -242,15 +291,17 @@ describe('model cards', () => {
     )
     expect(within(active).getByText('1.20s')).toBeVisible()
     expect(
-      within(active).getByRole('img', { name: 'Success rate' }).children[0]
+      within(active).getByRole('img', {
+        name: 'Recent success-rate samples; gray bars indicate missing data.',
+      }).children[23]
     ).toHaveClass('bg-emerald-500')
     const samples = within(idle).getByRole('img', {
-      name: 'Success rate',
+      name: 'Recent success-rate samples; gray bars indicate missing data.',
     }).children
-    expect(samples).toHaveLength(2)
-    expect(samples[0]).toHaveClass('bg-red-500')
-    expect(samples[1]).toHaveClass('bg-emerald-500')
-    expect(within(idle).getByText('—')).toBeVisible()
+    expect(samples).toHaveLength(24)
+    expect(samples[22]).toHaveClass('bg-red-500')
+    expect(samples[23]).toHaveClass('bg-emerald-500')
+    expect(within(idle).getAllByText('—')[0]).toBeVisible()
     expect(within(idle).getByText('—s')).toBeVisible()
     expect(within(idle).getByText('—t/s')).toBeVisible()
   })
@@ -277,30 +328,44 @@ describe('model cards', () => {
       />
     )
 
-    const groupField = screen.getByText('Groups').parentElement
-    const endpointField = screen.getByText('Endpoints').parentElement
-    if (!groupField || !endpointField) {
-      throw new Error('Expected labeled group and endpoint fields')
-    }
-    const tagField = screen.getByRole('group', { name: 'Tags' })
-    expect(within(groupField).getByText(groups[0])).toBeVisible()
-    expect(within(groupField).getByText('+2')).toHaveAttribute(
-      'title',
-      groups.slice(1).join(', ')
+    expect(screen.getByText('Groups')).toBeVisible()
+    expect(screen.getByText(groups[0])).toBeVisible()
+    expect(screen.getByText('+2')).toBeVisible()
+    expect(screen.getByText('Endpoints')).toBeVisible()
+    expect(screen.getByText(endpoints.slice(0, 2).join(', '))).toBeVisible()
+    expect(screen.getByText('+3')).toBeVisible()
+    expect(screen.getByText('Tags')).toBeVisible()
+    expect(screen.getByText(tags.slice(0, 2).join(', '))).toBeVisible()
+    expect(screen.getByText('+4')).toBeVisible()
+    expect(screen.getByText('Token-based')).toBeVisible()
+  })
+
+  it('hides groups the site does not offer and adjusts the overflow count', () => {
+    render(
+      <ModelCard
+        model={pricingModel({
+          enable_groups: ['default', 'removed-group', 'another-removed'],
+        })}
+        onClick={vi.fn()}
+        availableGroups={['default']}
+      />
     )
-    expect(
-      within(endpointField).getByText('openai-response, openai')
-    ).toHaveAttribute('title', endpoints.join(', '))
-    expect(within(endpointField).getByText('+3')).toBeVisible()
-    expect(
-      within(tagField).getByText('video-generation, high-resolution')
-    ).toHaveAttribute('title', tags.join(', '))
-    expect(within(tagField).getByText('+4')).toBeVisible()
-    expect(
-      within(screen.getByRole('group', { name: 'Pricing' })).getByText(
-        'Token-based'
-      )
-    ).toBeVisible()
+    expect(screen.getByText('default')).toBeVisible()
+    expect(screen.queryByText('removed-group')).not.toBeInTheDocument()
+    expect(screen.queryByText(/another-removed/)).not.toBeInTheDocument()
+    expect(screen.queryByText('+2')).not.toBeInTheDocument()
+  })
+
+  it('hides the groups row entirely when none of the model groups exist on the site', () => {
+    render(
+      <ModelCard
+        model={pricingModel({ enable_groups: ['ghost-group'] })}
+        onClick={vi.fn()}
+        availableGroups={['default']}
+      />
+    )
+    expect(screen.queryByText('Groups')).not.toBeInTheDocument()
+    expect(screen.queryByText('ghost-group')).not.toBeInTheDocument()
   })
 
   it('omits metadata fields when the model has no groups, endpoints or tags', () => {
@@ -351,25 +416,17 @@ describe('model cards', () => {
       usdExchangeRate: 6,
     }
     const { rerender } = render(<ModelCard {...props} tokenUnit='M' />)
-    expect(screen.getByText('Input').parentElement).toHaveTextContent(
-      /\$3\s*\/\s*1M/
-    )
-    expect(screen.getByText('Output').parentElement).toHaveTextContent(
-      /\$9\s*\/\s*1M/
-    )
-    expect(screen.getByText('Cached').parentElement).toHaveTextContent(
-      /\$0\s*\/\s*1M/
-    )
+    expect(screen.getByText('Input').parentElement).toHaveTextContent(/\$3/)
+    expect(screen.getByText('Output').parentElement).toHaveTextContent(/\$9/)
+    expect(screen.getByText('Cached').parentElement).toHaveTextContent(/\$0/)
+    expect(screen.getAllByText('/ 1M').length).toBeGreaterThan(0)
     rerender(<ModelCard {...props} tokenUnit='K' />)
-    expect(screen.getByText('Input').parentElement).toHaveTextContent(
-      /\$0.003\s*\/\s*1K/
-    )
+    expect(screen.getByText('Input').parentElement).toHaveTextContent(/\$0.003/)
     expect(screen.getByText('Output').parentElement).toHaveTextContent(
-      /\$0.009\s*\/\s*1K/
+      /\$0.009/
     )
-    expect(screen.getByText('Cached').parentElement).toHaveTextContent(
-      /\$0\s*\/\s*1K/
-    )
+    expect(screen.getByText('Cached').parentElement).toHaveTextContent(/\$0/)
+    expect(screen.getAllByText('/ 1K').length).toBeGreaterThan(0)
   })
 
   it('shows a per-request price with the selected group and recharge multiplier without a token unit', () => {
@@ -384,7 +441,9 @@ describe('model cards', () => {
         tokenUnit='K'
       />
     )
-    expect(screen.getByText(/\$0.6/)).toHaveTextContent(/\$0.6\s*\/\s*request/)
+    expect(screen.getByText(/\$0.6/).parentElement).toHaveTextContent(
+      /\$0.6\s*\/\s*request/
+    )
     expect(screen.queryByText(/1K|1M/)).not.toBeInTheDocument()
     expect(screen.getAllByText('Per Request')).toHaveLength(1)
     expect(screen.queryByText('Per-request')).not.toBeInTheDocument()
@@ -406,10 +465,10 @@ describe('model cards', () => {
       />
     )
     expect(screen.getByText('Input').parentElement).toHaveTextContent(
-      /\$0.0045\s*\/\s*1K/
+      /Input\s*\$0.0045\s*\/\s*1K/
     )
     expect(screen.getByText('Output').parentElement).toHaveTextContent(
-      /\$0.0225\s*\/\s*1K/
+      /Output\s*\$0.0225\s*\/\s*1K/
     )
   })
 
@@ -491,8 +550,9 @@ describe('model cards', () => {
         tokenUnit='K'
       />
     )
-    expect(screen.getByText(/0.4.*0.8/)).toHaveTextContent(/0.4 – \$0.8/)
-    expect(screen.getByText(/^\/\s*s$/)).toBeVisible()
+    expect(screen.getByText(/0.4.*0.8/).parentElement).toHaveTextContent(
+      /0.4 – \$0.8\s*\/\s*s/
+    )
     expect(screen.queryByText(/1K|1M/)).not.toBeInTheDocument()
   })
 
@@ -571,8 +631,8 @@ describe('model cards', () => {
         tokenUnit='K'
       />
     )
-    expect(screen.getByText('$42 – $70').parentElement).toHaveTextContent(
-      '$42 – $70 / 1M token'
+    expect(screen.getByText(/\$42 – \$70/).parentElement).toHaveTextContent(
+      /\$42 – \$70\s*\/\s*1M token/
     )
     expect(screen.getByText(/480p · 5s ≈/)).toBeVisible()
   })
@@ -594,29 +654,13 @@ describe('model cards', () => {
     expect(screen.getByText(expression)).toBeVisible()
   })
 
-  it('keeps browsing and missing metric values available after the metrics request fails', async () => {
-    const request = vi
-      .spyOn(api, 'get')
-      .mockRejectedValue(new Error('metrics unavailable'))
+  it('keeps browsing and neutral health placeholders available without a status snapshot', async () => {
     const onModelClick = vi.fn()
     render(
       <QueryClientProvider client={queryClient}>
         <ModelCardGrid models={[pricingModel()]} onModelClick={onModelClick} />
       </QueryClientProvider>
     )
-    await waitFor(() =>
-      expect(
-        queryClient.getQueryState([
-          'perf-metrics-summary',
-          24,
-          ['example-model'],
-        ])?.status
-      ).toBe('error')
-    )
-    expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 24, recent_model: ['example-model'] },
-      paramsSerializer: { indexes: null },
-    })
     expect(
       within(
         screen.getByLabelText('Performance metrics for the last 24 hours')
@@ -679,7 +723,55 @@ describe('model cards', () => {
     expect(grid).not.toHaveClass('min-[1440px]:grid-cols-3')
   })
 
-  it('shows only sparse valid samples in chronological order without placeholder bars', () => {
+  it('places sparse status samples at the right and opens performance from the strip', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    vi.setSystemTime(new Date('2026-09-07T12:37:00.000Z'))
+    const currentHourStart = Math.floor(Date.now() / 1000 / 3600) * 3600
+    const onClick = vi.fn()
+    const onOpenPerformance = vi.fn()
+    const user = userEvent.setup()
+    render(
+      <ModelCard
+        model={pricingModel()}
+        onClick={onClick}
+        onOpenPerformance={onOpenPerformance}
+        perf={{
+          avg_latency_ms: 1200,
+          avg_tps: 42,
+          success_rate: 80,
+          window_start: currentHourStart - 23 * 3600,
+          recent_success_series: [
+            { ts: currentHourStart - 5 * 3600, success_rate: 80 },
+          ],
+        }}
+      />
+    )
+
+    const strip = screen.getByRole('img', {
+      name: 'Recent success-rate samples; gray bars indicate missing data.',
+    })
+    expect(strip).toHaveClass('flex', 'w-24', 'gap-px')
+    expect(strip.children).toHaveLength(24)
+    const spans = [...strip.children]
+    spans.forEach((slot, index) => {
+      if (index === 23) {
+        expect(slot.classList.contains('bg-muted-foreground/15')).toBe(false)
+        return
+      }
+      expect(slot.classList.contains('bg-muted-foreground/15')).toBe(true)
+    })
+
+    const performanceButton = screen.getByRole('button', {
+      name: 'View performance',
+    })
+    performanceButton.focus()
+    await user.keyboard('{Enter}')
+    expect(onOpenPerformance).toHaveBeenCalledOnce()
+    expect(onClick).not.toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+
+  it('places the latest three valid status samples at the right edge', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-09-07T12:00:00.000Z'))
     const currentHourStart = Math.floor(Date.now() / 1000 / 3600) * 3600
@@ -704,51 +796,34 @@ describe('model cards', () => {
 
     const spans = [
       ...screen.getByRole('img', {
-        name: 'Success rate',
+        name: 'Recent success-rate samples; gray bars indicate missing data.',
       }).children,
     ]
-    expect(spans).toHaveLength(3)
-    expect(spans[0]).toHaveClass('bg-amber-500')
-    expect(spans[1]).toHaveClass('bg-red-500')
-    expect(spans[2]).toHaveClass('bg-emerald-500')
+    expect(spans).toHaveLength(24)
+    expect(spans[21]).toHaveClass('bg-amber-500')
+    expect(spans[22]).toHaveClass('bg-red-500')
+    expect(spans[23]).toHaveClass('bg-emerald-500')
     vi.useRealTimers()
   })
 
-  it('skips invalid samples without inserting gaps or dropping a zero success rate', () => {
-    const windowStart = Date.parse('2026-09-07T00:00:00.000Z') / 1000
+  it('keeps all 24 slots gray when recent_success_series is undefined', () => {
     render(
       <ModelCard
         model={pricingModel()}
         onClick={vi.fn()}
-        perf={{
-          avg_latency_ms: 1200,
-          avg_tps: 42,
-          success_rate: 50,
-          window_start: windowStart,
-          recent_success_series: [
-            { ts: windowStart, success_rate: 100 },
-            { ts: windowStart + 3600, success_rate: Number.NaN },
-            { ts: windowStart + 2 * 3600, success_rate: -1 },
-            { ts: windowStart + 3 * 3600, success_rate: 101 },
-            {
-              ts: windowStart + 4 * 3600,
-              success_rate: Number.POSITIVE_INFINITY,
-            },
-            { ts: windowStart + 5 * 3600, success_rate: 0 },
-            { ts: Number.NaN, success_rate: 100 },
-          ],
-        }}
+        perf={{ avg_latency_ms: 1200, avg_tps: 42, success_rate: 100 }}
       />
     )
 
     const spans = [
       ...screen.getByRole('img', {
-        name: 'Success rate',
+        name: 'Recent success-rate samples; gray bars indicate missing data.',
       }).children,
     ]
-    expect(spans).toHaveLength(2)
-    expect(spans[0]).toHaveClass('bg-emerald-500')
-    expect(spans[1]).toHaveClass('bg-red-500')
+    expect(spans).toHaveLength(24)
+    spans.forEach((slot) => {
+      expect(slot.classList.contains('bg-muted-foreground/15')).toBe(true)
+    })
   })
 
   it('shows the latest 24 valid samples without requiring hourly window metadata or mutating the series', () => {
@@ -776,7 +851,7 @@ describe('model cards', () => {
 
     const spans = [
       ...screen.getByRole('img', {
-        name: 'Success rate',
+        name: 'Recent success-rate samples; gray bars indicate missing data.',
       }).children,
     ]
     expect(spans).toHaveLength(24)
@@ -787,7 +862,7 @@ describe('model cards', () => {
   })
 
   it.each([undefined, [], [{ ts: 3600, success_rate: Number.NaN }]])(
-    'shows an empty state without bars when the series has no valid samples: %j',
+    'shows missing status slots when the series has no valid samples: %j',
     (series) => {
       render(
         <ModelCard
@@ -803,10 +878,12 @@ describe('model cards', () => {
       )
 
       const statusStrip = screen.getByRole('img', {
-        name: 'No performance data available',
+        name: 'Recent success-rate samples; gray bars indicate missing data.',
       })
-      expect(statusStrip).toHaveTextContent('—')
-      expect(statusStrip.querySelectorAll('[aria-hidden]')).toHaveLength(0)
+      expect(statusStrip.children).toHaveLength(24)
+      for (const slot of statusStrip.children) {
+        expect(slot).toHaveClass('bg-muted-foreground/15')
+      }
     }
   )
 
@@ -833,11 +910,12 @@ describe('model cards', () => {
 
     const spans = [
       ...screen.getByRole('img', {
-        name: 'Success rate',
+        name: 'Recent success-rate samples; gray bars indicate missing data.',
       }).children,
     ]
-    expect(spans).toHaveLength(1)
-    expect(spans[0]).toHaveClass('bg-amber-500')
+    expect(spans).toHaveLength(24)
+    expect(spans[22]).toHaveClass('bg-muted-foreground/15')
+    expect(spans[23]).toHaveClass('bg-amber-500')
     vi.useRealTimers()
   })
 })

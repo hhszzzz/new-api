@@ -22,10 +22,26 @@ import {
   getCoreRowModel,
   useReactTable,
 } from '@tanstack/react-table'
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
-import { afterAll, afterEach, beforeEach, expect, test, vi } from 'vitest'
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  test,
+  vi,
+} from 'vitest'
 
 import en from '@/i18n/locales/en.json'
 import zh from '@/i18n/locales/zh.json'
@@ -77,11 +93,12 @@ function makeLog(other: LogOtherData, type = 2): UsageLog {
 function DetailPreview(props: {
   other: LogOtherData
   isAdmin: boolean
-  type?: number
+  logType?: number
 }) {
+  // eslint-disable-next-line react/incompatible-library -- This test exercises TanStack Table without compiler memoization.
   const table = useReactTable({
-    data: [makeLog(props.other, props.type)],
-    columns: useCommonLogsColumns(props.isAdmin, false),
+    data: [makeLog(props.other, props.logType)],
+    columns: useCommonLogsColumns(props.isAdmin, false, props.isAdmin),
     getCoreRowModel: getCoreRowModel(),
   })
   const cell = table
@@ -100,19 +117,22 @@ const plugin = {
 const previousConfig = useSystemConfigStore.getState().config
 let client: QueryClient
 const i18n = createInstance()
-beforeEach(async () => {
+beforeAll(async () => {
   await i18n.init({
     lng: 'en',
-    resources: { en },
+    resources: { en, zh, 'zh-CN': zh },
     interpolation: { escapeValue: false },
   })
+})
+beforeEach(async () => {
+  await i18n.changeLanguage('en')
   useSystemConfigStore
     .getState()
     .setConfig({ currency: { ...DEFAULT_CURRENCY_CONFIG } })
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(['status'], {}, { updatedAt: Date.now() + 60_000 })
   client.setQueryData(
-    ['pricing'],
+    ['pricing', 'anonymous'],
     { data: [], vendors: [] },
     { updatedAt: Date.now() + 60_000 }
   )
@@ -121,18 +141,147 @@ afterEach(() => {
   client.clear()
   useSystemConfigStore.getState().setConfig(previousConfig)
 })
-function renderPreview(other: LogOtherData, isAdmin = true, type?: number) {
+function renderPreview(other: LogOtherData, isAdmin = true, logType = 2) {
   render(
     <I18nextProvider i18n={i18n}>
       <QueryClientProvider client={client}>
-        <DetailPreview other={other} isAdmin={isAdmin} type={type} />
+        <DetailPreview other={other} isAdmin={isAdmin} logType={logType} />
       </QueryClientProvider>
     </I18nextProvider>
   )
   return screen.getByRole('button', { name: /./ })
 }
 
+async function closeDetailsDialog(user: ReturnType<typeof userEvent.setup>) {
+  await user.keyboard('{Escape}')
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+  await waitFor(() =>
+    expect(document.querySelector('[data-slot="dialog-portal"]')).toBeNull()
+  )
+}
+
+const conversionLog: LogOtherData = {
+  model_price: 0.25,
+  request_path: '/v1/responses',
+  diagnostics: { request_protocol: 'responses' },
+  admin_info: {
+    upstream_protocol: 'messages',
+    protocol_converter: 'openai_responses_to_claude_messages',
+    conversion_diagnostics: [
+      {
+        code: 'omitted_presentation_metadata',
+        path: 'metadata',
+        message: 'target protocol does not carry this display metadata',
+        severity: 'warning',
+        loss_class: 'presentation',
+        from: 'openai-responses',
+        to: 'claude',
+      },
+    ],
+  },
+}
+
+test('keeps the details cell focused on billing and explains translation in the dialog', async () => {
+  const user = userEvent.setup()
+  const preview = renderPreview(conversionLog)
+  expect(preview).not.toHaveTextContent(/translation/i)
+  expect(preview).not.toHaveTextContent('→')
+  expect(preview).toHaveTextContent('Per-call · $0.25')
+  await user.click(preview)
+  const dialog = within(await screen.findByRole('dialog'))
+  // Flow rows render as label/value DetailRows instead of a step list.
+  expect(dialog.getByText('Client request')).toBeVisible()
+  expect(dialog.getByText('Request processing')).toBeVisible()
+  expect(dialog.getByText('Upstream request')).toBeVisible()
+  expect(dialog.getByText('OpenAI Responses')).toBeVisible()
+  expect(dialog.getByText('messages translation')).toBeVisible()
+  expect(dialog.getByText('Anthropic Messages')).toBeVisible()
+  // Field adjustments start collapsed; open them to read the diagnostics.
+  const adjustments = dialog.getByRole('button', { name: /Field adjustments/ })
+  await user.click(adjustments)
+  expect(dialog.getByText('metadata')).toBeVisible()
+  expect(
+    dialog.getByText(
+      'The target protocol does not support this display metadata; it was omitted.'
+    )
+  ).toBeVisible()
+  // Technical details render inline without a disclosure control.
+  expect(dialog.getByText('openai_responses_to_claude_messages')).toBeVisible()
+  expect(
+    dialog.queryByRole('button', { name: 'Technical details' })
+  ).not.toBeInTheDocument()
+  await closeDetailsDialog(user)
+})
+
+test('hides protocol field diagnostics and their badge outside the administrator view', async () => {
+  const user = userEvent.setup()
+  const preview = renderPreview(conversionLog, false)
+  expect(preview).not.toHaveTextContent(/translation/i)
+  fireEvent.click(preview)
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.queryByText('metadata')).not.toBeInTheDocument()
+  expect(dialog.queryByText('Field adjustments')).not.toBeInTheDocument()
+  await closeDetailsDialog(user)
+})
+
+test.each([
+  { protocol: 'messages', label: 'messages' },
+  { protocol: 'chat', label: 'chat' },
+  { protocol: 'gemini', label: 'gemini' },
+])(
+  'names the $protocol target in lowercase inside the processing row',
+  async ({ protocol, label }) => {
+    const user = userEvent.setup()
+    fireEvent.click(
+      renderPreview({
+        request_conversion: ['openai-responses', protocol],
+        admin_info: { upstream_protocol: protocol },
+      })
+    )
+    const dialog = within(await screen.findByRole('dialog'))
+    const outcome = dialog.getByText(`${label} translation`)
+    // Sentence-case would still match a case-insensitive lookup, so compare the
+    // rendered text exactly.
+    expect(outcome.textContent).toBe(`${label} translation`)
+    await closeDetailsDialog(user)
+  }
+)
+
+test.each([
+  {
+    name: 'a planned loss without an actual diagnostic',
+    other: { admin_info: { protocol_lossy_conversion: 'metadata' } },
+    type: 2,
+  },
+  {
+    name: 'an unrelated warning',
+    other: {
+      admin_info: {
+        conversion_diagnostics: [
+          {
+            code: 'model_modifier_override',
+            message: 'model modifier overrides a parameter',
+            severity: 'warning' as const,
+          },
+        ],
+      },
+    },
+    type: 2,
+  },
+  { name: 'a rejected request', other: conversionLog, type: 5 },
+])('does not label $name as a completed translation', ({ other, type }) => {
+  expect(renderPreview(other, true, type)).not.toHaveTextContent('translation')
+})
+
+test('does not label native requests as a translation', () => {
+  const preview = renderPreview({ request_conversion: ['responses'] })
+  expect(preview).not.toHaveTextContent('translation')
+})
+
 test('keeps log details open when the parent refreshes with unchanged data', async () => {
+  const user = userEvent.setup()
   const other = { model_price: 0.25 }
   const wrapper = ({ children }: { children: React.ReactNode }) => (
     <I18nextProvider i18n={i18n}>
@@ -143,9 +292,10 @@ test('keeps log details open when the parent refreshes with unchanged data', asy
     wrapper,
   })
   fireEvent.click(screen.getByRole('button', { name: 'Per-call · $0.25' }))
-  expect(await screen.findByRole('dialog')).toBeVisible()
+  await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible())
   rerender(<DetailPreview other={other} isAdmin />)
-  expect(screen.getByRole('dialog')).toBeVisible()
+  await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible())
+  await closeDetailsDialog(user)
 })
 
 test.each([
@@ -180,7 +330,7 @@ test.each([
       matched_tier: 'standard',
       expr_b64: btoa('tier("standard", p * 2 + c * 10)'),
     },
-    expected: 'standard · $2 / $10/M',
+    expected: 'Standard · $2 / $10/M',
   },
   {
     name: 'per-call',
@@ -281,10 +431,12 @@ test.each([false, true])(
     expect(preview.textContent).toBe(
       'Dynamic Pricing · Special billing expression'
     )
-    await act(() => i18n.changeLanguage('zh'))
-    expect(
-      screen.getByRole('button', { name: '动态计费 · 特殊计费表达式' })
-    ).toBeVisible()
+    await i18n.changeLanguage('zh')
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: '动态计费 · 特殊计费表达式' })
+      ).toBeVisible()
+    )
   }
 )
 
@@ -330,21 +482,27 @@ test('quota saturation remains first and only billing adds to the counter', () =
 test.each([true, false])(
   'plugin information in the opened dialog respects admin=%s',
   async (isAdmin) => {
+    const user = userEvent.setup()
     const preview = renderPreview(
       { model_price: 0.25, admin_info: { task_plugin: plugin } },
       isAdmin
     )
     expect(preview.textContent).toBe('Per-call · $0.25')
     fireEvent.click(preview)
-    const dialog = within(await screen.findByRole('dialog'))
+    await screen.findByRole('dialog')
     if (isAdmin) {
-      expect(dialog.getByText('Incho')).toBeVisible()
-      expect(dialog.getByText('1.0.1')).toBeVisible()
-      expect(dialog.getByText('Plugin maintainer')).toBeVisible()
+      await waitFor(() => {
+        const dialog = within(screen.getByRole('dialog'))
+        expect(dialog.getByText('Incho')).toBeVisible()
+        expect(dialog.getByText('1.0.1')).toBeVisible()
+        expect(dialog.getByText('Plugin maintainer')).toBeVisible()
+      })
     } else {
+      const dialog = within(screen.getByRole('dialog'))
       expect(dialog.queryByText('Incho')).not.toBeInTheDocument()
       expect(dialog.queryByText('Plugin maintainer')).not.toBeInTheDocument()
     }
+    await closeDetailsDialog(user)
   }
 )
 
@@ -379,7 +537,7 @@ test.each([
 ])(
   'task expression $tier shows its recorded unit price',
   ({ expression, tier, expected }) => {
-    client.setQueryData(['pricing'], {
+    client.setQueryData(['pricing', 'anonymous'], {
       data: [
         {
           model_name: 'wan2.5-i2v-preview',
@@ -408,7 +566,7 @@ test.each([
 )
 
 test('task log prices use localized unit labels from pricing metadata', async () => {
-  client.setQueryData(['pricing'], {
+  client.setQueryData(['pricing', 'anonymous'], {
     data: [
       {
         model_name: 'wan2.5-i2v-preview',
@@ -437,7 +595,7 @@ test('task log prices use localized unit labels from pricing metadata', async ()
 })
 
 test('task log prices select the executing provider’s schema', () => {
-  client.setQueryData(['pricing'], {
+  client.setQueryData(['pricing', 'anonymous'], {
     data: [
       {
         model_name: 'wan2.5-i2v-preview',
@@ -476,7 +634,7 @@ test.each(['missing schema', 'unsupported expression', 'unknown tier'])(
   'task pricing with %s preserves the saved tier without guessing prices',
   (scenario) => {
     if (scenario !== 'missing schema') {
-      client.setQueryData(['pricing'], {
+      client.setQueryData(['pricing', 'anonymous'], {
         data: [
           {
             model_name: 'wan2.5-i2v-preview',

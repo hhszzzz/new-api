@@ -31,6 +31,7 @@ import { useState, useMemo, useContext, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ClientPolicyIndicator } from '@/components/client-policy-indicator'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { BadgeListCell } from '@/components/data-table'
 import { GroupBadge } from '@/components/group-badge'
@@ -52,17 +53,14 @@ import {
   formatQuotaWithCurrency,
   getCurrencyLabel,
 } from '@/lib/currency'
-import { formatTimestampToDate } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
-import {
-  createServerError,
-  translateServerText,
-} from '@/lib/server-error-message'
+import { createServerError } from '@/lib/server-error-message'
 import { truncateText } from '@/lib/utils'
 
 import { getCodexUsage, updateChannelBalance } from '../api'
 import {
-  CHANNEL_STATUS_CONFIG,
+  CHANNEL_EFFECTIVE_STATUS_CONFIG,
   CHANNEL_TYPE_TASK_PLUGIN,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
@@ -77,28 +75,42 @@ import {
   getBalanceVariant,
   getChannelTypeIcon,
   getChannelTypeLabel,
+  getChannelEffectiveStatus,
+  isChannelEffectivelyEnabled,
   getResponseTimeConfig,
   isMultiKeyChannel,
   parseModelsList,
   parseGroupsList,
   parseChannelSettings,
+  parseChannelOtherSettings,
   channelsQueryKeys,
   handleUpdateChannelField,
   handleUpdateTagField,
+  handleUpdateAggregateField,
   createChannelFieldUpdateScheduler,
+  hasAdmissionMonitor,
   isTagAggregateRow,
+  isChannelAggregateRow,
+  type ChannelAggregateRow,
   type TagRow,
 } from '../lib'
 import {
   formatChannelBalanceSummary,
   getChannelBalanceUsedPercent,
 } from '../lib/channel-balance'
+import {
+  disabledGroupsForModel,
+  parseDisabledModels,
+} from '../lib/disabled-models'
 import { parseUpstreamUpdateMeta } from '../lib/upstream-update-utils'
 import type { Channel } from '../types'
+import { AggregateUpstreamUpdateTags } from './aggregate-upstream-update-tags'
+import { ChannelAdmissionSummaryCell } from './channel-admission-summary-cell'
 import { ChannelBalanceDetails } from './channel-balance-details'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { TaskPluginChannelBadge } from './channel-type-badge'
 import { useChannels } from './channels-provider'
+import { DataTableAggregateRowActions } from './data-table-aggregate-row-actions'
 import { DataTableRowActions } from './data-table-row-actions'
 import { DataTableTagRowActions } from './data-table-tag-row-actions'
 import { BalanceQueryDialog } from './dialogs/balance-query-dialog'
@@ -107,6 +119,14 @@ import {
   type CodexUsageDialogData,
 } from './dialogs/codex-usage-dialog'
 import { NumericSpinnerInput } from './numeric-spinner-input'
+
+const SCHEDULE_REASON_LABELS = {
+  none: 'Available now',
+  before_start: 'Not started',
+  paused: 'Temporarily paused',
+  expired: 'Expired',
+  outside_weekly_window: 'Outside weekly window',
+} as const
 
 function parseIonetMeta(otherInfo: string | null | undefined): null | {
   source?: string
@@ -199,6 +219,10 @@ function PriorityCell({ channel }: { channel: Channel }) {
     return <TagPriorityCell channel={channel} />
   }
 
+  if (isChannelAggregateRow(channel)) {
+    return <AggregatePriorityCell channel={channel} />
+  }
+
   return (
     <ChannelFieldCell
       channelId={channel.id}
@@ -206,6 +230,94 @@ function PriorityCell({ channel }: { channel: Channel }) {
       field='priority'
       min={-999}
     />
+  )
+}
+
+function AggregatePriorityCell({ channel }: { channel: ChannelAggregateRow }) {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const priority = channel.priority
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [pendingValue, setPendingValue] = useState<number | null>(null)
+  const childIds = (channel.children || []).map((child) => child.id)
+  const name = channel.aggregate_name || t('Aggregate')
+
+  return (
+    <>
+      <NumericSpinnerInput
+        value={priority ?? 0}
+        onChange={(value) => {
+          setPendingValue(value)
+          setConfirmOpen(true)
+        }}
+        min={-999}
+      />
+      <ConfirmDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title={t('Confirm Batch Update')}
+        desc={t(
+          'This will update the priority to {{value}} for all {{count}} channel(s) in aggregate "{{name}}". Continue?',
+          { value: pendingValue, count: childIds.length, name }
+        )}
+        confirmText={t('Update')}
+        handleConfirm={() => {
+          if (pendingValue !== null) {
+            void handleUpdateAggregateField(
+              childIds,
+              'priority',
+              pendingValue,
+              queryClient
+            )
+          }
+          setConfirmOpen(false)
+        }}
+      />
+    </>
+  )
+}
+
+function AggregateWeightCell({ channel }: { channel: ChannelAggregateRow }) {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const weight = channel.weight
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [pendingValue, setPendingValue] = useState<number | null>(null)
+  const childIds = (channel.children || []).map((child) => child.id)
+  const name = channel.aggregate_name || t('Aggregate')
+
+  return (
+    <>
+      <NumericSpinnerInput
+        value={weight ?? 0}
+        onChange={(value) => {
+          setPendingValue(value)
+          setConfirmOpen(true)
+        }}
+        min={0}
+      />
+      <ConfirmDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title={t('Confirm Batch Update')}
+        desc={t(
+          'This will update the weight to {{value}} for all {{count}} channel(s) in aggregate "{{name}}". Continue?',
+          { value: pendingValue, count: childIds.length, name }
+        )}
+        confirmText={t('Update')}
+        handleConfirm={() => {
+          if (pendingValue !== null) {
+            void handleUpdateAggregateField(
+              childIds,
+              'weight',
+              pendingValue,
+              queryClient
+            )
+          }
+          setConfirmOpen(false)
+        }}
+      />
+    </>
   )
 }
 
@@ -288,6 +400,10 @@ function WeightCell({ channel }: { channel: Channel }) {
     return <TagWeightCell channel={channel} />
   }
 
+  if (isChannelAggregateRow(channel)) {
+    return <AggregateWeightCell channel={channel} />
+  }
+
   return (
     <ChannelFieldCell
       channelId={channel.id}
@@ -353,6 +469,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   const layout = useContext(ChannelRowActionsLayoutContext)
   const { sensitiveVisible, setCurrentRow, setOpen } = useChannels()
   const isTagRow = isTagAggregateRow(channel)
+  const isChannelAggregate = isChannelAggregateRow(channel)
   const balance = channel.balance || 0
   const usedQuota = channel.used_quota || 0
   const balanceQueryable = useChannelBalanceQueryable(channel)
@@ -440,19 +557,16 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   const maskedUsedLabel = `${t('Used:')} ${SENSITIVE_MASK}`
   const maskedRemainingLabel = `${t('Remaining:')} ${SENSITIVE_MASK}`
 
-  // Tag row: only show cumulative used quota
-  if (isTagRow) {
+  // Synthetic summary rows only show cumulative usage; balance refresh and
+  // provider-specific actions remain available on concrete child channels.
+  if (isTagRow || isChannelAggregate) {
     return (
       <TooltipProvider>
         <Tooltip>
           <TooltipTrigger
             render={
               <StatusBadge
-                label={
-                  sensitiveVisible
-                    ? `${t('Used:')} ${usedDisplay}`
-                    : maskedUsedLabel
-                }
+                label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
                 variant='neutral'
                 size='sm'
                 copyable={false}
@@ -672,11 +786,17 @@ export function BalanceCell({ channel }: { channel: Channel }) {
 export function useChannelsColumns(
   options: {
     enableSelection?: boolean
+    aggregatesWithAdmissionLimits?: ReadonlySet<number>
+    onBatchEditAggregate?: (ids: number[]) => void
+    onAggregateFilter?: (aggregateId: number) => void
   } = {}
 ): ColumnDef<Channel>[] {
   const { t, i18n } = useTranslation()
   const { sensitiveVisible } = useChannels()
   const enableSelection = options.enableSelection ?? true
+  const aggregatesWithAdmissionLimits = options.aggregatesWithAdmissionLimits
+  const onBatchEditAggregate = options.onBatchEditAggregate
+  const onAggregateFilter = options.onAggregateFilter
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // The column definitions only depend on the translation function, the active
   // locale, and sensitive-data visibility. Memoizing keeps the array (and every
@@ -701,17 +821,42 @@ export function useChannelsColumns(
               ),
               cell: ({ row }) => {
                 const isTagRow = isTagAggregateRow(row.original)
+                const isChannelAggregate = isChannelAggregateRow(row.original)
 
-                // Don't show checkbox for tag rows
-                if (isTagRow) {
-                  return null
-                }
+                if (isTagRow) return null
+
+                const checked = isChannelAggregate
+                  ? row.subRows.length > 0 &&
+                    row.subRows.every((child) => child.getIsSelected())
+                  : row.getIsSelected()
+                const indeterminate = isChannelAggregate
+                  ? !checked &&
+                    row.subRows.some(
+                      (child) =>
+                        child.getIsSelected() || child.getIsSomeSelected()
+                    )
+                  : row.getIsSomeSelected()
 
                 return (
                   <Checkbox
-                    checked={row.getIsSelected()}
-                    onCheckedChange={(value) => row.toggleSelected(!!value)}
-                    aria-label={t('Select row')}
+                    checked={checked}
+                    indeterminate={indeterminate}
+                    onCheckedChange={(value) => {
+                      if (isChannelAggregate) {
+                        row.subRows.forEach((child) =>
+                          child.toggleSelected(!!value, {
+                            selectChildren: true,
+                          })
+                        )
+                        return
+                      }
+                      row.toggleSelected(!!value, { selectChildren: true })
+                    }}
+                    aria-label={
+                      isChannelAggregate
+                        ? t('Select all channels in this aggregate')
+                        : t('Select row')
+                    }
                   />
                 )
               },
@@ -741,6 +886,7 @@ export function useChannelsColumns(
         meta: { mobileTitle: true },
         cell: ({ row }) => {
           const isTagRow = isTagAggregateRow(row.original)
+          const isChannelAggregate = isChannelAggregateRow(row.original)
           const name = row.getValue('name') as string
           const channel = row.original
 
@@ -776,8 +922,67 @@ export function useChannelsColumns(
             )
           }
 
+          if (isChannelAggregate) {
+            const aggregateChannel = channel as ChannelAggregateRow
+            const aggregateName =
+              aggregateChannel.aggregate_name || t('Aggregate')
+            const isExpanded = row.getIsExpanded()
+            const sharedURL = aggregateChannel.aggregate_base_url?.trim()
+            return (
+              <div className='flex max-w-full min-w-0 items-center gap-2'>
+                <div className='flex max-w-full min-w-0 flex-col gap-0.5'>
+                  <div className='flex min-w-0 items-center gap-1.5'>
+                    <Button
+                      variant={isExpanded ? 'secondary' : 'outline'}
+                      size='icon-xs'
+                      onClick={row.getToggleExpandedHandler()}
+                      data-state={isExpanded ? 'open' : 'closed'}
+                      aria-label={isExpanded ? t('Collapse') : t('Expand')}
+                      aria-expanded={isExpanded}
+                    >
+                      {isExpanded ? (
+                        <ChevronDown className='h-4 w-4' />
+                      ) : (
+                        <ChevronRight className='h-4 w-4' />
+                      )}
+                    </Button>
+                    <button
+                      type='button'
+                      className='truncate font-semibold hover:underline'
+                      onClick={() => {
+                        if (aggregateChannel.aggregate_id) {
+                          onAggregateFilter?.(aggregateChannel.aggregate_id)
+                        }
+                      }}
+                    >
+                      {sensitiveVisible ? aggregateName : SENSITIVE_MASK}
+                    </button>
+                    <AggregateUpstreamUpdateTags
+                      channels={aggregateChannel.children}
+                    />
+                  </div>
+                  {(sharedURL || aggregateChannel.aggregate_remark) && (
+                    <div className='text-muted-foreground flex min-w-0 items-center gap-2 pl-7 text-xs'>
+                      {sharedURL && (
+                        <span className='truncate font-mono'>
+                          {sensitiveVisible ? sharedURL : SENSITIVE_MASK}
+                        </span>
+                      )}
+                      {aggregateChannel.aggregate_remark && (
+                        <span className='truncate'>
+                          {truncateText(aggregateChannel.aggregate_remark, 32)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )
+          }
+
           // Regular channel row
           const settings = parseChannelSettings(channel.setting)
+          const otherSettings = parseChannelOtherSettings(channel.settings)
           const isPassThrough = settings.pass_through_body_enabled === true
           const hasParamOverride = Boolean(channel.param_override?.trim())
 
@@ -790,6 +995,7 @@ export function useChannelsColumns(
                     className='font-medium'
                     maxWidth='max-w-full'
                   />
+                  <ClientPolicyIndicator policy={otherSettings.client_policy} />
                   {isPassThrough && (
                     <TooltipProvider delay={100}>
                       <Tooltip>
@@ -846,12 +1052,83 @@ export function useChannelsColumns(
         minSize: 200,
       },
 
+      // Admission monitor summary stays beside the channel identity so it is
+      // visible without colliding with the pinned actions column.
+      {
+        id: 'admission-monitor',
+        header: t('Monitor'),
+        // Display-only column; the accessor keeps it in the table's View menu
+        // so its visibility and position remain user-configurable.
+        accessorFn: () => null,
+        cell: ({ row }) => {
+          const channel = row.original
+          if (isTagAggregateRow(channel)) {
+            return null
+          }
+          const parentChannel = row.getParentRow()?.original
+          let aggregate: ChannelAggregateRow | undefined
+          if (isChannelAggregateRow(channel)) {
+            aggregate = channel
+          } else if (
+            parentChannel !== undefined &&
+            isChannelAggregateRow(parentChannel)
+          ) {
+            aggregate = parentChannel
+          }
+          const hasAggregateLimits = aggregate
+            ? hasAdmissionMonitor({
+                rpm_limit: aggregate.aggregate_rpm_limit ?? 0,
+                concurrency_limit: aggregate.aggregate_concurrency_limit ?? 0,
+                user_rate_limits: aggregate.aggregate_user_rate_limits ?? [],
+              })
+            : (aggregatesWithAdmissionLimits?.has(channel.aggregate_id ?? 0) ??
+              false)
+          // Aggregate membership alone is not a reason to show a monitor.
+          // Members still show their own monitor when they have their own caps;
+          // otherwise they share the monitor only if the aggregate has limits.
+          const hasMonitor =
+            (isChannelAggregateRow(channel) && hasAggregateLimits) ||
+            (!isChannelAggregateRow(channel) &&
+              (hasAdmissionMonitor(channel) || hasAggregateLimits))
+          if (!hasMonitor) {
+            return <span className='text-muted-foreground text-xs'>—</span>
+          }
+
+          return <ChannelAdmissionSummaryCell channel={channel} />
+        },
+        enableSorting: false,
+        size: 220,
+        minSize: 190,
+        meta: { mobileHidden: true },
+      },
+
+      {
+        accessorKey: 'aggregate_name',
+        header: t('Aggregate'),
+        cell: ({ row }) => {
+          const channel = row.original
+          if (isTagAggregateRow(channel) || isChannelAggregateRow(channel)) {
+            return null
+          }
+          return channel.aggregate_name ? (
+            <div className='max-w-[12rem]'>
+              <TruncatedText text={channel.aggregate_name} />
+            </div>
+          ) : (
+            <span className='text-muted-foreground'>—</span>
+          )
+        },
+        size: 160,
+        minSize: 120,
+      },
+
       // Type column
       {
         accessorKey: 'type',
         header: t('Type'),
         cell: ({ row }) => {
           const isTagRow = isTagAggregateRow(row.original)
+          const isChannelAggregate = isChannelAggregateRow(row.original)
 
           if (isTagRow) {
             return (
@@ -862,6 +1139,49 @@ export function useChannelsColumns(
                 copyable={false}
                 className='-ml-1.5'
               />
+            )
+          }
+
+          if (isChannelAggregate) {
+            const aggregateChannel = row.original as ChannelAggregateRow
+            const childCount = aggregateChannel.children?.length || 0
+            const autoDisabledCount = aggregateChannel.auto_disabled_count || 0
+            const channelCountBadge = (
+              <StatusBadge
+                label={t('{{count}} channels', {
+                  count: formatNumber(childCount, locale),
+                })}
+                variant='neutral'
+                size='sm'
+                copyable={false}
+              />
+            )
+
+            return (
+              <div className='flex max-w-full min-w-0 items-center gap-1.5'>
+                <StatusBadge
+                  label={t('Channel Aggregate')}
+                  variant='neutral'
+                  size='sm'
+                  copyable={false}
+                />
+                {autoDisabledCount > 0 ? (
+                  <TooltipProvider delay={100}>
+                    <Tooltip>
+                      <TooltipTrigger render={<span className='inline-flex' />}>
+                        {channelCountBadge}
+                      </TooltipTrigger>
+                      <TooltipContent side='top'>
+                        {t('{{count}} auto-disabled', {
+                          count: formatNumber(autoDisabledCount, locale),
+                        })}
+                      </TooltipContent>
+                    </Tooltip>
+                  </TooltipProvider>
+                ) : (
+                  channelCountBadge
+                )}
+              </div>
             )
           }
 
@@ -919,7 +1239,7 @@ export function useChannelsColumns(
                       }
                     >
                       <ProviderBadge
-                        iconKey={`${iconName}.Color`}
+                        iconKey={iconName}
                         iconSize={18}
                         label={typeName}
                         colorText={false}
@@ -996,13 +1316,14 @@ export function useChannelsColumns(
         meta: { mobileBadge: true },
         cell: ({ row }) => {
           const isTagRow = isTagAggregateRow(row.original)
-          const status = row.getValue('status') as number
+          const isChannelAggregate = isChannelAggregateRow(row.original)
           const channel = row.original as Channel
 
           // Tag row: show aggregated status
           if (isTagRow) {
-            const childrenCount = (row.original as TagRow).children?.length || 0
-            const hasEnabled = status === 1
+            const tagRow = row.original as TagRow
+            const childrenCount = tagRow.children?.length || 0
+            const hasEnabled = tagRow.children.some(isChannelEffectivelyEnabled)
 
             if (hasEnabled) {
               return (
@@ -1027,11 +1348,32 @@ export function useChannelsColumns(
             }
           }
 
+          if (isChannelAggregate) {
+            const aggRow = channel as ChannelAggregateRow
+            const activeCount = aggRow.active_count
+            const totalCount = aggRow.children?.length || 0
+            const hasEnabled = activeCount > 0
+            return (
+              <StatusBadge
+                label={t(
+                  hasEnabled
+                    ? 'Active ({{active}}/{{total}})'
+                    : 'Inactive ({{active}}/{{total}})',
+                  {
+                    active: activeCount,
+                    total: totalCount,
+                  }
+                )}
+                variant={hasEnabled ? 'success' : 'neutral'}
+                size='sm'
+                copyable={false}
+              />
+            )
+          }
+
           // Regular channel row
-          const config =
-            CHANNEL_STATUS_CONFIG[
-              status as keyof typeof CHANNEL_STATUS_CONFIG
-            ] || CHANNEL_STATUS_CONFIG[0]
+          const effectiveStatus = getChannelEffectiveStatus(channel)
+          const config = CHANNEL_EFFECTIVE_STATUS_CONFIG[effectiveStatus]
 
           const isMultiKey = isMultiKeyChannel(channel)
           const keySize = channel.channel_info?.multi_key_size ?? 0
@@ -1044,10 +1386,39 @@ export function useChannelsColumns(
               ? `${t(config.label)} (${enabledCount}/${keySize})`
               : t(config.label)
 
-          // Auto-disabled: show reason and time tooltip
-          if (status === 3) {
-            let statusReason = ''
-            let statusTime = ''
+          const disableReasons = channel.disable_reasons ?? []
+          let statusReason = disableReasons
+            .map((reason) => {
+              if (reason.source === 'schedule') {
+                return t(
+                  SCHEDULE_REASON_LABELS[
+                    reason.reason as keyof typeof SCHEDULE_REASON_LABELS
+                  ] ?? 'Scheduled Disabled'
+                )
+              }
+              if (reason.source === 'quota_cooldown') {
+                const modelLabel = reason.model ? ` (${reason.model})` : ''
+                const reasonLabel = reason.reason ? t(reason.reason) : ''
+                return `${t('Quota cooldown')}${modelLabel}${reasonLabel ? `: ${reasonLabel}` : ''}`
+              }
+              if (reason.source === 'manual') {
+                return reason.reason
+                  ? `${t('Manually disabled')}: ${reason.reason}`
+                  : t('Manually disabled')
+              }
+              if (reason.source === 'automatic') {
+                return reason.reason
+                  ? `${t('Automatically disabled')}: ${reason.reason}`
+                  : t('Automatically disabled')
+              }
+              return reason.reason || t('Channel disabled')
+            })
+            .join(' · ')
+          let statusTime = ''
+          if (
+            disableReasons.length === 0 &&
+            effectiveStatus === 'auto_disabled'
+          ) {
             try {
               const otherInfo = channel.other_info
                 ? JSON.parse(channel.other_info)
@@ -1061,38 +1432,46 @@ export function useChannelsColumns(
             } catch {
               /* empty */
             }
+          }
+          const nextTransition = disableReasons
+            .map((reason) => reason.until)
+            .filter(
+              (until): until is number => typeof until === 'number' && until > 0
+            )
+            .sort((a, b) => a - b)[0]
+          if (nextTransition) {
+            statusTime = formatTimestampToDate(nextTransition)
+          }
 
-            if (statusReason || statusTime) {
-              return (
-                <TooltipProvider delay={100}>
-                  <Tooltip>
-                    <TooltipTrigger render={<span />}>
-                      <StatusBadge
-                        label={label}
-                        variant={config.variant}
-                        size='sm'
-                        copyable={false}
-                      />
-                    </TooltipTrigger>
-                    <TooltipContent side='top' className='max-w-xs'>
-                      <div className='space-y-1 text-xs'>
-                        {statusReason && (
-                          <div className='wrap-anywhere'>
-                            {t('Reason:')}{' '}
-                            {translateServerText(t, statusReason)}
-                          </div>
-                        )}
-                        {statusTime && (
-                          <div>
-                            {t('Time:')} {statusTime}
-                          </div>
-                        )}
-                      </div>
-                    </TooltipContent>
-                  </Tooltip>
-                </TooltipProvider>
-              )
-            }
+          if (statusReason || statusTime) {
+            return (
+              <TooltipProvider delay={100}>
+                <Tooltip>
+                  <TooltipTrigger render={<span />}>
+                    <StatusBadge
+                      label={label}
+                      variant={config.variant}
+                      size='sm'
+                      copyable={false}
+                    />
+                  </TooltipTrigger>
+                  <TooltipContent side='top' className='max-w-xs'>
+                    <div className='space-y-1 text-xs'>
+                      {statusReason && (
+                        <div className='wrap-anywhere'>
+                          {t('Reason:')} {statusReason}
+                        </div>
+                      )}
+                      {statusTime && (
+                        <div>
+                          {t('Next status change:')} {statusTime}
+                        </div>
+                      )}
+                    </div>
+                  </TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+            )
           }
 
           return (
@@ -1104,16 +1483,23 @@ export function useChannelsColumns(
             />
           )
         },
-        filterFn: (row, id, value) => {
+        filterFn: (row, _id, value) => {
           if (!value || value.length === 0 || value.includes('all')) {
             return true
           }
-          const status = row.getValue(id) as number
+          let enabled: boolean
+          if (isTagAggregateRow(row.original)) {
+            enabled = row.original.children.some(isChannelEffectivelyEnabled)
+          } else if (isChannelAggregateRow(row.original)) {
+            enabled = row.original.active_count > 0
+          } else {
+            enabled = isChannelEffectivelyEnabled(row.original as Channel)
+          }
           if (value.includes('enabled')) {
-            return status === 1
+            return enabled
           }
           if (value.includes('disabled')) {
-            return status !== 1
+            return !enabled
           }
           return false
         },
@@ -1129,17 +1515,57 @@ export function useChannelsColumns(
         cell: ({ row }) => {
           const models = row.getValue('models') as string
           const modelArray = parseModelsList(models)
+          const channel = row.original
+          const channelGroups = parseGroupsList(channel.group || '')
+          const disabledEntries = parseDisabledModels(channel.other_info)
           return (
             <BadgeListCell
-              items={modelArray.map((model) => (
-                <StatusBadge
-                  key={model}
-                  label={model}
-                  autoColor={model}
-                  size='sm'
-                  className='font-mono'
-                />
-              ))}
+              items={modelArray.map((model) => {
+                const disabledGroups = disabledGroupsForModel(
+                  disabledEntries,
+                  model,
+                  channelGroups
+                )
+                if (disabledGroups.length === 0) {
+                  return (
+                    <StatusBadge
+                      key={model}
+                      label={model}
+                      autoColor={model}
+                      size='sm'
+                      className='font-mono'
+                    />
+                  )
+                }
+                const fullyDisabled =
+                  channelGroups.length === 0 ||
+                  disabledGroups.length >= channelGroups.length
+                return (
+                  <Tooltip key={model}>
+                    <TooltipTrigger
+                      render={
+                        <StatusBadge
+                          label={model}
+                          autoColor={model}
+                          size='sm'
+                          className={
+                            fullyDisabled
+                              ? 'font-mono line-through'
+                              : 'font-mono'
+                          }
+                        />
+                      }
+                    />
+                    <TooltipContent>
+                      {fullyDisabled
+                        ? t('Disabled on this channel')
+                        : t('Disabled in groups: {{groups}}', {
+                            groups: disabledGroups.join(', '),
+                          })}
+                    </TooltipContent>
+                  </Tooltip>
+                )
+              })}
             />
           )
         },
@@ -1302,12 +1728,23 @@ export function useChannelsColumns(
         cell: ({ row }) => {
           // Check if this is a tag row (has children)
           const isTagRow = isTagAggregateRow(row.original)
+          const isChannelAggregate = isChannelAggregateRow(row.original)
 
           if (isTagRow) {
             return (
               <DataTableTagRowActions
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 row={row as any}
+              />
+            )
+          }
+
+          if (isChannelAggregate) {
+            return (
+              <DataTableAggregateRowActions
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                row={row as any}
+                onBatchEdit={onBatchEditAggregate}
               />
             )
           }
@@ -1319,6 +1756,14 @@ export function useChannelsColumns(
         meta: { pinned: 'right' as const },
       },
     ],
-    [enableSelection, t, locale, sensitiveVisible]
+    [
+      enableSelection,
+      t,
+      locale,
+      sensitiveVisible,
+      onAggregateFilter,
+      onBatchEditAggregate,
+      aggregatesWithAdmissionLimits,
+    ]
   )
 }

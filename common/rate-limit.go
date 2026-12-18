@@ -152,6 +152,9 @@ func (l *InMemoryRateLimiter) touchEntry(key string, now time.Time) *rateLimitEn
 func (l *InMemoryRateLimiter) Request(key string, maxRequestNum int, duration int64) bool {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
+	if maxRequestNum == 0 {
+		return true
+	}
 
 	now := time.Now()
 	entry := l.touchEntry(key, now)
@@ -208,4 +211,19 @@ func (r *RateLimitReservation) Complete(success bool) {
 			l.touchEntry(r.key, now).requests.append(now.Unix())
 		}
 	})
+}
+
+// Check reports whether a request would be allowed without recording it.
+func (l *InMemoryRateLimiter) Check(key string, maxRequestNum int, duration int64) bool {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if maxRequestNum == 0 {
+		return true
+	}
+	entry, ok := l.store[key]
+	if !ok {
+		return true
+	}
+	entry.requests.removeExpired(time.Now().Unix(), duration)
+	return entry.requests.length+l.reservations[key] < maxRequestNum
 }

@@ -50,6 +50,30 @@ func TestJsonRawMessageToString(t *testing.T) {
 	}
 }
 
+func TestWalkJsonStringsPreservesObjectAndArrayOrder(t *testing.T) {
+	type visitedString struct {
+		path  string
+		value string
+	}
+	var visited []visitedString
+	err := WalkJsonStrings(strings.NewReader(`{"second":"two","items":[{"first":"one"},"loose"],"last":"three"}`), func(path []string, value string) error {
+		visited = append(visited, visitedString{path: strings.Join(path, "."), value: value})
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []visitedString{
+		{path: "second", value: "two"},
+		{path: "items.first", value: "one"},
+		{path: "items", value: "loose"},
+		{path: "last", value: "three"},
+	}, visited)
+}
+
+func TestWalkJsonStringsRejectsTrailingJSON(t *testing.T) {
+	err := WalkJsonStrings(strings.NewReader(`{"value":"one"} {"value":"two"}`), func([]string, string) error { return nil })
+	require.Error(t, err)
+}
+
 func TestDecodeJsonWithValidation(t *testing.T) {
 	type request struct {
 		Code string `json:"code" binding:"required"`

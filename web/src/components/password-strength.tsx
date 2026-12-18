@@ -199,14 +199,10 @@ export function PasswordStrength(props: PasswordStrengthProps) {
   ])
 
   useEffect(() => {
-    if (!announcement) {
-      setSettledAnnouncement('')
-      return
-    }
-
-    const timeoutId = window.setTimeout(() => {
-      setSettledAnnouncement(announcement)
-    }, 700)
+    const timeoutId = window.setTimeout(
+      () => setSettledAnnouncement(announcement),
+      announcement ? 700 : 0
+    )
 
     return () => window.clearTimeout(timeoutId)
   }, [announcement])

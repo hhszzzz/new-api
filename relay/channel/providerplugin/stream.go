@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -52,6 +53,7 @@ type streamConverter struct {
 	// the whole body; contentType is theirs.
 	chunked     bool
 	hasBody     bool
+	outputSent  bool
 	body        []byte
 	contentType string
 
@@ -69,13 +71,17 @@ type streamConverter struct {
 func (a *Adaptor) newStreamConverter(c *gin.Context, info *relaycommon.RelayInfo, state json.RawMessage, upstream io.Closer, session *websocket.Conn) *streamConverter {
 	hookCtx := a.hookContext(c, info)
 	hookCtx.State = state
+	clientStream := info.IsStream
+	if !clientStream && info.Request != nil {
+		clientStream = info.Request.IsStream(c.Request)
+	}
 	return &streamConverter{
 		ctx:          c.Request.Context(),
 		adaptor:      a,
 		hookCtx:      hookCtx,
 		upstream:     upstream,
 		session:      session,
-		clientStream: info.IsStream,
+		clientStream: clientStream,
 		disablePing:  info.DisablePing,
 	}
 }
@@ -105,6 +111,11 @@ func (s *streamConverter) respond(c *gin.Context, header http.Header) (*http.Res
 	stopPinger()
 	if upstreamErr != nil || err != nil {
 		_ = s.Close()
+		if !c.Writer.Written() {
+			// Preserve an upstream stream error's HTTP status while the
+			// downstream response is still uncommitted.
+			common.SetContextKey(c, constant.ContextKeyStreamErrorBeforeOutput, true)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -199,6 +210,9 @@ func (s *streamConverter) Read(p []byte) (int, error) {
 		}
 		upstreamErr, err := s.convertNext()
 		if upstreamErr != nil {
+			if s.clientStream && s.outputSent {
+				return 0, io.ErrUnexpectedEOF
+			}
 			return 0, upstreamErr
 		}
 		if err != nil {
@@ -208,6 +222,9 @@ func (s *streamConverter) Read(p []byte) (int, error) {
 			if closed && s.ctx.Err() == nil {
 				return 0, fmt.Errorf("upstream stream sent no data within %s", s.idleTimeout)
 			}
+			if s.clientStream && s.outputSent {
+				return 0, io.ErrUnexpectedEOF
+			}
 			return 0, err
 		}
 		if s.clientStream && s.pending.Len() == 0 && !s.done && len(p) > 0 {
@@ -215,7 +232,9 @@ func (s *streamConverter) Read(p []byte) (int, error) {
 			return 1, nil
 		}
 	}
-	return s.pending.Read(p)
+	n, err := s.pending.Read(p)
+	s.outputSent = s.outputSent || n > 0
+	return n, err
 }
 
 func (s *streamConverter) stopIdle() {

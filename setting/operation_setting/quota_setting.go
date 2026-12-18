@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/setting/config"
 )
@@ -21,16 +22,34 @@ var quotaSetting = QuotaSetting{
 	PreConsumeMultiplier:      1,
 }
 
+var quotaSettingSnapshot atomic.Pointer[QuotaSetting]
+
 func init() {
 	// 注册到全局配置管理器
 	config.GlobalConfig.Register("quota_setting", &quotaSetting)
+	quotaSetting.PublishConfig()
 }
 
-func GetQuotaSetting() *QuotaSetting {
-	return &quotaSetting
+func (setting *QuotaSetting) PublishConfig() {
+	snapshot := *setting
+	quotaSettingSnapshot.Store(&snapshot)
 }
 
-// ValidateQuotaOption validates reservation settings before they are persisted.
+func GetQuotaSetting() QuotaSetting {
+	return *quotaSettingSnapshot.Load()
+}
+
+// ValidateConfig checks the complete candidate before persistence and publication.
+func (setting *QuotaSetting) ValidateConfig() error {
+	if setting.TrustQuotaUSD < 0 || math.IsNaN(setting.TrustQuotaUSD) || math.IsInf(setting.TrustQuotaUSD, 0) {
+		return fmt.Errorf("quota_setting.trust_quota_usd must be a finite non-negative number")
+	}
+	if setting.PreConsumeMultiplier <= 0 || math.IsNaN(setting.PreConsumeMultiplier) || math.IsInf(setting.PreConsumeMultiplier, 0) {
+		return fmt.Errorf("quota_setting.pre_consume_multiplier must be a finite number greater than zero")
+	}
+	return nil
+}
+
 func ValidateQuotaOption(key, value string) error {
 	if key != "quota_setting.trust_quota_usd" && key != "quota_setting.pre_consume_multiplier" {
 		return nil
@@ -47,7 +66,7 @@ func ValidateQuotaOption(key, value string) error {
 
 // InputPreConsumeMultiplier rejects invalid runtime settings as well as invalid saves.
 func InputPreConsumeMultiplier() (float64, error) {
-	multiplier := quotaSetting.PreConsumeMultiplier
+	multiplier := GetQuotaSetting().PreConsumeMultiplier
 	if multiplier <= 0 || math.IsNaN(multiplier) || math.IsInf(multiplier, 0) {
 		return 0, fmt.Errorf("pre-consume multiplier must be a finite number greater than zero")
 	}

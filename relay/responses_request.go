@@ -13,8 +13,8 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/service/protocolstate"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -50,7 +50,14 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		return nil, nil, nil, types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
 	}
 	adaptor.Init(info)
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	plan, hasPlan := selectedProtocolPlan(c)
+	if hasPlan {
+		if err := protocolstate.PrepareResponsesRequest(c, info, plan, request); err != nil {
+			return nil, nil, nil, newConvertRequestFailedError(c, info, err)
+		}
+	}
+	applyResponsesInstructionsIfNeeded(c, info, request)
+	if info.ShouldPassThroughBody() && !protocolstate.Active(c) && !protocolstate.ResponsesRequestNormalized(c) && (!hasPlan || !protocolPlanRequiresConversion(plan)) {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
@@ -62,7 +69,12 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		return adaptor, body, io.NopCloser(body), nil
 	}
 
-	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
+	var convertedRequest any
+	if hasPlan {
+		convertedRequest, err = convertRequestForProtocolPlan(c, info, adaptor, plan, request)
+	} else {
+		convertedRequest, err = adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
+	}
 	if err != nil {
 		return nil, nil, nil, newConvertRequestFailedError(c, info, err)
 	}
@@ -71,7 +83,7 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
+	jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ShouldPassThroughBody())
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}

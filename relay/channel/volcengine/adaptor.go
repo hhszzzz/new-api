@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -38,11 +39,7 @@ func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dt
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, req *dto.ClaudeRequest) (any, error) {
-	if _, ok := channelconstant.ChannelSpecialBases[info.ChannelBaseUrl]; ok {
-		adaptor := claude.Adaptor{}
-		return adaptor.ConvertClaudeRequest(c, info, req)
-	}
-	adaptor := openai.Adaptor{}
+	adaptor := claude.Adaptor{}
 	return adaptor.ConvertClaudeRequest(c, info, req)
 }
 
@@ -81,7 +78,7 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 			ReqID:     generateRequestID(),
 			Text:      request.Input,
 			Operation: "submit",
-			Model:     info.OriginModelName,
+			Model:     info.UpstreamModelName,
 		},
 	}
 
@@ -243,15 +240,16 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	}
 	specialPlan, hasSpecialPlan := channelconstant.ChannelSpecialBases[baseUrl]
 
-	switch info.RelayFormat {
+	switch info.GetFinalRequestRelayFormat() {
 	case types.RelayFormatClaude:
+		requestPath := "/v1/messages"
+		if info.IsMessagesCountTokensRequest() {
+			requestPath += "/count_tokens"
+		}
 		if hasSpecialPlan && specialPlan.ClaudeBaseURL != "" {
-			return fmt.Sprintf("%s/v1/messages", specialPlan.ClaudeBaseURL), nil
+			return fmt.Sprintf("%s%s", specialPlan.ClaudeBaseURL, requestPath), nil
 		}
-		if strings.HasPrefix(info.UpstreamModelName, "bot") {
-			return fmt.Sprintf("%s/api/v3/bots/chat/completions", baseUrl), nil
-		}
-		return fmt.Sprintf("%s/api/v3/chat/completions", baseUrl), nil
+		return fmt.Sprintf("%s%s", strings.TrimRight(baseUrl, "/"), requestPath), nil
 	default:
 		switch info.RelayMode {
 		case constant.RelayModeChatCompletions:
@@ -299,6 +297,9 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	}
 
 	req.Set("Authorization", "Bearer "+info.ApiKey)
+	if info.GetFinalRequestRelayFormat() == types.RelayFormatClaude {
+		claude.ApplyClaudeRequestHeaders(c, req, info)
+	}
 	return nil
 }
 
@@ -330,7 +331,7 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	return request, nil
 }
 
-func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
+func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*channel.TransportResult, error) {
 	if info.RelayMode == constant.RelayModeAudioSpeech {
 		baseUrl := info.ChannelBaseUrl
 		if baseUrl == "" {
@@ -343,15 +344,13 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 			}
 		}
 	}
-	return channel.DoApiRequest(a, c, info, requestBody)
+	return channel.HTTPResult(channel.DoApiRequest(a, c, info, requestBody))
 }
 
-func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
-	if info.RelayFormat == types.RelayFormatClaude {
-		if _, ok := channelconstant.ChannelSpecialBases[info.ChannelBaseUrl]; ok {
-			adaptor := claude.Adaptor{}
-			return adaptor.DoResponse(c, resp, info)
-		}
+func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage dto.UsageResult, err *hosttypes.NewAPIError) {
+	if info.GetFinalRequestRelayFormat() == types.RelayFormatClaude {
+		adaptor := claude.Adaptor{}
+		return adaptor.DoResponse(c, resp, info)
 	}
 
 	if info.RelayMode == constant.RelayModeAudioSpeech {
@@ -359,18 +358,18 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 		if info.IsStream {
 			volcRequestInterface, exists := c.Get(contextKeyTTSRequest)
 			if !exists {
-				return nil, types.NewErrorWithStatusCode(
+				return nil, hosttypes.NewErrorWithStatusCode(
 					errors.New("volcengine TTS request not found in context"),
-					types.ErrorCodeBadRequestBody,
+					hosttypes.ErrorCodeBadRequestBody,
 					http.StatusInternalServerError,
 				)
 			}
 
 			volcRequest, ok := volcRequestInterface.(VolcengineTTSRequest)
 			if !ok {
-				return nil, types.NewErrorWithStatusCode(
+				return nil, hosttypes.NewErrorWithStatusCode(
 					errors.New("invalid volcengine TTS request type"),
-					types.ErrorCodeBadRequestBody,
+					hosttypes.ErrorCodeBadRequestBody,
 					http.StatusInternalServerError,
 				)
 			}
@@ -378,9 +377,9 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 			// Get the WebSocket URL
 			requestURL, urlErr := a.GetRequestURL(info)
 			if urlErr != nil {
-				return nil, types.NewErrorWithStatusCode(
+				return nil, hosttypes.NewErrorWithStatusCode(
 					urlErr,
-					types.ErrorCodeBadRequestBody,
+					hosttypes.ErrorCodeBadRequestBody,
 					http.StatusInternalServerError,
 				)
 			}

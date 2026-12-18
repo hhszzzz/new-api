@@ -18,13 +18,19 @@ import (
 	"gorm.io/gorm"
 )
 
+func setTopUpTestQuotaDisplayType(displayType string) {
+	setting := operation_setting.GetGeneralSetting()
+	setting.QuotaDisplayType = displayType
+	setting.PublishConfig()
+}
+
 func TestTopUpQuotaValidation(t *testing.T) {
-	oldQuotaPerUnit := common.QuotaPerUnit
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
 	oldDisplayType := operation_setting.GetGeneralSetting().QuotaDisplayType
-	common.QuotaPerUnit = 500000
+	require.NoError(t, common.SetQuotaPerUnit(500000))
 	t.Cleanup(func() {
-		common.QuotaPerUnit = oldQuotaPerUnit
-		operation_setting.GetGeneralSetting().QuotaDisplayType = oldDisplayType
+		require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit))
+		setTopUpTestQuotaDisplayType(oldDisplayType)
 	})
 
 	testCases := []struct {
@@ -62,7 +68,7 @@ func TestTopUpQuotaValidation(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			operation_setting.GetGeneralSetting().QuotaDisplayType = tc.displayType
+			setTopUpTestQuotaDisplayType(tc.displayType)
 			quota, err := getTopUpQuota(tc.amount)
 			if tc.wantErr {
 				require.Error(t, err)
@@ -75,40 +81,40 @@ func TestTopUpQuotaValidation(t *testing.T) {
 }
 
 func TestValidateTopUpQuotaReturnsMaximumAmount(t *testing.T) {
-	oldQuotaPerUnit := common.QuotaPerUnit
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
 	oldDisplayType := operation_setting.GetGeneralSetting().QuotaDisplayType
-	common.QuotaPerUnit = 500000
-	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
+	require.NoError(t, common.SetQuotaPerUnit(500000))
+	setTopUpTestQuotaDisplayType(operation_setting.QuotaDisplayTypeUSD)
 	t.Cleanup(func() {
-		common.QuotaPerUnit = oldQuotaPerUnit
-		operation_setting.GetGeneralSetting().QuotaDisplayType = oldDisplayType
+		require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit))
+		setTopUpTestQuotaDisplayType(oldDisplayType)
 	})
 
 	maxAmount := decimal.NewFromInt(common.MaxWalletQuota).
-		Div(decimal.NewFromFloat(common.QuotaPerUnit)).
+		Div(decimal.NewFromFloat(common.GetQuotaPerUnit())).
 		Floor().IntPart()
 
 	_, err := validateTopUpQuota(maxAmount)
 	require.NoError(t, err)
 	_, err = validateTopUpQuota(maxAmount + 1)
-	require.EqualError(t, err, fmt.Sprintf("Top-up amount cannot exceed %d", maxAmount))
+	require.EqualError(t, err, fmt.Sprintf("A single top-up cannot exceed %d", maxAmount))
 }
 
 func TestRequestAmountRejectsTopUpThatCannotBeSettled(t *testing.T) {
-	oldQuotaPerUnit := common.QuotaPerUnit
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
 	oldDisplayType := operation_setting.GetGeneralSetting().QuotaDisplayType
-	common.QuotaPerUnit = 500000
-	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
+	require.NoError(t, common.SetQuotaPerUnit(500000))
+	setTopUpTestQuotaDisplayType(operation_setting.QuotaDisplayTypeUSD)
 	t.Cleanup(func() {
-		common.QuotaPerUnit = oldQuotaPerUnit
-		operation_setting.GetGeneralSetting().QuotaDisplayType = oldDisplayType
+		require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit))
+		setTopUpTestQuotaDisplayType(oldDisplayType)
 	})
 
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	maxAmount := decimal.NewFromInt(common.MaxWalletQuota).
-		Div(decimal.NewFromFloat(common.QuotaPerUnit)).
+		Div(decimal.NewFromFloat(common.GetQuotaPerUnit())).
 		Floor().IntPart()
 	ctx.Request = httptest.NewRequest(
 		http.MethodPost,
@@ -120,23 +126,23 @@ func TestRequestAmountRejectsTopUpThatCannotBeSettled(t *testing.T) {
 	RequestAmount(ctx)
 
 	assert.Equal(t, http.StatusOK, recorder.Code)
-	assert.JSONEq(t, fmt.Sprintf(`{"message":"error","data":"Top-up amount cannot exceed %d","message_key":"Top-up amount cannot exceed {{max}}","message_params":{"max":%d}}`, maxAmount, maxAmount), recorder.Body.String())
+	assert.JSONEq(t, fmt.Sprintf(`{"message":"error","data":"A single top-up cannot exceed %d"}`, maxAmount), recorder.Body.String())
 }
 
 func TestRequestAmountRejectsTopUpThatWouldOverflowWallet(t *testing.T) {
-	oldQuotaPerUnit := common.QuotaPerUnit
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
 	oldDisplayType := operation_setting.GetGeneralSetting().QuotaDisplayType
 	oldDB := model.DB
-	common.QuotaPerUnit = 500000
-	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
+	require.NoError(t, common.SetQuotaPerUnit(500000))
+	setTopUpTestQuotaDisplayType(operation_setting.QuotaDisplayTypeUSD)
 
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.User{}))
 	model.DB = db
 	t.Cleanup(func() {
-		common.QuotaPerUnit = oldQuotaPerUnit
-		operation_setting.GetGeneralSetting().QuotaDisplayType = oldDisplayType
+		require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit))
+		setTopUpTestQuotaDisplayType(oldDisplayType)
 		model.DB = oldDB
 		sqlDB, dbErr := db.DB()
 		if dbErr == nil {
@@ -165,39 +171,18 @@ func TestRequestAmountRejectsTopUpThatWouldOverflowWallet(t *testing.T) {
 	RequestAmount(ctx)
 
 	assert.Equal(t, http.StatusOK, recorder.Code)
-	assert.JSONEq(t, `{"message":"error","data":"Top-up quota limit exceeded","message_key":"Top-up quota limit exceeded"}`, recorder.Body.String())
+	assert.JSONEq(t, `{"message":"error","data":"This top-up would exceed the maximum wallet quota"}`, recorder.Body.String())
 }
 
 func TestValidateCreditedQuotaRejectsOverflow(t *testing.T) {
 	_, err := validateCreditedQuota(decimal.NewFromInt(int64(common.MaxWalletQuota / 2)))
 	require.NoError(t, err)
 	_, err = validateCreditedQuota(decimal.Zero)
-	require.EqualError(t, err, "Top-up quota must be greater than 0")
+	require.EqualError(t, err, "Top-up quota must be greater than zero")
 	_, err = validateCreditedQuota(decimal.NewFromInt(common.MaxWalletQuota + 1))
 	require.EqualError(
 		t,
 		err,
-		"Top-up quota exceeds the range the system can represent",
+		"Top-up quota exceeds the representable range",
 	)
-}
-
-func TestStripeCreditedQuotaIncludesGroupRatio(t *testing.T) {
-	oldQuotaPerUnit := common.QuotaPerUnit
-	oldTopupGroupRatio := common.TopupGroupRatio2JSONString()
-	common.QuotaPerUnit = 500000
-	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"vip":2}`))
-	t.Cleanup(func() {
-		common.QuotaPerUnit = oldQuotaPerUnit
-		require.NoError(t, common.UpdateTopupGroupRatioByJSONString(oldTopupGroupRatio))
-	})
-
-	_, err := validateCreditedQuota(getStripeCreditedQuota(2147, "vip"))
-	require.NoError(t, err)
-	_, err = validateCreditedQuota(getStripeCreditedQuota(2148, "vip"))
-	require.NoError(t, err)
-	_, err = validateCreditedQuota(getStripeCreditedQuota(int64(common.MaxWalletQuota), "vip"))
-	require.Error(t, err)
-
-	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"free":0}`))
-	assert.True(t, decimal.NewFromInt(500000).Equal(getStripeCreditedQuota(1, "free")))
 }

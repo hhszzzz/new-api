@@ -133,3 +133,45 @@ func TestSessionCookieOriginGuardDoesNotTrustForwardedProtoFromClient(t *testing
 
 	assert.Equal(t, http.StatusForbidden, response.Code)
 }
+
+func TestBrowserOriginGuardAlwaysValidatesLoginOrigins(t *testing.T) {
+	previousSecure := common.SessionCookieSecure
+	previousTrustedURLs := common.SessionCookieTrustedURLs
+	common.SessionCookieSecure = false
+	common.SessionCookieTrustedURLs = nil
+	t.Cleanup(func() {
+		common.SessionCookieSecure = previousSecure
+		common.SessionCookieTrustedURLs = previousTrustedURLs
+	})
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/login", BrowserOriginGuard(), func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+	for _, test := range []struct {
+		name     string
+		origin   string
+		referer  string
+		wantCode int
+	}{
+		{name: "same origin", origin: "http://localhost:3000", wantCode: http.StatusNoContent},
+		{name: "same origin referer fallback", referer: "http://localhost:3000/sign-in", wantCode: http.StatusNoContent},
+		{name: "cross origin in insecure cookie mode", origin: "http://attacker.example", wantCode: http.StatusForbidden},
+		{name: "missing source origin", wantCode: http.StatusForbidden},
+		{name: "opaque origin", origin: "null", wantCode: http.StatusForbidden},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "http://localhost:3000/login", nil)
+			if test.origin != "" {
+				request.Header.Set("Origin", test.origin)
+			}
+			if test.referer != "" {
+				request.Header.Set("Referer", test.referer)
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			assert.Equal(t, test.wantCode, response.Code)
+		})
+	}
+}

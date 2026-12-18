@@ -74,7 +74,7 @@ export function PluginCodeLookup(props: PluginCodeLookupProps) {
       className='space-y-1.5'
       onSubmit={(event) => {
         event.preventDefault()
-        if (valid) lookup.mutate(trimmed)
+        if (valid && !lookup.isPending) lookup.mutate(trimmed)
       }}
     >
       <div className='flex items-center gap-2'>
@@ -89,6 +89,7 @@ export function PluginCodeLookup(props: PluginCodeLookupProps) {
           inputMode='numeric'
           autoComplete='off'
           spellCheck={false}
+          disabled={lookup.isPending}
           className='h-8 w-36 font-mono'
           aria-invalid={Boolean(message)}
           aria-describedby={
@@ -96,6 +97,7 @@ export function PluginCodeLookup(props: PluginCodeLookupProps) {
           }
           onChange={(event) => {
             setCode(event.target.value)
+            props.onResult(null)
             if (!lookup.isIdle) lookup.reset()
           }}
         />

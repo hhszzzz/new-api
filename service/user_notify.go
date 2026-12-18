@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"net/http"
 	"net/url"
 	"strings"
@@ -20,7 +21,7 @@ import (
 // and other administrators do not. render builds the subject and content in
 // the recipient's saved language; an empty language means DEFAULT_LANGUAGE.
 func NotifyChannelWatchers(notifyType string, render func(lang string) (subject string, content string)) {
-	notifyAdmins(notifyType, func(role int, setting dto.UserSetting) bool {
+	notifyAdmins(notifyType, func(role int, setting hostdto.UserSetting) bool {
 		if setting.ChannelNotifyEnabled != nil {
 			return *setting.ChannelNotifyEnabled
 		}
@@ -32,7 +33,7 @@ func NotifyChannelWatchers(notifyType string, render func(lang string) (subject 
 // every administrator who enabled it. render builds the subject and content in
 // the recipient's saved language; an empty language means DEFAULT_LANGUAGE.
 func NotifyUpstreamModelUpdateWatchers(render func(lang string) (subject string, content string)) {
-	sentCount := notifyAdmins(dto.NotifyTypeChannelUpdate, func(_ int, setting dto.UserSetting) bool {
+	sentCount := notifyAdmins(dto.NotifyTypeChannelUpdate, func(_ int, setting hostdto.UserSetting) bool {
 		return setting.UpstreamModelUpdateNotifyEnabled
 	}, render)
 	common.SysLog(common.LogText("upstream model update notifications sent: %d", sentCount))
@@ -40,7 +41,7 @@ func NotifyUpstreamModelUpdateWatchers(render func(lang string) (subject string,
 
 // notifyAdmins sends a notice to each enabled administrator for whom receives
 // returns true, and returns how many notices it sent.
-func notifyAdmins(notifyType string, receives func(role int, setting dto.UserSetting) bool, render func(lang string) (subject string, content string)) int {
+func notifyAdmins(notifyType string, receives func(role int, setting hostdto.UserSetting) bool, render func(lang string) (subject string, content string)) int {
 	var users []model.User
 	if err := model.DB.
 		Select("id", "email", "role", "status", "setting").
@@ -68,10 +69,10 @@ func notifyAdmins(notifyType string, receives func(role int, setting dto.UserSet
 
 var errNotificationLimitExceeded = errors.New("notification limit exceeded")
 
-func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data dto.Notify) error {
+func NotifyUser(userId int, userEmail string, userSetting hostdto.UserSetting, data dto.Notify) error {
 	notifyType := userSetting.NotifyType
 	if notifyType == "" {
-		notifyType = dto.NotifyTypeEmail
+		notifyType = hostdto.NotifyTypeEmail
 	}
 
 	// Check notification limit
@@ -85,7 +86,7 @@ func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data 
 	}
 
 	switch notifyType {
-	case dto.NotifyTypeEmail:
+	case hostdto.NotifyTypeEmail:
 		// 优先使用设置中的通知邮箱，如果为空则使用用户的默认邮箱
 		emailToUse := userSetting.NotificationEmail
 		if emailToUse == "" {
@@ -96,7 +97,7 @@ func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data 
 			return nil
 		}
 		return sendEmailNotify(emailToUse, data)
-	case dto.NotifyTypeWebhook:
+	case hostdto.NotifyTypeWebhook:
 		webhookURLStr := userSetting.WebhookUrl
 		if webhookURLStr == "" {
 			common.SysLog(common.LogText("user %d has no webhook url, skip sending webhook", userId))
@@ -106,14 +107,14 @@ func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data 
 		// 获取 webhook secret
 		webhookSecret := userSetting.WebhookSecret
 		return SendWebhookNotify(webhookURLStr, webhookSecret, data)
-	case dto.NotifyTypeBark:
+	case hostdto.NotifyTypeBark:
 		barkURL := userSetting.BarkUrl
 		if barkURL == "" {
 			common.SysLog(common.LogText("user %d has no bark url, skip sending bark", userId))
 			return nil
 		}
 		return sendBarkNotify(barkURL, data)
-	case dto.NotifyTypeGotify:
+	case hostdto.NotifyTypeGotify:
 		gotifyUrl := userSetting.GotifyUrl
 		gotifyToken := userSetting.GotifyToken
 		if gotifyUrl == "" || gotifyToken == "" {

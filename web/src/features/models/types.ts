@@ -46,6 +46,7 @@ export interface Model {
   tags?: string
   vendor_id?: number
   endpoints?: string
+  context_limit?: number | null
   supported_endpoints?: string[]
   status: number
   sync_official: number
@@ -58,6 +59,15 @@ export interface Model {
   quota_types?: number[]
   matched_models?: string[]
   matched_count?: number
+}
+
+export interface ModelPricingOptionUpdate {
+  key: string
+  value: string
+}
+
+export type ModelMutation = Partial<Model> & {
+  pricing_options?: ModelPricingOptionUpdate[]
 }
 
 /**
@@ -101,7 +111,22 @@ export interface GetModelsParams {
   vendor?: string // vendor ID to filter by
   status?: string // filter by status
   sync_official?: string // filter by sync_official status
+  sort_by?: ModelSortBy
+  sort_order?: SortOrder
 }
+
+export type ModelSortBy =
+  | 'id'
+  | 'model_name'
+  | 'name_rule'
+  | 'status'
+  | 'vendor_id'
+  | 'sync_official'
+  | 'created_time'
+  | 'updated_time'
+
+export type DeploymentSortBy = 'id' | 'name' | 'status' | 'created_at'
+export type SortOrder = 'asc' | 'desc'
 
 /**
  * Search models parameters
@@ -115,6 +140,8 @@ export interface SearchModelsParams {
   sync_official?: string // filter by sync_official status
   p?: number
   page_size?: number
+  sort_by?: ModelSortBy
+  sort_order?: SortOrder
 }
 
 /**
@@ -288,6 +315,11 @@ export const modelFormSchema = z.object({
   tags: z.array(z.string()).default([]),
   vendor_id: z.number().optional(),
   endpoints: z.string().default(''),
+  context_limit: z
+    .number()
+    .int()
+    .positive('Context limit must be a positive integer')
+    .optional(),
   name_rule: z.number().min(0).max(3).default(0),
   status: z.boolean().default(true),
   sync_official: z.boolean().default(true),

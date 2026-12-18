@@ -59,6 +59,7 @@ import {
 } from '../hooks/use-data-table-view-mode'
 import { DataTableToolbar } from '../toolbar/toolbar'
 import { DataTableViewModeToggle } from '../toolbar/view-mode-toggle'
+import { DataTableViewOptions } from '../toolbar/view-options'
 import { DataTableCardGrid } from './card-grid'
 import { MobileCardList } from './mobile-card-list'
 
@@ -133,6 +134,12 @@ export type DataTablePageProps<TData> = {
 
   /** Allow selection actions in the mobile list when opted in. */
   showMobileBulkActions?: boolean
+
+  /**
+   * Render the bulk action bar on mobile when the mobile row layout exposes
+   * selection controls.
+   */
+  bulkActionsOnMobile?: boolean
 
   /**
    * Custom mobile list node — fully replaces the default {@link MobileCardList}.
@@ -356,9 +363,12 @@ export function DataTablePage<TData>(props: DataTablePageProps<TData>) {
         {props.afterTable}
       </div>
 
-      {/* Bulk actions are typically a fixed-position toolbar; let the consumer
-          handle its own visibility, we just gate it to non-mobile. */}
-      {(!showMobile || props.showMobileBulkActions) && props.bulkActions}
+      {/* Bulk actions are typically fixed-position. Consumers can opt in on
+          mobile when their mobile row layout exposes selection controls. */}
+      {(!showMobile ||
+        props.bulkActionsOnMobile ||
+        props.showMobileBulkActions) &&
+        props.bulkActions}
 
       {paginationNode}
     </>
@@ -383,6 +393,13 @@ function renderToolbar<TData>(
         {...props.toolbarProps}
         viewToggle={props.toolbarProps.viewToggle ?? viewToggle}
       />
+    )
+  }
+  if (props.table.options.meta?.resetPersistedView) {
+    return (
+      <div className='flex justify-end'>
+        <DataTableViewOptions table={props.table} />
+      </div>
     )
   }
   return null

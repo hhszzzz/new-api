@@ -35,13 +35,13 @@ type ModelPricingDescription struct {
 }
 
 func legacyInputPricePerMillion(ratio float64) (decimal.Decimal, error) {
-	if common.QuotaPerUnit <= 0 || math.IsInf(common.QuotaPerUnit, 0) || math.IsNaN(common.QuotaPerUnit) {
+	if common.GetQuotaPerUnit() <= 0 || math.IsInf(common.GetQuotaPerUnit(), 0) || math.IsNaN(common.GetQuotaPerUnit()) {
 		return decimal.Zero, errors.New("invalid quota unit")
 	}
 	if ratio < 0 || math.IsInf(ratio, 0) || math.IsNaN(ratio) {
 		return decimal.Zero, errors.New("input ratio must be finite and non-negative")
 	}
-	return decimal.NewFromFloat(ratio).Mul(decimal.NewFromInt(1_000_000)).Div(decimal.NewFromFloat(common.QuotaPerUnit)), nil
+	return decimal.NewFromFloat(ratio).Mul(decimal.NewFromInt(1_000_000)).Div(decimal.NewFromFloat(common.GetQuotaPerUnit())), nil
 }
 
 type LegacyPricingRule struct {

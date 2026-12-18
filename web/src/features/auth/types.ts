@@ -42,6 +42,7 @@ export interface RegisterPayload {
   email?: string
   verification_code?: string
   aff_code?: string
+  registration_code?: string
   turnstile?: string
 }
 
@@ -87,6 +88,15 @@ export interface ApiResponse<T = unknown> {
 // System Status
 // ============================================================================
 
+export interface SiteClosureStatus {
+  web_closed: boolean
+  api_paused: boolean
+  title: string
+  message: string
+  expected_recovery_at: number
+  bypass: boolean
+}
+
 export interface SystemStatus {
   success?: boolean
   message?: string
@@ -94,6 +104,7 @@ export interface SystemStatus {
     version?: string
     system_name?: string
     logo?: string
+    site_closure?: SiteClosureStatus
     github_oauth?: boolean
     github_client_id?: string
     discord_oauth?: boolean
@@ -130,6 +141,7 @@ export interface SystemStatus {
     user_agreement_enabled?: boolean
     privacy_policy_enabled?: boolean
     oauth_register_enabled?: boolean
+    registration_code_required?: boolean
     register_enabled?: boolean
     password_login_enabled?: boolean
     password_login_encryption_enabled?: boolean
@@ -141,6 +153,7 @@ export interface SystemStatus {
   version?: string
   system_name?: string
   logo?: string
+  site_closure?: SiteClosureStatus
   github_oauth?: boolean
   github_client_id?: string
   discord_oauth?: boolean
@@ -177,6 +190,7 @@ export interface SystemStatus {
   user_agreement_enabled?: boolean
   privacy_policy_enabled?: boolean
   oauth_register_enabled?: boolean
+  registration_code_required?: boolean
   register_enabled?: boolean
   password_login_enabled?: boolean
   password_login_encryption_enabled?: boolean

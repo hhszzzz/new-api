@@ -3,7 +3,6 @@ package model
 import (
 	"crypto/hmac"
 	"errors"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -94,16 +93,15 @@ func validatePasskeyRPIDWithTx(tx *gorm.DB, rpID string) error {
 // including unrelated keys from UpdateOptionsBulk. Preview rolls back even the
 // initial default rows and never publishes a local configuration change.
 func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirmation string) (*PasskeyDomainChange, error) {
-	passkeyOptionMutex.Lock()
-	defer passkeyOptionMutex.Unlock()
-	values = maps.Clone(values)
-	for key, value := range values {
-		if err := validateOptionValue(key, value); err != nil {
-			return nil, err
-		}
-	}
+	return updateOptionsBulk(values, preview, confirmation)
+}
+
+// preparePasskeyDomainOptions validates and normalizes the trust change inside
+// the same transaction as every other option in the batch. The caller holds
+// optionUpdateMu and passkeyOptionMutex and publishes only after commit.
+func preparePasskeyDomainOptions(tx *gorm.DB, values map[string]string, preview bool, confirmation string) (*PasskeyDomainChange, error) {
 	var change *PasskeyDomainChange
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err := func() error {
 		settings, serverAddress, err := lockPasskeyDomainSettings(tx)
 		if err != nil {
 			return err
@@ -226,30 +224,9 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 		}
 		values["passkey.rp_id"], values["passkey.legacy_rp_ids"], values["passkey.origins"] = settings.RPID, settings.LegacyRPIDs, settings.Origins
 		values["ServerAddress"] = serverAddress
-		keys := slices.Sorted(maps.Keys(values))
-		for _, key := range keys {
-			if err := tx.Save(&Option{Key: key, Value: values[key]}).Error; err != nil {
-				return err
-			}
-		}
 		return nil
-	})
-	if errors.Is(err, errPasskeyDomainPreview) {
-		return change, nil
-	}
-	if err != nil {
-		return change, err
-	}
-	BumpSyncTopic(SyncTopicOptions)
-	applyPasskeyDomainOptions(values)
-	for key, value := range values {
-		if !IsPasskeyDomainOption(key) {
-			if err := updateOptionMap(key, value); err != nil {
-				return change, err
-			}
-		}
-	}
-	return change, nil
+	}()
+	return change, err
 }
 
 func applyPasskeyDomainOptions(values map[string]string) {
@@ -264,7 +241,7 @@ func applyPasskeyDomainOptions(values map[string]string) {
 			if key == "ServerAddress" {
 				system_setting.ServerAddress = value
 			} else {
-				handleConfigUpdate(key, value)
+				handleConfigUpdate(key, value, false)
 			}
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
@@ -46,7 +47,7 @@ type tokenResponse struct {
 
 func maxTokenQuota() int {
 	quota, err := common.WalletQuotaFromDecimalStrict(
-		decimal.NewFromInt(1_000_000_000).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
+		decimal.NewFromInt(1_000_000_000).Mul(decimal.NewFromFloat(common.GetQuotaPerUnit())),
 	)
 	if err != nil {
 		return common.MaxWalletQuota
@@ -63,9 +64,8 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	autoGroups, err := token.GetAutoGroups()
 	if err != nil {
 		common.SysError(common.LogText("failed to parse auto groups for token %d: %v", token.Id, err))
-		autoGroups = nil
-	}
-	if len(autoGroups) == 0 {
+		autoGroups = []string{}
+	} else if len(autoGroups) == 0 && token.AutoGroups == "" {
 		autoGroups = nil
 	}
 	return &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups}
@@ -79,32 +79,67 @@ func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
 	return maskedTokens
 }
 
-func getTokenRequestUserGroup(c *gin.Context) (string, error) {
+func getTokenRequestUserGroups(c *gin.Context) ([]string, error) {
+	if userGroups := common.GetContextKeyStringSlice(c, constant.ContextKeyUserGroups); len(userGroups) > 0 {
+		return userGroups, nil
+	}
 	if userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup); userGroup != "" {
-		return userGroup, nil
+		return []string{userGroup}, nil
 	}
 	if userGroup := c.GetString("group"); userGroup != "" {
-		return userGroup, nil
+		return []string{userGroup}, nil
 	}
-	return model.GetUserGroup(c.GetInt("id"), false)
+	user, err := model.GetUserCache(c.GetInt("id"))
+	if err != nil {
+		return nil, err
+	}
+	if len(user.Groups) > 0 {
+		return user.Groups, nil
+	}
+	if user.Group != "" {
+		return []string{user.Group}, nil
+	}
+	return nil, nil
+}
+
+func validateTokenGroup(c *gin.Context, userId int, group string) bool {
+	group = strings.TrimSpace(group)
+	if group == "" {
+		common.ApiErrorI18n(c, i18n.MsgTokenGroupRequired)
+		return false
+	}
+	userGroups := common.GetContextKeyStringSlice(c, constant.ContextKeyUserGroups)
+	if len(userGroups) == 0 {
+		if legacyGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup); legacyGroup != "" {
+			userGroups = []string{legacyGroup}
+		}
+	}
+	if len(userGroups) == 0 {
+		user, err := model.GetUserCache(userId)
+		if err != nil {
+			common.ApiError(c, err)
+			return false
+		}
+		userGroups = user.Groups
+	}
+	if !service.GroupInUserUsableGroupsForGroups(userGroups, group) {
+		common.ApiErrorI18n(c, i18n.MsgAuthGroupAccessDenied, map[string]any{"Group": group})
+		return false
+	}
+	if group != "auto" && !ratio_setting.ContainsGroupRatio(group) {
+		common.ApiErrorI18n(c, i18n.MsgAuthGroupDeprecated, map[string]any{"Group": group})
+		return false
+	}
+	return true
 }
 
 func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) bool {
 	if len(groups) == 0 {
-		if err := token.SetAutoGroups(nil); err != nil {
-			common.ApiError(c, err)
-			return false
-		}
-		return true
-	}
-
-	maxCount := setting.GetMaxTokenAutoGroups()
-	if len(groups) > maxCount {
-		common.ApiErrorT(c, "A token can select at most {{max}} Auto groups", map[string]any{"max": maxCount})
+		common.ApiErrorT(c, "Auto groups must contain at least one group")
 		return false
 	}
 
-	userGroup, err := getTokenRequestUserGroup(c)
+	userGroups, err := getTokenRequestUserGroups(c)
 	if err != nil {
 		common.ApiError(c, err)
 		return false
@@ -116,8 +151,8 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 			return false
 		}
 		seen[group] = struct{}{}
-		if !service.IsUserSelectableGroup(userGroup, group) {
-			common.ApiErrorT(c, "Auto group {{group}} is unavailable or unauthorized", map[string]any{"group": group})
+		if !service.IsUserSelectableGroupForGroups(userGroups, group) {
+			common.ApiErrorI18n(c, i18n.MsgTokenAutoGroupsInvalid, map[string]any{"Group": group})
 			return false
 		}
 	}
@@ -132,12 +167,16 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 func GetAllTokens(c *gin.Context) {
 	userId := c.GetInt("id")
 	pageInfo := common.GetPageQuery(c)
-	tokens, err := model.GetAllUserTokens(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	sortOptions := model.NewTokenSortOptions(c.Query("sort_by"), c.Query("sort_order"))
+	status, ok := parseTokenStatusFilter(c)
+	if !ok {
+		return
+	}
+	tokens, total, err := model.GetAllUserTokens(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), status, sortOptions)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	total, _ := model.CountUserTokens(userId)
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
 	common.ApiSuccess(c, pageInfo)
@@ -149,8 +188,13 @@ func SearchTokens(c *gin.Context) {
 	token := c.Query("token")
 
 	pageInfo := common.GetPageQuery(c)
+	sortOptions := model.NewTokenSortOptions(c.Query("sort_by"), c.Query("sort_order"))
+	status, ok := parseTokenStatusFilter(c)
+	if !ok {
+		return
+	}
 
-	tokens, total, err := model.SearchUserTokens(userId, keyword, token, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	tokens, total, err := model.SearchUserTokens(userId, keyword, token, status, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), sortOptions)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -158,6 +202,19 @@ func SearchTokens(c *gin.Context) {
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
 	common.ApiSuccess(c, pageInfo)
+}
+
+func parseTokenStatusFilter(c *gin.Context) (int, bool) {
+	rawStatus := strings.TrimSpace(c.Query("status"))
+	if rawStatus == "" {
+		return 0, true
+	}
+	status, err := strconv.Atoi(rawStatus)
+	if err != nil || status < common.TokenStatusEnabled || status > common.TokenStatusExhausted {
+		common.ApiErrorI18n(c, i18n.MsgTokenStatusInvalid)
+		return 0, false
+	}
+	return status, true
 }
 
 func GetToken(c *gin.Context) {
@@ -176,14 +233,13 @@ func GetToken(c *gin.Context) {
 }
 
 func GetTokenAutoGroups(c *gin.Context) {
-	userGroup, err := getTokenRequestUserGroup(c)
+	userGroups, err := getTokenRequestUserGroups(c)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"groups":    service.GetUserAutoGroup(userGroup),
-		"max_count": setting.GetMaxTokenAutoGroups(),
+		"groups": service.GetUserAutoGroups(userGroups),
 	})
 }
 
@@ -233,7 +289,7 @@ func GetTokenUsage(c *gin.Context) {
 	if authHeader == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{
 			"success": false,
-			"message": "No Authorization header",
+			"message": common.TranslateMessage(c, i18n.MsgTokenAuthorizationMissing),
 		})
 		return
 	}
@@ -242,7 +298,7 @@ func GetTokenUsage(c *gin.Context) {
 	if len(parts) != 2 || strings.ToLower(parts[0]) != "bearer" {
 		c.JSON(http.StatusUnauthorized, gin.H{
 			"success": false,
-			"message": "Invalid Bearer token",
+			"message": common.TranslateMessage(c, i18n.MsgTokenBearerRequired),
 		})
 		return
 	}
@@ -330,11 +386,39 @@ func AddToken(c *gin.Context) {
 		return
 	}
 	if int(count) >= maxTokens {
-		common.ApiErrorT(c, "Maximum number of tokens reached ({{max}})", map[string]any{"max": maxTokens})
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgTokenMaxCountReached, map[string]any{"Max": maxTokens}),
+		})
+		return
+	}
+	token.Group = strings.TrimSpace(token.Group)
+	if token.Group == "" {
+		user, err := model.GetUserCache(c.GetInt("id"))
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if setting.DefaultUseAutoGroup {
+			token.Group = "auto"
+		} else {
+			token.Group = user.Group
+		}
+	}
+	if !validateTokenGroup(c, c.GetInt("id"), token.Group) {
 		return
 	}
 	if token.Group == "auto" {
-		if !setTokenAutoGroups(c, &token, request.AutoGroups.Groups) {
+		autoGroups := request.AutoGroups.Groups
+		if !request.AutoGroups.Set {
+			userGroups, err := getTokenRequestUserGroups(c)
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			autoGroups = service.GetUserAutoGroups(userGroups)
+		}
+		if !setTokenAutoGroups(c, &token, autoGroups) {
 			return
 		}
 	} else {
@@ -448,6 +532,10 @@ func UpdateToken(c *gin.Context) {
 	if statusOnly != "" {
 		cleanToken.Status = token.Status
 	} else {
+		token.Group = strings.TrimSpace(token.Group)
+		if !validateTokenGroup(c, userId, token.Group) {
+			return
+		}
 		// If you add more fields, please also update token.Update()
 		cleanToken.Name = token.Name
 		cleanToken.ExpiredTime = token.ExpiredTime
@@ -468,9 +556,22 @@ func UpdateToken(c *gin.Context) {
 			if !setTokenAutoGroups(c, cleanToken, request.AutoGroups.Groups) {
 				return
 			}
+		} else if previous.Group != "auto" {
+			userGroups, err := getTokenRequestUserGroups(c)
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			if !setTokenAutoGroups(c, cleanToken, service.GetUserAutoGroups(userGroups)) {
+				return
+			}
 		}
 	}
-	err = cleanToken.Update()
+	if statusOnly != "" {
+		err = cleanToken.UpdateStatus()
+	} else {
+		err = cleanToken.UpdateGroupPolicy()
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

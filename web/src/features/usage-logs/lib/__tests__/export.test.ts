@@ -96,6 +96,7 @@ describe('usage log CSV export', () => {
   test('consume log row matches the log table values', async () => {
     const t = await chineseTranslator()
 
+    // Input shows the non-cached part: 2008 prompt - 1906 read - 15 write.
     expect(getLogCsvRow(consumeLog, false, t)).toEqual([
       '2026-10-12 08:30:05',
       '消费',
@@ -103,7 +104,7 @@ describe('usage log CSV export', () => {
       'default',
       'gpt-4o-mini',
       '是',
-      '2008',
+      '87',
       '16',
       '1906',
       '15',
@@ -135,6 +136,26 @@ describe('usage log CSV export', () => {
     )
 
     expect(row[header.indexOf('Cache Write')]).toBe('1500')
+  })
+
+  test('input cell shows the non-cached part for an OpenAI cache-inclusive prompt', async () => {
+    const t = await chineseTranslator()
+    const header = getLogCsvHeader(false, t)
+
+    const row = getLogCsvRow({ ...consumeLog, prompt_tokens: 148896 }, false, t)
+
+    // 148896 prompt already contains the 1906 cache read and 15 cache write.
+    expect(row[header.indexOf('Input Tokens')]).toBe('146975')
+  })
+
+  test('input cell keeps an Anthropic prompt that already excludes the cache', async () => {
+    const t = await chineseTranslator()
+    const header = getLogCsvHeader(false, t)
+
+    const row = getLogCsvRow({ ...consumeLog, prompt_tokens: 102 }, false, t)
+
+    // The Anthropic prompt is smaller than its cache read, so it stays as is.
+    expect(row[header.indexOf('Input Tokens')]).toBe('102')
   })
 
   test('top-up log row leaves usage cells empty and shows the translated content', async () => {

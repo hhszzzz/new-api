@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/types"
 )
 
 type Outcome string
@@ -33,7 +33,7 @@ func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiE
 		completedNormally = completedNormally &&
 			stream.Response == relaycommon.ResponseOutcomeCompleted &&
 			(stream.EndReason == relaycommon.StreamEndReasonEOF || stream.EndReason == relaycommon.StreamEndReasonDone) &&
-			!stream.HasErrors && info.StreamStatus.EndError == nil
+			!stream.HasErrors && stream.EndError == nil
 	}
 	if ctx != nil && ctx.Err() == context.Canceled && !completedNormally {
 		return OutcomeIgnored
@@ -49,7 +49,7 @@ func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiE
 		local := root.GetErrorType() == types.ErrorTypeNewAPIError
 		return classifyFailure(local, string(root.GetErrorCode()), root.ToOpenAIError().Type, root.StatusCode)
 	}
-	deadlineExceeded := info.StreamStatus != nil && errors.Is(info.StreamStatus.EndError, context.DeadlineExceeded)
+	deadlineExceeded := errors.Is(stream.EndError, context.DeadlineExceeded)
 	if stream.Response == relaycommon.ResponseOutcomeCancelled || stream.EndReason == relaycommon.StreamEndReasonPingFail {
 		return OutcomeIgnored
 	}
@@ -66,7 +66,7 @@ func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiE
 			return OutcomeFailure
 		}
 	}
-	if stream.HasErrors || deadlineExceeded {
+	if stream.ErrorCount > 0 || deadlineExceeded {
 		return OutcomeFailure
 	}
 	switch stream.EndReason {
@@ -102,6 +102,12 @@ func classifyFailure(local bool, code, errorType string, status int) Outcome {
 		case types.ErrorCodeInvalidRequest, types.ErrorCodeSensitiveWordsDetected, types.ErrorCodeReadRequestBodyFailed,
 			types.ErrorCodeConvertRequestFailed, types.ErrorCodeAccessDenied, types.ErrorCodeBadRequestBody,
 			types.ErrorCodeInsufficientUserQuota, types.ErrorCodePreConsumeTokenQuotaFailed, types.ErrorCodePromptBlocked:
+			return OutcomeIgnored
+		case types.ErrorCodeRateLimitExceeded:
+			// Local admission control rejected the request before dispatch
+			// (channel concurrency/RPM or user limits). The client retries that
+			// by policy; it is not a channel or model failure. An upstream 429
+			// keeps the same code but is not local, so it stays a failure below.
 			return OutcomeIgnored
 		}
 		return OutcomeFailure

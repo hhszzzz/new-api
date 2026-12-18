@@ -19,6 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { z } from 'zod'
 
 import {
+  inheritedProtocolPolicy,
+  parseProtocolPolicy,
+} from '@/features/protocols/policy'
+
+import {
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_OLLAMA,
@@ -31,7 +36,14 @@ import {
   MODEL_FETCHABLE_TYPES,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
 } from '../constants'
-import type { Channel } from '../types'
+import {
+  channelScheduleSchema,
+  channelUserRateLimitSchema,
+  type Channel,
+  type ProtocolCapabilities,
+  type ProtocolSelectionMode,
+  type UpstreamProtocol,
+} from '../types'
 import {
   CHANNEL_TYPE_ADVANCED_CUSTOM,
   advancedCustomConfigUsesRelativeUpstreamPath,
@@ -41,6 +53,23 @@ import {
   validateAdvancedCustomConfig,
 } from './advanced-custom'
 import { readTaskExtendPluginKeys } from './channel-plugin-extensions'
+import {
+  createEmptyChannelSchedule,
+  normalizeChannelSchedule,
+} from './channel-schedule'
+import {
+  contextLimitsTextSchema,
+  formatContextLimits,
+  parseContextLimits,
+} from './context-limits'
+import {
+  UPSTREAM_PROTOCOLS,
+  formatProtocolModelOverrides,
+  parseProtocolModelOverrides,
+  protocolConversionMode,
+  protocolModelOverridesTextSchema,
+  protocolSelectionMode,
+} from './protocol-capabilities'
 import { supportsResponsesWebSocket } from './responses-websocket'
 
 // ============================================================================
@@ -123,6 +152,39 @@ function isOptionalJsonObject(value: string | undefined): boolean {
   try {
     const parsed = parseOptionalJson(value)
     return parsed === undefined || isJsonObjectValue(parsed)
+  } catch {
+    return false
+  }
+}
+
+function isOptionalSensitiveWordsReplace(value: string | undefined): boolean {
+  try {
+    const parsed = parseOptionalJson(value)
+    if (parsed === undefined) return true
+    if (!isJsonObjectValue(parsed)) return false
+    return Object.entries(parsed).every(
+      ([source, replacement]) =>
+        source.trim().length > 0 && typeof replacement === 'string'
+    )
+  } catch {
+    return false
+  }
+}
+
+function isOptionalSensitivePatternsReplace(
+  value: string | undefined
+): boolean {
+  try {
+    const parsed = parseOptionalJson(value)
+    if (parsed === undefined) return true
+    if (!Array.isArray(parsed)) return false
+    return parsed.every(
+      (rule) =>
+        isJsonObjectValue(rule) &&
+        typeof rule.pattern === 'string' &&
+        rule.pattern.trim().length > 0 &&
+        typeof rule.replacement === 'string'
+    )
   } catch {
     return false
   }
@@ -223,6 +285,21 @@ export const channelFormSchema = z
       ),
     priority: z.number().optional(),
     weight: z.number().optional(),
+    rpm_limit: z.number().int().min(1).max(2_147_483_647).nullish(),
+    concurrency_limit: z.number().int().min(1).max(2_147_483_647).nullish(),
+    user_rate_limits: z
+      .array(channelUserRateLimitSchema)
+      .optional()
+      .refine(
+        (limits) =>
+          (limits ?? []).every(
+            (limit) =>
+              limit.rpm_limit != null ||
+              limit.concurrency_limit != null ||
+              (limit.priority != null && limit.priority !== 0)
+          ),
+        'Each user override needs RPM, concurrency, or a non-zero priority'
+      ),
     test_model: z.string().optional(),
     auto_ban: z.number().optional(),
     status: z.number(),
@@ -238,6 +315,7 @@ export const channelFormSchema = z
       .string()
       .max(255, 'Remark must be less than 255 characters')
       .optional(),
+    schedule: channelScheduleSchema,
     setting: z
       .string()
       .optional()
@@ -256,6 +334,67 @@ export const channelFormSchema = z
       .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
     advanced_custom: z.string().optional(),
     other: z.string().optional(),
+    aggregate_id: z.number().int().positive().nullable().optional(),
+    inherit_aggregate_base_url: z.boolean().optional(),
+    inherit_aggregate_proxy: z.boolean().optional(),
+    inherit_aggregate_client_policy: z.boolean().optional(),
+    inherit_aggregate_header_override: z.boolean().optional(),
+    client_policy_mode: z.enum(['unrestricted', 'allow', 'deny']).optional(),
+    client_policy_clients: z.string().optional(),
+    protocol_policy_json: z
+      .string()
+      .refine(
+        (value) => parseProtocolPolicy(value) !== null,
+        'Invalid protocol policy JSON'
+      )
+      .optional(),
+    protocol_capabilities_enabled: z.boolean().optional(),
+    protocol_selection_mode: z.enum(['strict', 'auto']).optional(),
+    protocol_upstream_protocols: z
+      .array(z.enum(UPSTREAM_PROTOCOLS))
+      .refine(
+        (protocols) => new Set(protocols).size === protocols.length,
+        'Upstream protocols must not contain duplicates'
+      )
+      .optional(),
+    protocol_allow_conversion: z.enum(['inherit', 'allow', 'deny']).optional(),
+    protocol_allow_lossy_conversion: z.boolean().optional(),
+    protocol_model_overrides: protocolModelOverridesTextSchema.optional(),
+    context_limits: contextLimitsTextSchema.optional(),
+    sensitive_words_replace: z
+      .string()
+      .optional()
+      .refine(
+        isOptionalSensitiveWordsReplace,
+        'Sensitive word replacements must be a JSON object with string values'
+      ),
+    sensitive_patterns_replace: z
+      .string()
+      .optional()
+      .refine(
+        isOptionalSensitivePatternsReplace,
+        'Sensitive pattern replacements must be a JSON array of pattern/replacement objects'
+      ),
+    admission_wait_timeout_ms: z.number().int().min(1_000).max(300_000),
+    admission_heartbeat_interval_ms: z.number().int().min(1_000).max(30_000),
+    admission_max_waiting_total: z.number().int().min(1).max(1_000),
+    admission_max_waiting_per_user: z.number().int().min(1).max(1_000),
+    admission_soup_mode: z.enum(['interval', 'ratio', 'off']),
+    admission_soup_after_ms: z.number().int().min(0).max(300_000),
+    admission_soup_interval_ms: z.number().int().min(1_000).max(600_000),
+    admission_soup_ratio_percent: z.number().int().min(1).max(50),
+    admission_retry_after_seconds: z.number().int().min(1).max(300),
+    quota_cooldown_enabled: z.boolean(),
+    quota_cooldown_mode: z.enum(['fixed', 'daily_reset', 'upstream_reset']),
+    quota_cooldown_duration_seconds: z.number().int().min(60).max(2_592_000),
+    quota_cooldown_daily_reset_time: z.string(),
+    quota_cooldown_timezone: z.string().min(1).max(128),
+    quota_cooldown_fallback_duration_seconds: z
+      .number()
+      .int()
+      .min(60)
+      .max(2_592_000),
+    quota_cooldown_match_phrases: z.string(),
     // Multi-key options (not sent to backend directly)
     multi_key_mode: z.enum(['single', 'batch', 'multi_to_single']).optional(),
     multi_key_type: z.enum(['random', 'polling']).optional(),
@@ -284,6 +423,7 @@ export const channelFormSchema = z
     aws_key_type: z.enum(['ak_sk', 'api_key']).optional(), // AWS specific
     aws_api_type: z.enum(['invoke_model', 'mantle']).optional(),
     azure_responses_version: z.string().optional(), // Azure specific
+    allow_alpha_search: z.boolean().optional(), // OpenAI-compatible /v1/alpha/search endpoint
     // Field passthrough controls (stored in settings JSON)
     allow_service_tier: z.boolean().optional(), // OpenAI/Anthropic
     disable_store: z.boolean().optional(), // OpenAI only
@@ -294,10 +434,13 @@ export const channelFormSchema = z
     claude_beta_query: z.boolean().optional(), // Anthropic: beta query passthrough
     ollama_openai_chat: z.boolean().optional(), // Ollama: OpenAI-compatible /v1/chat/completions instead of native /api/chat
     disable_task_polling_sleep: z.boolean().optional(),
+    dify_require_successful_workflow: z.boolean().optional(),
     // Upstream model update settings (stored in settings JSON)
     upstream_model_update_check_enabled: z.boolean().optional(),
     upstream_model_update_auto_sync_enabled: z.boolean().optional(),
     upstream_model_update_ignored_models: z.string().optional(),
+    disable_model_on_error: z.boolean().optional(),
+    prompt_audit_exempt: z.boolean().optional(),
     // The bound plugin's channel settings (type 61, stored in settings JSON)
     plugin_config: z.record(z.string(), z.unknown()).optional(),
     // Switches of the bound plugin's relay routes that differ from their
@@ -310,6 +453,107 @@ export const channelFormSchema = z
       .optional(),
   })
   .superRefine((data, ctx) => {
+    if (data.quota_cooldown_enabled) {
+      if (
+        data.quota_cooldown_mode === 'daily_reset' &&
+        !/^([01]\d|2[0-3]):[0-5]\d$/.test(data.quota_cooldown_daily_reset_time)
+      ) {
+        addRequiredIssue(
+          ctx,
+          'quota_cooldown_daily_reset_time',
+          'Use HH:mm for the daily reset time'
+        )
+      }
+      if (
+        data.quota_cooldown_mode !== 'fixed' &&
+        data.quota_cooldown_fallback_duration_seconds < 60
+      ) {
+        addRequiredIssue(
+          ctx,
+          'quota_cooldown_fallback_duration_seconds',
+          'Fallback duration must be at least 60 seconds'
+        )
+      }
+      const quotaPhrases = data.quota_cooldown_match_phrases
+        .split('\n')
+        .map((phrase) => phrase.trim())
+        .filter(Boolean)
+      if (quotaPhrases.length > 50) {
+        addRequiredIssue(
+          ctx,
+          'quota_cooldown_match_phrases',
+          'No more than 50 quota phrases'
+        )
+      }
+      if (quotaPhrases.some((phrase) => [...phrase].length > 256)) {
+        addRequiredIssue(
+          ctx,
+          'quota_cooldown_match_phrases',
+          'Quota phrases must not exceed 256 characters'
+        )
+      }
+      const normalizedQuotaPhrases = quotaPhrases.map((phrase) =>
+        phrase.toLocaleLowerCase()
+      )
+      if (
+        new Set(normalizedQuotaPhrases).size !== normalizedQuotaPhrases.length
+      ) {
+        addRequiredIssue(
+          ctx,
+          'quota_cooldown_match_phrases',
+          'Quota phrases must be unique'
+        )
+      }
+    }
+    if (
+      data.admission_max_waiting_per_user > data.admission_max_waiting_total
+    ) {
+      addRequiredIssue(
+        ctx,
+        'admission_max_waiting_per_user',
+        'Per-user queue limit cannot exceed the channel queue limit'
+      )
+    }
+
+    if (
+      (data.user_rate_limits ?? []).some(
+        (limit) => limit.priority != null && limit.priority !== 0
+      ) &&
+      (data.concurrency_limit ?? 0) <= 0
+    ) {
+      addRequiredIssue(
+        ctx,
+        'concurrency_limit',
+        'User priorities require a positive channel concurrency limit'
+      )
+    }
+
+    if (
+      data.protocol_policy_json === undefined &&
+      data.protocol_capabilities_enabled === true &&
+      (data.protocol_selection_mode ?? 'strict') === 'strict' &&
+      (!data.protocol_upstream_protocols ||
+        data.protocol_upstream_protocols.length === 0)
+    ) {
+      addRequiredIssue(
+        ctx,
+        'protocol_upstream_protocols',
+        'Select at least one upstream protocol'
+      )
+    }
+
+    if (
+      data.schedule.starts_at &&
+      data.schedule.expires_at &&
+      data.schedule.starts_at >= data.schedule.expires_at
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['schedule', 'expires_at'],
+        message: 'Disable time must be later than enable time',
+      })
+    }
+
     if (
       [
         3,
@@ -436,7 +680,8 @@ export const channelFormSchema = z
     }
   })
 
-export type ChannelFormValues = z.infer<typeof channelFormSchema>
+export type ChannelFormInput = z.input<typeof channelFormSchema>
+export type ChannelFormValues = z.output<typeof channelFormSchema>
 
 // ============================================================================
 // Default Form Values
@@ -456,17 +701,54 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   model_mapping: '',
   priority: 0,
   weight: 0,
+  rpm_limit: null,
+  concurrency_limit: null,
+  user_rate_limits: [],
   test_model: '',
   auto_ban: 1,
   status: CHANNEL_STATUS.ENABLED,
   status_code_mapping: '',
   tag: '',
   remark: '',
+  schedule: createEmptyChannelSchedule(),
   setting: '',
   param_override: '',
   header_override: '',
   settings: '{}',
   other: '',
+  aggregate_id: null,
+  inherit_aggregate_base_url: false,
+  inherit_aggregate_proxy: false,
+  inherit_aggregate_client_policy: false,
+  inherit_aggregate_header_override: false,
+  client_policy_mode: 'unrestricted',
+  client_policy_clients: '',
+  protocol_policy_json: inheritedProtocolPolicy,
+  protocol_capabilities_enabled: false,
+  protocol_selection_mode: 'strict',
+  protocol_upstream_protocols: [],
+  protocol_allow_conversion: 'inherit',
+  protocol_allow_lossy_conversion: false,
+  protocol_model_overrides: '[]',
+  context_limits: '[]',
+  sensitive_words_replace: '',
+  sensitive_patterns_replace: '',
+  admission_wait_timeout_ms: 30_000,
+  admission_heartbeat_interval_ms: 5_000,
+  admission_max_waiting_total: 20,
+  admission_max_waiting_per_user: 5,
+  admission_soup_mode: 'interval',
+  admission_soup_after_ms: 30_000,
+  admission_soup_interval_ms: 15_000,
+  admission_soup_ratio_percent: 20,
+  admission_retry_after_seconds: 30,
+  quota_cooldown_enabled: false,
+  quota_cooldown_mode: 'upstream_reset',
+  quota_cooldown_duration_seconds: 86_400,
+  quota_cooldown_daily_reset_time: '00:00',
+  quota_cooldown_timezone: 'UTC',
+  quota_cooldown_fallback_duration_seconds: 86_400,
+  quota_cooldown_match_phrases: '',
   multi_key_mode: 'single',
   multi_key_type: 'random',
   batch_add_set_key_prefix_2_name: false,
@@ -491,6 +773,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   aws_key_type: 'ak_sk',
   aws_api_type: 'invoke_model',
   azure_responses_version: '',
+  allow_alpha_search: false,
   // Field passthrough controls
   allow_service_tier: false,
   disable_store: false,
@@ -501,9 +784,12 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   claude_beta_query: false,
   ollama_openai_chat: false,
   disable_task_polling_sleep: false,
+  dify_require_successful_workflow: false,
   upstream_model_update_check_enabled: false,
   upstream_model_update_auto_sync_enabled: false,
   upstream_model_update_ignored_models: '',
+  disable_model_on_error: false,
+  prompt_audit_exempt: false,
   advanced_custom: '',
   plugin_config: {},
   plugin_routes: {},
@@ -580,6 +866,7 @@ export function transformChannelToFormDefaults(
   let isEnterpriseAccount = false
   let awsKeyType: 'ak_sk' | 'api_key' = 'ak_sk'
   let awsApiType: 'invoke_model' | 'mantle' = 'invoke_model'
+  let allowAlphaSearch = false
   let allowServiceTier = false
   let disableStore = false
   let allowSafetyIdentifier = false
@@ -589,16 +876,36 @@ export function transformChannelToFormDefaults(
   let claudeBetaQuery = false
   let ollamaOpenAIChat = false
   let disableTaskPollingSleep = false
+  let difyRequireSuccessfulWorkflow = false
   let upstreamModelUpdateCheckEnabled = false
   let upstreamModelUpdateAutoSyncEnabled = false
   let upstreamModelUpdateIgnoredModels = ''
+  let disableModelOnError = false
+  let promptAuditExempt = false
   let advancedCustom = ''
+  let clientPolicyMode: 'unrestricted' | 'allow' | 'deny' = 'unrestricted'
+  let clientPolicyClients = ''
+  let protocolCapabilitiesEnabled = false
+  let protocolSelectionModeValue: ProtocolSelectionMode = 'strict'
+  let protocolUpstreamProtocols: UpstreamProtocol[] = []
+  let protocolAllowConversion: 'inherit' | 'allow' | 'deny' = 'inherit'
+  let protocolAllowLossyConversion = false
+  let protocolModelOverrides = '[]'
+  let protocolPolicyJSON: string | undefined
+  let contextLimits = '[]'
+  let sensitiveWordsReplace = ''
+  let sensitivePatternsReplace = ''
+  let admissionControl: Record<string, unknown> = {}
+  let quotaCooldown: Record<string, unknown> = {}
   let pluginConfig: Record<string, unknown> = {}
   let pluginRoutes: Record<string, boolean> = {}
 
   if (channel.settings) {
     try {
       const parsed = JSON.parse(channel.settings)
+      if (parsed.protocol_policy) {
+        protocolPolicyJSON = JSON.stringify(parsed.protocol_policy, null, 2)
+      }
       vertexKeyType = parsed.vertex_key_type || 'json'
       vertexProjectId = parsed.vertex_project_id || ''
       vertexApiVersion =
@@ -606,7 +913,8 @@ export function transformChannelToFormDefaults(
       azureResponsesVersion = parsed.azure_responses_version || ''
       isEnterpriseAccount = parsed.openrouter_enterprise === true
       awsKeyType = parsed.aws_key_type || 'ak_sk'
-      awsApiType = parsed.aws_api_type || 'invoke_model'
+      awsApiType = parsed.aws_api_type === 'mantle' ? 'mantle' : 'invoke_model'
+      allowAlphaSearch = parsed.allow_alpha_search === true
       allowServiceTier = parsed.allow_service_tier === true
       disableStore = parsed.disable_store === true
       allowSafetyIdentifier = parsed.allow_safety_identifier === true
@@ -616,6 +924,8 @@ export function transformChannelToFormDefaults(
       claudeBetaQuery = parsed.claude_beta_query === true
       ollamaOpenAIChat = parsed.ollama_openai_chat === true
       disableTaskPollingSleep = parsed.disable_task_polling_sleep === true
+      difyRequireSuccessfulWorkflow =
+        parsed.dify_require_successful_workflow === true
       upstreamModelUpdateCheckEnabled =
         parsed.upstream_model_update_check_enabled === true
       upstreamModelUpdateAutoSyncEnabled =
@@ -625,8 +935,75 @@ export function transformChannelToFormDefaults(
       )
         ? parsed.upstream_model_update_ignored_models.join(',')
         : ''
+      disableModelOnError = parsed.disable_model_on_error === true
+      promptAuditExempt = parsed.prompt_audit_exempt === true
+      if (isJsonObjectValue(parsed.sensitive_words_replace)) {
+        sensitiveWordsReplace = JSON.stringify(
+          parsed.sensitive_words_replace,
+          null,
+          2
+        )
+      }
+      if (Array.isArray(parsed.sensitive_patterns_replace)) {
+        sensitivePatternsReplace = JSON.stringify(
+          parsed.sensitive_patterns_replace,
+          null,
+          2
+        )
+      }
       if (parsed.advanced_custom) {
         advancedCustom = stringifyAdvancedCustomConfig(parsed.advanced_custom)
+      }
+      if (
+        parsed.client_policy?.mode === 'allow' ||
+        parsed.client_policy?.mode === 'deny'
+      ) {
+        clientPolicyMode = parsed.client_policy.mode
+      }
+      if (Array.isArray(parsed.client_policy?.clients)) {
+        clientPolicyClients = parsed.client_policy.clients.join(', ')
+      }
+      contextLimits = formatContextLimits(parsed.context_limits)
+      if (
+        parsed.admission_control &&
+        typeof parsed.admission_control === 'object' &&
+        !Array.isArray(parsed.admission_control)
+      ) {
+        admissionControl = parsed.admission_control
+      }
+      if (
+        parsed.quota_cooldown &&
+        typeof parsed.quota_cooldown === 'object' &&
+        !Array.isArray(parsed.quota_cooldown)
+      ) {
+        quotaCooldown = parsed.quota_cooldown
+      }
+      const protocolCapabilities = parsed.protocol_capabilities
+      if (
+        protocolCapabilities &&
+        typeof protocolCapabilities === 'object' &&
+        !Array.isArray(protocolCapabilities)
+      ) {
+        protocolCapabilitiesEnabled = true
+        protocolSelectionModeValue = protocolSelectionMode(
+          protocolCapabilities.selection_mode
+        )
+        protocolUpstreamProtocols = Array.isArray(
+          protocolCapabilities.upstream_protocols
+        )
+          ? protocolCapabilities.upstream_protocols.filter(
+              (protocol: unknown): protocol is UpstreamProtocol =>
+                UPSTREAM_PROTOCOLS.includes(protocol as UpstreamProtocol)
+            )
+          : []
+        protocolAllowConversion = protocolConversionMode(
+          protocolCapabilities.allow_conversion
+        )
+        protocolAllowLossyConversion =
+          protocolCapabilities.allow_lossy_conversion === true
+        protocolModelOverrides = formatProtocolModelOverrides(
+          protocolCapabilities.model_overrides
+        )
       }
       if (isJsonObjectValue(parsed.plugin_config)) {
         pluginConfig = parsed.plugin_config
@@ -655,17 +1032,28 @@ export function transformChannelToFormDefaults(
     model_mapping: channel.model_mapping || '',
     priority: channel.priority || 0,
     weight: channel.weight || 0,
+    rpm_limit: channel.rpm_limit ?? null,
+    concurrency_limit: channel.concurrency_limit ?? null,
+    user_rate_limits: channel.user_rate_limits ?? [],
     test_model: channel.test_model || '',
     auto_ban: channel.auto_ban ?? 1,
     status: channel.status,
     status_code_mapping: channel.status_code_mapping || '',
     tag: channel.tag || '',
     remark: channel.remark || '',
+    schedule: normalizeChannelSchedule(channel.schedule),
     setting: channel.setting || '',
     param_override: channel.param_override || '',
     header_override: channel.header_override || '',
     settings: channel.settings || '{}',
     other: channel.other || '',
+    aggregate_id: channel.aggregate_id ?? null,
+    inherit_aggregate_base_url: channel.inherit_aggregate_base_url === true,
+    inherit_aggregate_proxy: channel.inherit_aggregate_proxy === true,
+    inherit_aggregate_client_policy:
+      channel.inherit_aggregate_client_policy === true,
+    inherit_aggregate_header_override:
+      channel.inherit_aggregate_header_override === true,
     multi_key_mode: 'single',
     multi_key_type: channel.channel_info.multi_key_mode || 'random',
     batch_add_set_key_prefix_2_name: false,
@@ -680,6 +1068,7 @@ export function transformChannelToFormDefaults(
     azure_responses_version: azureResponsesVersion,
     aws_key_type: awsKeyType,
     aws_api_type: awsApiType,
+    allow_alpha_search: allowAlphaSearch,
     allow_service_tier: allowServiceTier,
     disable_store: disableStore,
     allow_include_obfuscation: allowIncludeObfuscation,
@@ -688,11 +1077,89 @@ export function transformChannelToFormDefaults(
     claude_beta_query: claudeBetaQuery,
     ollama_openai_chat: ollamaOpenAIChat,
     disable_task_polling_sleep: disableTaskPollingSleep,
+    dify_require_successful_workflow: difyRequireSuccessfulWorkflow,
     allow_safety_identifier: allowSafetyIdentifier,
     upstream_model_update_check_enabled: upstreamModelUpdateCheckEnabled,
     upstream_model_update_auto_sync_enabled: upstreamModelUpdateAutoSyncEnabled,
     upstream_model_update_ignored_models: upstreamModelUpdateIgnoredModels,
+    disable_model_on_error: disableModelOnError,
+    prompt_audit_exempt: promptAuditExempt,
     advanced_custom: advancedCustom,
+    client_policy_mode: clientPolicyMode,
+    client_policy_clients: clientPolicyClients,
+    protocol_policy_json: protocolPolicyJSON,
+    protocol_capabilities_enabled: protocolCapabilitiesEnabled,
+    protocol_selection_mode: protocolSelectionModeValue,
+    protocol_upstream_protocols: protocolUpstreamProtocols,
+    protocol_allow_conversion: protocolAllowConversion,
+    protocol_allow_lossy_conversion: protocolAllowLossyConversion,
+    protocol_model_overrides: protocolModelOverrides,
+    context_limits: contextLimits,
+    sensitive_words_replace: sensitiveWordsReplace,
+    sensitive_patterns_replace: sensitivePatternsReplace,
+    admission_wait_timeout_ms:
+      typeof admissionControl.wait_timeout_ms === 'number'
+        ? admissionControl.wait_timeout_ms
+        : 30_000,
+    admission_heartbeat_interval_ms:
+      typeof admissionControl.heartbeat_interval_ms === 'number'
+        ? admissionControl.heartbeat_interval_ms
+        : 5_000,
+    admission_max_waiting_total:
+      typeof admissionControl.max_waiting_total === 'number'
+        ? admissionControl.max_waiting_total
+        : 20,
+    admission_max_waiting_per_user:
+      typeof admissionControl.max_waiting_per_user === 'number'
+        ? admissionControl.max_waiting_per_user
+        : 5,
+    admission_soup_mode:
+      admissionControl.soup_mode === 'ratio' ||
+      admissionControl.soup_mode === 'off'
+        ? admissionControl.soup_mode
+        : 'interval',
+    admission_soup_after_ms:
+      typeof admissionControl.soup_after_ms === 'number'
+        ? admissionControl.soup_after_ms
+        : 30_000,
+    admission_soup_interval_ms:
+      typeof admissionControl.soup_interval_ms === 'number'
+        ? admissionControl.soup_interval_ms
+        : 15_000,
+    admission_soup_ratio_percent:
+      typeof admissionControl.soup_ratio_percent === 'number'
+        ? admissionControl.soup_ratio_percent
+        : 20,
+    admission_retry_after_seconds:
+      typeof admissionControl.retry_after_seconds === 'number'
+        ? admissionControl.retry_after_seconds
+        : 30,
+    quota_cooldown_enabled: quotaCooldown.enabled === true,
+    quota_cooldown_mode:
+      quotaCooldown.mode === 'fixed' || quotaCooldown.mode === 'daily_reset'
+        ? quotaCooldown.mode
+        : 'upstream_reset',
+    quota_cooldown_duration_seconds:
+      typeof quotaCooldown.duration_seconds === 'number'
+        ? quotaCooldown.duration_seconds
+        : 86_400,
+    quota_cooldown_daily_reset_time:
+      typeof quotaCooldown.daily_reset_time === 'string'
+        ? quotaCooldown.daily_reset_time
+        : '00:00',
+    quota_cooldown_timezone:
+      typeof quotaCooldown.timezone === 'string'
+        ? quotaCooldown.timezone
+        : 'UTC',
+    quota_cooldown_fallback_duration_seconds:
+      typeof quotaCooldown.fallback_duration_seconds === 'number'
+        ? quotaCooldown.fallback_duration_seconds
+        : 86_400,
+    quota_cooldown_match_phrases: Array.isArray(quotaCooldown.match_phrases)
+      ? quotaCooldown.match_phrases
+          .filter((phrase): phrase is string => typeof phrase === 'string')
+          .join('\n')
+      : '',
     plugin_config: pluginConfig,
     plugin_routes: pluginRoutes,
     plugin_config_draft: null,
@@ -719,7 +1186,10 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     force_format: formData.force_format || false,
     thinking_to_content: formData.thinking_to_content || false,
     proxy: formData.proxy?.trim() || '',
-    pass_through_body_enabled: formData.pass_through_body_enabled === true,
+    pass_through_body_enabled:
+      formData.protocol_policy_json === undefined
+        ? formData.pass_through_body_enabled
+        : undefined,
     // A plugin channel shows the switch only when its plugin can serve it.
     responses_websocket_enabled:
       (supportsResponsesWebSocket(formData.type) ||
@@ -806,6 +1276,19 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     delete settingsObj.aws_api_type
   }
 
+  if (formData.type === 1) {
+    settingsObj.allow_alpha_search = formData.allow_alpha_search === true
+  } else if ('allow_alpha_search' in settingsObj) {
+    delete settingsObj.allow_alpha_search
+  }
+
+  if (formData.type === 37) {
+    settingsObj.dify_require_successful_workflow =
+      formData.dify_require_successful_workflow === true
+  } else if ('dify_require_successful_workflow' in settingsObj) {
+    delete settingsObj.dify_require_successful_workflow
+  }
+
   // Field passthrough controls:
   // - OpenAI, Anthropic, Codex, and New API: allow_service_tier
   // - OpenAI request fields: OpenAI, Codex, and New API
@@ -866,6 +1349,20 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   settingsObj.disable_task_polling_sleep =
     formData.disable_task_polling_sleep === true
 
+  // Narrow automatic channel disabling to the failing (group, model).
+  if (formData.disable_model_on_error === true) {
+    settingsObj.disable_model_on_error = true
+  } else if ('disable_model_on_error' in settingsObj) {
+    delete settingsObj.disable_model_on_error
+  }
+
+  // Serve this channel's traffic without prompt inspection.
+  if (formData.prompt_audit_exempt === true) {
+    settingsObj.prompt_audit_exempt = true
+  } else if ('prompt_audit_exempt' in settingsObj) {
+    delete settingsObj.prompt_audit_exempt
+  }
+
   // Upstream model update settings (for model-fetchable channel types; a
   // plugin channel shows them when its plugin can list models)
   if (
@@ -907,6 +1404,128 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     delete settingsObj.advanced_custom
   }
 
+  if (
+    formData.client_policy_mode === 'allow' ||
+    formData.client_policy_mode === 'deny'
+  ) {
+    settingsObj.client_policy = {
+      mode: formData.client_policy_mode,
+      clients: [
+        ...new Set(
+          String(formData.client_policy_clients || '')
+            .split(',')
+            .map((client) => client.trim().toLowerCase())
+            .filter(Boolean)
+        ),
+      ],
+    }
+  } else if ('client_policy' in settingsObj) {
+    delete settingsObj.client_policy
+  }
+
+  if (formData.protocol_policy_json !== undefined) {
+    const policy = parseProtocolPolicy(formData.protocol_policy_json)
+    if (!policy) throw new Error('Invalid protocol policy JSON')
+    settingsObj.protocol_policy = policy
+    delete settingsObj.protocol_capabilities
+    delete settingsObj.tool_loss_policy
+  } else if (formData.protocol_capabilities_enabled === true) {
+    const protocolCapabilities: ProtocolCapabilities = {
+      selection_mode: formData.protocol_selection_mode || 'strict',
+      upstream_protocols: [...(formData.protocol_upstream_protocols || [])],
+    }
+    if (formData.protocol_allow_conversion === 'allow') {
+      protocolCapabilities.allow_conversion = true
+    } else if (formData.protocol_allow_conversion === 'deny') {
+      protocolCapabilities.allow_conversion = false
+    }
+    if (formData.protocol_allow_lossy_conversion === true) {
+      protocolCapabilities.allow_lossy_conversion = true
+    }
+    const modelOverrides = parseProtocolModelOverrides(
+      formData.protocol_model_overrides
+    )
+    if (modelOverrides.length > 0) {
+      protocolCapabilities.model_overrides = modelOverrides
+    }
+    settingsObj.protocol_capabilities = protocolCapabilities
+  } else if ('protocol_capabilities' in settingsObj) {
+    delete settingsObj.protocol_capabilities
+  }
+
+  const contextLimitRules = parseContextLimits(formData.context_limits)
+  if (contextLimitRules.length > 0) {
+    settingsObj.context_limits = contextLimitRules
+  } else if ('context_limits' in settingsObj) {
+    delete settingsObj.context_limits
+  }
+
+  const sensitiveWordsReplace = parseOptionalJson(
+    formData.sensitive_words_replace
+  )
+  if (
+    isJsonObjectValue(sensitiveWordsReplace) &&
+    Object.keys(sensitiveWordsReplace).length > 0
+  ) {
+    settingsObj.sensitive_words_replace = sensitiveWordsReplace
+  } else {
+    delete settingsObj.sensitive_words_replace
+  }
+
+  const sensitivePatternsReplace = parseOptionalJson(
+    formData.sensitive_patterns_replace
+  )
+  if (
+    Array.isArray(sensitivePatternsReplace) &&
+    sensitivePatternsReplace.length > 0
+  ) {
+    settingsObj.sensitive_patterns_replace = sensitivePatternsReplace
+  } else {
+    delete settingsObj.sensitive_patterns_replace
+  }
+
+  settingsObj.admission_control = {
+    wait_timeout_ms: formData.admission_wait_timeout_ms,
+    heartbeat_interval_ms: formData.admission_heartbeat_interval_ms,
+    max_waiting_total: formData.admission_max_waiting_total,
+    max_waiting_per_user: formData.admission_max_waiting_per_user,
+    soup_mode: formData.admission_soup_mode,
+    soup_after_ms: formData.admission_soup_after_ms,
+    soup_interval_ms: formData.admission_soup_interval_ms,
+    soup_ratio_percent: formData.admission_soup_ratio_percent,
+    retry_after_seconds: formData.admission_retry_after_seconds,
+  }
+  if (formData.quota_cooldown_enabled) {
+    const seenQuotaPhrases = new Set<string>()
+    const quotaPhrases = formData.quota_cooldown_match_phrases
+      .split('\n')
+      .map((phrase) => phrase.trim())
+      .filter((phrase) => {
+        if (!phrase) return false
+        const normalized = phrase.toLowerCase()
+        if (seenQuotaPhrases.has(normalized)) return false
+        seenQuotaPhrases.add(normalized)
+        return true
+      })
+    const quotaCooldown: Record<string, unknown> = {
+      enabled: true,
+      mode: formData.quota_cooldown_mode,
+      match_phrases: quotaPhrases,
+    }
+    if (formData.quota_cooldown_mode === 'fixed') {
+      quotaCooldown.duration_seconds = formData.quota_cooldown_duration_seconds
+    } else {
+      quotaCooldown.fallback_duration_seconds =
+        formData.quota_cooldown_fallback_duration_seconds
+    }
+    if (formData.quota_cooldown_mode === 'daily_reset') {
+      quotaCooldown.daily_reset_time = formData.quota_cooldown_daily_reset_time
+      quotaCooldown.timezone = formData.quota_cooldown_timezone.trim()
+    }
+    settingsObj.quota_cooldown = quotaCooldown
+  } else {
+    delete settingsObj.quota_cooldown
+  }
   // Only set values are kept; the plugin's defaults apply to the rest.
   if (
     formData.type === CHANNEL_TYPE_TASK_PLUGIN &&
@@ -956,17 +1575,28 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
     model_mapping: formData.model_mapping || null,
     priority: formData.priority || null,
     weight: formData.weight || null,
+    rpm_limit: formData.rpm_limit ?? null,
+    concurrency_limit: formData.concurrency_limit ?? null,
+    user_rate_limits: formData.user_rate_limits ?? [],
     test_model: formData.test_model || null,
     auto_ban: formData.auto_ban ?? 1,
     status: formData.status,
     status_code_mapping: formData.status_code_mapping || null,
     tag: formData.tag || null,
     remark: formData.remark || '',
+    schedule: normalizeChannelSchedule(formData.schedule),
     setting: buildSettingJSON(formData),
     param_override: formData.param_override || null,
     header_override: formData.header_override || null,
     settings: buildSettingsJSON(formData),
     other: formData.other || '',
+    aggregate_id: formData.aggregate_id ?? null,
+    inherit_aggregate_base_url: formData.inherit_aggregate_base_url === true,
+    inherit_aggregate_proxy: formData.inherit_aggregate_proxy === true,
+    inherit_aggregate_client_policy:
+      formData.inherit_aggregate_client_policy === true,
+    inherit_aggregate_header_override:
+      formData.inherit_aggregate_header_override === true,
   }
 
   // Clean up empty strings to null for optional fields
@@ -1004,16 +1634,27 @@ export function transformFormDataToUpdatePayload(
     model_mapping: formData.model_mapping || null,
     priority: formData.priority ?? 0,
     weight: formData.weight ?? 0,
+    rpm_limit: formData.rpm_limit ?? null,
+    concurrency_limit: formData.concurrency_limit ?? null,
+    user_rate_limits: formData.user_rate_limits ?? [],
     test_model: formData.test_model || null,
     auto_ban: formData.auto_ban ?? 1,
     status_code_mapping: formData.status_code_mapping || null,
     tag: formData.tag || null,
     remark: formData.remark || '',
+    schedule: normalizeChannelSchedule(formData.schedule),
     setting: buildSettingJSON(formData),
     param_override: formData.param_override || null,
     header_override: formData.header_override || null,
     settings: buildSettingsJSON(formData),
     other: formData.other || '',
+    aggregate_id: formData.aggregate_id ?? null,
+    inherit_aggregate_base_url: formData.inherit_aggregate_base_url === true,
+    inherit_aggregate_proxy: formData.inherit_aggregate_proxy === true,
+    inherit_aggregate_client_policy:
+      formData.inherit_aggregate_client_policy === true,
+    inherit_aggregate_header_override:
+      formData.inherit_aggregate_header_override === true,
   }
 
   // Only include key if it was changed (not empty)

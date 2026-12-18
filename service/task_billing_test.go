@@ -55,6 +55,7 @@ func TestMain(m *testing.M) {
 		&model.Token{},
 		&model.Log{},
 		&model.Channel{},
+		&model.Ability{},
 		&model.Midjourney{},
 		&model.TopUp{},
 		&model.UserSubscription{},
@@ -491,6 +492,62 @@ func TestTaskBillingOtherSeparatesPluginAndRootDiagnostics(t *testing.T) {
 	assert.NotContains(t, runtimeInfo, "author")
 }
 
+func TestTaskBillingOtherStoresModelRoutingInAdminInfo(t *testing.T) {
+	task := makeTask(1, 1, 100, 0, BillingSourceWallet, 0)
+	task.Properties.UpstreamModelName = "upstream-model"
+
+	other := taskBillingOther(task)
+
+	assert.NotContains(t, other.Snapshot(), "is_model_mapped")
+	assert.NotContains(t, other.Snapshot(), "upstream_model_name")
+	adminInfo, ok := other.Snapshot()["admin_info"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, true, adminInfo["is_model_mapped"])
+	assert.Equal(t, "upstream-model", adminInfo["upstream_model_name"])
+}
+
+func TestLogTaskConsumptionStoresModelRoutingInAdminInfo(t *testing.T) {
+	truncate(t)
+	seedUser(t, 1, 1_000)
+	seedChannel(t, 1)
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/video/generations", nil)
+	ctx.Set("username", "test_user")
+	ctx.Set("token_name", "test_token")
+	relayInfo := &relaycommon.RelayInfo{
+		UserId:          1,
+		UsingGroup:      "default",
+		OriginModelName: "requested-model",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId:         1,
+			IsModelMapped:     true,
+			UpstreamModelName: "upstream-model",
+		},
+		TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: "generate"},
+		PriceData: types.PriceData{
+			ModelPrice: 0.02,
+			Quota:      10,
+			GroupRatioInfo: types.GroupRatioInfo{
+				GroupRatio: 1,
+			},
+		},
+	}
+
+	LogTaskConsumption(ctx, relayInfo, nil)
+
+	var savedLog model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", 1, model.LogTypeConsume).First(&savedLog).Error)
+	other, err := common.StrToMap(savedLog.Other)
+	require.NoError(t, err)
+	assert.NotContains(t, other, "is_model_mapped")
+	assert.NotContains(t, other, "upstream_model_name")
+	adminInfo, ok := other["admin_info"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, true, adminInfo["is_model_mapped"])
+	assert.Equal(t, "upstream-model", adminInfo["upstream_model_name"])
+}
+
 func TestTaskBillingContextPriceDataFiltersMultiplier(t *testing.T) {
 	priceData := taskBillingContextPriceData(&model.TaskBillingContext{
 		OtherRatios: map[string]float64{
@@ -511,6 +568,108 @@ func TestTaskBillingContextPriceDataFiltersMultiplier(t *testing.T) {
 		"size":     3,
 		"identity": 1,
 	}, priceData.OtherRatios())
+}
+
+func TestRecalculateTaskQuotaByTokensUsesPersistedBillingSnapshot(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 40, 40, 40
+	const initialQuota, tokenRemain, preConsumed = 10_000, 5_000, 100
+	seedUser(t, userID, initialQuota)
+	seedToken(t, tokenID, userID, "sk-task-snapshot", tokenRemain)
+	seedChannel(t, channelID)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelRatio = 2
+	task.PrivateData.BillingContext.GroupRatio = 3
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{
+		"duration": 2,
+		"invalid":  0,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	previousModelRatios := ratio_setting.ModelRatio2JSONString()
+	previousGroupRatios := ratio_setting.GroupRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":99}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":99}`))
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousModelRatios))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroupRatios))
+	})
+
+	RecalculateTaskQuotaByTokens(ctx, task, 20)
+
+	// 20 tokens * model ratio 2 * group ratio 3 * duration 2 = 240.
+	assert.Equal(t, 240, task.Quota)
+	assert.Equal(t, initialQuota-(240-preConsumed), getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain-(240-preConsumed), getTokenRemainQuota(t, tokenID))
+	assert.Equal(t, 240, getTaskQuota(t, task.ID))
+}
+
+func TestRecalculateTaskQuotaByTokensHonorsZeroGroupRatioSnapshot(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 42, 42, 42
+	const initialQuota, tokenRemain, preConsumed = 10_000, 5_000, 100
+	seedUser(t, userID, initialQuota)
+	seedToken(t, tokenID, userID, "sk-task-zero-group-snapshot", tokenRemain)
+	seedChannel(t, channelID)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelRatio = 2
+	task.PrivateData.BillingContext.GroupRatio = 0
+	task.PrivateData.BillingContext.GroupRatioSnapshot = true
+	require.NoError(t, model.DB.Create(task).Error)
+
+	previousGroupRatios := ratio_setting.GroupRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":99}`))
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroupRatios))
+	})
+
+	require.True(t, RecalculateTaskQuotaByTokens(ctx, task, 20))
+	assert.Zero(t, task.Quota)
+	assert.Equal(t, initialQuota+preConsumed, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain+preConsumed, getTokenRemainQuota(t, tokenID))
+	assert.Zero(t, getTaskQuota(t, task.ID))
+}
+
+func TestRecalculateLegacyTaskUsesUserAndExecutionGroupPair(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 41, 41, 41
+	const initialQuota, tokenRemain, preConsumed = 10_000, 5_000, 10
+	seedUser(t, userID, initialQuota)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", userID).Update("group", "vip").Error)
+	seedToken(t, tokenID, userID, "sk-task-legacy", tokenRemain)
+	seedChannel(t, channelID)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.Group = "execution"
+	task.PrivateData.BillingContext = nil
+	require.NoError(t, model.DB.Create(task).Error)
+
+	previousModelRatios := ratio_setting.ModelRatio2JSONString()
+	previousGroupRatios := ratio_setting.GroupRatio2JSONString()
+	previousSpecialRatios := ratio_setting.GroupGroupRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":2}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"execution":3}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"vip":{"execution":4},"execution":{"execution":9}}`))
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousModelRatios))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroupRatios))
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(previousSpecialRatios))
+	})
+
+	RecalculateTaskQuotaByTokens(ctx, task, 10)
+
+	// The vip -> execution special ratio is 4; execution -> execution is 9.
+	assert.Equal(t, 80, task.Quota)
+	assert.Equal(t, initialQuota-(80-preConsumed), getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain-(80-preConsumed), getTokenRemainQuota(t, tokenID))
 }
 
 // ---------------------------------------------------------------------------

@@ -78,6 +78,7 @@ function PluginCardHarness({
   item: TaskPluginListItem
   kind?: PluginKind
 }) {
+  // eslint-disable-next-line react/incompatible-library -- TanStack Table manages its own state; this instance is not compiler-memoized.
   const table = useReactTable({
     data: [item],
     columns: stubColumns,

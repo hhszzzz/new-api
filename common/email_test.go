@@ -391,7 +391,7 @@ func TestNewSMTPClientHonorsExplicitStartTLSWhenPortIs465(t *testing.T) {
 	SMTPStartTLSEnabled = true
 	SMTPInsecureSkipVerify = true
 
-	client, err := smtpSettingsSnapshot().newClient(fmt.Sprintf("%s:%d", server.host, server.port))
+	client, err := smtpSettingsSnapshot().newClient(net.JoinHostPort(server.host, strconv.Itoa(server.port)))
 	require.NoError(t, err)
 	defer client.Close()
 
@@ -414,7 +414,7 @@ func TestNewSMTPClientKeepsImplicitTLSForLegacyPort465(t *testing.T) {
 	SMTPStartTLSEnabled = false
 	SMTPInsecureSkipVerify = true
 
-	client, err := smtpSettingsSnapshot().newClient(fmt.Sprintf("%s:%d", server.host, server.port))
+	client, err := smtpSettingsSnapshot().newClient(net.JoinHostPort(server.host, strconv.Itoa(server.port)))
 	require.NoError(t, err)
 	defer client.Close()
 }

@@ -15,8 +15,9 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -37,8 +38,8 @@ const (
 // does for an HTTP request. changed reports a patched body, which the caller
 // decodes again. The plan stays on c for the later stages, the reply check
 // and the report.
-func SocketIngress(c *gin.Context, format types.RelayFormat) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
-	plan := NewPlan()
+func SocketIngress(c *gin.Context, format relaytypes.RelayFormat) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
+	plan := planFor(c)
 	if plan == nil {
 		return false, nil, nil, nil
 	}
@@ -70,10 +71,10 @@ func ResponsesSocket(c *gin.Context, info *relaycommon.RelayInfo, send func([]by
 	socket := &SocketResponse{capture: plan.response, send: send}
 	if plan.replies {
 		if instances := plan.scope(StageReply, call.Group, call.Model, call.channelType(), call.Bound); len(instances) > 0 {
-			call.Format = string(types.RelayFormatOpenAIResponses)
+			call.Format = string(relaytypes.RelayFormatOpenAIResponses)
 			check := newReplyCheck(c.Request.Context(), plan, instances)
 			check.call, check.stream = call, true
-			socket.writer = &replyWriter{c: c, info: info, format: types.RelayFormatOpenAIResponses, check: check, mode: replyStream, recordAt: -1, socket: socket.out}
+			socket.writer = &replyWriter{c: c, info: info, format: relaytypes.RelayFormatOpenAIResponses, check: check, mode: replyStream, recordAt: -1, socket: socket.out}
 		}
 	}
 	if socket.writer == nil && socket.capture == nil {
@@ -162,7 +163,7 @@ func (s *SocketResponse) Stopped() *types.NewAPIError {
 // instances run on the session's events once the session knows its channel
 // (NewRealtime).
 func StartRealtime(c *gin.Context) {
-	if plan := NewPlan(); plan != nil {
+	if plan := planFor(c); plan != nil {
 		c.Set(planContextKey, plan)
 	}
 }
@@ -244,7 +245,7 @@ func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget
 	if len(r.ingress) == 0 && len(r.reply) == 0 && len(r.reports) == 0 {
 		return nil
 	}
-	call.Format = string(types.RelayFormatOpenAIRealtime)
+	call.Format = string(relaytypes.RelayFormatOpenAIRealtime)
 	r.call = call
 	r.tctx = jsplugin.TransformContext{Format: call.Format, Path: call.Path, Model: call.Model, UpstreamModel: call.UpstreamModel, Group: call.Group, Channel: call.Channel, User: call.User, Token: call.Token}
 	return r
@@ -282,7 +283,7 @@ func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte
 		return nil, false
 	}
 	call := r.call
-	call.Stage, call.Format, call.Body = StageIngress, string(types.RelayFormatOpenAIResponses), view
+	call.Stage, call.Format, call.Body = StageIngress, string(relaytypes.RelayFormatOpenAIResponses), view
 	outcome := r.plan.Run(r.ctx, call)
 	r.add(auditSteps(outcome), outcome.Record)
 	apiErr := settle(r.c, outcome)
@@ -512,7 +513,7 @@ func (r *Realtime) start(id string) *realtimeResponse {
 	if len(r.reply) > 0 {
 		check := newReplyCheck(r.ctx, r.plan, r.reply)
 		check.call, check.stream = r.call, true
-		response.writer = &replyWriter{c: r.c, format: types.RelayFormatOpenAIRealtime, check: check, mode: replyStream, recordAt: -1,
+		response.writer = &replyWriter{c: r.c, format: relaytypes.RelayFormatOpenAIRealtime, check: check, mode: replyStream, recordAt: -1,
 			socket: func(message []byte) { response.out(r, message) }}
 	}
 	r.responses[id] = response
@@ -671,7 +672,7 @@ func (r *Realtime) report(response *realtimeResponse, usage *dto.RealtimeUsage, 
 			DurationMs:     time.Since(response.started).Milliseconds(),
 			RequestPlugins: pending,
 			Response:       &reportResponse{Status: 200, Stream: true, Bytes: written, Truncated: written > int64(len(kept))},
-			Cost:           reportCost{Quota: quota, USD: float64(quota) / common.QuotaPerUnit},
+			Cost:           reportCost{Quota: quota, USD: float64(quota) / common.GetQuotaPerUnit()},
 		},
 	}
 	job.record.User = reportUser{ID: r.call.User.ID, Username: r.call.User.Username}
@@ -690,7 +691,7 @@ func (r *Realtime) report(response *realtimeResponse, usage *dto.RealtimeUsage, 
 		}
 	}
 	if apiErr := response.stopped(); apiErr != nil {
-		job.record.Error = newReportError(types.RelayFormatOpenAIRealtime, apiErr, nil)
+		job.record.Error = newReportError(relaytypes.RelayFormatOpenAIRealtime, apiErr, nil)
 		job.record.Response.Status = apiErr.StatusCode
 	}
 	reports.push(job)

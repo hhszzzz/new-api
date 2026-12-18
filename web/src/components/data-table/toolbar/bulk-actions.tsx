@@ -55,8 +55,9 @@ export function DataTableBulkActions<TData>({
   children,
 }: DataTableBulkActionsProps<TData>): React.ReactNode | null {
   const { t } = useTranslation()
-  const selectedRows = table.getFilteredSelectedRowModel().rows
-  const selectedCount = selectedRows.length
+  const selectedCount = table
+    .getFilteredSelectedRowModel()
+    .flatRows.filter((row) => row.getIsSelected()).length
   const toolbarRef = useRef<HTMLDivElement>(null)
   const buttonsRef = useRef<HTMLButtonElement[]>([])
   const [announcement, setAnnouncement] = useState('')
@@ -91,7 +92,8 @@ export function DataTableBulkActions<TData>({
     const buttons = buttonsRef.current
     if (buttons.length === 0) return
 
-    const currentIndex = buttons.indexOf(
+    const buttonList = [...buttons]
+    const currentIndex = buttonList.indexOf(
       document.activeElement as HTMLButtonElement
     )
 
@@ -99,23 +101,23 @@ export function DataTableBulkActions<TData>({
       case 'ArrowRight': {
         event.preventDefault()
         const nextIndex = (currentIndex + 1) % buttons.length
-        buttons[nextIndex]?.focus()
+        buttonList.at(nextIndex)?.focus()
         break
       }
       case 'ArrowLeft': {
         event.preventDefault()
         const prevIndex =
           currentIndex === 0 ? buttons.length - 1 : currentIndex - 1
-        buttons[prevIndex]?.focus()
+        buttonList.at(prevIndex)?.focus()
         break
       }
       case 'Home':
         event.preventDefault()
-        buttons[0]?.focus()
+        buttonList.at(0)?.focus()
         break
       case 'End':
         event.preventDefault()
-        buttons.at(-1)?.focus()
+        buttonList.at(-1)?.focus()
         break
       case 'Escape': {
         // Check if the Escape key came from a dropdown trigger or content

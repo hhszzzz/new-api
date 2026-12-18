@@ -23,24 +23,28 @@ import type {
 } from '@tanstack/react-table'
 import { useEffect, useMemo, useState } from 'react'
 
+import { isDataTablePageSize } from '@/components/data-table/page-size'
+
 type SearchRecord = Record<string, unknown>
 
 // Page size persists globally under the established storage key (raw number
 // string), so the choice is remembered across tables and upgrades.
 const PAGE_SIZE_STORAGE_KEY = 'page-size'
 
-function getStoredPageSize(): number | undefined {
+function getStoredPageSize(storageKey: string | false): number | undefined {
+  if (!storageKey) return undefined
   try {
-    const n = parseInt(localStorage.getItem(PAGE_SIZE_STORAGE_KEY) ?? '', 10)
-    return n > 0 ? n : undefined // n > 0 also rejects NaN
+    const value = Number(localStorage.getItem(storageKey))
+    return isDataTablePageSize(value) ? value : undefined
   } catch {
     return undefined
   }
 }
 
-function setStoredPageSize(size: number) {
+function setStoredPageSize(storageKey: string | false, size: number) {
+  if (!storageKey || !isDataTablePageSize(size)) return
   try {
-    localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(size))
+    localStorage.setItem(storageKey, String(size))
   } catch {
     /* ignore */
   }
@@ -62,6 +66,7 @@ type UseTableUrlStateParams = {
     pageSizeKey?: string
     defaultPage?: number
     defaultPageSize?: number
+    pageSizeStorageKey?: string | false
   }
   globalFilter?: {
     enabled?: boolean
@@ -119,6 +124,8 @@ export function useTableUrlState(
   const pageSizeKey = paginationCfg?.pageSizeKey ?? ('pageSize' as string)
   const defaultPage = paginationCfg?.defaultPage ?? 1
   const defaultPageSize = paginationCfg?.defaultPageSize ?? 20
+  const pageSizeStorageKey =
+    paginationCfg?.pageSizeStorageKey ?? PAGE_SIZE_STORAGE_KEY
 
   const globalFilterKey = globalFilterCfg?.key ?? ('filter' as string)
   const globalFilterEnabled = globalFilterCfg?.enabled ?? true
@@ -158,19 +165,36 @@ export function useTableUrlState(
   const pagination: PaginationState = useMemo(() => {
     const rawPage = (search as SearchRecord)[pageKey]
     const rawPageSize = (search as SearchRecord)[pageSizeKey]
-    const pageNum = typeof rawPage === 'number' ? rawPage : defaultPage
-    const pageSizeNum =
-      typeof rawPageSize === 'number'
-        ? rawPageSize
-        : (getStoredPageSize() ?? defaultPageSize)
+    const pageNum =
+      typeof rawPage === 'number' && Number.isInteger(rawPage) && rawPage > 0
+        ? rawPage
+        : defaultPage
+    const pageSizeNum = isDataTablePageSize(rawPageSize)
+      ? rawPageSize
+      : (getStoredPageSize(pageSizeStorageKey) ?? defaultPageSize)
     return { pageIndex: Math.max(0, pageNum - 1), pageSize: pageSizeNum }
-  }, [search, pageKey, pageSizeKey, defaultPage, defaultPageSize])
+  }, [
+    search,
+    pageKey,
+    pageSizeKey,
+    defaultPage,
+    defaultPageSize,
+    pageSizeStorageKey,
+  ])
 
   const onPaginationChange: OnChangeFn<PaginationState> = (updater) => {
     const next = typeof updater === 'function' ? updater(pagination) : updater
-    const nextPage = next.pageIndex + 1
-    const nextPageSize = next.pageSize
-    if (nextPageSize !== pagination.pageSize) setStoredPageSize(nextPageSize)
+    const nextPageIndex =
+      Number.isInteger(next.pageIndex) && next.pageIndex >= 0
+        ? next.pageIndex
+        : pagination.pageIndex
+    const nextPage = nextPageIndex + 1
+    const nextPageSize = isDataTablePageSize(next.pageSize)
+      ? next.pageSize
+      : pagination.pageSize
+    if (nextPageSize !== pagination.pageSize) {
+      setStoredPageSize(pageSizeStorageKey, nextPageSize)
+    }
     navigate({
       search: (prev) => ({
         ...(prev as SearchRecord),
@@ -180,11 +204,11 @@ export function useTableUrlState(
     })
   }
 
-  const [globalFilter, setGlobalFilter] = useState<string | undefined>(() => {
+  const globalFilter = useMemo<string | undefined>(() => {
     if (!globalFilterEnabled) return undefined
     const raw = (search as SearchRecord)[globalFilterKey]
     return typeof raw === 'string' ? raw : ''
-  })
+  }, [globalFilterEnabled, globalFilterKey, search])
 
   const onGlobalFilterChange: OnChangeFn<string> | undefined =
     globalFilterEnabled
@@ -194,7 +218,6 @@ export function useTableUrlState(
               ? updater(globalFilter ?? '')
               : updater
           const value = trimGlobal ? next.trim() : next
-          setGlobalFilter(value)
           navigate({
             search: (prev) => ({
               ...(prev as SearchRecord),
@@ -222,7 +245,7 @@ export function useTableUrlState(
           value.trim() !== '' ? serialize(value) : undefined
       } else {
         const value = Array.isArray(found?.value)
-          ? (found!.value as unknown[])
+          ? (found.value as unknown[])
           : []
         patch[cfg.searchKey] = value.length > 0 ? serialize(value) : undefined
       }

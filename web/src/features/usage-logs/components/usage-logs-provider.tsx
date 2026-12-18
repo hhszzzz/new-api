@@ -22,9 +22,13 @@ import { createContext, useContext, useState, type ReactNode } from 'react'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
+import {
+  resolveLogsViewPermissions,
+  type LogsViewScope,
+} from '../lib/view-permissions'
 import type { ChannelAffinityInfo } from '../types'
 
-export type LogsViewScope = 'all' | 'self'
+export type { LogsViewScope } from '../lib/view-permissions'
 export type LogsViewAccess = 'self' | 'admin' | 'root'
 
 export function resolveLogsViewAccess(
@@ -97,23 +101,23 @@ export function useUsageLogsContext() {
  * Resolves the effective admin scope for usage logs: whether the current
  * user is allowed to view all users' logs (`canManageScope`), and whether
  * their current view preference (`viewScope`) has that scope active
- * (`isAdminView`). Data fetching and admin-only UI should key off
- * `isAdminView` rather than raw role, so an admin who switches to "only
- * mine" is treated exactly like a regular user for that view.
+ * (`isAdminView`). Scope-dependent fetching and UI key off `isAdminView`.
+ * Role-dependent model routing visibility remains available through
+ * `canViewModelRoute`, including when an administrator selects "only mine".
  */
 export function useLogsViewScope() {
   const role = useAuthStore((state) => state.auth.user?.role ?? ROLE.GUEST)
   const { viewScope, setViewScope } = useUsageLogsContext()
   const canManageScope = role >= ROLE.ADMIN
+  const permissions = resolveLogsViewPermissions(canManageScope, viewScope)
   const viewAccess = resolveLogsViewAccess(role, viewScope)
-  const isAdminView = viewAccess !== 'self'
   const isRootView = viewAccess === 'root'
 
   return {
     canManageScope,
     viewScope,
     setViewScope,
-    isAdminView,
+    ...permissions,
     isRootView,
     viewAccess,
   }

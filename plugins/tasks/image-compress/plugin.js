@@ -30,7 +30,10 @@ export const meta = {
       minBytes: {
         type: "integer",
         title: { en: "Minimum image size", zh: "最小图片大小" },
-        description: { en: "Images at least this large are compressed", zh: "不小于此大小的图片会被压缩" },
+        description: {
+          en: "Images at least this large are compressed",
+          zh: "不小于此大小的图片会被压缩",
+        },
         unit: "byte",
         minimum: 0,
         default: 512000,
@@ -82,7 +85,12 @@ export const meta = {
       format: "openai",
       body: {
         model: "gpt-4o-mini",
-        messages: [{ role: "user", content: [{ type: "text", text: "What is in this picture?" }, "[sample-image]"] }],
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "What is in this picture?" }, "[sample-image]"],
+          },
+        ],
       },
     },
     {
@@ -91,7 +99,12 @@ export const meta = {
       format: "openai",
       body: {
         model: "gpt-4o-mini",
-        messages: [{ role: "user", content: [{ type: "text", text: "这张图片里有什么？" }, "[sample-image]"] }],
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "这张图片里有什么？" }, "[sample-image]"],
+          },
+        ],
       },
     },
   ],
@@ -118,7 +131,11 @@ export function outbound(ctx, req) {
     // The host keeps an image whose new encoding is not smaller.
     if (lossless) {
       if (LOSSLESS_TYPES.includes(mimeType) && media.bytes >= config.minBytes) {
-        effects.push({ type: "media.reencode", media: media.index, format: "webp" });
+        effects.push({
+          type: "media.reencode",
+          media: media.index,
+          format: "webp",
+        });
       }
       continue;
     }

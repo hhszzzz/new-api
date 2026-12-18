@@ -299,6 +299,40 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	return &tokenCountMeta
 }
 
+func (r *GeneralOpenAIRequest) GetSensitiveText() string {
+	texts := make([]string, 0)
+	for _, message := range r.Messages {
+		if !strings.EqualFold(message.Role, "user") {
+			continue
+		}
+		for _, content := range message.ParseContent() {
+			if content.Type == ContentTypeText && content.Text != "" {
+				texts = append(texts, content.Text)
+			}
+		}
+	}
+	if len(r.Messages) > 0 {
+		return strings.Join(texts, "\n")
+	}
+	for _, value := range []any{r.Prompt, r.Prefix, r.Suffix} {
+		switch text := value.(type) {
+		case string:
+			texts = append(texts, text)
+		case []any:
+			for _, item := range text {
+				if text, ok := item.(string); ok {
+					texts = append(texts, text)
+				}
+			}
+		}
+	}
+	texts = append(texts, r.ParseInput()...)
+	if r.Instruction != "" {
+		texts = append(texts, r.Instruction)
+	}
+	return strings.Join(texts, "\n")
+}
+
 func (r *GeneralOpenAIRequest) IsStream(c *http.Request) bool {
 	return lo.FromPtrOr(r.Stream, false)
 }
@@ -487,9 +521,10 @@ type FunctionRequest struct {
 	Name        string `json:"name"`
 	// Parameters keeps the client's schema bytes: upstreams generate
 	// arguments in schema property order, and a decoded map would sort it.
-	Parameters json.RawMessage `json:"parameters,omitempty"`
-	Arguments  string          `json:"arguments,omitempty"`
-	Strict     *bool           `json:"strict,omitempty"`
+	Parameters           json.RawMessage `json:"parameters,omitempty"`
+	ParametersJsonSchema any             `json:"parametersJsonSchema,omitempty"`
+	Arguments            string          `json:"arguments,omitempty"`
+	Strict               *bool           `json:"strict,omitempty"`
 }
 
 // UnmarshalJSON leaves a null parameters value out, as the former decoded
@@ -545,21 +580,24 @@ func (r *GeneralOpenAIRequest) ParseInput() []string {
 }
 
 type Message struct {
-	Role             string          `json:"role"`
-	Content          any             `json:"content"`
-	Name             *string         `json:"name,omitempty"`
-	Prefix           *bool           `json:"prefix,omitempty"`
-	ReasoningContent *string         `json:"reasoning_content,omitempty"`
-	Reasoning        *string         `json:"reasoning,omitempty"`
-	ToolCalls        json.RawMessage `json:"tool_calls,omitempty"`
-	ToolCallId       string          `json:"tool_call_id,omitempty"`
+	Role             string              `json:"role"`
+	Content          any                 `json:"content"`
+	Name             *string             `json:"name,omitempty"`
+	Prefix           *bool               `json:"prefix,omitempty"`
+	ReasoningContent *string             `json:"reasoning_content,omitempty"`
+	Reasoning        json.RawMessage     `json:"reasoning,omitempty"`
+	ReasoningDetails json.RawMessage     `json:"reasoning_details,omitempty"`
+	Refusal          *string             `json:"refusal,omitempty"`
+	ToolCalls        json.RawMessage     `json:"tool_calls,omitempty"`
+	FunctionCall     *LegacyFunctionCall `json:"function_call,omitempty"`
+	ToolCallId       string              `json:"tool_call_id,omitempty"`
 	// Tools carries Kimi K3 dynamic tool loading declarations on a system message.
 	// Same shape as the top-level tools array; passthrough-only for OpenAI-compatible upstreams.
-	Tools json.RawMessage `json:"tools,omitempty"`
+	Tools         json.RawMessage `json:"tools,omitempty"`
+	parsedContent []MediaContent
 	// Annotations is an official Chat response field. Keeping it on the shared
 	// message type also preserves annotations when clients replay assistant output.
-	Annotations   json.RawMessage `json:"annotations,omitempty"`
-	parsedContent []MediaContent
+	Annotations json.RawMessage `json:"annotations,omitempty"`
 	//parsedStringContent *string
 }
 
@@ -710,13 +748,14 @@ const (
 )
 
 func (m *Message) GetReasoningContent() string {
-	if m.ReasoningContent == nil && m.Reasoning == nil {
+	return extractChatReasoningText(m.ReasoningContent, m.Reasoning, m.ReasoningDetails)
+}
+
+func (m *Message) GetRefusalContent() string {
+	if m == nil || m.Refusal == nil {
 		return ""
 	}
-	if m.ReasoningContent != nil {
-		return *m.ReasoningContent
-	}
-	return *m.Reasoning
+	return *m.Refusal
 }
 
 func (m *Message) GetPrefix() bool {
@@ -731,14 +770,16 @@ func (m *Message) SetPrefix(prefix bool) {
 }
 
 func (m *Message) ParseToolCalls() []ToolCallRequest {
-	if m.ToolCalls == nil {
-		return nil
-	}
 	var toolCalls []ToolCallRequest
-	if err := kitutil.Unmarshal(m.ToolCalls, &toolCalls); err == nil {
-		return toolCalls
+	if m.ToolCalls != nil {
+		if err := kitutil.Unmarshal(m.ToolCalls, &toolCalls); err == nil && len(toolCalls) > 0 {
+			return toolCalls
+		}
 	}
-	return toolCalls
+	if m.FunctionCall != nil {
+		return []ToolCallRequest{m.FunctionCall.ToolCallRequest()}
+	}
+	return nil
 }
 
 func (m *Message) SetToolCalls(toolCalls any) {
@@ -1247,6 +1288,16 @@ func (r *OpenAIResponsesRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	}
 }
 
+func (r *OpenAIResponsesRequest) GetSensitiveText() string {
+	texts := make([]string, 0)
+	for _, input := range r.ParseInput() {
+		if strings.EqualFold(input.Role, "user") && input.Type == "input_text" && input.Text != "" {
+			texts = append(texts, input.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
 func (r *OpenAIResponsesRequest) IsStream(c *http.Request) bool {
 	return lo.FromPtrOr(r.Stream, false)
 }
@@ -1285,6 +1336,7 @@ type Input struct {
 
 type MediaInput struct {
 	Type     string `json:"type"`
+	Role     string `json:"-"`
 	Text     string `json:"text,omitempty"`
 	FileUrl  string `json:"file_url,omitempty"`
 	ImageUrl string `json:"image_url,omitempty"`
@@ -1312,7 +1364,7 @@ func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 	if kitutil.GetJsonType(r.Input) == "string" {
 		var str string
 		_ = kitutil.Unmarshal(r.Input, &str)
-		mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: str})
+		mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Role: "user", Text: str})
 		return mediaInputs
 	}
 
@@ -1337,7 +1389,7 @@ func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 			if kitutil.GetJsonType(content) == "string" {
 				var str string
 				_ = kitutil.Unmarshal(content, &str)
-				mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: str})
+				mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Role: input.Role, Text: str})
 			}
 
 			if kitutil.GetJsonType(content) == "array" {
@@ -1346,6 +1398,7 @@ func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 				for _, itemAny := range array {
 					// Already parsed MediaContent
 					if media, ok := itemAny.(MediaInput); ok {
+						media.Role = input.Role
 						mediaInputs = append(mediaInputs, media)
 						continue
 					}
@@ -1363,7 +1416,7 @@ func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 					switch typeVal {
 					case "input_text", "output_text":
 						text, _ := item["text"].(string)
-						mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: text})
+						mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Role: input.Role, Text: text})
 					case "input_image":
 						// image_url may be string or object with url field
 						var imageUrl string
@@ -1375,7 +1428,7 @@ func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 								imageUrl = url
 							}
 						}
-						mediaInputs = append(mediaInputs, MediaInput{Type: "input_image", ImageUrl: imageUrl})
+						mediaInputs = append(mediaInputs, MediaInput{Type: "input_image", Role: input.Role, ImageUrl: imageUrl})
 					case "input_file":
 						// file_url may be string or object with url field
 						var fileUrl string
@@ -1387,7 +1440,7 @@ func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 								fileUrl = url
 							}
 						}
-						mediaInputs = append(mediaInputs, MediaInput{Type: "input_file", FileUrl: fileUrl})
+						mediaInputs = append(mediaInputs, MediaInput{Type: "input_file", Role: input.Role, FileUrl: fileUrl})
 					}
 				}
 			}

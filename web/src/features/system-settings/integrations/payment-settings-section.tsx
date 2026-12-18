@@ -20,7 +20,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Code2, Eye, ShieldAlert } from 'lucide-react'
 import * as React from 'react'
-import { useForm, type Resolver } from 'react-hook-form'
+import { useForm, useWatch, type Resolver } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
@@ -274,18 +274,34 @@ export function PaymentSettingsSection({
       productID: waffoPancakeProvisionedProductID ?? '',
     })
 
-  React.useEffect(() => {
+  const [prevWaffoPayMethods, setPrevWaffoPayMethods] = React.useState(
+    waffoDefaultValues.WaffoPayMethods
+  )
+  if (waffoDefaultValues.WaffoPayMethods !== prevWaffoPayMethods) {
+    setPrevWaffoPayMethods(waffoDefaultValues.WaffoPayMethods)
     setWaffoPayMethods(parseWaffoPayMethods(waffoDefaultValues.WaffoPayMethods))
-  }, [waffoDefaultValues.WaffoPayMethods])
+  }
 
-  React.useEffect(() => {
+  const [prevWaffoPancakeProvisioned, setPrevWaffoPancakeProvisioned] =
+    React.useState({
+      storeID: waffoPancakeProvisionedStoreID,
+      productID: waffoPancakeProvisionedProductID,
+    })
+  if (
+    prevWaffoPancakeProvisioned.storeID !== waffoPancakeProvisionedStoreID ||
+    prevWaffoPancakeProvisioned.productID !== waffoPancakeProvisionedProductID
+  ) {
+    setPrevWaffoPancakeProvisioned({
+      storeID: waffoPancakeProvisionedStoreID,
+      productID: waffoPancakeProvisionedProductID,
+    })
     const nextBinding = {
       storeID: waffoPancakeProvisionedStoreID ?? '',
       productID: waffoPancakeProvisionedProductID ?? '',
     }
     setWaffoPancakeSelection(nextBinding)
     setWaffoPancakeSavedBinding(nextBinding)
-  }, [waffoPancakeProvisionedProductID, waffoPancakeProvisionedStoreID])
+  }
 
   const complianceStatements = React.useMemo(
     () => [
@@ -317,23 +333,31 @@ export function PaymentSettingsSection({
   const complianceRequiredTextParts = React.useMemo(
     () => [
       {
+        id: 'read-compliance-reminder',
         type: 'input' as const,
         text: t('I have read and understood the above compliance reminder'),
       },
-      { type: 'static' as const, text: t('，') },
+      { id: 'separator-comma-1', type: 'static' as const, text: t('，') },
       {
+        id: 'acknowledge-legal-risks',
         type: 'input' as const,
         text: t('acknowledge the related legal risks'),
       },
-      { type: 'static' as const, text: t('，and ') },
       {
+        id: 'separator-and',
+        type: 'static' as const,
+        text: t('，and '),
+      },
+      {
+        id: 'confirm-deployment-responsibility',
         type: 'input' as const,
         text: t(
           'confirm that I bear legal responsibility arising from deployment'
         ),
       },
-      { type: 'static' as const, text: t('、') },
+      { id: 'separator-comma-2', type: 'static' as const, text: t('、') },
       {
+        id: 'confirm-operation-responsibility',
         type: 'input' as const,
         text: t('operation and charging behavior'),
       },
@@ -820,7 +844,11 @@ export function PaymentSettingsSection({
     }
   }
 
-  const currentFormValues = form.watch()
+  // useWatch types whole-form values as partial; every field has a default in
+  // initialFormValues, so the watched values are complete at runtime.
+  const currentFormValues = useWatch({
+    control: form.control,
+  }) as PaymentFormValues
   const waffoValues: WaffoSettingsValues = {
     WaffoEnabled: currentFormValues.WaffoEnabled,
     WaffoApiKey: currentFormValues.WaffoApiKey,
@@ -843,6 +871,11 @@ export function PaymentSettingsSection({
     WaffoPancakePrivateKey: currentFormValues.WaffoPancakePrivateKey,
     WaffoPancakeReturnURL: currentFormValues.WaffoPancakeReturnURL,
   }
+
+  // React Hook Form reads its internal refs when this handler is invoked by
+  // the form or save button, not during render.
+  // oxlint-disable-next-line react/refs
+  const submitHandler = form.handleSubmit(onSubmit)
 
   return (
     <SettingsSection title={t('Payment Gateway')}>
@@ -911,7 +944,7 @@ export function PaymentSettingsSection({
 
       <Form {...form}>
         <SettingsForm
-          onSubmit={form.handleSubmit(onSubmit)}
+          onSubmit={submitHandler}
           className={cn(
             'gap-y-8',
             !complianceConfirmed && 'pointer-events-none opacity-40'
@@ -919,7 +952,7 @@ export function PaymentSettingsSection({
           data-no-autosubmit='true'
         >
           <SettingsPageFormActions
-            onSave={form.handleSubmit(onSubmit)}
+            onSave={submitHandler}
             isSaving={updateOption.isPending || isSubmitting}
             saveLabel='Save all settings'
           />

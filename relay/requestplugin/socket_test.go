@@ -1,6 +1,7 @@
 package requestplugin
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +15,8 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -62,7 +64,7 @@ func newRealtimeSession(t *testing.T) *realtimeSession {
 	c.Set("token_name", "ci")
 	c.Set(common.RequestIdKey, "req-1")
 	StartRealtime(c)
-	info := replyInfo(types.RelayFormatOpenAIRealtime, relayconstant.RelayModeRealtime)
+	info := replyInfo(relaytypes.RelayFormatOpenAIRealtime, relayconstant.RelayModeRealtime)
 	session := &realtimeSession{}
 	session.Realtime = NewRealtime(c, info, func(message []byte) {
 		session.client = append(session.client, string(message))
@@ -136,7 +138,7 @@ func TestRealtimeClientEvents(t *testing.T) {
 	clear := []byte(`{"type":"input_audio_buffer.clear"}`)
 	assert.Zero(t, testing.AllocsPerRun(100, func() { session.ClientEvent("input_audio_buffer.clear", clear) }))
 
-	info := replyInfo(types.RelayFormatOpenAIRealtime, relayconstant.RelayModeRealtime)
+	info := replyInfo(relaytypes.RelayFormatOpenAIRealtime, relayconstant.RelayModeRealtime)
 	session.Close(info)
 	var categories []string
 	var audioEntries int
@@ -206,7 +208,7 @@ func TestRealtimeReplyMasksText(t *testing.T) {
 		assert.NotContains(t, message, "secret")
 	}
 
-	info := replyInfo(types.RelayFormatOpenAIRealtime, relayconstant.RelayModeRealtime)
+	info := replyInfo(relaytypes.RelayFormatOpenAIRealtime, relayconstant.RelayModeRealtime)
 	session.Close(info)
 	require.Len(t, info.RequestPluginRecord, 1)
 	assert.Equal(t, StageReply, info.RequestPluginRecord[0].Stage)
@@ -271,7 +273,7 @@ func TestRealtimeReplyStops(t *testing.T) {
 				assert.NotContains(t, message, tc.dropped)
 			}
 
-			info := replyInfo(types.RelayFormatOpenAIRealtime, relayconstant.RelayModeRealtime)
+			info := replyInfo(relaytypes.RelayFormatOpenAIRealtime, relayconstant.RelayModeRealtime)
 			session.Close(info)
 			require.Len(t, info.RequestPluginRecord, 1)
 			assert.Equal(t, &relaycommon.RequestPluginRejected{Code: tc.code}, info.RequestPluginRecord[0].Rejected)
@@ -318,11 +320,11 @@ func TestRealtimeReport(t *testing.T) {
 // event; its terminal event comes back for the session to send.
 func TestResponsesSocket(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["bad"]}}]`)
-	c, _ := replyContext(t, "/v1/responses", types.RelayFormatOpenAIResponses)
+	c, _ := replyContext(t, "/v1/responses", relaytypes.RelayFormatOpenAIResponses)
 	common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt")
-	_, _, _, apiErr := SocketIngress(c, types.RelayFormatOpenAIResponses)
+	_, _, _, apiErr := SocketIngress(c, relaytypes.RelayFormatOpenAIResponses)
 	require.Nil(t, apiErr)
-	info := replyInfo(types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses)
+	info := replyInfo(relaytypes.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses)
 	var sent []string
 	socket := ResponsesSocket(c, info, func(message []byte) { sent = append(sent, string(message)) })
 	require.NotNil(t, socket)
@@ -345,11 +347,11 @@ func TestResponsesSocket(t *testing.T) {
 
 	// Without a reply or report instance the session sends events itself.
 	setInstances(t, `[{"id":"stages","name":"Stages","plugin":"rp-stages","enabled":true,"global":true}]`)
-	c, _ = replyContext(t, "/v1/responses", types.RelayFormatOpenAIResponses)
+	c, _ = replyContext(t, "/v1/responses", relaytypes.RelayFormatOpenAIResponses)
 	assert.Nil(t, ResponsesSocket(c, info, func([]byte) {}))
 	setInstances(t, `[]`)
-	c, _ = replyContext(t, "/v1/responses", types.RelayFormatOpenAIResponses)
-	changed, steps, record, apiErr := SocketIngress(c, types.RelayFormatOpenAIResponses)
+	c, _ = replyContext(t, "/v1/responses", relaytypes.RelayFormatOpenAIResponses)
+	changed, steps, record, apiErr := SocketIngress(c, relaytypes.RelayFormatOpenAIResponses)
 	assert.False(t, changed)
 	assert.Nil(t, steps)
 	assert.Nil(t, record)
@@ -371,7 +373,7 @@ func TestTaskReport(t *testing.T) {
 	started := time.Now().Add(-time.Minute)
 	c, _ := reportContext(t, `{"model":"video","prompt":"a cat","image":"data:image/png;base64,iVBORw0KGgo="}`, started)
 	c.Request.URL.Path = "/v1/video/generations"
-	_, steps, record, apiErr := SubmitIngress(c, types.RelayFormatTask, "video")
+	_, steps, record, apiErr := SubmitIngress(c, relaytypes.RelayFormatTask, "video")
 	require.Nil(t, apiErr)
 	assert.Equal(t, "/ingress", receive(t, received).Path)
 	info := newInfo()
@@ -381,9 +383,11 @@ func TestTaskReport(t *testing.T) {
 	stored := TaskReport(c, info)
 	require.NotNil(t, stored)
 	assert.Equal(t, []string{"sink"}, stored.Instances)
+	require.Len(t, stored.Targets, 1)
+	assert.Equal(t, "rp-net", stored.Targets[0].Plugin)
 	assert.JSONEq(t, `{"model":"video","prompt":"a cat","image":"[media:0]","patched":true}`, string(stored.Request))
 	TaskCreated(c)
-	Report(c, types.RelayFormatTask, info, nil, nil)
+	Report(c, relaytypes.RelayFormatTask, info, nil, nil)
 
 	task := &model.Task{TaskID: "task_1", UserId: 5, Group: "default", ChannelId: 7, Quota: 1200, Status: model.TaskStatusSuccess, FinishTime: time.Now().Unix(),
 		Properties: model.Properties{OriginModelName: "video", UpstreamModelName: "video-up"},
@@ -417,9 +421,37 @@ func TestTaskReport(t *testing.T) {
 	assert.Equal(t, "patched", gjson.Get(got.Get("requestPlugins").Raw, "0.changes.0.path").Str)
 	assert.Empty(t, received, "no report at submit")
 
+	task.Data = bytes.Repeat([]byte("x"), maxTaskDataBytes+1)
+	ReportTask(task)
+	largeResult := gjson.Parse(receive(t, received).Body)
+	assert.True(t, largeResult.Get("record.task.result.truncated").Bool())
+
 	// A task no instance may report costs nothing.
 	task.PrivateData.RequestPlugins = nil
 	assert.Zero(t, testing.AllocsPerRun(100, func() { ReportTask(task) }))
+}
+
+func TestTaskReportSkipsAnInstanceReconfiguredAfterSubmission(t *testing.T) {
+	server, received := newService(t)
+	setupPlugins(t, `[]`)
+	registerNetPlugin(t)
+	setInstances(t, `[{"id":"sink","name":"Sink","plugin":"rp-net","enabled":true,"global":true,"config":{"url":"`+server.URL+`/report","target":"`+server.URL+`/ingress"}}]`)
+	c, _ := reportContext(t, `{"model":"video","prompt":"private submission"}`, time.Now())
+	_, steps, record, apiErr := SubmitIngress(c, relaytypes.RelayFormatTask, "video")
+	require.Nil(t, apiErr)
+	assert.Equal(t, "/ingress", receive(t, received).Path)
+	info := newInfo()
+	info.OriginModelName = "video"
+	info.SetRequestPluginIngress(steps, record)
+	stored := TaskReport(c, info)
+	require.NotNil(t, stored)
+
+	setInstances(t, `[{"id":"sink","name":"Sink","plugin":"rp-net","enabled":true,"global":true,"config":{"url":"`+server.URL+`/new-report","target":"`+server.URL+`/ingress"}}]`)
+	task := &model.Task{TaskID: "task_reconfigured", UserId: 5, Group: "default", Status: model.TaskStatusSuccess, FinishTime: time.Now().Unix()}
+	task.PrivateData.RequestPlugins = stored
+
+	ReportTask(task)
+	assert.Empty(t, received, "a pending task must not send its saved request to a changed report destination")
 }
 
 // A submission that failed before its task existed reports at once.
@@ -429,11 +461,11 @@ func TestTaskReportBeforeTheTaskExists(t *testing.T) {
 	registerNetPlugin(t)
 	setInstances(t, `[{"id":"sink","name":"Sink","plugin":"rp-net","enabled":true,"global":true,"config":{"url":"`+server.URL+`/report","target":"`+server.URL+`/ingress"}}]`)
 	c, _ := reportContext(t, `{"model":"video","prompt":"a cat"}`, time.Now())
-	_, _, _, apiErr := SubmitIngress(c, types.RelayFormatTask, "video")
+	_, _, _, apiErr := SubmitIngress(c, relaytypes.RelayFormatTask, "video")
 	require.Nil(t, apiErr)
 	receive(t, received)
 	c.JSON(http.StatusInternalServerError, gin.H{"code": "task_insert_failed"})
-	Report(c, types.RelayFormatTask, newInfo(), nil, types.NewErrorWithStatusCode(assert.AnError, types.ErrorCodeBadResponse, http.StatusInternalServerError))
+	Report(c, relaytypes.RelayFormatTask, newInfo(), nil, types.NewErrorWithStatusCode(assert.AnError, types.ErrorCodeBadResponse, http.StatusInternalServerError))
 	sent := gjson.Parse(receive(t, received).Body)
 	assert.Equal(t, int64(500), sent.Get("record.response.status").Int())
 	assert.False(t, sent.Get("record.task").Exists())
@@ -456,6 +488,18 @@ func TestTaskResultBounds(t *testing.T) {
 	assert.Len(t, result.URLs, maxTaskURLs)
 	assert.True(t, result.Truncated)
 	assert.Equal(t, reportTaskResult{URLs: []string{}, Texts: []reportTaskText{}}, taskResult(nil, ""))
+}
+
+func TestTaskResultOmitsDataURLsAndBoundsNesting(t *testing.T) {
+	result := taskResult([]byte(`{"image":"DATA:image/png;base64,AAAA","url":"HTTPS://cdn.example/image.png"}`), "")
+	assert.Equal(t, []string{"HTTPS://cdn.example/image.png"}, result.URLs)
+	assert.Empty(t, result.Texts)
+
+	const nestedLevels = maxTaskResultDepth + 2
+	deep := strings.Repeat("[", nestedLevels) + `"value"` + strings.Repeat("]", nestedLevels)
+	result = taskResult([]byte(deep), "")
+	assert.True(t, result.Truncated)
+	assert.Empty(t, result.Texts)
 }
 
 // A capped record keeps counting what a Realtime session already dropped.
@@ -494,24 +538,24 @@ func TestReportCaptureFollowsScope(t *testing.T) {
 
 	c, _ := reportContext(t, `{"model":"gpt","messages":[]}`, time.Now())
 	writer := c.Writer
-	_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	_, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
-	Reply(c, types.RelayFormatOpenAI, newInfo())()
+	Reply(c, relaytypes.RelayFormatOpenAI, newInfo())()
 	assert.Same(t, writer, c.Writer, "no instance of the request's group reports it")
 	assert.Nil(t, planOf(c).response)
 	c.JSON(http.StatusOK, gin.H{"id": "chatcmpl-1"})
-	Report(c, types.RelayFormatOpenAI, newInfo(), nil, nil)
+	Report(c, relaytypes.RelayFormatOpenAI, newInfo(), nil, nil)
 	assert.Empty(t, received)
 
 	c, _ = reportContext(t, `{"model":"gpt","messages":[]}`, time.Now())
 	c.Set("group", "vip")
-	_, _, _, apiErr = SocketIngress(c, types.RelayFormatOpenAIResponses)
+	_, _, _, apiErr = SocketIngress(c, relaytypes.RelayFormatOpenAIResponses)
 	require.Nil(t, apiErr)
 	socket := ResponsesSocket(c, newInfo(), func([]byte) {})
 	require.NotNil(t, socket)
 	socket.Event([]byte(`{"type":"response.created","response":{"id":"resp_1"}}`))
 	require.NotNil(t, socket.Terminal([]byte(`{"type":"response.completed","response":{"id":"resp_1"}}`)))
-	Report(c, types.RelayFormatOpenAIResponses, newInfo(), nil, nil)
+	Report(c, relaytypes.RelayFormatOpenAIResponses, newInfo(), nil, nil)
 	assert.Equal(t, "/ingress", receive(t, received).Path)
 	sent := gjson.Parse(receive(t, received).Body)
 	assert.True(t, sent.Get("record.response.stream").Bool(), "a WebSocket response reports its events")

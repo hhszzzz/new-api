@@ -207,3 +207,39 @@ func TestChannelPriorityDatabaseMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestReorderChannelPriorityAggregateBlockMove(t *testing.T) {
+	db := setupChannelAggregateTestDB(t)
+	aggA := &ChannelAggregate{Name: "agg-a"}
+	aggB := &ChannelAggregate{Name: "agg-b"}
+	require.NoError(t, db.Create(aggA).Error)
+	require.NoError(t, db.Create(aggB).Error)
+
+	p10, p5, p1 := int64(10), int64(5), int64(1)
+	require.NoError(t, db.Create([]*Channel{
+		{Id: 101, Name: "a1", Key: "k1", AggregateId: &aggA.Id, Priority: &p10},
+		{Id: 102, Name: "a2", Key: "k2", AggregateId: &aggA.Id, Priority: &p10},
+		{Id: 103, Name: "b1", Key: "k3", AggregateId: &aggB.Id, Priority: &p5},
+		{Id: 104, Name: "solo", Key: "k4", Priority: &p1},
+	}).Error)
+
+	order, err := GetChannelPriorityOrder()
+	require.NoError(t, err)
+
+	moved, err := ReorderChannelPriority(ChannelPriorityMove{
+		Revision:    order.Revision,
+		AggregateID: &aggA.Id,
+		TargetID:    104,
+		Position:    "after",
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, moved.Changes)
+
+	byID := make(map[int]int64)
+	for _, item := range moved.Items {
+		byID[item.ID] = item.value()
+	}
+	assert.Equal(t, byID[101], byID[102])
+	assert.Less(t, byID[101], byID[104])
+	assert.Greater(t, byID[103], byID[104])
+}

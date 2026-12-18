@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/alicebob/miniredis/v2"
@@ -661,6 +661,7 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 		BillingPreference:                "wallet_only",
 	}
 	kept := func(setting dto.UserSetting) dto.UserSetting {
+		setting.BarkUrl = stored.BarkUrl
 		setting.Language, setting.SidebarModules, setting.BillingPreference = stored.Language, stored.SidebarModules, stored.BillingPreference
 		return setting
 	}
@@ -691,6 +692,13 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 			want:        kept(dto.UserSetting{NotifyType: dto.NotifyTypeEmail, QuotaWarningEnabled: &on, ChannelNotifyEnabled: &off}),
 		},
 		{
+			name:        "user can update their rankings privacy preference",
+			role:        common.RoleCommonUser,
+			body:        `{"notify_type":"email","hide_from_rankings":true}`,
+			wantSuccess: true,
+			want:        kept(dto.UserSetting{NotifyType: dto.NotifyTypeEmail, QuotaWarningEnabled: &off, ChannelNotifyEnabled: &on, UpstreamModelUpdateNotifyEnabled: true, HideFromRankings: true}),
+		},
+		{
 			name:        "user cannot change the administrator switches",
 			role:        common.RoleCommonUser,
 			body:        switchesChanged,
@@ -716,6 +724,7 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 			c.Request = httptest.NewRequest(http.MethodPut, "/api/user/setting", strings.NewReader(tc.body))
 			c.Request.Header.Set("Content-Type", "application/json")
 			c.Set("id", user.Id)
+			c.Set("role", tc.role)
 			UpdateUserSetting(c)
 
 			assert.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.wantSuccess))

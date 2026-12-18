@@ -51,6 +51,7 @@ const clients: QueryClient[] = []
 const imageChannel: Channel = {
   id: 3,
   type: 1,
+  inherit_aggregate_base_url: false,
   key: '',
   status: 1,
   name: 'prod',
@@ -62,6 +63,11 @@ const imageChannel: Channel = {
   balance_updated_time: 0,
   models: 'gpt-4o',
   group: 'image',
+  schedule: {
+    timezone: 'Asia/Shanghai',
+    weekly_enabled: false,
+    weekly_windows: {},
+  },
   used_quota: 0,
   other_info: '',
   remark: '',
@@ -90,6 +96,9 @@ async function renderChannels() {
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/group/') {
       return { data: { success: true, data: ['default', 'image'] } }
+    }
+    if (url === '/api/channel/aggregates') {
+      return { data: { success: true, data: [] } }
     }
     return {
       data: {

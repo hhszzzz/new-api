@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
+import { localizedPluginName } from '@/features/task-plugins/lib/plugin-name'
 import { resolveLocalizedText } from '@/lib/localized-text'
 
 import type { TaskPluginOption } from '../api'
@@ -45,6 +46,7 @@ export function ChannelPluginExtensions(props: {
         {t('Plugin extensions')}
       </span>
       {plugins.map((plugin) => {
+        const name = localizedPluginName(plugin, i18n.language)
         const models = [...new Set(plugin.models)]
         const selectedCount = models.filter((model) =>
           selected.has(model)
@@ -65,14 +67,14 @@ export function ChannelPluginExtensions(props: {
             size='sm'
             className='max-w-full min-w-0 gap-1.5 px-1.5 font-normal'
             aria-haspopup='dialog'
-            aria-label={`${plugin.name} ${selectionLabel}`}
-            title={description ? `${plugin.name}: ${description}` : plugin.name}
+            aria-label={`${name} ${selectionLabel}`}
+            title={description ? `${name}: ${description}` : name}
             onClick={() => props.onConfigure(plugin.key)}
           >
             <span aria-hidden='true' className='shrink-0'>
               <PluginIcon plugin={plugin} size={16} />
             </span>
-            <span className='max-w-36 truncate'>{plugin.name}</span>
+            <span className='max-w-36 truncate'>{name}</span>
             <span className='text-muted-foreground shrink-0 text-xs tabular-nums'>
               {selectionLabel}
             </span>

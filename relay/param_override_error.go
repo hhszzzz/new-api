@@ -5,7 +5,7 @@ import (
 	"net/http"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
 )
 
 // newAPIErrorFromParamOverride classifies a param override failure by what
@@ -13,13 +13,13 @@ import (
 // request error: it neither retries on other channels nor counts against the
 // channel. Other failures come from the channel's override config, which
 // fails for every request, and stay channel errors.
-func newAPIErrorFromParamOverride(err error) *types.NewAPIError {
+func newAPIErrorFromParamOverride(err error) *hosttypes.NewAPIError {
 	if fixedErr, ok := relaycommon.AsParamOverrideReturnError(err); ok {
 		return relaycommon.NewAPIErrorFromParamOverride(fixedErr)
 	}
 	var valueErr *relaycommon.ParamOverrideRequestValueError
 	if errors.As(err, &valueErr) {
-		return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeInvalidRequest, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
 	}
-	return types.NewError(err, types.ErrorCodeChannelParamOverrideInvalid, types.ErrOptionWithSkipRetry())
+	return hosttypes.NewError(err, hosttypes.ErrorCodeChannelParamOverrideInvalid, hosttypes.ErrOptionWithSkipRetry())
 }

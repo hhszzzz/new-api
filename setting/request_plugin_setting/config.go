@@ -3,7 +3,8 @@ package request_plugin_setting
 import (
 	"encoding/json"
 	"slices"
-	"sync"
+	"strings"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -11,6 +12,7 @@ import (
 
 // InstancesOption is the option key of the instance list.
 const InstancesOption = "request_plugin_setting.instances"
+const LegacyMigrationOption = "request_plugin_setting.native_migrated"
 
 // Instance is one configured use of a request plugin. Global instances run
 // on every request, group instances on the requests of their groups, and a
@@ -45,11 +47,19 @@ type Scope struct {
 	ChannelTypes []int    `json:"channel_types"`
 }
 
-// Instances is the stored instance list. Every load replaces the whole list
-// under instancesMu, so a request keeps a consistent list it read once.
+// Instances is the stored instance list. Runtime readers use an immutable
+// snapshot published after the config manager commits a complete update.
 type Instances []Instance
 
-var instancesMu sync.RWMutex
+// Snapshot is the complete request-plugin config generation. Runtime callers
+// hold one immutable value for an entire request so instance and migration
+// state cannot change underneath it.
+type Snapshot struct {
+	Instances      Instances
+	NativeMigrated []string
+}
+
+var configSnapshot atomic.Pointer[Snapshot]
 
 func (list *Instances) UnmarshalJSON(data []byte) error {
 	var decoded []Instance
@@ -62,28 +72,168 @@ func (list *Instances) UnmarshalJSON(data []byte) error {
 			decoded[index].Models = []string{}
 		}
 	}
-	instancesMu.Lock()
 	*list = decoded
-	instancesMu.Unlock()
 	return nil
 }
 
 type RequestPluginSetting struct {
-	Instances Instances `json:"instances"`
+	Instances      Instances `json:"instances"`
+	NativeMigrated []string  `json:"native_migrated"`
 }
 
 var requestPluginSetting = RequestPluginSetting{Instances: Instances{}}
 
 func init() {
 	config.GlobalConfig.Register("request_plugin_setting", &requestPluginSetting)
+	requestPluginSetting.PublishConfig()
 }
 
-// GetInstances returns the instance list in option order. The list is shared
-// and must not be changed.
+// PublishConfig publishes a detached instance list after the config manager
+// has validated and applied it. Readers never race with its reflective update.
+func (s *RequestPluginSetting) PublishConfig() {
+	instances := slices.Clone(s.Instances)
+	for index := range instances {
+		instances[index].Groups = slices.Clone(instances[index].Groups)
+		instances[index].Models = slices.Clone(instances[index].Models)
+		instances[index].Config = slices.Clone(instances[index].Config)
+		if instances[index].PluginScope != nil {
+			instances[index].PluginScope = instances[index].PluginScope.Clone()
+		}
+	}
+	if instances == nil {
+		instances = Instances{}
+	}
+	migratedPlugins := slices.Clone(s.NativeMigrated)
+	if migratedPlugins == nil {
+		migratedPlugins = []string{}
+	}
+	configSnapshot.Store(&Snapshot{Instances: instances, NativeMigrated: migratedPlugins})
+}
+
+// GetSnapshot returns the immutable config generation currently serving new
+// requests. Callers must not mutate it.
+func GetSnapshot() *Snapshot {
+	if snapshot := configSnapshot.Load(); snapshot != nil {
+		return snapshot
+	}
+	return &Snapshot{Instances: Instances{}, NativeMigrated: []string{}}
+}
+
+// GetInstances returns the immutable instance list in option order. Callers
+// must not modify it.
 func GetInstances() []Instance {
-	instancesMu.RLock()
-	defer instancesMu.RUnlock()
-	return requestPluginSetting.Instances
+	return GetSnapshot().Instances
+}
+
+// IsPluginEnabled reports whether at least one enabled instance names key. It
+// is used by host-owned compatibility paths while those paths are being
+// migrated behind their native request-plugin adapters.
+func IsPluginEnabled(key string) bool {
+	for _, instance := range GetInstances() {
+		if instance.Enabled && instance.Plugin == key {
+			return true
+		}
+	}
+	return false
+}
+
+func HasPluginInstance(key string) bool {
+	return GetSnapshot().HasPluginInstance(key)
+}
+
+func (snapshot *Snapshot) HasPluginInstance(key string) bool {
+	if snapshot == nil {
+		return false
+	}
+	for _, instance := range snapshot.Instances {
+		if instance.Plugin == key {
+			return true
+		}
+	}
+	return false
+}
+
+// GetMigratedPluginKeys returns the host plugins whose legacy settings were
+// adopted by the request-plugin lifecycle.
+func GetMigratedPluginKeys() []string {
+	return slices.Clone(GetSnapshot().NativeMigrated)
+}
+
+// IsPluginManaged reports whether the plugin has ever been adopted by the
+// request-plugin lifecycle. Migration markers keep a removed legacy adapter
+// from falling back to its old always-on entry point after an administrator
+// deletes the migrated instance.
+func IsPluginManaged(key string) bool {
+	return GetSnapshot().IsPluginManaged(key)
+}
+
+func (snapshot *Snapshot) IsPluginManaged(key string) bool {
+	if snapshot == nil {
+		return false
+	}
+	if snapshot.HasPluginInstance(key) {
+		return true
+	}
+	return slices.Contains(snapshot.NativeMigrated, key)
+}
+
+// Applies reports whether an enabled instance of key covers this request.
+// The order does not matter here because this method answers only whether any
+// matching instance exists. Execution order remains the stored list order.
+func Applies(key, group, model string, channelType int, bound []string) bool {
+	return GetSnapshot().Applies(key, group, model, channelType, bound)
+}
+
+func (snapshot *Snapshot) Applies(key, group, model string, channelType int, bound []string) bool {
+	if snapshot == nil {
+		return false
+	}
+	base, _, hasModifier := strings.Cut(model, "@")
+	if !hasModifier {
+		base = model
+	}
+	for _, instance := range snapshot.Instances {
+		if !instance.Enabled || instance.Plugin != key {
+			continue
+		}
+		if instance.PluginScope != nil {
+			if instance.PluginScope.Covers(model, base, channelType) {
+				return true
+			}
+			continue
+		}
+		if len(instance.Models) > 0 && !slices.Contains(instance.Models, model) && !slices.Contains(instance.Models, base) {
+			continue
+		}
+		if instance.Global || group != "" && slices.Contains(instance.Groups, group) || slices.Contains(bound, instance.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+// LegacyBuiltInInstances is the one-time migration payload for host policies
+// that now run through the request-plugin registry. It is intentionally
+// explicit and stable so a restart never creates duplicate instances.
+func LegacyBuiltInInstances() []Instance {
+	return []Instance{
+		{ID: "native_protocol_policy", Name: "Protocol policy", Plugin: "protocol-policy", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
+		{ID: "native_client_policy", Name: "Client policy", Plugin: "client-policy", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
+		{ID: "native_prompt_audit", Name: "Prompt audit", Plugin: "prompt-audit", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
+		{ID: "native_prompt_wordlists", Name: "Prompt wordlists", Plugin: "prompt-wordlists", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
+		{ID: "native_distribution_risk", Name: "Distribution risk", Plugin: "distribution-risk", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
+	}
+}
+
+// IsLegacyBuiltInPlugin identifies the request plugin adapters whose old host
+// entry points must honor an instance's lifecycle.
+func IsLegacyBuiltInPlugin(key string) bool {
+	switch key {
+	case "protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk":
+		return true
+	default:
+		return false
+	}
 }
 
 // Covers reports whether the scope holds a request for model, whose name

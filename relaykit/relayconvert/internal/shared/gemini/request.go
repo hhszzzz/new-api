@@ -2,7 +2,6 @@ package gemini
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -11,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
@@ -61,7 +61,42 @@ var SafetySettingCategories = []string{
 	"HARM_CATEGORY_DANGEROUS_CONTENT",
 }
 
+// ThoughtSignatureBypassValue is Google's documented escape token for
+// function-call history whose original thoughtSignature is unavailable
+// (cross-provider or gateway-converted conversations). Attach helpers only
+// apply it when the part carries no signature, so a real signature that
+// survives conversion is always preferred over the bypass.
 const ThoughtSignatureBypassValue = "context_engineering_is_the_way_to_go"
+
+// SynthesizedToolCallIDPrefix marks tool-call IDs generated for Gemini
+// functionCall parts that did not include a provider ID. The marker lets the
+// next tool-result request keep a stable client-visible ID without sending the
+// invented value back to Gemini as functionResponse.id.
+const SynthesizedToolCallIDPrefix = "gemini_synth_"
+
+func SynthesizeToolCallID() string {
+	return SynthesizedToolCallIDPrefix + kitutil.GetUUID()
+}
+
+func IsSynthesizedToolCallID(id string) bool {
+	return strings.HasPrefix(strings.TrimSpace(id), SynthesizedToolCallIDPrefix)
+}
+
+func IsGemini3Series(model string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	if slash := strings.LastIndexByte(normalized, '/'); slash >= 0 {
+		normalized = normalized[slash+1:]
+	}
+	return strings.HasPrefix(normalized, "gemini-3") || strings.HasPrefix(normalized, "gemini-4")
+}
+
+const (
+	pro25MinBudget       = 128
+	pro25MaxBudget       = 32768
+	flash25MaxBudget     = 24576
+	flash25LiteMinBudget = 512
+	flash25LiteMaxBudget = 24576
+)
 
 func ShouldAttachThoughtSignature(opts *convmeta.Options) bool {
 	return opts != nil && opts.Gemini.FunctionCallThoughtSignatureEnabled
@@ -179,9 +214,15 @@ func ApplyThinkingConfig(ctx context.Context, geminiRequest *dto.GeminiChatReque
 				convdiag.Add(ctx, types.ConversionDiagnostic{
 					Code:     "native_overrode_standard",
 					Path:     "generationConfig.thinkingConfig",
-					Message:  fmt.Sprintf("model %q: Gemini thinking_config effort %q overrides the standard reasoning effort %q", modelName, reasoning.EffectiveEffort(native), reasoning.EffectiveEffort(source)),
 					Severity: types.ConversionDiagnosticWarning,
-				})
+				}.WithMessage(
+					`model "{{model}}": Gemini thinking_config effort "{{selected}}" overrides the standard reasoning effort "{{standard}}"`,
+					map[string]string{
+						"model":    modelName,
+						"selected": string(reasoning.EffectiveEffort(native)),
+						"standard": string(reasoning.EffectiveEffort(source)),
+					},
+				))
 			}
 		}
 		if native.IncludeThoughts == nil {
@@ -292,4 +333,20 @@ func HasFunctionCallContent(call *dto.FunctionCall) bool {
 
 func SupportedMimeTypesList() []string {
 	return append(slices.Sorted(maps.Keys(supportedMimeTypes)), "audio/*", "video/*")
+}
+
+// RecordReasoningEffort records explicit native Gemini controls without rewriting them.
+func RecordReasoningEffort(request *dto.GeminiChatRequest, info convmeta.Meta) {
+	if request == nil || info == nil {
+		return
+	}
+	config := request.GenerationConfig.ThinkingConfig
+	if config == nil {
+		return
+	}
+	if config.ThinkingLevel != "" {
+		info.SetReasoningEffort(strings.ToLower(strings.TrimSpace(config.ThinkingLevel)))
+	} else if config.ThinkingBudget != nil && *config.ThinkingBudget > 0 {
+		info.SetReasoningEffort(string(reasoning.EffortFromBudget(*config.ThinkingBudget)))
+	}
 }

@@ -10,12 +10,18 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/jsonutil"
 	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
+	sharedgemini "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/gemini"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/toolconv"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
-func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest *dto.GeminiChatRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
+func GeminiGenerateContentRequestToOpenAIChat(geminiRequest *dto.GeminiChatRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
+	return GeminiGenerateContentRequestToOpenAIChatWithContext(context.Background(), geminiRequest, info)
+}
+
+func GeminiGenerateContentRequestToOpenAIChatWithContext(c context.Context, geminiRequest *dto.GeminiChatRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
 	modelName := ""
 	isStream := false
 	if info != nil {
@@ -26,6 +32,11 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 		Model:  modelName,
 		Stream: kitutil.GetPointer(isStream),
 	}
+	format, err := sharedgemini.OutputFormat(&geminiRequest.GenerationConfig)
+	if err != nil {
+		return nil, err
+	}
+	openaiRequest.ResponseFormat = format
 	sourceModelName := modelName
 	if info != nil && info.GetOriginModelName() != "" {
 		sourceModelName = info.GetOriginModelName()
@@ -47,20 +58,20 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 		if err != nil {
 			return nil, reasoning.AsClientError(err)
 		}
-		convdiag.Add(ctx, diagnostics...)
+		convdiag.Add(c, diagnostics...)
 	}
 	reasoningIntent, diagnostics, err := reasoning.FromGemini(geminiRequest)
 	if err != nil {
 		return nil, reasoning.AsClientError(err)
 	}
-	convdiag.Add(ctx, diagnostics...)
+	convdiag.Add(c, diagnostics...)
 	if !preserveSuffix {
 		if suffix := reasoning.IntentFromState(convmeta.ReasoningStateOf(info)); !suffix.IsEmpty() {
 			reasoningIntent, diagnostics, err = reasoning.MergeExplicitAndSuffix(reasoningIntent, suffix, sourceModelName)
 			if err != nil {
 				return nil, reasoning.AsClientError(err)
 			}
-			convdiag.Add(ctx, diagnostics...)
+			convdiag.Add(c, diagnostics...)
 		}
 	}
 	reasoningIntent = reasoning.ResolveGeminiDefault(baseSourceModel, reasoningIntent)
@@ -72,8 +83,43 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 		info.SetReasoningEffort(string(effectiveEffort))
 	}
 
-	callHistory := newGeminiFunctionCallHistory(geminiRequest.Contents)
 	var messages []dto.Message
+	callNames := make(map[string]string)
+	pendingCallIDs := make([]string, 0)
+	pendingCallIDsByName := make(map[string][]string)
+	pendingCallIDSet := make(map[string]struct{})
+	consumePendingCallID := func(explicitID string, name string) string {
+		if explicitID != "" {
+			if _, exists := pendingCallIDSet[explicitID]; !exists {
+				return ""
+			}
+			delete(pendingCallIDSet, explicitID)
+			return explicitID
+		}
+		if name != "" {
+			ids := pendingCallIDsByName[name]
+			for len(ids) > 0 {
+				callID := ids[0]
+				ids = ids[1:]
+				pendingCallIDsByName[name] = ids
+				if _, exists := pendingCallIDSet[callID]; exists {
+					delete(pendingCallIDSet, callID)
+					return callID
+				}
+			}
+			return ""
+		}
+		for len(pendingCallIDs) > 0 {
+			callID := pendingCallIDs[0]
+			pendingCallIDs = pendingCallIDs[1:]
+			if _, exists := pendingCallIDSet[callID]; exists {
+				delete(pendingCallIDSet, callID)
+				return callID
+			}
+		}
+		return ""
+	}
+	fallbackCallIndex := 0
 	for contentIndex, content := range geminiRequest.Contents {
 		message := dto.Message{
 			Role: convertGeminiRoleToOpenAI(content.Role),
@@ -100,7 +146,7 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 					if part.InlineData == nil {
 						kind = "fileData"
 					}
-					convdiag.Add(ctx, types.ConversionDiagnostic{
+					convdiag.Add(c, types.ConversionDiagnostic{
 						Code:     "unsupported_media_type",
 						Path:     fmt.Sprintf("contents[%d].parts[%d].%s", contentIndex, partIndex, kind),
 						Message:  reason + "; the part was omitted",
@@ -110,19 +156,49 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 				}
 				mediaContents = append(mediaContents, mediaContent)
 			} else if part.FunctionCall != nil {
+				callID := strings.TrimSpace(part.FunctionCall.ID)
+				if callID == "" {
+					for {
+						fallbackCallIndex++
+						callID = fmt.Sprintf("call_%d", fallbackCallIndex)
+						if _, exists := callNames[callID]; !exists {
+							break
+						}
+					}
+				}
+				if _, exists := callNames[callID]; exists {
+					return nil, fmt.Errorf("duplicate Gemini functionCall id %q", callID)
+				}
+				functionName := strings.TrimSpace(part.FunctionCall.FunctionName)
 				toolCall := dto.ToolCallRequest{
-					ID:   callHistory.add(part.FunctionCall),
+					ID:   callID,
 					Type: "function",
 					Function: dto.FunctionRequest{
-						Name:      part.FunctionCall.FunctionName,
+						Name:      functionName,
 						Arguments: jsonutil.ToJSONString(part.FunctionCall.Arguments),
 					},
 				}
 				toolCalls = append(toolCalls, toolCall)
+				callNames[callID] = functionName
+				pendingCallIDs = append(pendingCallIDs, callID)
+				pendingCallIDsByName[functionName] = append(pendingCallIDsByName[functionName], callID)
+				pendingCallIDSet[callID] = struct{}{}
 			} else if part.FunctionResponse != nil {
+				callID := strings.TrimSpace(kitutil.JsonRawMessageToString(part.FunctionResponse.ID))
+				functionName := strings.TrimSpace(part.FunctionResponse.Name)
+				callID = consumePendingCallID(callID, functionName)
+				if callID == "" {
+					return nil, fmt.Errorf("unable to resolve OpenAI tool_call_id for Gemini functionResponse %q", functionName)
+				}
 				toolMessage := dto.Message{
 					Role:       "tool",
-					ToolCallId: callHistory.match(part.FunctionResponse),
+					ToolCallId: callID,
+				}
+				if functionName == "" {
+					functionName = callNames[callID]
+				}
+				if functionName != "" {
+					toolMessage.Name = &functionName
 				}
 				toolMessage.SetStringContent(jsonutil.ToJSONString(part.FunctionResponse.Response))
 				messages = append(messages, toolMessage)
@@ -155,9 +231,15 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 	if geminiRequest.GenerationConfig.TopP != nil {
 		openaiRequest.TopP = kitutil.GetPointer(*geminiRequest.GenerationConfig.TopP)
 	}
-	if geminiRequest.GenerationConfig.TopK != nil {
-		openaiRequest.TopK = kitutil.GetPointer(int(*geminiRequest.GenerationConfig.TopK))
+	if geminiRequest.GenerationConfig.FrequencyPenalty != nil {
+		openaiRequest.FrequencyPenalty = kitutil.GetPointer(float64(*geminiRequest.GenerationConfig.FrequencyPenalty))
 	}
+	if geminiRequest.GenerationConfig.PresencePenalty != nil {
+		openaiRequest.PresencePenalty = kitutil.GetPointer(float64(*geminiRequest.GenerationConfig.PresencePenalty))
+	}
+	// OpenAI Chat Completions has no standard top_k field. CC Switch follows the
+	// same strict-compatible rule for Anthropic conversion and omits it rather
+	// than sending an extension that many Chat-only upstreams reject.
 	if geminiRequest.GenerationConfig.MaxOutputTokens != nil {
 		openaiRequest.MaxTokens = kitutil.GetPointer(*geminiRequest.GenerationConfig.MaxOutputTokens)
 	}
@@ -168,32 +250,8 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 		openaiRequest.N = kitutil.GetPointer(*geminiRequest.GenerationConfig.CandidateCount)
 	}
 
-	if len(geminiRequest.GetTools()) > 0 {
-		var tools []dto.ToolCallRequest
-		for _, tool := range geminiRequest.GetTools() {
-			if tool.FunctionDeclarations == nil {
-				continue
-			}
-			functionDeclarations, err := kitutil.Any2Type[[]dto.FunctionRequest](tool.FunctionDeclarations)
-			if err != nil {
-				kitutil.LogSystemError(fmt.Sprintf("failed to parse gemini function declarations: %v (type=%T)", err, tool.FunctionDeclarations))
-				continue
-			}
-			for _, function := range functionDeclarations {
-				openAITool := dto.ToolCallRequest{
-					Type: "function",
-					Function: dto.FunctionRequest{
-						Name:        function.Name,
-						Description: function.Description,
-						Parameters:  function.Parameters,
-					},
-				}
-				tools = append(tools, openAITool)
-			}
-		}
-		if len(tools) > 0 {
-			openaiRequest.Tools = tools
-		}
+	if err := toolconv.RenderRequestTools(c, types.RelayFormatGemini, types.RelayFormatOpenAI, geminiRequest, openaiRequest, opts); err != nil {
+		return nil, err
 	}
 
 	if geminiRequest.SystemInstructions != nil {
@@ -207,7 +265,29 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 	return openaiRequest, nil
 }
 
-// chatImageMediaTypes are the image formats Chat Completions accepts.
+func convertGeminiRoleToOpenAI(geminiRole string) string {
+	switch geminiRole {
+	case "user":
+		return "user"
+	case "model":
+		return "assistant"
+	case "function":
+		return "function"
+	default:
+		return "user"
+	}
+}
+
+func extractTextFromGeminiParts(parts []dto.GeminiPart) string {
+	texts := make([]string, 0)
+	for _, part := range parts {
+		if part.Text != "" {
+			texts = append(texts, part.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
 var chatImageMediaTypes = map[string]struct{}{
 	"image/png":  {},
 	"image/jpeg": {},
@@ -215,13 +295,11 @@ var chatImageMediaTypes = map[string]struct{}{
 	"image/gif":  {},
 }
 
-// geminiMediaToChatContent maps Gemini inlineData or fileData onto the Chat
-// content part for its MIME type: PNG, JPEG, WebP, or GIF images inline or by
-// URL, PDF as an inline file, text files as text, and WAV or MP3 as inline
-// audio. Whether the model accepts the part is left to the upstream. A
-// non-empty reason means the media has no Chat content part.
 func geminiMediaToChatContent(inlineData *dto.GeminiInlineData, fileData *dto.GeminiFileData) (dto.MediaContent, string) {
 	if inlineData == nil {
+		if fileData == nil {
+			return dto.MediaContent{}, "Gemini media data is missing"
+		}
 		mimeType := strings.ToLower(strings.TrimSpace(fileData.MimeType))
 		if mimeType == "image/jpg" {
 			mimeType = "image/jpeg"
@@ -252,7 +330,7 @@ func geminiMediaToChatContent(inlineData *dto.GeminiInlineData, fileData *dto.Ge
 			Type: dto.ContentTypeFile,
 			File: &dto.MessageFile{FileName: "document.pdf", FileData: "data:application/pdf;base64," + inlineData.Data},
 		}, ""
-	case relaymedia.IsTextMimeType(mimeType):
+	case strings.HasPrefix(mimeType, "text/") || mimeType == "application/json" || mimeType == "application/xml":
 		text, ok := relaymedia.DecodeText(inlineData.Data)
 		if !ok {
 			return dto.MediaContent{}, fmt.Sprintf("Gemini inlineData of MIME type %q could not be decoded as UTF-8 text", inlineData.MimeType)
@@ -268,111 +346,7 @@ func geminiMediaToChatContent(inlineData *dto.GeminiInlineData, fileData *dto.Ge
 			Type:       dto.ContentTypeInputAudio,
 			InputAudio: &dto.MessageInputAudio{Data: inlineData.Data, Format: "mp3"},
 		}, ""
-	}
-	return dto.MediaContent{}, fmt.Sprintf("Gemini inlineData of MIME type %q has no Chat Completions content part", inlineData.MimeType)
-}
-
-type geminiPendingFunctionCall struct {
-	id   string
-	name string
-}
-
-// geminiFunctionCallHistory keeps legacy Gemini histories without call IDs
-// correlated across content boundaries. Named matching permits results for
-// different parallel functions to arrive out of order; same-name calls use
-// their original call order because old payloads contain no stronger identity.
-type geminiFunctionCallHistory struct {
-	reservedIDs map[string]struct{}
-	pending     []geminiPendingFunctionCall
-	nextID      int
-}
-
-func newGeminiFunctionCallHistory(contents []dto.GeminiChatContent) *geminiFunctionCallHistory {
-	history := &geminiFunctionCallHistory{
-		reservedIDs: make(map[string]struct{}),
-		nextID:      1,
-	}
-	for _, content := range contents {
-		for _, part := range content.Parts {
-			if part.FunctionCall != nil && part.FunctionCall.ID != "" {
-				history.reservedIDs[part.FunctionCall.ID] = struct{}{}
-			}
-			if part.FunctionResponse != nil {
-				if id := kitutil.JsonRawMessageToString(part.FunctionResponse.ID); id != "" {
-					history.reservedIDs[id] = struct{}{}
-				}
-			}
-		}
-	}
-	return history
-}
-
-func (h *geminiFunctionCallHistory) add(call *dto.FunctionCall) string {
-	id := call.ID
-	if id == "" {
-		id = h.newFallbackID()
-	}
-	h.pending = append(h.pending, geminiPendingFunctionCall{id: id, name: call.FunctionName})
-	return id
-}
-
-func (h *geminiFunctionCallHistory) match(response *dto.GeminiFunctionResponse) string {
-	if id := kitutil.JsonRawMessageToString(response.ID); id != "" {
-		h.removePendingByID(id)
-		return id
-	}
-
-	for i, call := range h.pending {
-		if response.Name != "" && call.name != response.Name {
-			continue
-		}
-		h.pending = append(h.pending[:i], h.pending[i+1:]...)
-		return call.id
-	}
-	return h.newFallbackID()
-}
-
-func (h *geminiFunctionCallHistory) removePendingByID(id string) {
-	for i, call := range h.pending {
-		if call.id != id {
-			continue
-		}
-		h.pending = append(h.pending[:i], h.pending[i+1:]...)
-		return
-	}
-}
-
-func (h *geminiFunctionCallHistory) newFallbackID() string {
-	for {
-		id := fmt.Sprintf("call_%d", h.nextID)
-		h.nextID++
-		if _, exists := h.reservedIDs[id]; exists {
-			continue
-		}
-		h.reservedIDs[id] = struct{}{}
-		return id
-	}
-}
-
-func convertGeminiRoleToOpenAI(geminiRole string) string {
-	switch geminiRole {
-	case "user":
-		return "user"
-	case "model":
-		return "assistant"
-	case "function":
-		return "function"
 	default:
-		return "user"
+		return dto.MediaContent{}, fmt.Sprintf("Gemini inlineData of MIME type %q has no Chat Completions content part", inlineData.MimeType)
 	}
-}
-
-func extractTextFromGeminiParts(parts []dto.GeminiPart) string {
-	texts := make([]string, 0)
-	for _, part := range parts {
-		if part.Text != "" {
-			texts = append(texts, part.Text)
-		}
-	}
-	return strings.Join(texts, "\n")
 }

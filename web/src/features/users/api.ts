@@ -32,6 +32,12 @@ import type {
   ManageUserAction,
   ManageUserQuotaPayload,
   ApiResponse,
+  UserPolicy,
+  UserModelRoute,
+  UserModelRouteCandidates,
+  UserBatchModelRoutesResult,
+  UserBatchPolicyPayload,
+  UserBatchPolicyResult,
 } from './types'
 
 // A step-up proof is single-use, so the request carrying it must never be
@@ -100,6 +106,113 @@ export async function searchUsers(
  */
 export async function getUser(id: number): Promise<ApiResponse<User>> {
   const res = await api.get(`/api/user/${id}`)
+  return res.data
+}
+
+export async function getUserPolicy(
+  id: number
+): Promise<ApiResponse<UserPolicy>> {
+  const res = await api.get(`/api/user/${id}/policy`)
+  return res.data
+}
+
+export async function updateUserPolicy(
+  id: number,
+  data: UserPolicy
+): Promise<ApiResponse> {
+  const res = await api.put(`/api/user/${id}/policy`, data)
+  return res.data
+}
+
+export async function getUserModelRoutes(
+  id: number
+): Promise<ApiResponse<UserModelRoute[]>> {
+  const res = await api.get(`/api/user/${id}/model-routes`)
+  return res.data
+}
+
+export async function getUserModelRouteCandidates(
+  id: number,
+  params: { target_model?: string; execution_groups?: string } = {}
+): Promise<ApiResponse<UserModelRouteCandidates>> {
+  const res = await api.get(`/api/user/${id}/model-route-candidates`, {
+    params,
+  })
+  return res.data
+}
+
+export async function createUserModelRoute(
+  id: number,
+  data: Omit<UserModelRoute, 'id' | 'user_id' | 'created_at' | 'updated_at'>
+): Promise<ApiResponse<UserModelRoute>> {
+  const res = await api.post(`/api/user/${id}/model-routes`, data)
+  return res.data
+}
+
+export async function updateUserModelRoute(
+  id: number,
+  routeId: number,
+  data: Omit<UserModelRoute, 'id' | 'user_id' | 'created_at' | 'updated_at'>
+): Promise<ApiResponse<UserModelRoute>> {
+  const res = await api.put(`/api/user/${id}/model-routes/${routeId}`, data)
+  return res.data
+}
+
+export async function setUserModelRouteEnabled(
+  id: number,
+  routeId: number,
+  enabled: boolean
+): Promise<ApiResponse<UserModelRoute>> {
+  const res = await api.patch(
+    `/api/user/${id}/model-routes/${routeId}/enabled`,
+    { enabled }
+  )
+  return res.data
+}
+
+export async function deleteUserModelRoute(
+  id: number,
+  routeId: number
+): Promise<ApiResponse> {
+  const res = await api.delete(`/api/user/${id}/model-routes/${routeId}`)
+  return res.data
+}
+
+/**
+ * Replace the user's whole model route set (JSON editing mode)
+ */
+export async function replaceUserModelRoutes(
+  id: number,
+  routes: Array<
+    Omit<UserModelRoute, 'id' | 'user_id' | 'created_at' | 'updated_at'>
+  >
+): Promise<ApiResponse<UserModelRoute[]>> {
+  const res = await api.put(`/api/user/${id}/model-routes`, { routes })
+  return res.data
+}
+
+/**
+ * Apply a partial policy update (model limits/blocklist, check-in, quota cap)
+ * to many users at once
+ */
+export async function batchUpdateUserPolicy(
+  payload: UserBatchPolicyPayload
+): Promise<ApiResponse<UserBatchPolicyResult>> {
+  const res = await api.post('/api/user/batch/policy', payload)
+  return res.data
+}
+
+/**
+ * Create the same model route for many users at once
+ */
+export async function batchAddUserModelRoutes(
+  userIds: number[],
+  route: Omit<UserModelRoute, 'id' | 'user_id' | 'created_at' | 'updated_at'>
+): Promise<ApiResponse<UserBatchModelRoutesResult>> {
+  const res = await api.post('/api/user/batch/model-routes', {
+    user_ids: userIds,
+    route,
+  })
   return res.data
 }
 
@@ -206,6 +319,13 @@ export async function resetUserTwoFA(
  */
 export async function getGroups(): Promise<ApiResponse<string[]>> {
   const res = await api.get('/api/group/')
+  return res.data
+}
+
+export async function getGroupHistory(): Promise<
+  ApiResponse<Array<{ old_name: string; new_name: string; changed_at: number }>>
+> {
+  const res = await api.get('/api/group/history')
   return res.data
 }
 

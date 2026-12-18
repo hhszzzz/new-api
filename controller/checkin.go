@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -15,12 +16,21 @@ import (
 func GetCheckinStatus(c *gin.Context) {
 	setting := operation_setting.GetCheckinSetting()
 	if !setting.Enabled {
-		common.ApiErrorT(c, "Check-in feature is not enabled")
+		common.ApiErrorI18n(c, i18n.MsgCheckinDisabled)
 		return
 	}
 	userId := c.GetInt("id")
 	// 获取月份参数，默认为当前月份
 	month := c.DefaultQuery("month", time.Now().Format("2006-01"))
+
+	allowed, minQuota, maxQuota, err := model.EffectiveCheckinPolicy(userId)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
 
 	stats, err := model.GetUserCheckinStats(userId, month)
 	if err != nil {
@@ -31,9 +41,9 @@ func GetCheckinStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
-			"enabled":   setting.Enabled,
-			"min_quota": setting.MinQuota,
-			"max_quota": setting.MaxQuota,
+			"enabled":   setting.Enabled && allowed,
+			"min_quota": minQuota,
+			"max_quota": maxQuota,
 			"stats":     stats,
 		},
 	})
@@ -43,7 +53,7 @@ func GetCheckinStatus(c *gin.Context) {
 func DoCheckin(c *gin.Context) {
 	setting := operation_setting.GetCheckinSetting()
 	if !setting.Enabled {
-		common.ApiErrorT(c, "Check-in feature is not enabled")
+		common.ApiErrorI18n(c, i18n.MsgCheckinDisabled)
 		return
 	}
 
@@ -54,9 +64,15 @@ func DoCheckin(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	model.RecordLog(userId, model.LogTypeSystem, common.NewMessage("Daily check-in, received {{quota}}", map[string]any{"quota": logger.FormatQuota(checkin.QuotaAwarded)}))
-	common.ApiSuccessT(c, "Check-in successful", gin.H{
-		"quota_awarded": checkin.QuotaAwarded,
-		"checkin_date":  checkin.CheckinDate,
+	model.RecordLog(userId, model.LogTypeSystem, common.NewMessage(
+		"Check-in awarded quota {{quota}}",
+		map[string]any{"quota": logger.LogQuota(checkin.QuotaAwarded)},
+	))
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgCheckinSuccess),
+		"data": gin.H{
+			"quota_awarded": checkin.QuotaAwarded,
+			"checkin_date":  checkin.CheckinDate},
 	})
 }

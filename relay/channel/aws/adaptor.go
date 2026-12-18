@@ -2,11 +2,15 @@ package aws
 
 import (
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -18,10 +22,25 @@ import (
 )
 
 type Adaptor struct {
-	AwsClient  *bedrockruntime.Client
-	AwsModelId string
-	AwsReq     any
-	IsNova     bool
+	AwsClient   *bedrockruntime.Client
+	AwsModelId  string
+	InvokeInput *bedrockruntime.InvokeModelInput
+	StreamInput *bedrockruntime.InvokeModelWithResponseStreamInput
+	IsNova      bool
+	AwsReq      any
+}
+
+func parseBedrockAPIKey(value string) (apiKey string, region string, err error) {
+	parts := strings.SplitN(value, "|", 2)
+	if len(parts) != 2 {
+		return "", "", errors.New("invalid aws api key, should be in format of <api-key>|<region>")
+	}
+	apiKey = strings.TrimSpace(parts[0])
+	region = strings.TrimSpace(parts[1])
+	if apiKey == "" || region == "" {
+		return "", "", errors.New("invalid aws api key, api key and region are required")
+	}
+	return apiKey, region, nil
 }
 
 func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dto.GeminiChatRequest) (any, error) {
@@ -84,17 +103,26 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
-	if info.ChannelOtherSettings.AwsApiType == dto.AwsApiTypeMantle {
+	if info.ChannelOtherSettings.AwsApiType == hostdto.AwsApiTypeMantle {
 		return mantleRequestURL(info)
 	}
-	// InvokeModel goes through the AWS SDK, which builds the URL from the region
-	// in the key. Both key types work there: "<api-key>|<region>" and
-	// "<ak>|<sk>|<region>".
+	if info.ChannelOtherSettings.AwsKeyType == hostdto.AwsKeyTypeApiKey {
+		_, _, err := parseBedrockAPIKey(info.ApiKey)
+		if err != nil {
+			return "", err
+		}
+	}
 	return "", nil
 }
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	claude.CommonClaudeHeadersOperation(c, req, info)
+	if info.ChannelOtherSettings.AwsKeyType == hostdto.AwsKeyTypeApiKey {
+		_, _, err := parseBedrockAPIKey(info.ApiKey)
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -104,7 +132,10 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	}
 	// 检查是否为Nova模型
 	if isNovaModel(request.Model) {
-		novaReq := convertToNovaRequest(request)
+		novaReq, err := convertToNovaRequest(request)
+		if err != nil {
+			return nil, err
+		}
 		a.IsNova = true
 		return novaReq, nil
 	}
@@ -132,13 +163,19 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
-	// TODO implement me
-	return nil, errors.New("not implemented")
+	result, err := service.ConvertRequest(c, info, types.RelayFormatClaude, &request)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to convert OpenAI Responses request to Claude request")
+	}
+	claudeRequest, ok := result.Value.(*dto.ClaudeRequest)
+	if !ok {
+		return nil, fmt.Errorf("expected Anthropic Messages request, got %T", result.Value)
+	}
+	return a.ConvertClaudeRequest(c, info, claudeRequest)
 }
 
-func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
-	switch info.ChannelOtherSettings.AwsApiType {
-	case dto.AwsApiTypeMantle:
+func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*channel.TransportResult, error) {
+	if info.ChannelOtherSettings.AwsApiType == hostdto.AwsApiTypeMantle {
 		req, err := a.newMantleRequest(c, info, requestBody)
 		if err != nil {
 			return nil, err
@@ -147,31 +184,23 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 		if err != nil {
 			return nil, newAwsInvokeError(c.Request.Context(), err, "Mantle Messages")
 		}
-		return resp, nil
-	case "", dto.AwsApiTypeInvokeModel:
-		// Unconfigured channels retain the existing InvokeModel behavior.
-	default:
-		return nil, errors.New("invalid AWS API type")
+		return channel.HTTPResult(resp, nil)
 	}
-	return doAwsClientRequest(c, info, a, requestBody)
+	if err := prepareAwsRequest(c, info, a, requestBody); err != nil {
+		return nil, err
+	}
+	service.CommitPromptAuditStored(c)
+	return a.invoke(c, info)
 }
 
-func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
-	if info.ChannelOtherSettings.AwsApiType == dto.AwsApiTypeMantle {
-		claudeAdaptor := claude.Adaptor{}
-		usage, err = claudeAdaptor.DoResponse(c, resp, info)
-	} else {
-		if a.IsNova {
-			err, usage = handleNovaRequest(c, info, a)
-		} else {
-			if info.IsStream {
-				err, usage = awsStreamHandler(c, info, a)
-			} else {
-				err, usage = awsHandler(c, info, a)
-			}
-		}
+func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage dto.UsageResult, err *hosttypes.NewAPIError) {
+	if info.ChannelOtherSettings.AwsApiType == hostdto.AwsApiTypeMantle {
+		return (&claude.Adaptor{}).DoResponse(c, resp, info)
 	}
-	return
+	if a.IsNova {
+		return (&openai.Adaptor{}).DoResponse(c, resp, info)
+	}
+	return (&claude.Adaptor{}).DoResponse(c, resp, info)
 }
 
 func (a *Adaptor) GetModelList() (models []string) {

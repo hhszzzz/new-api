@@ -45,6 +45,8 @@ export function getDashboardChartColors(domainLength: number): string[] {
       (item) => !item.maxDomainLength || domainLength <= item.maxDomainLength
     ) ?? vchartDefaultDataScheme.at(-1)
 
+  if (!scheme) return []
+
   return (scheme?.scheme ?? []).filter(
     (color): color is string => typeof color === 'string'
   )
@@ -265,9 +267,10 @@ export function processChartData(
   })
 
   const allModels = [...modelTotalsMap.keys()]
-  const sortedTimes = [...timeTimestamps]
-    .sort((a, b) => a[1] - b[1])
-    .map(([time]) => time)
+  const sortedTimes = [...timeModelMap.keys()].sort(
+    (left, right) =>
+      (timeTimestamps.get(left) ?? 0) - (timeTimestamps.get(right) ?? 0)
+  )
   const sortedModels = [...allModels].sort()
   const modelColorDomain = [...new Set([...sortedModels, otherLabel])]
   const modelColorRange = getDashboardChartColors(modelColorDomain.length)
@@ -798,9 +801,10 @@ export function processUserChartData(
     map.set(user, (map.get(user) || 0) + (Number(item.quota) || 0))
   })
 
-  const sortedTimePoints = [...timeTimestamps]
-    .sort((a, b) => a[1] - b[1])
-    .map(([time]) => time)
+  const sortedTimePoints = [...timeTimestamps.keys()].sort(
+    (left, right) =>
+      (timeTimestamps.get(left) ?? 0) - (timeTimestamps.get(right) ?? 0)
+  )
   const trendValues: Array<{
     Time: string
     User: string

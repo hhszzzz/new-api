@@ -4,7 +4,8 @@ import (
 	"errors"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	kittypes "github.com/QuantumNous/new-api/relaykit/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
 )
 
 // StreamResult is passed to each dataHandler invocation, providing methods
@@ -13,7 +14,6 @@ import (
 type StreamResult struct {
 	status  *relaycommon.StreamStatus
 	stopped bool
-	done    bool
 }
 
 func newStreamResult(status *relaycommon.StreamStatus) *StreamResult {
@@ -26,11 +26,25 @@ func (r *StreamResult) Error(err error) {
 	if err == nil {
 		return
 	}
-	r.status.RecordError(err.Error())
-	var apiErr *types.NewAPIError
+	var apiErr *hosttypes.NewAPIError
 	if errors.As(err, &apiErr) {
+		if apiErr == nil {
+			return
+		}
+		r.status.RecordError(err.Error())
 		r.status.MarkFailed(string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type, apiErr.StatusCode)
+		return
 	}
+	var kitErr *kittypes.NewAPIError
+	if errors.As(err, &kitErr) {
+		if kitErr == nil {
+			return
+		}
+		r.status.RecordError(err.Error())
+		r.status.MarkFailed(string(kitErr.GetErrorCode()), kitErr.ToOpenAIError().Type, kitErr.StatusCode)
+		return
+	}
+	r.status.RecordError(err.Error())
 }
 
 // Stop records a fatal error and marks the stream to stop after this chunk.
@@ -45,7 +59,6 @@ func (r *StreamResult) Stop(err error) {
 func (r *StreamResult) Done() {
 	r.status.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 	r.stopped = true
-	r.done = true
 }
 
 // IsStopped returns whether Stop() or Done() was called during this chunk.

@@ -32,7 +32,7 @@ func hasDiagnosticCode(diagnostics []types.ConversionDiagnostic, code string) bo
 	return false
 }
 
-func TestDefaultPolicyAllowsGeminiCodeExecutionToOpenAI(t *testing.T) {
+func TestGeminiCodeExecutionToOpenAIRequiresExplicitAllowPolicy(t *testing.T) {
 	t.Parallel()
 
 	_, set, err := ExtractRequest(types.RelayFormatGemini, types.RelayFormatOpenAI, geminiCodeExecutionRequest(t))
@@ -42,11 +42,16 @@ func TestDefaultPolicyAllowsGeminiCodeExecutionToOpenAI(t *testing.T) {
 		Messages: []dto.Message{{Role: "user", Content: "run this"}},
 	}
 
-	out, diagnostics, err := AttachRequest(types.RelayFormatOpenAI, target, set, &convmeta.Options{})
+	_, _, err = AttachRequest(types.RelayFormatOpenAI, target, set, &convmeta.Options{})
+	var loss *types.ConversionLossError
+	require.ErrorAs(t, err, &loss)
+	assert.True(t, hasDiagnosticCode(loss.Diagnostics, "unsupported_hosted_tool"))
+
+	out, diagnostics, err := AttachRequest(types.RelayFormatOpenAI, target, set, &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicyAllow})
 	require.NoError(t, err)
 	require.NotNil(t, out)
 	assert.True(t, hasDiagnosticCode(diagnostics, "unsupported_hosted_tool"))
-	assert.Equal(t, types.ConversionLossPolicyAllow, (&convmeta.Options{}).EffectiveToolLossPolicy())
+	assert.Equal(t, types.ConversionLossPolicySafe, (&convmeta.Options{}).EffectiveToolLossPolicy())
 }
 
 func TestResponsePhaseNeverRejectsEvenUnderStrictPolicy(t *testing.T) {
@@ -212,7 +217,7 @@ func TestResponsesCustomToolReachesEachTargetAsStringInputFunction(t *testing.T)
 					},
 					"required": []any{"input"},
 				}},
-				{"name": "wait", "parameters": map[string]any{"type": "OBJECT"}},
+				{"name": "wait", "parameters": map[string]any{"type": "OBJECT", "properties": map[string]any{}}},
 			},
 			choice: map[string]any{"functionCallingConfig": map[string]any{"mode": "ANY", "allowedFunctionNames": []any{"exec"}}},
 		},
@@ -258,7 +263,12 @@ func TestResponsesCustomToolNameConflictIsDropped(t *testing.T) {
 			_, set, err := ExtractRequest(types.RelayFormatOpenAIResponses, target.format, request)
 			require.NoError(t, err)
 			assert.Equal(t, map[string]struct{}{"apply_patch": {}}, ResponsesCustomToolNames(set))
-			out, diagnostics, err := AttachRequest(target.format, target.request(), set, &convmeta.Options{})
+			_, _, err = AttachRequest(target.format, target.request(), set, &convmeta.Options{})
+			var loss *types.ConversionLossError
+			require.ErrorAs(t, err, &loss)
+			assert.True(t, hasDiagnosticCode(loss.Diagnostics, "custom_tool_name_conflict"))
+
+			out, diagnostics, err := AttachRequest(target.format, target.request(), set, &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicyAllow})
 			require.NoError(t, err)
 			functions, choice := attachedFunctions(t, out)
 			require.Len(t, functions, 3)
@@ -275,8 +285,8 @@ func TestResponsesCustomToolNameConflictIsDropped(t *testing.T) {
 			assert.True(t, hasDiagnosticCode(diagnostics, "custom_tool_name_conflict"))
 			assert.True(t, hasDiagnosticCode(diagnostics, "unsupported_tool_choice"))
 
-			_, _, err = AttachRequest(target.format, target.request(), set, &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicySafe})
-			require.Error(t, err)
+			_, _, err = AttachRequest(target.format, target.request(), set, &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicyStrict})
+			require.ErrorAs(t, err, &loss)
 		})
 	}
 }

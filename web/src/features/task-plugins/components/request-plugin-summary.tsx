@@ -50,16 +50,20 @@ export function RequestPluginRunLine(props: {
   className?: string
 }) {
   const { t } = useTranslation()
-  const hooks = props.plugin.transform_hooks ?? []
+  const stageHooks = props.plugin.transform_hooks ?? []
+  const hostHooks = props.plugin.native_hooks ?? []
+  const hooks = [...stageHooks, ...hostHooks]
   // Only the request stages can refuse a request: a reply check that fails
   // stops the answer, and a report holds nothing up. A plugin without its
   // stages listed is taken to change requests.
+  const nativeOnly = stageHooks.length === 0 && hostHooks.length > 0
   const checksRequest =
-    hooks.length === 0 ||
-    hooks.some((hook) => hook !== 'reply' && hook !== 'report')
-  const checksReply = hooks.includes('reply')
+    !nativeOnly &&
+    (stageHooks.length === 0 ||
+      stageHooks.some((hook) => hook !== 'reply' && hook !== 'report'))
+  const checksReply = stageHooks.includes('reply')
   let failure: string | null = null
-  if (checksRequest || checksReply) {
+  if (!nativeOnly && (checksRequest || checksReply)) {
     if (props.plugin.optional) failure = t('Skipped when it fails')
     else if (checksRequest) failure = t('Refuses the request when it fails')
     else failure = t('Stops the reply when it fails')
@@ -82,6 +86,11 @@ export function RequestPluginRunLine(props: {
           {t(REQUEST_PLUGIN_STAGE_LABELS[hook] ?? hook)}
         </span>
       ))}
+      {nativeOnly && (
+        <span className='text-muted-foreground rounded-sm border px-1.5 py-0.5'>
+          {t('Host-managed policy')}
+        </span>
+      )}
       {failure && (
         <span className='inline-flex items-center gap-1.5'>
           <span

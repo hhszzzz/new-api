@@ -23,7 +23,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	builtinplugins "github.com/QuantumNous/new-api/plugins"
-	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -1608,6 +1607,7 @@ func TestTaskPluginErrorFallbackIsSanitized(t *testing.T) {
 }
 
 func TestEarlyNativeAuthError(t *testing.T) {
+	require.NoError(t, appI18n.Init())
 	makePlugin := func(t *testing.T, key, earlyField, errorBody string, opts jsplugin.Options) *jsplugin.LoadedPlugin {
 		t.Helper()
 		source := fmt.Sprintf(`
@@ -1699,6 +1699,145 @@ export function spin() { while (true) {} }
 			assert.NotContains(t, recorder.Body.String(), "internal-vip")
 		})
 	}
+
+	t.Run("TokenAuth errors use native envelope only for a unique opted-in task route", func(t *testing.T) {
+		setupDashboardAuthMiddlewareTest(t)
+		wasMaster := common.IsMasterNode
+		common.IsMasterNode = false
+		t.Setenv("LOG_SQL_DSN", "")
+		t.Cleanup(func() { common.IsMasterNode = wasMaster })
+		require.NoError(t, model.InitLogDB())
+		require.NoError(t, model.DB.AutoMigrate(
+			&model.Token{}, &model.UserGroupMembership{}, &model.UserModelPermission{},
+			&model.UserModelBlock{}, &model.Redemption{},
+		))
+
+		user := &model.User{
+			Username: "early-native-owner", Password: "unused", Role: common.RoleCommonUser,
+			Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
+		}
+		require.NoError(t, model.DB.Create(user).Error)
+		const apiKey = "earlynativecredential0123456789abcdef"
+		allowedIPs := "192.0.2.1/32"
+		require.NoError(t, model.DB.Create(&model.Token{
+			UserId: user.Id, Key: apiKey, Status: common.TokenStatusEnabled,
+			ExpiredTime: -1, UnlimitedQuota: true, AllowIps: &allowedIPs,
+		}).Error)
+
+		shared := jsplugin.PinnedRoute{
+			Plugin: optIn,
+			Route:  optIn.Meta.Routes[0],
+			Candidates: []jsplugin.RouteBinding{
+				{Plugin: optIn, Route: optIn.Meta.Routes[0]},
+				{Plugin: legacy, Route: legacy.Meta.Routes[0]},
+			},
+		}
+		readRoute := jsplugin.PinnedRoute{
+			Plugin: optIn,
+			Route:  jsplugin.Route{Method: http.MethodGet, Path: "/early/models", Type: jsplugin.RouteTypeRead, Source: "models", Render: "created"},
+		}
+		pin := func(pinned jsplugin.PinnedRoute) gin.HandlerFunc {
+			return func(c *gin.Context) {
+				c.Set(jsplugin.ContextKeyPinnedRoute, pinned)
+				c.Next()
+			}
+		}
+		router := gin.New()
+		endpointReached := false
+		endpoint := func(c *gin.Context) {
+			endpointReached = true
+			c.Status(http.StatusNoContent)
+		}
+		router.POST("/early/submit", pin(jsplugin.PinnedRoute{Plugin: optIn, Route: optIn.Meta.Routes[0]}), TokenAuth(), endpoint)
+		router.POST("/shared/submit", pin(shared), TokenAuth(), endpoint)
+		router.GET("/early/models", pin(readRoute), TokenAuth(), endpoint)
+		router.POST("/v1/messages", TokenAuth(), endpoint)
+
+		request := func(method, path, authorization, remoteAddr string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, path, nil)
+			if authorization != "" {
+				req.Header.Set("Authorization", authorization)
+			}
+			if remoteAddr != "" {
+				req.RemoteAddr = remoteAddr
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			return response
+		}
+		assertPluginBody := func(response *httptest.ResponseRecorder, status int, code string) {
+			t.Helper()
+			assert.Equal(t, status, response.Code)
+			var body struct {
+				Code string `json:"code"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+			assert.Equal(t, code, body.Code)
+			assert.NotContains(t, response.Body.String(), apiKey)
+		}
+
+		endpointReached = false
+		missing := request(http.MethodPost, "/early/submit", "", "")
+		assert.False(t, endpointReached)
+		assertPluginBody(missing, http.StatusUnauthorized, "authentication_error")
+
+		endpointReached = false
+		invalid := request(http.MethodPost, "/early/submit", "Bearer sk-unknown-native-credential", "")
+		assert.False(t, endpointReached)
+		assertPluginBody(invalid, http.StatusUnauthorized, "authentication_error")
+
+		endpointReached = false
+		ipDenied := request(http.MethodPost, "/early/submit", "Bearer sk-"+apiKey, "198.51.100.20:4567")
+		assert.False(t, endpointReached)
+		assertPluginBody(ipDenied, http.StatusForbidden, "permission_denied")
+
+		require.NoError(t, model.DB.Model(&model.Token{}).Where("key = ?", apiKey).Updates(map[string]any{
+			"allow_ips": "", "group": "vip",
+		}).Error)
+		endpointReached = false
+		groupDenied := request(http.MethodPost, "/early/submit", "Bearer sk-"+apiKey, "192.0.2.10:4567")
+		assert.False(t, endpointReached)
+		assertPluginBody(groupDenied, http.StatusForbidden, "permission_denied")
+
+		require.NoError(t, model.DB.Model(&model.Token{}).Where("key = ?", apiKey).Update("group", "default").Error)
+		require.NoError(t, model.DB.Model(user).Update("status", common.UserStatusDisabled).Error)
+		endpointReached = false
+		banned := request(http.MethodPost, "/early/submit", "Bearer sk-"+apiKey, "192.0.2.10:4567")
+		assert.False(t, endpointReached)
+		assertPluginBody(banned, http.StatusForbidden, "permission_denied")
+
+		require.NoError(t, model.DB.Model(user).Update("status", common.UserStatusEnabled).Error)
+		endpointReached = false
+		specificChannelDenied := request(http.MethodPost, "/early/submit", "Bearer sk-"+apiKey+"-123", "192.0.2.10:4567")
+		assert.False(t, endpointReached)
+		assertPluginBody(specificChannelDenied, http.StatusForbidden, "permission_denied")
+
+		endpointReached = false
+		sharedDenied := request(http.MethodPost, "/shared/submit", "Bearer sk-unknown-native-credential", "")
+		assert.False(t, endpointReached)
+		assert.Equal(t, http.StatusUnauthorized, sharedDenied.Code)
+		assert.JSONEq(t, `{"error":{"message":"Invalid token (request id: )","type":"new_api_error","code":""}}`, sharedDenied.Body.String())
+
+		endpointReached = false
+		readDenied := request(http.MethodGet, "/early/models", "Bearer sk-unknown-native-credential", "")
+		assert.False(t, endpointReached)
+		assert.Equal(t, http.StatusUnauthorized, readDenied.Code)
+		assert.JSONEq(t, `{"error":{"message":"Invalid token (request id: )","type":"new_api_error","code":""}}`, readDenied.Body.String())
+
+		endpointReached = false
+		hostProtocolDenied := request(http.MethodPost, "/v1/messages", "", "")
+		assert.False(t, endpointReached)
+		assert.Equal(t, http.StatusUnauthorized, hostProtocolDenied.Code)
+		var hostBody struct {
+			Type  string `json:"type"`
+			Error struct {
+				Type string `json:"type"`
+			} `json:"error"`
+		}
+		require.NoError(t, common.Unmarshal(hostProtocolDenied.Body.Bytes(), &hostBody))
+		assert.Equal(t, "error", hostBody.Type)
+		assert.Equal(t, "authentication_error", hostBody.Error.Type)
+	})
 
 	t.Run("request decode failure after Prepare still passes body kind none", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
@@ -2430,60 +2569,63 @@ func TestPrepareTaskPluginEndpointFiltersEachSharedCandidate(t *testing.T) {
 	}
 }
 
-func setupChannelRoutingTestDB(t *testing.T, dialect string) *gorm.DB {
-	t.Helper()
-	dsn := ""
-	if dialect != "sqlite" {
-		dsn = os.Getenv("TEST_" + strings.ToUpper(dialect) + "_DSN")
-		if dsn == "" {
-			t.Skip("database test DSN not configured")
-		}
-	}
-	previousDB, previousMain, previousLog := model.DB, common.MainDatabaseType(), common.LogDatabaseType()
-	previousPath, previousMaster := common.SQLitePath, common.IsMasterNode
-	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
-	common.SQLitePath, common.IsMasterNode = t.TempDir()+"/routing.db", false
-	common.RedisEnabled = false
-	t.Setenv("SQL_DSN", dsn)
-	require.NoError(t, model.InitDB())
-	database := model.DB
-	// Every table belongs to this run, including when a developer points
-	// a test DSN at a database shared with another test suite.
-	database.Config.NamingStrategy = schema.NamingStrategy{TablePrefix: "endpoint_route_" + common.GetUUID() + "_"}
-	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Task{}))
-	t.Cleanup(func() {
-		for _, table := range []any{&model.Ability{}, &model.Channel{}, &model.Task{}} {
-			require.NoError(t, database.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
-		}
-		common.MemoryCacheEnabled = true
-		model.InitChannelCache()
-		require.NoError(t, database.Migrator().DropTable(&model.Ability{}, &model.Channel{}, &model.Task{}))
-		model.DB = previousDB
-		common.SetDatabaseTypes(previousMain, previousLog)
-		common.SQLitePath, common.IsMasterNode = previousPath, previousMaster
-		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
-		if previousDB != nil {
-			model.InitChannelCache()
-		}
-		sqlDB, err := database.DB()
-		require.NoError(t, err)
-		require.NoError(t, sqlDB.Close())
-	})
-	query := "SELECT version()"
-	if dialect == "sqlite" {
-		query = "SELECT sqlite_version()"
-	}
-	var version string
-	require.NoError(t, database.Raw(query).Scan(&version).Error)
-	t.Logf("database version: %s", version)
-	return database
-}
-
 func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 	require.NoError(t, appI18n.Init())
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
-			database := setupChannelRoutingTestDB(t, dialect)
+			dsn := ""
+			if dialect != "sqlite" {
+				dsn = os.Getenv("TEST_" + strings.ToUpper(dialect) + "_DSN")
+				if dsn == "" {
+					t.Skip("database test DSN not configured")
+				}
+			}
+			previousDB, previousMain, previousLog := model.DB, common.MainDatabaseType(), common.LogDatabaseType()
+			previousPath, previousMaster := common.SQLitePath, common.IsMasterNode
+			previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
+			common.SQLitePath, common.IsMasterNode = t.TempDir()+"/routing.db", false
+			common.RedisEnabled = false
+			t.Setenv("SQL_DSN", dsn)
+			require.NoError(t, model.InitDB())
+			database := model.DB
+			// Every table belongs to this run, including when a developer points
+			// a test DSN at a database shared with another test suite.
+			database.Config.NamingStrategy = schema.NamingStrategy{TablePrefix: "ep_" + common.GetUUID()[:12] + "_"}
+			require.NoError(t, database.AutoMigrate(
+				&model.Channel{}, &model.Ability{}, &model.Task{}, &model.UserModelRoute{},
+				&model.UserModelRouteGroup{}, &model.UserModelRouteExecutionGroup{}, &model.UserModelRouteChannel{},
+			))
+			t.Cleanup(func() {
+				for _, table := range []any{
+					&model.Ability{}, &model.Channel{}, &model.Task{}, &model.UserModelRoute{},
+					&model.UserModelRouteGroup{}, &model.UserModelRouteExecutionGroup{}, &model.UserModelRouteChannel{},
+				} {
+					require.NoError(t, database.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
+				}
+				common.MemoryCacheEnabled = true
+				model.InitChannelCache()
+				require.NoError(t, database.Migrator().DropTable(
+					&model.Ability{}, &model.Channel{}, &model.Task{}, &model.UserModelRoute{},
+					&model.UserModelRouteGroup{}, &model.UserModelRouteExecutionGroup{}, &model.UserModelRouteChannel{},
+				))
+				model.DB = previousDB
+				common.SetDatabaseTypes(previousMain, previousLog)
+				common.SQLitePath, common.IsMasterNode = previousPath, previousMaster
+				common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
+				if previousDB != nil {
+					model.InitChannelCache()
+				}
+				sqlDB, err := database.DB()
+				require.NoError(t, err)
+				require.NoError(t, sqlDB.Close())
+			})
+			query := "SELECT version()"
+			if dialect == "sqlite" {
+				query = "SELECT sqlite_version()"
+			}
+			var version string
+			require.NoError(t, database.Raw(query).Scan(&version).Error)
+			t.Logf("database version: %s", version)
 
 			for _, memoryCache := range []bool{false, true} {
 				t.Run(fmt.Sprintf("memory_cache=%t", memoryCache), func(t *testing.T) {
@@ -2536,7 +2678,10 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 						{name: "rejected shared candidate still allows another plugin", pluginOnly: true, shared: true, decoderRejects: true, pluginPriority: 20, wantPlugin: true},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
-							for _, table := range []any{&model.Ability{}, &model.Channel{}, &model.Task{}} {
+							for _, table := range []any{
+								&model.Ability{}, &model.Channel{}, &model.Task{}, &model.UserModelRoute{},
+								&model.UserModelRouteGroup{}, &model.UserModelRouteExecutionGroup{}, &model.UserModelRouteChannel{},
+							} {
 								require.NoError(t, database.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
 							}
 							key := "channel-route-test"
@@ -2568,7 +2713,7 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 							if tc.pluginType != 0 {
 								plugin.Type = tc.pluginType
 							}
-							plugin.SetSetting(kitdto.ChannelSettings{TaskPluginKey: key})
+							plugin.SetSetting(dto.ChannelSettings{TaskPluginKey: key})
 							if tc.legacy {
 								plugin.Type = constant.ChannelTypeAli
 							}
@@ -2576,7 +2721,7 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 								plugin.ModelMapping = common.GetPointer(`{"friendly-image":"channel-route-model"}`)
 							}
 							if tc.unrelated {
-								plugin.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "unrelated"})
+								plugin.SetSetting(dto.ChannelSettings{TaskPluginKey: "unrelated"})
 							}
 							if tc.wrongGroup {
 								plugin.Group = "another-group"
@@ -2603,7 +2748,7 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 									_, err := jsplugin.DefaultRegistry.Register(alternateSource, jsplugin.Options{})
 									require.NoError(t, err)
 									t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.Unregister(alternateKey)) })
-									alternate.SetSetting(kitdto.ChannelSettings{TaskPluginKey: alternateKey})
+									alternate.SetSetting(dto.ChannelSettings{TaskPluginKey: alternateKey})
 								}
 								channels = append(channels, alternate)
 							}
@@ -3150,4 +3295,51 @@ func TestNativeRouteCredentialRewritesOnlyTheVendorsOwnForm(t *testing.T) {
 			}
 		})
 	}
+}
+
+func setupChannelRoutingTestDB(t *testing.T, dialect string) *gorm.DB {
+	t.Helper()
+	dsn := ""
+	if dialect != "sqlite" {
+		dsn = os.Getenv("TEST_" + strings.ToUpper(dialect) + "_DSN")
+		if dsn == "" {
+			t.Skip("database test DSN not configured")
+		}
+	}
+	previousDB, previousMain, previousLog := model.DB, common.MainDatabaseType(), common.LogDatabaseType()
+	previousPath, previousMaster := common.SQLitePath, common.IsMasterNode
+	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
+	common.SQLitePath, common.IsMasterNode = t.TempDir()+"/routing.db", false
+	common.RedisEnabled = false
+	t.Setenv("SQL_DSN", dsn)
+	require.NoError(t, model.InitDB())
+	database := model.DB
+	database.Config.NamingStrategy = schema.NamingStrategy{TablePrefix: "endpoint_route_" + common.GetUUID() + "_"}
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Task{}))
+	t.Cleanup(func() {
+		for _, table := range []any{&model.Ability{}, &model.Channel{}, &model.Task{}} {
+			require.NoError(t, database.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
+		}
+		common.MemoryCacheEnabled = true
+		model.InitChannelCache()
+		require.NoError(t, database.Migrator().DropTable(&model.Ability{}, &model.Channel{}, &model.Task{}))
+		model.DB = previousDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+		common.SQLitePath, common.IsMasterNode = previousPath, previousMaster
+		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
+		if previousDB != nil {
+			model.InitChannelCache()
+		}
+		sqlDB, err := database.DB()
+		require.NoError(t, err)
+		require.NoError(t, sqlDB.Close())
+	})
+	query := "SELECT version()"
+	if dialect == "sqlite" {
+		query = "SELECT sqlite_version()"
+	}
+	var version string
+	require.NoError(t, database.Raw(query).Scan(&version).Error)
+	t.Logf("database version: %s", version)
+	return database
 }

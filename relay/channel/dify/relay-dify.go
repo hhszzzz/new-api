@@ -2,26 +2,39 @@ package dify
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
 )
+
+const (
+	difyHeartbeatInterval = 15 * time.Second
+	difyStopTimeout       = 5 * time.Second
+)
+
+var difyStreamDrainTimeout = helper.DefaultStreamDrainTimeout
 
 func uploadDifyFile(c *gin.Context, info *relaycommon.RelayInfo, user string, media dto.MediaContent) *DifyFile {
 	uploadUrl := fmt.Sprintf("%s/v1/files/upload", info.ChannelBaseUrl)
@@ -110,8 +123,8 @@ func uploadDifyFile(c *gin.Context, info *relaycommon.RelayInfo, user string, me
 		var result struct {
 			Id string `json:"id"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			common.SysLog(common.LogText("failed to decode response: %s", err.Error()))
+		if err := common.DecodeJson(resp.Body, &result); err != nil {
+			common.SysLog("failed to decode response: " + err.Error())
 			return nil
 		}
 
@@ -135,12 +148,13 @@ func requestOpenAI2Dify(c *gin.Context, info *relaycommon.RelayInfo, request dto
 		user = json.RawMessage(helper.GetResponseID(c))
 	}
 	var stringUser string
-	err := json.Unmarshal(user, &stringUser)
+	err := common.Unmarshal(user, &stringUser)
 	if err != nil {
 		common.SysLog(common.LogText("failed to unmarshal user: %s", err.Error()))
 		stringUser = helper.GetResponseID(c)
 	}
 	difyReq.User = stringUser
+	info.DifyUser = stringUser
 
 	files := make([]DifyFile, 0)
 	var content strings.Builder
@@ -223,57 +237,265 @@ func streamResponseDify2OpenAI(difyResponse DifyChunkChatCompletionResponse) *dt
 	return &response
 }
 
-func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
-	var responseText string
+func difyRequiresSuccessfulWorkflow(info *relaycommon.RelayInfo) bool {
+	return info != nil && info.ChannelMeta != nil && info.ChannelOtherSettings.DifyRequireSuccessfulWorkflow
+}
+
+func newDifyResponseError(code hosttypes.ErrorCode, message string) *hosttypes.NewAPIError {
+	return hosttypes.NewOpenAIError(errors.New(message), code, http.StatusBadGateway)
+}
+
+func stopDifyTask(info *relaycommon.RelayInfo) error {
+	if info == nil || info.ChannelMeta == nil {
+		return errors.New("missing Dify channel metadata")
+	}
+	if info.DifyTaskID == "" {
+		return errors.New("missing Dify task ID")
+	}
+	if info.DifyUser == "" {
+		return errors.New("missing Dify user")
+	}
+
+	body, err := common.Marshal(struct {
+		User string `json:"user"`
+	}{User: info.DifyUser})
+	if err != nil {
+		return fmt.Errorf("marshal Dify stop request: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), difyStopTimeout)
+	defer cancel()
+	stopURL := strings.TrimRight(info.ChannelBaseUrl, "/") + "/v1/chat-messages/" + url.PathEscape(info.DifyTaskID) + "/stop"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, stopURL, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create Dify stop request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+info.ApiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
+	if err != nil {
+		return fmt.Errorf("create Dify stop client: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("send Dify stop request: %w", err)
+	}
+	defer service.CloseResponseBodyGracefully(resp)
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("Dify stop request returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func difyErrorStatus(status any) bool {
+	switch value := status.(type) {
+	case nil:
+		return false
+	case float64:
+		return value < 200 || value >= 300
+	case string:
+		normalized := strings.ToLower(strings.TrimSpace(value))
+		if normalized == "" || normalized == "ok" || normalized == "success" || normalized == "succeeded" {
+			return false
+		}
+		if statusCode, err := strconv.Atoi(normalized); err == nil {
+			return statusCode < 200 || statusCode >= 300
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *hosttypes.NewAPIError) {
+	var responseText strings.Builder
 	usage := &dto.Usage{}
 	var nodeToken int
+	var streamErr *hosttypes.NewAPIError
+	var messageEndSeen bool
+	var workflowFinishedSeen bool
+	var workflowTotalTokens int
+	strictWorkflow := difyRequiresSuccessfulWorkflow(info)
 	helper.SetEventStreamHeaders(c)
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	helper.StreamScannerHandlerWithOptions(c, resp, info, helper.StreamScannerOptions{
+		PingInterval: difyHeartbeatInterval,
+		DrainTimeout: difyStreamDrainTimeout,
+		OnClientGone: func() {
+			if info.DifyTaskID == "" {
+				logger.LogWarn(c, "cannot stop Dify task after client disconnect: task_id was not received")
+				return
+			}
+			if err := stopDifyTask(info); err != nil {
+				logger.LogWarn(c, fmt.Sprintf("failed to stop Dify task %s after client disconnect: %v", info.DifyTaskID, err))
+				return
+			}
+			logger.LogInfo(c, fmt.Sprintf("stopped Dify task %s after client disconnect", info.DifyTaskID))
+		},
+	}, func(data string, sr *helper.StreamResult) {
 		var difyResponse DifyChunkChatCompletionResponse
-		if err := json.Unmarshal([]byte(data), &difyResponse); err != nil {
-			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
-			sr.Error(err)
+		if err := common.Unmarshal([]byte(data), &difyResponse); err != nil {
+			common.SysLog("error unmarshalling stream response: " + err.Error())
+			streamErr = newDifyResponseError(hosttypes.ErrorCodeBadResponse, "invalid Dify stream event")
+			info.StreamStatus.MarkTerminalFailure(streamErr)
+			sr.Stop(err)
 			return
 		}
-		if difyResponse.Event == "message_end" {
+		if difyResponse.TaskId != "" {
+			info.DifyTaskID = difyResponse.TaskId
+		}
+		if difyResponse.WorkflowRunId != "" {
+			info.DifyWorkflowRunID = difyResponse.WorkflowRunId
+		} else if strings.HasPrefix(difyResponse.Event, "workflow_") && difyResponse.Data.Id != "" {
+			info.DifyWorkflowRunID = difyResponse.Data.Id
+		}
+		switch difyResponse.Event {
+		case "workflow_finished":
+			workflowFinishedSeen = true
+			workflowTotalTokens = difyResponse.Data.TotalTokens
+			info.DifyWorkflowStatus = strings.ToLower(strings.TrimSpace(difyResponse.Data.Status))
+			if info.DifyWorkflowStatus != "succeeded" {
+				streamErr = newDifyResponseError(
+					hosttypes.ErrorCodeBadResponse,
+					fmt.Sprintf("Dify workflow finished with status %q", info.DifyWorkflowStatus),
+				)
+				info.StreamStatus.MarkTerminalFailure(streamErr)
+				sr.Stop(streamErr)
+				return
+			}
+			if strictWorkflow && messageEndSeen {
+				sr.Done()
+			}
+		case "message_end":
 			usage = &difyResponse.MetaData.Usage
-			sr.Done()
+			messageEndSeen = true
+			if usage.TotalTokens > 0 {
+				info.StreamStatus.MarkUsageComplete()
+			}
+			if !strictWorkflow || workflowFinishedSeen {
+				sr.Done()
+			}
 			return
-		} else if difyResponse.Event == "error" {
-			sr.Stop(fmt.Errorf("dify error event"))
+		case "error":
+			if info.DifyWorkflowStatus == "" {
+				info.DifyWorkflowStatus = "error"
+			}
+			message := strings.TrimSpace(difyResponse.Message)
+			if message == "" {
+				message = strings.TrimSpace(difyResponse.Data.Error)
+			}
+			if message == "" {
+				message = "Dify returned an error event"
+			}
+			streamErr = newDifyResponseError(hosttypes.ErrorCodeBadResponse, message)
+			info.StreamStatus.MarkTerminalFailure(streamErr)
+			sr.Stop(streamErr)
 			return
 		}
 		openaiResponse := *streamResponseDify2OpenAI(difyResponse)
 		if len(openaiResponse.Choices) != 0 {
-			responseText += openaiResponse.Choices[0].Delta.GetContentString()
+			content := openaiResponse.Choices[0].Delta.GetContentString()
+			responseText.WriteString(content)
+			if content != "" || openaiResponse.Choices[0].Delta.ReasoningContent != nil {
+				info.StreamStatus.MarkSemanticOutput()
+			}
 			if openaiResponse.Choices[0].Delta.ReasoningContent != nil {
 				nodeToken += 1
 			}
 		}
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
-			sr.Error(err)
+			streamErr = newDifyResponseError(hosttypes.ErrorCodeBadResponse, "failed to write Dify stream response")
+			info.StreamStatus.MarkWriteError(err)
+			sr.Stop(err)
 		}
 	})
-	helper.Done(c)
+	if info.StreamStatus != nil && info.StreamStatus.IsClientGone() && !info.StreamStatus.HasTerminalDelivered() {
+		_, endErr := info.StreamStatus.EndState()
+		if endErr == nil {
+			endErr = context.Canceled
+		}
+		// 客户端主动断开不是渠道故障：跳过重试、不记用户错误日志，
+		// 避免污染渠道健康度或触发自动禁用。499 即 nginx 的 client closed request。
+		return nil, hosttypes.NewOpenAIError(
+			fmt.Errorf("client disconnected before Dify stream completed: %w", endErr),
+			hosttypes.ErrorCodeClientDisconnected,
+			499,
+			hosttypes.ErrOptionWithSkipRetry(),
+			hosttypes.ErrOptionWithNoRecordErrorLog(),
+		)
+	}
+	if streamErr != nil {
+		return nil, streamErr
+	}
+	if !messageEndSeen {
+		streamErr = newDifyResponseError(hosttypes.ErrorCodeBadResponse, "Dify stream ended without message_end")
+		info.StreamStatus.MarkTerminalFailure(streamErr)
+		return nil, streamErr
+	}
+	if info.StreamStatus == nil || !info.StreamStatus.IsNormalEnd() || info.StreamStatus.HasErrors() {
+		streamErr = newDifyResponseError(hosttypes.ErrorCodeBadResponse, "Dify stream terminated abnormally")
+		if info.StreamStatus != nil {
+			info.StreamStatus.MarkTerminalFailure(streamErr)
+		}
+		return nil, streamErr
+	}
+	if strictWorkflow && !workflowFinishedSeen {
+		streamErr = newDifyResponseError(hosttypes.ErrorCodeBadResponse, "Dify stream ended without workflow_finished")
+		info.StreamStatus.MarkTerminalFailure(streamErr)
+		return nil, streamErr
+	}
+	if strings.TrimSpace(responseText.String()) == "" {
+		streamErr = newDifyResponseError(hosttypes.ErrorCodeEmptyResponse, "Dify workflow returned an empty response")
+		info.StreamStatus.MarkTerminalFailure(streamErr)
+		return nil, streamErr
+	}
+	if usage.TotalTokens <= 0 || strictWorkflow && workflowTotalTokens <= 0 {
+		streamErr = newDifyResponseError(hosttypes.ErrorCodeBadResponse, "Dify stream returned zero token usage")
+		info.StreamStatus.MarkTerminalFailure(streamErr)
+		return nil, streamErr
+	}
+	info.StreamStatus.MarkTerminalSuccess()
+	if err := helper.Done(c); err != nil {
+		info.StreamStatus.MarkWriteError(err)
+		streamErr = newDifyResponseError(hosttypes.ErrorCodeBadResponse, "failed to finish Dify stream response")
+		return nil, streamErr
+	}
+	info.StreamStatus.MarkTerminalDelivered()
 	if usage.TotalTokens == 0 {
-		usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
+		usage = service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 	}
 	usage.CompletionTokens += nodeToken
 	return usage, nil
 }
 
-func difyHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+func difyHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *hosttypes.NewAPIError) {
 	var difyResponse DifyChatCompletionResponse
 	responseBody, err := io.ReadAll(resp.Body)
 
 	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
+		return nil, hosttypes.NewError(err, hosttypes.ErrorCodeBadResponseBody)
 	}
 	service.CloseResponseBodyGracefully(resp)
-	err = json.Unmarshal(responseBody, &difyResponse)
+	err = common.Unmarshal(responseBody, &difyResponse)
 	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
+		return nil, hosttypes.NewError(err, hosttypes.ErrorCodeBadResponseBody)
+	}
+	if strings.EqualFold(difyResponse.Event, "error") || difyResponse.Code != "" || difyErrorStatus(difyResponse.Status) ||
+		(difyResponse.Message != "" && difyResponse.ConversationId == "" && difyResponse.Answer == "") {
+		message := strings.TrimSpace(difyResponse.Message)
+		if message == "" {
+			message = "Dify returned an error response"
+		}
+		return nil, newDifyResponseError(hosttypes.ErrorCodeBadResponse, message)
+	}
+	if difyRequiresSuccessfulWorkflow(info) {
+		if strings.TrimSpace(difyResponse.Answer) == "" {
+			return nil, newDifyResponseError(hosttypes.ErrorCodeEmptyResponse, "Dify workflow returned an empty response")
+		}
+		if difyResponse.MetaData.Usage.TotalTokens <= 0 {
+			return nil, newDifyResponseError(hosttypes.ErrorCodeBadResponse, "Dify workflow returned zero token usage")
+		}
 	}
 	fullTextResponse := dto.OpenAITextResponse{
 		Id:      difyResponse.ConversationId,
@@ -290,12 +512,12 @@ func difyHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respons
 		FinishReason: "stop",
 	}
 	fullTextResponse.Choices = append(fullTextResponse.Choices, choice)
-	jsonResponse, err := json.Marshal(fullTextResponse)
+	jsonResponse, err := common.Marshal(fullTextResponse)
 	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
+		return nil, hosttypes.NewError(err, hosttypes.ErrorCodeBadResponseBody)
 	}
-	c.Writer.Header().Set("Content-Type", "application/json")
-	c.Writer.WriteHeader(resp.StatusCode)
-	c.Writer.Write(jsonResponse)
+	if err := service.IOCopyBytesGracefully(c, resp, jsonResponse); err != nil {
+		return nil, hosttypes.NewError(err, hosttypes.ErrorCodeBadResponseBody)
+	}
 	return &difyResponse.MetaData.Usage, nil
 }

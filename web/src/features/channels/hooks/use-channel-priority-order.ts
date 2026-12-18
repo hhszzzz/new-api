@@ -215,6 +215,7 @@ export function useChannelPriorityOrder(props: {
   }
 
   useEffect(() => {
+    // eslint-disable-next-line react/set-state-in-effect -- Cancel a pointer gesture when its view scope changes.
     cancel()
     // View/filter/page changes cancel a pending gesture, but not an in-flight save.
   }, [props.scope, props.enabled, cancel])

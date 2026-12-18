@@ -9,7 +9,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -48,25 +47,28 @@ func TestAttachQuotaSaturationNestsUnderAdminInfo(t *testing.T) {
 }
 
 func TestCalcViolationFeeQuotaSaturates(t *testing.T) {
-	oldQuotaPerUnit := common.QuotaPerUnit
-	common.QuotaPerUnit = 500_000
-	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
+	require.NoError(t, common.SetQuotaPerUnit(500_000))
+	t.Cleanup(func() { require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit)) })
 
-	require.Equal(t, common.MaxQuota, calcViolationFeeQuota(1e20, 1))
+	quota, clamp := calcViolationFeeQuota(1e20, 1)
+	require.Equal(t, common.MaxQuota, quota)
+	require.NotNil(t, clamp)
 }
 
 func TestCalcOpenRouterCacheCreateTokensDoesNotWrap(t *testing.T) {
-	oldQuotaPerUnit := common.QuotaPerUnit
-	common.QuotaPerUnit = 500_000
-	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+	oldQuotaPerUnit := common.GetQuotaPerUnit()
+	require.NoError(t, common.SetQuotaPerUnit(500_000))
+	t.Cleanup(func() { require.NoError(t, common.SetQuotaPerUnit(oldQuotaPerUnit)) })
 
-	got := CalcOpenRouterCacheCreateTokens(dto.Usage{Cost: math.Inf(1)}, hosttypes.PriceData{
+	got, clamp := CalcOpenRouterCacheCreateTokens(dto.Usage{Cost: math.Inf(1)}, hosttypes.PriceData{
 		ModelRatio:         1,
 		CacheCreationRatio: 2,
 		CacheRatio:         1,
 		CompletionRatio:    1,
 	})
-	require.Equal(t, -1, got)
+	require.Equal(t, common.MaxQuota, got)
+	require.NotNil(t, clamp)
 }
 
 // TestAttachQuotaSaturationPreservesExistingAdminInfo verifies the marker is
@@ -117,7 +119,7 @@ func TestPreConsumeBillingRejectsSaturatedQuotaBeforeDeduction(t *testing.T) {
 	apiErr := PreConsumeBilling(c, common.MaxQuota, info)
 
 	require.NotNil(t, apiErr)
-	require.Equal(t, types.ErrorCodeModelPriceError, apiErr.GetErrorCode())
+	require.Equal(t, hosttypes.ErrorCodeModelPriceError, apiErr.GetErrorCode())
 	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 	require.Same(t, info.QuotaClamp, apiErr.Err)
 	var clamp *common.QuotaClamp
@@ -134,7 +136,7 @@ func TestPreConsumeBillingRejectsNegativeQuotaBeforeDeduction(t *testing.T) {
 	apiErr := PreConsumeBilling(c, -1, info)
 
 	require.NotNil(t, apiErr)
-	require.Equal(t, types.ErrorCodeModelPriceError, apiErr.GetErrorCode())
+	require.Equal(t, hosttypes.ErrorCodeModelPriceError, apiErr.GetErrorCode())
 	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 	require.Nil(t, info.Billing)
 }

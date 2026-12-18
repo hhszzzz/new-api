@@ -21,17 +21,36 @@ func SessionCookieOriginGuard() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		origin, ok := requestBrowserOrigin(c.Request)
-		if !ok || !isAllowedSessionOrigin(c.Request, origin) {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-				"success": false,
-				"code":    "AUTH_ORIGIN_FORBIDDEN",
-				"message": "request origin is not allowed",
-			})
+		if !requireBrowserOrigin(c) {
 			return
 		}
 		c.Next()
 	}
+}
+
+// BrowserOriginGuard protects browser login flows that issue a new session.
+// Unlike SessionCookieOriginGuard it always validates the source, including in
+// insecure local development mode where Secure cookies are unavailable.
+func BrowserOriginGuard() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !requireBrowserOrigin(c) {
+			return
+		}
+		c.Next()
+	}
+}
+
+func requireBrowserOrigin(c *gin.Context) bool {
+	origin, ok := requestBrowserOrigin(c.Request)
+	if ok && isAllowedSessionOrigin(c.Request, origin) {
+		return true
+	}
+	c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+		"success": false,
+		"code":    "AUTH_ORIGIN_FORBIDDEN",
+		"message": "request origin is not allowed",
+	})
+	return false
 }
 
 func requestBrowserOrigin(request *http.Request) (string, bool) {

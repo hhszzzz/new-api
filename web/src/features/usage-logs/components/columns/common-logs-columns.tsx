@@ -17,13 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { ColumnDef } from '@tanstack/react-table'
-import { GitBranch, Sparkles, KeyRound } from 'lucide-react'
+import { KeyRound, Route, Sparkles } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { Button } from '@/components/ui/button'
 import {
   Popover,
   PopoverContent,
@@ -37,6 +38,7 @@ import {
 } from '@/components/ui/tooltip'
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import {
+  localizedTierLabel,
   normalizeTierLabel,
   parseTaskTiersFromExpr,
 } from '@/features/pricing/lib/billing-expr'
@@ -56,16 +58,18 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 import { LOG_TYPE_ALL_VALUE } from '../../constants'
 import type { UsageLog } from '../../data/schema'
 import {
-  formatModelName,
   decodeBillingExprB64,
   getTieredBillingSummary,
   hasAnyCacheTokens,
   parseLogOther,
   isViolationFeeLog,
-  logTokenName,
+  resolveLogTimingMetrics,
   renderAuditContent,
   renderLogContent,
+  logTokenName,
+  uncachedInputTokens,
 } from '../../lib/format'
+import { formatModelName } from '../../lib/model-route'
 import {
   isDisplayableLogType,
   isTimingLogType,
@@ -76,6 +80,7 @@ import type { LogOtherData } from '../../types'
 import { DetailsDialog } from '../dialogs/details-dialog'
 import { LogCostDisplay } from '../log-cost-display'
 import { ModelBadge } from '../model-badge'
+import { ProtocolTranslationBadge } from '../protocol-translation-badge'
 import { RequestPluginLogMarker } from '../request-plugin-record'
 import { TimingMetricsCell, StreamTpsCell } from '../timing-metrics-cell'
 import { useUsageLogsContext } from '../usage-logs-provider'
@@ -104,7 +109,7 @@ function getGroupRatio(other: LogOtherData | null): number | null {
   }
 
   const groupRatio = other?.group_ratio
-  if (groupRatio != null && groupRatio !== 1 && Number.isFinite(groupRatio)) {
+  if (groupRatio != null && Number.isFinite(groupRatio)) {
     return groupRatio
   }
 
@@ -169,6 +174,11 @@ function buildTypeDetailSegments(
 
   if (!other) return []
 
+  // Billing tier labels (peak/off_peak/standard) ship in English; surface
+  // them through the tier translation keys so list previews localize too.
+  const tierLabel = (label: string | undefined | null) =>
+    localizedTierLabel(label, t)
+
   const segments: DetailSegment[] = []
 
   const priceOpts = { digitsLarge: 4, digitsSmall: 6, abbreviate: false }
@@ -207,7 +217,7 @@ function buildTypeDetailSegments(
         )
       }
       segments.push({
-        text: `${tier.label || t('Default')} · ${prices.join(' · ')}`,
+        text: `${tierLabel(tier.label)} · ${prices.join(' · ')}`,
       })
     } else {
       segments.push({
@@ -221,9 +231,9 @@ function buildTypeDetailSegments(
         .filter((entry) => ['inputPrice', 'outputPrice'].includes(entry.field))
         .map((entry) => formatPriceCompact(entry.price))
       if (baseEntries.length > 0) {
-        const tierLabel = tieredSummary.tier.label || t('Default')
+        const label = tierLabel(tieredSummary.tier.label)
         segments.push({
-          text: `${tierLabel} · ${formatPriceList(baseEntries, true)}`,
+          text: `${label} · ${formatPriceList(baseEntries, true)}`,
         })
       }
 
@@ -260,7 +270,7 @@ function buildTypeDetailSegments(
         )
         .map((entry) =>
           entry.unit
-            ? `${tieredSummary.tier.label || t('Default')} · ${t(entry.shortLabel)} ${formatPriceCompact(entry.price)}/${t(entry.unit)}`
+            ? `${tierLabel(tieredSummary.tier.label)} · ${t(entry.shortLabel)} ${formatPriceCompact(entry.price)}/${t(entry.unit)}`
             : `${t(entry.shortLabel)} ${formatPrice(entry.price)}`
         )
       if (otherEntries.length > 0) {
@@ -350,12 +360,14 @@ function buildTypeDetailSegments(
 }
 
 export function useCommonLogsColumns(
-  isAdmin: boolean,
+  isAdminView: boolean,
   isRoot: boolean,
+  canViewModelRoute: boolean,
   showBillingSource = false
 ): ColumnDef<UsageLog>[] {
   const { t } = useTranslation()
   const currency = useSystemConfigStore((state) => state.config.currency)
+  const [openDetailsLogId, setOpenDetailsLogId] = useState<number | null>(null)
   return useMemo(() => {
     const columns: ColumnDef<UsageLog>[] = [
       {
@@ -391,7 +403,7 @@ export function useCommonLogsColumns(
       },
     ]
 
-    if (isAdmin) {
+    if (isAdminView) {
       columns.push(
         {
           id: 'channel',
@@ -408,8 +420,12 @@ export function useCommonLogsColumns(
             if (!isDisplayableLogType(log.type)) return null
 
             const other = parseLogOther(log.other)
+            const adminInfo = other?.admin_info
             const affinity = other?.admin_info?.channel_affinity
-            const rawUseChannel = other?.admin_info?.use_channel ?? []
+            const rawUseChannel =
+              other?.admin_info?.retry_chain ??
+              other?.admin_info?.use_channel ??
+              []
             const useChannel = Array.isArray(rawUseChannel)
               ? rawUseChannel.map(String).filter(Boolean)
               : []
@@ -417,11 +433,27 @@ export function useCommonLogsColumns(
             const channelChain = hasRetryChain
               ? useChannel.join(' → ')
               : undefined
-            const channelDisplay = log.channel_name
-              ? `${log.channel_name} #${log.channel}`
-              : `#${log.channel}`
+            const surfaceChannelName =
+              adminInfo?.surface_channel_name ||
+              adminInfo?.aggregate_name ||
+              log.channel_name ||
+              `#${log.channel}`
+            const actualChannelName =
+              adminInfo?.actual_channel_name || log.channel_name
+            const hasChannelName = Boolean(
+              adminInfo?.surface_channel_name ||
+              adminInfo?.aggregate_name ||
+              log.channel_name
+            )
             const channelIdDisplay = `#${log.channel}`
-            const channelName = sensitiveVisible ? log.channel_name : '••••'
+            const actualChannelIdDisplay = `#${
+              adminInfo?.actual_channel_id || log.channel
+            }`
+            const hasChannelRoute =
+              hasRetryChain ||
+              Boolean(
+                actualChannelName && actualChannelName !== surfaceChannelName
+              )
             const multiKeyIndex = other?.admin_info?.multi_key_index
             const showMultiKeyIndex =
               other?.admin_info?.is_multi_key === true &&
@@ -429,127 +461,151 @@ export function useCommonLogsColumns(
               Number.isFinite(multiKeyIndex)
 
             return (
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <div className='flex max-w-[160px] flex-col gap-0.5' />
-                    }
-                  >
-                    <div className='relative inline-flex w-fit items-center gap-1'>
-                      <StatusBadge
-                        label={channelIdDisplay}
-                        autoColor={String(log.channel)}
-                        copyText={String(log.channel)}
-                        size='sm'
-                        showDot={false}
-                        className='font-mono'
-                      />
-                      {showMultiKeyIndex && (
+              <div className='flex max-w-[190px] flex-col'>
+                <div className='relative inline-flex w-fit max-w-full items-center gap-1'>
+                  {hasChannelRoute ? (
+                    <Popover>
+                      <PopoverTrigger
+                        render={
+                          <button
+                            type='button'
+                            className='focus-visible:ring-ring inline-flex max-w-full min-w-0 items-center gap-1 rounded-md text-left transition-opacity hover:opacity-80 focus-visible:ring-2 focus-visible:outline-none'
+                            aria-label={
+                              sensitiveVisible
+                                ? surfaceChannelName
+                                : channelIdDisplay
+                            }
+                            onClick={(event) => event.stopPropagation()}
+                          />
+                        }
+                      >
                         <StatusBadge
-                          label={String(multiKeyIndex)}
+                          label={channelIdDisplay}
+                          autoColor={String(log.channel)}
                           size='sm'
                           showDot={false}
                           copyable={false}
-                          variant='neutral'
-                          className='h-5 min-w-5 justify-center rounded-full px-1 font-mono text-xs'
-                          aria-label={`${t('Key')} ${multiKeyIndex}`}
+                          className='font-mono'
                         />
-                      )}
-                      {hasRetryChain && (
-                        <Popover>
-                          <PopoverTrigger
-                            render={
-                              <button
-                                type='button'
-                                className='text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex size-5 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none'
-                                aria-label={t('Retry Chain')}
-                                onClick={(e) => e.stopPropagation()}
+                        <Route
+                          className='text-muted-foreground size-3.5 shrink-0'
+                          aria-hidden='true'
+                        />
+                      </PopoverTrigger>
+                      <PopoverContent side='top' align='start' className='w-72'>
+                        <div className='space-y-2 text-xs'>
+                          <div className='flex items-center justify-between gap-3'>
+                            <span className='text-muted-foreground'>
+                              {t('Surface Channel')}
+                            </span>
+                            <span className='text-right font-mono font-medium break-all'>
+                              {sensitiveVisible
+                                ? surfaceChannelName
+                                : channelIdDisplay}
+                            </span>
+                          </div>
+                          <div
+                            data-testid='actual-channel-row'
+                            className='grid grid-cols-[max-content_minmax(0,1fr)] items-center gap-3'
+                          >
+                            <span className='text-muted-foreground'>
+                              {t('Actual Channel')}
+                            </span>
+                            <div className='flex min-w-0 flex-col items-end gap-1 justify-self-end'>
+                              <StatusBadge
+                                data-testid='actual-channel-id'
+                                label={actualChannelIdDisplay}
+                                autoColor={String(
+                                  adminInfo?.actual_channel_id || log.channel
+                                )}
+                                copyText={String(
+                                  adminInfo?.actual_channel_id || log.channel
+                                )}
+                                size='sm'
+                                showDot={false}
+                                className='h-4 px-1 font-mono !text-[11px]'
                               />
-                            }
-                          >
-                            <GitBranch
-                              className='size-3.5 text-amber-500'
-                              aria-hidden='true'
-                            />
-                          </PopoverTrigger>
-                          <PopoverContent
-                            side='top'
-                            align='start'
-                            className='w-64 text-xs'
-                          >
-                            <div className='flex flex-col gap-1'>
-                              <p className='font-medium'>{t('Retry Chain')}</p>
-                              <p className='text-muted-foreground font-mono break-all'>
-                                {channelChain}
-                              </p>
+                              {sensitiveVisible && (
+                                <span className='text-right font-medium break-all'>
+                                  {actualChannelName || '-'}
+                                </span>
+                              )}
                             </div>
-                          </PopoverContent>
-                        </Popover>
-                      )}
-                      {affinity && (
-                        <button
-                          type='button'
-                          className='absolute -top-1 -right-1 leading-none text-amber-500'
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            setAffinityTarget({
-                              rule_name: affinity.rule_name || '',
-                              using_group:
-                                affinity.using_group ||
-                                affinity.selected_group ||
-                                '',
-                              key_hint: affinity.key_hint || '',
-                              key_fp: affinity.key_fp || '',
-                            })
-                            setAffinityDialogOpen(true)
-                          }}
-                        >
-                          <Sparkles className='size-3 fill-current' />
-                        </button>
-                      )}
-                    </div>
-                    {log.channel_name && (
-                      <span className='text-muted-foreground/70 truncate [font-family:var(--font-body)] !text-xs'>
-                        {channelName}
-                      </span>
-                    )}
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    <div className='space-y-1'>
-                      <p>
-                        {sensitiveVisible ? channelDisplay : channelIdDisplay}
-                      </p>
-                      {channelChain && (
-                        <p className='text-muted-foreground text-xs'>
-                          {t('Chain')}: {channelChain}
-                        </p>
-                      )}
-                      {showMultiKeyIndex && (
-                        <p className='text-muted-foreground text-xs'>
-                          {t('Key')}: {multiKeyIndex}
-                        </p>
-                      )}
-                      {affinity && (
-                        <div className='border-t pt-1 text-xs'>
-                          <p className='font-medium'>{t('Channel Affinity')}</p>
-                          <p>
-                            {t('Rule')}: {affinity.rule_name || '-'}
-                          </p>
-                          <p>
-                            {t('Group')}:{' '}
-                            {sensitiveVisible
-                              ? affinity.using_group ||
-                                affinity.selected_group ||
-                                '-'
-                              : '••••'}
-                          </p>
+                          </div>
+                          {channelChain && (
+                            <div className='flex items-start justify-between gap-3'>
+                              <span className='text-muted-foreground'>
+                                {t('Retry Chain')}
+                              </span>
+                              <span className='text-right font-mono break-all'>
+                                {channelChain}
+                              </span>
+                            </div>
+                          )}
+                          {showMultiKeyIndex && (
+                            <div className='flex items-start justify-between gap-3'>
+                              <span className='text-muted-foreground'>
+                                {t('Key')}
+                              </span>
+                              <span className='font-mono'>{multiKeyIndex}</span>
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
+                      </PopoverContent>
+                    </Popover>
+                  ) : (
+                    <StatusBadge
+                      label={channelIdDisplay}
+                      autoColor={String(log.channel)}
+                      copyText={String(log.channel)}
+                      size='sm'
+                      showDot={false}
+                      className='font-mono'
+                    />
+                  )}
+                  {showMultiKeyIndex && (
+                    <StatusBadge
+                      label={String(multiKeyIndex)}
+                      size='sm'
+                      showDot={false}
+                      copyable={false}
+                      variant='neutral'
+                      className='h-5 min-w-5 justify-center rounded-full px-1 font-mono text-xs'
+                      aria-label={`${t('Key')} ${multiKeyIndex}`}
+                    />
+                  )}
+                  {affinity && (
+                    <button
+                      type='button'
+                      className='absolute -top-1 -right-1 leading-none text-amber-500'
+                      aria-label={t('Channel Affinity')}
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        setAffinityTarget({
+                          rule_name: affinity.rule_name || '',
+                          using_group:
+                            affinity.using_group ||
+                            affinity.selected_group ||
+                            '',
+                          key_hint: affinity.key_hint || '',
+                          key_fp: affinity.key_fp || '',
+                        })
+                        setAffinityDialogOpen(true)
+                      }}
+                    >
+                      <Sparkles
+                        className='size-3 fill-current'
+                        aria-hidden='true'
+                      />
+                    </button>
+                  )}
+                </div>
+                {hasChannelName && (
+                  <span className='text-muted-foreground/70 truncate [font-family:var(--font-body)] text-xs'>
+                    {sensitiveVisible ? surfaceChannelName : '••••'}
+                  </span>
+                )}
+              </div>
             )
           },
         },
@@ -614,6 +670,75 @@ export function useCommonLogsColumns(
         }
       )
     }
+
+    columns.push(
+      {
+        id: 'client',
+        header: t('Client'),
+        accessorFn: (row) =>
+          parseLogOther(row.other)?.diagnostics?.client ?? '',
+        cell: ({ row }) => {
+          const client = parseLogOther(row.original.other)?.diagnostics?.client
+          return client ? (
+            <StatusBadge
+              label={client}
+              variant='neutral'
+              size='sm'
+              copyable={false}
+            />
+          ) : (
+            <span className='text-muted-foreground'>—</span>
+          )
+        },
+        size: 130,
+      },
+      {
+        id: 'protocol',
+        header: t('Protocol'),
+        accessorFn: (row) =>
+          parseLogOther(row.other)?.diagnostics?.request_protocol ?? '',
+        cell: ({ row }) => {
+          const other = parseLogOther(row.original.other)
+          const diagnostics = other?.diagnostics
+          const requestProtocol = diagnostics?.request_protocol
+          const upstreamProtocol = isAdminView
+            ? (other?.admin_info?.upstream_protocol ??
+              diagnostics?.upstream_protocol)
+            : undefined
+          if (!requestProtocol && !upstreamProtocol) {
+            return <span className='text-muted-foreground'>—</span>
+          }
+          return (
+            <div className='flex flex-col text-xs'>
+              <span>{requestProtocol || '—'}</span>
+              {upstreamProtocol && upstreamProtocol !== requestProtocol && (
+                <span className='text-muted-foreground'>
+                  → {upstreamProtocol}
+                </span>
+              )}
+            </div>
+          )
+        },
+        size: 150,
+      },
+      {
+        id: 'ip',
+        header: t('IP Address'),
+        accessorFn: (row) =>
+          row.ip || parseLogOther(row.other)?.diagnostics?.ip || '',
+        cell: ({ row }) => {
+          const ip =
+            row.original.ip ||
+            parseLogOther(row.original.other)?.diagnostics?.ip
+          return ip ? (
+            <span className='font-mono text-xs'>{ip}</span>
+          ) : (
+            <span className='text-muted-foreground'>—</span>
+          )
+        },
+        size: 150,
+      }
+    )
 
     columns.push({
       accessorKey: 'token_name',
@@ -684,16 +809,24 @@ export function useCommonLogsColumns(
         cell: function ModelCell({ row }) {
           const log = row.original
           if (!isDisplayableLogType(log.type)) return null
-
-          const modelInfo = formatModelName(log)
-          const requestPlugins = parseLogOther(log.other)?.request_plugins
-
+          const other = parseLogOther(log.other)
+          const modelInfo = formatModelName(
+            log.model_name,
+            other,
+            canViewModelRoute
+          )
+          const requestPlugins = other?.request_plugins
           return (
-            <div className='flex w-fit flex-col gap-0.5'>
+            <div className='flex w-fit flex-col items-start gap-0.5'>
               <ModelBadge
                 modelName={modelInfo.name}
                 actualModel={modelInfo.actualModel}
                 responseModel={modelInfo.responseModel}
+              />
+              <ProtocolTranslationBadge
+                logType={log.type}
+                other={other}
+                isAdminView={isAdminView}
               />
               {requestPlugins?.length ? (
                 <RequestPluginLogMarker items={requestPlugins} />
@@ -705,33 +838,37 @@ export function useCommonLogsColumns(
       },
       {
         accessorKey: 'is_stream',
-        header: t('Stream'),
+        header: t('Connection Type'),
         cell: ({ row }) => {
           const log = row.original
           if (!isTimingLogType(log.type)) return null
 
           const useTime = row.getValue('use_time') as number
           const other = parseLogOther(log.other)
-          const tokensPerSecond =
-            useTime > 0 && log.completion_tokens > 0
-              ? log.completion_tokens / useTime
-              : null
+          const timing = resolveLogTimingMetrics({
+            other,
+            useTimeSeconds: useTime,
+            completionTokens: log.completion_tokens,
+            isStream: log.is_stream,
+            requestId: log.request_id,
+          })
 
           return (
             <StreamTpsCell
-              isStream={log.is_stream}
+              isStream={timing.isStreaming}
+              transport={timing.transport}
+              tokensPerSecond={timing.tokensPerSecond}
               isTask={other?.is_task === true}
               isSyncTask={other?.task_sync === true}
-              tokensPerSecond={tokensPerSecond}
               streamStatus={other?.stream_status}
             />
           )
         },
-        meta: { label: t('Stream') },
+        meta: { label: t('Connection Type') },
       },
       {
         accessorKey: 'prompt_tokens',
-        header: t('Tokens', { context: 'usage' }),
+        header: t('Tokens'),
         cell: ({ row }) => {
           const log = row.original
           if (!isDisplayableLogType(log.type)) return null
@@ -755,8 +892,12 @@ export function useCommonLogsColumns(
           return (
             <div className='flex flex-col gap-0.5'>
               <span className='font-mono text-xs font-medium tabular-nums'>
-                {promptTokens.toLocaleString()} /{' '}
-                {completionTokens.toLocaleString()}
+                {uncachedInputTokens(
+                  promptTokens,
+                  cacheReadTokens,
+                  cacheWriteTokens
+                ).toLocaleString()}{' '}
+                / {completionTokens.toLocaleString()}
               </span>
               {(cacheReadTokens > 0 || cacheWriteTokens > 0) && (
                 <div className='flex items-center gap-1 text-[11px]'>
@@ -804,13 +945,20 @@ export function useCommonLogsColumns(
 
           const useTime = row.getValue('use_time') as number
           const other = parseLogOther(log.other)
+          const timing = resolveLogTimingMetrics({
+            other,
+            useTimeSeconds: useTime,
+            completionTokens: log.completion_tokens,
+            isStream: log.is_stream,
+            requestId: log.request_id,
+          })
 
           return (
             <TimingMetricsCell
-              useTimeSec={useTime}
+              useTimeSec={timing.durationSeconds}
               completionTokens={log.completion_tokens}
               frtMs={other?.frt}
-              isStream={log.is_stream}
+              isStream={timing.isStreaming}
             />
           )
         },
@@ -819,84 +967,19 @@ export function useCommonLogsColumns(
       {
         accessorKey: 'content',
         header: t('Details'),
-        cell: function DetailsCell({ row }) {
-          const { t, i18n } = useTranslation()
-          const [dialogOpen, setDialogOpen] = useState(false)
+        cell: ({ row }) => {
           const log = row.original
-          const other = parseLogOther(log.other)
-
-          const pricingData = usePricingData(
-            log.type === 2 &&
-              other?.is_task === true &&
-              other.billing_mode === 'tiered_expr'
-          )
-          const usageSchema = pluginUsageSchema(
-            pricingData.models.find(
-              (model) => model.model_name === log.model_name
-            ),
-            other?.admin_info?.task_plugin?.key
-          )
-          const segments = buildDetailSegments(
-            log,
-            other,
-            t,
-            isAdmin,
-            i18n.language,
-            usageSchema
-          )
-          const primary = segments[0]
-          const hasMore = segments.length > 1
-          let primaryTextClass = 'text-foreground'
-          if (primary?.muted) {
-            primaryTextClass = 'text-muted-foreground/60'
-          } else if (primary?.danger) {
-            primaryTextClass = 'text-red-600 dark:text-red-400'
-          }
-          let detailPreview = (
-            <span className='text-muted-foreground/40'>—</span>
-          )
-          if (primary) {
-            detailPreview = (
-              <span
-                className={cn(
-                  'truncate leading-snug group-hover:underline',
-                  primaryTextClass
-                )}
-              >
-                {primary.text}
-                {hasMore && (
-                  <span className='text-muted-foreground/40 ml-0.5'>
-                    +{segments.length - 1}
-                  </span>
-                )}
-              </span>
-            )
-          } else if (log.content) {
-            detailPreview = (
-              <span className='text-muted-foreground truncate group-hover:underline'>
-                {renderLogContent(other, t) ?? log.content}
-              </span>
-            )
-          }
-
           return (
-            <>
-              <button
-                type='button'
-                className='group flex max-w-[200px] items-center gap-1 text-left text-xs'
-                onClick={() => setDialogOpen(true)}
-                title={t('Click to view full details')}
-              >
-                {detailPreview}
-              </button>
-              <DetailsDialog
-                log={log}
-                isAdmin={isAdmin}
-                isRoot={isRoot}
-                open={dialogOpen}
-                onOpenChange={setDialogOpen}
-              />
-            </>
+            <DetailsCellContent
+              log={log}
+              isAdminView={isAdminView}
+              isRoot={isRoot}
+              canViewModelRoute={canViewModelRoute}
+              dialogOpen={openDetailsLogId === log.id}
+              onDialogOpenChange={(open) =>
+                setOpenDetailsLogId(open ? log.id : null)
+              }
+            />
           )
         },
         size: 180,
@@ -907,5 +990,99 @@ export function useCommonLogsColumns(
     return columns
     // Log formatters read currency settings from the store.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t, isAdmin, isRoot, showBillingSource, currency])
+  }, [
+    t,
+    isAdminView,
+    isRoot,
+    canViewModelRoute,
+    showBillingSource,
+    currency,
+    openDetailsLogId,
+  ])
+}
+
+// eslint-disable-next-line react-refresh/only-export-components -- Internal cell renderer; it is not a Fast Refresh export.
+function DetailsCellContent(props: {
+  log: UsageLog
+  isAdminView: boolean
+  isRoot: boolean
+  canViewModelRoute: boolean
+  dialogOpen: boolean
+  onDialogOpenChange: (open: boolean) => void
+}) {
+  const { t, i18n } = useTranslation()
+  const other = parseLogOther(props.log.other)
+  const pricingData = usePricingData(
+    props.log.type === 2 &&
+      other?.is_task === true &&
+      other.billing_mode === 'tiered_expr'
+  )
+  const usageSchema = pluginUsageSchema(
+    pricingData.models.find(
+      (model) => model.model_name === props.log.model_name
+    ),
+    other?.admin_info?.task_plugin?.key
+  )
+  const segments = buildDetailSegments(
+    props.log,
+    other,
+    t,
+    props.isAdminView,
+    i18n.language,
+    usageSchema
+  )
+  const primary = segments[0]
+  const hasMore = segments.length > 1
+  let primaryTextClass = 'text-foreground'
+  if (primary?.muted) {
+    primaryTextClass = 'text-muted-foreground/60'
+  } else if (primary?.danger) {
+    primaryTextClass = 'text-red-600 dark:text-red-400'
+  }
+  let detailPreview = <span className='text-muted-foreground/40'>—</span>
+  if (primary) {
+    detailPreview = (
+      <span
+        className={cn(
+          'truncate leading-snug group-hover:underline',
+          primaryTextClass
+        )}
+      >
+        {primary.text}
+        {hasMore && (
+          <span className='text-muted-foreground/40 ml-0.5'>
+            +{segments.length - 1}
+          </span>
+        )}
+      </span>
+    )
+  } else if (props.log.content) {
+    detailPreview = (
+      <span className='text-muted-foreground truncate group-hover:underline'>
+        {renderLogContent(other, t) ?? props.log.content}
+      </span>
+    )
+  }
+
+  return (
+    <>
+      <Button
+        type='button'
+        variant='ghost'
+        className='group h-auto max-w-[200px] min-w-0 justify-start gap-1.5 p-0 text-left text-xs font-normal'
+        onClick={() => props.onDialogOpenChange(true)}
+        title={t('Click to view full details')}
+      >
+        {detailPreview}
+      </Button>
+      <DetailsDialog
+        log={props.log}
+        isAdminView={props.isAdminView}
+        isRoot={props.isRoot}
+        canViewModelRoute={props.canViewModelRoute}
+        open={props.dialogOpen}
+        onOpenChange={props.onDialogOpenChange}
+      />
+    </>
+  )
 }

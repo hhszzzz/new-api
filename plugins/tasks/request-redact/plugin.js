@@ -7,8 +7,8 @@ export const meta = {
   key: "request-redact",
   name: { en: "Request redaction", zh: "请求脱敏" },
   description: {
-    en: "Replaces personal information and keys in request text before it is sent",
-    zh: "发送前替换请求文本中的个人信息和密钥",
+    en: "Redacts personal data and keys in requests, with optional reply masking",
+    zh: "替换请求中的个人信息和密钥，并可选遮盖模型回复",
   },
   version: "1.0.0",
   author: { name: "QuantumNous" },
@@ -18,7 +18,10 @@ export const meta = {
       categories: {
         type: "array",
         title: { en: "Built-in types", zh: "内置类型" },
-        description: { en: "Types of information to replace", zh: "要替换的信息类型" },
+        description: {
+          en: "Types of information to replace",
+          zh: "要替换的信息类型",
+        },
         default: DEFAULT_CATEGORIES,
         uniqueItems: true,
         items: {
@@ -39,7 +42,10 @@ export const meta = {
       rules: {
         type: "array",
         title: { en: "Custom rules", zh: "自定义规则" },
-        description: { en: "Regular expressions applied after the built-in types", zh: "在内置类型之后应用的正则表达式" },
+        description: {
+          en: "Regular expressions applied after the built-in types",
+          zh: "在内置类型之后应用的正则表达式",
+        },
         default: [],
         maxItems: 50,
         items: {
@@ -52,7 +58,10 @@ export const meta = {
               type: "string",
               format: "regex",
               title: { en: "Regular expression", zh: "正则表达式" },
-              description: { en: "Text that matches is replaced", zh: "匹配到的文本会被替换" },
+              description: {
+                en: "Text that matches is replaced",
+                zh: "匹配到的文本会被替换",
+              },
               minLength: 1,
               maxLength: 1024,
               examples: ["EMP-\\d{6}"],
@@ -60,7 +69,10 @@ export const meta = {
             replacement: {
               type: "string",
               title: { en: "Replacement text", zh: "替换文本" },
-              description: { en: "Leave empty to use the default replacement text", zh: "留空时使用默认替换文本" },
+              description: {
+                en: "Leave empty to use the default replacement text",
+                zh: "留空时使用默认替换文本",
+              },
               maxLength: 64,
               examples: ["[EMPLOYEE_ID]"],
             },
@@ -68,8 +80,8 @@ export const meta = {
               type: "string",
               title: { en: "Rule ID", zh: "规则 ID" },
               description: {
-                en: "Recorded in logs when the rule matches; leave empty to number rules in order",
-                zh: "命中时记录在日志中，留空时按顺序编号",
+                en: "Log label for a match, defaulting to its rule position",
+                zh: "命中时记录为日志标签，留空时使用规则顺序",
               },
               maxLength: 64,
               examples: ["employee-id"],
@@ -80,7 +92,10 @@ export const meta = {
       replacement: {
         type: "string",
         title: { en: "Default replacement text", zh: "默认替换文本" },
-        description: { en: "Text that replaces each match", zh: "替换每处匹配的文本" },
+        description: {
+          en: "Text that replaces each match",
+          zh: "替换每处匹配的文本",
+        },
         default: "[REDACTED]",
         minLength: 1,
         maxLength: 64,
@@ -132,7 +147,12 @@ export const meta = {
       format: "openai",
       body: {
         model: "gpt-4o-mini",
-        messages: [{ role: "user", content: "帮我给 zhang.wei@example.cn 写一条消息，告诉他下午五点后可以打 13812345678 找我。" }],
+        messages: [
+          {
+            role: "user",
+            content: "帮我给 zhang.wei@example.cn 写一条消息，告诉他下午五点后可以打 13812345678 找我。",
+          },
+        ],
       },
       reply: "张伟你好（zhang.wei@example.cn），下午五点后可以拨打 13812345678 联系我。",
     },
@@ -229,6 +249,61 @@ function pushText(fields, path, value) {
   }
 }
 
+function collectJSONText(fields, path, value) {
+  if (typeof value === "string") {
+    pushText(fields, path, value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      collectJSONText(fields, path + "/" + i, value[i]);
+    }
+    return;
+  }
+  if (!isObject(value)) return;
+  for (const key of Object.keys(value)) {
+    const escaped = String(key).replace(/~/g, "~0").replace(/\//g, "~1");
+    collectJSONText(fields, path + "/" + escaped, value[key]);
+  }
+}
+
+function collectSerializedJSONText(fields, path, value) {
+  if (typeof value !== "string") {
+    collectJSONText(fields, path, value);
+    return;
+  }
+  try {
+    fields.push({ path: path, text: value, serializedJSON: JSON.parse(value) });
+  } catch {
+    pushText(fields, path, value);
+  }
+}
+
+function redactJSONValues(rules, value) {
+  if (typeof value === "string") {
+    const result = redact(rules, value);
+    return { value: result.text, changed: result.text !== value };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const redacted = value.map((item) => {
+      const result = redactJSONValues(rules, item);
+      changed ||= result.changed;
+      return result.value;
+    });
+    return { value: redacted, changed: changed };
+  }
+  if (!isObject(value)) return { value: value, changed: false };
+  let changed = false;
+  const redacted = Object.create(null);
+  for (const key of Object.keys(value)) {
+    const result = redactJSONValues(rules, value[key]);
+    changed ||= result.changed;
+    redacted[key] = result.value;
+  }
+  return { value: redacted, changed: changed };
+}
+
 // Message content: a string, or parts in the OpenAI, Responses, Claude or
 // Gemini shape. Claude tool results nest their own content, and a Claude
 // document may carry its text in the body.
@@ -250,6 +325,16 @@ function collectContent(fields, path, content) {
       pushText(fields, partPath + "/text", part.text);
     } else if (part.type === "tool_result") {
       collectContent(fields, partPath + "/content", part.content);
+    } else if (part.type === "tool_use") {
+      collectJSONText(fields, partPath + "/input", part.input);
+    } else if (isObject(part.functionCall) || isObject(part.function_call)) {
+      const callKey = isObject(part.functionCall) ? "functionCall" : "function_call";
+      const call = part[callKey];
+      collectJSONText(fields, partPath + "/" + callKey + "/args", call.args);
+    } else if (isObject(part.functionResponse) || isObject(part.function_response)) {
+      const responseKey = isObject(part.functionResponse) ? "functionResponse" : "function_response";
+      const response = part[responseKey];
+      collectJSONText(fields, partPath + "/" + responseKey + "/response", response.response);
     } else if (part.type === "document" && isObject(part.source)) {
       if (part.source.type === "text") pushText(fields, partPath + "/source/data", part.source.data);
       else if (part.source.type === "content") collectContent(fields, partPath + "/source/content", part.source.content);
@@ -273,7 +358,20 @@ function collectTexts(body) {
   if (Array.isArray(body.messages)) {
     for (let i = 0; i < body.messages.length; i++) {
       const message = body.messages[i];
-      if (isObject(message)) collectContent(fields, "/messages/" + i + "/content", message.content);
+      if (isObject(message)) {
+        collectContent(fields, "/messages/" + i + "/content", message.content);
+        if (Array.isArray(message.tool_calls)) {
+          for (let j = 0; j < message.tool_calls.length; j++) {
+            const call = message.tool_calls[j];
+            if (!isObject(call)) continue;
+            if (isObject(call.function)) {
+              collectSerializedJSONText(fields, "/messages/" + i + "/tool_calls/" + j + "/function/arguments", call.function.arguments);
+            } else if (isObject(call.custom)) {
+              collectJSONText(fields, "/messages/" + i + "/tool_calls/" + j + "/custom", call.custom);
+            }
+          }
+        }
+      }
     }
   }
   collectContent(fields, "/system", body.system);
@@ -290,8 +388,11 @@ function collectTexts(body) {
       }
       if (!isObject(item)) continue;
       if (item.content !== undefined) collectContent(fields, itemPath + "/content", item.content);
-      else if (item.type === "function_call_output") collectContent(fields, itemPath + "/output", item.output);
-      else if (TEXT_PART_TYPES.includes(item.type)) pushText(fields, itemPath + "/text", item.text);
+      else if (item.type === "function_call") collectSerializedJSONText(fields, itemPath + "/arguments", item.arguments);
+      else if (item.type === "custom_tool_call") collectJSONText(fields, itemPath + "/input", item.input);
+      else if (item.type === "function_call_output" || item.type === "custom_tool_call_output" || item.type === "local_shell_call_output") {
+        collectSerializedJSONText(fields, itemPath + "/output", item.output);
+      } else if (TEXT_PART_TYPES.includes(item.type)) pushText(fields, itemPath + "/text", item.text);
     }
   }
   if (Array.isArray(body.contents)) {
@@ -358,7 +459,7 @@ function activeRules(config) {
     let regex;
     try {
       regex = new RegExp(source, flags);
-    } catch (error) {
+    } catch {
       throw new Error('Rule "' + id + '" has an invalid regular expression');
     }
     rules.push({
@@ -412,11 +513,18 @@ function redactAttachments(rules, finalCheck, effects) {
   for (const attachment of utils.attachments()) {
     if (!attachment.ref || attachment.kind !== "document") continue;
     const read = utils.mediaText(attachment.ref);
-    if (!read || typeof read.text !== "string") continue;
+    if (!read) continue;
+    if (finalCheck !== "off" && (read.unchecked || typeof read.text !== "string")) return "attachment_unchecked";
+    if (finalCheck !== "off" && read.truncated) return "attachment_truncated";
+    if (typeof read.text !== "string") continue;
     const redacted = redact(rules, read.text);
     if (redacted.ruleId === "") continue;
-    if (finalCheck !== "off" && (attachment.rewritable !== true || read.truncated)) return redacted.ruleId;
-    effects.push({ type: "media.text", media: Number(attachment.ref.slice(7, -1)), text: redacted.text });
+    if (finalCheck !== "off" && attachment.rewritable !== true) return redacted.ruleId;
+    effects.push({
+      type: "media.text",
+      media: Number(attachment.ref.slice(7, -1)),
+      text: redacted.text,
+    });
   }
   return "";
 }
@@ -459,7 +567,13 @@ function foldedOps(path, value, changed, inObject) {
   const merged = [{ op: "add", path: "/" + SCRATCH, value: rest }];
   // Each move takes an item out of the old array, which shifts the later
   // ones down by one.
-  fileItems.forEach((index, moved) => merged.push({ op: "move", from: path + "/" + (index - moved), path: "/" + SCRATCH + "/" + index }));
+  fileItems.forEach((index, moved) =>
+    merged.push({
+      op: "move",
+      from: path + "/" + (index - moved),
+      path: "/" + SCRATCH + "/" + index,
+    })
+  );
   merged.push({ op: "move", from: "/" + SCRATCH, path: path });
   return merged.concat(fileItemOps);
 }
@@ -470,10 +584,19 @@ export function ingress(ctx, req) {
   if (rules.length === 0) return { action: "continue" };
   const changes = [];
   for (const field of collectTexts(req.body)) {
+    if (Object.prototype.hasOwnProperty.call(field, "serializedJSON")) {
+      const result = redactJSONValues(rules, field.serializedJSON);
+      if (result.changed) changes.push({ path: field.path, text: JSON.stringify(result.value) });
+      continue;
+    }
     const text = redact(rules, field.text).text;
     if (text !== field.text) changes.push({ path: field.path, text: text });
   }
-  let ops = changes.map((change) => ({ op: "replace", path: change.path, value: change.text }));
+  let ops = changes.map((change) => ({
+    op: "replace",
+    path: change.path,
+    value: change.text,
+  }));
   // Past the host's limit the changes are written into the body and folded
   // into the members that hold them. A form body takes only replaces of its
   // text fields. When they still do not fit, the request is rejected, or with
@@ -499,13 +622,24 @@ export function ingress(ctx, req) {
       }
     }
     if (folded !== null && folded.length <= MAX_PATCH_OPS) ops = folded;
-    else if (config.finalCheck !== "off") return { action: "reject", code: "sensitive_content", ruleId: rules.find((rule) => rule.count > 0).id };
+    else if (config.finalCheck !== "off")
+      return {
+        action: "reject",
+        code: "sensitive_content",
+        ruleId: rules.find((rule) => rule.count > 0).id,
+      };
     else ops = ops.slice(0, MAX_PATCH_OPS);
   }
   const effects = ops.length > 0 ? [{ type: "json.patch", ops: ops }] : [];
   const ruleId = redactAttachments(rules, config.finalCheck, effects);
   if (ruleId !== "") return { action: "reject", code: "sensitive_content", ruleId: ruleId };
-  const findings = rules.filter((rule) => rule.count > 0).map((rule) => ({ rule: rule.id, category: rule.category, count: rule.count }));
+  const findings = rules
+    .filter((rule) => rule.count > 0)
+    .map((rule) => ({
+      rule: rule.id,
+      category: rule.category,
+      count: rule.count,
+    }));
   return { action: "continue", effects: effects, findings: findings };
 }
 
@@ -542,7 +676,12 @@ export function reply(ctx, res) {
       for (const match of output.text.matchAll(rule.regex)) {
         if (match[0] === "" || (rule.valid && !rule.valid(match[0]))) continue;
         const start = match.index + (rule.keepPrefix && match[1] ? match[1].length : 0);
-        mask.push({ index: output.index, start: start, end: match.index + match[0].length, category: rule.category });
+        mask.push({
+          index: output.index,
+          start: start,
+          end: match.index + match[0].length,
+          category: rule.category,
+        });
       }
     }
   }

@@ -39,6 +39,11 @@ func (r *OpenAIResponsesCompactionRequest) GetTokenCountMeta() *types.TokenCount
 	}
 }
 
+func (r *OpenAIResponsesCompactionRequest) GetSensitiveText() string {
+	request := OpenAIResponsesRequest{Input: r.Input}
+	return request.GetSensitiveText()
+}
+
 func (r *OpenAIResponsesCompactionRequest) IsStream(c *http.Request) bool {
 	return false
 }

@@ -27,6 +27,8 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import { getModelStatusLabel } from '@/features/performance-metrics/components/status-presentation'
+import type { ModelHealthStatus } from '@/features/performance-metrics/status-types'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
 
@@ -53,6 +55,7 @@ type FilterSectionProps = {
   value: string
   options: FilterOption[]
   onChange: (value: string) => void
+  disabled?: boolean
 }
 
 export interface PricingSidebarProps {
@@ -61,11 +64,14 @@ export interface PricingSidebarProps {
   vendorFilter: string
   groupFilter: string
   tagFilter: string
+  statusFilter: string
+  statusAvailable: boolean
   onQuotaTypeChange: (value: string) => void
   onEndpointTypeChange: (value: string) => void
   onVendorChange: (value: string) => void
   onGroupChange: (value: string) => void
   onTagChange: (value: string) => void
+  onStatusChange: (value: string) => void
   vendors: PricingVendor[]
   groups: string[]
   groupRatios?: Record<string, number>
@@ -88,6 +94,7 @@ function FilterChip(props: {
   option: FilterOption
   active: boolean
   onClick: () => void
+  disabled?: boolean
 }) {
   return (
     <Button
@@ -95,6 +102,7 @@ function FilterChip(props: {
       variant={props.active ? 'secondary' : 'outline'}
       size='sm'
       onClick={props.onClick}
+      disabled={props.disabled}
       aria-pressed={props.active}
       className='h-auto max-w-full gap-1.5 px-2 py-1 text-xs'
       title={props.option.label}
@@ -138,6 +146,7 @@ function FilterSection(props: FilterSectionProps) {
               key={option.value}
               option={option}
               active={props.value === option.value}
+              disabled={props.disabled}
               onClick={() => props.onChange(option.value)}
             />
           ))}
@@ -155,7 +164,7 @@ export const PricingSidebar = memo(function PricingSidebar(
     const vendors = new Map<string, number>()
     const tags = new Map<string, number>()
     const endpoints = new Map<string, number>()
-    const quotas = { token: 0, request: 0, task: 0 }
+    const quotas = { token: 0, request: 0, dynamic: 0, task: 0 }
     for (const model of props.models) {
       if (model.vendor_name) {
         vendors.set(
@@ -224,6 +233,11 @@ export const PricingSidebar = memo(function PricingSidebar(
       count: counts.quotas.request,
     },
     {
+      value: QUOTA_TYPES.DYNAMIC,
+      label: quotaTypeLabels[QUOTA_TYPES.DYNAMIC],
+      count: counts.quotas.dynamic,
+    },
+    {
       value: QUOTA_TYPES.TASK,
       label: quotaTypeLabels[QUOTA_TYPES.TASK],
       count: counts.quotas.task,
@@ -287,6 +301,26 @@ export const PricingSidebar = memo(function PricingSidebar(
       )}
 
       <div className='space-y-1'>
+        <FilterSection
+          title={t('Status')}
+          value={props.statusFilter}
+          disabled={!props.statusAvailable}
+          options={[
+            { value: FILTER_ALL, label: t('All statuses') },
+            ...(
+              [
+                'operational',
+                'degraded',
+                'failed',
+                'no_data',
+              ] as ModelHealthStatus[]
+            ).map((status) => ({
+              value: status,
+              label: getModelStatusLabel(t, status),
+            })),
+          ]}
+          onChange={props.onStatusChange}
+        />
         <FilterSection
           title={t('Groups')}
           value={props.groupFilter}

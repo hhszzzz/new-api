@@ -129,6 +129,12 @@ type Meta struct {
 	// noTaskPart marks a plugin that does not export buildSubmitRequest.
 	// CompilePlugin sets it; a Meta built by hand has the task part.
 	noTaskPart bool
+	// nativeRequestPart marks a request-processing plugin implemented by the
+	// host. Its hostHooks describe when the host invokes it, while
+	// transformHooks remains the JavaScript stage-hook list shown to plugins.
+	nativeRequestPart bool
+	// hostHooks are lifecycle hooks for native request-processing plugins.
+	hostHooks []string
 	// transformHooks are the stage hooks the plugin exports, in
 	// TransformStages order, then ReportHook. CompilePlugin sets them.
 	transformHooks []string
@@ -479,6 +485,50 @@ type UsageFieldSchema struct {
 type LoadedPlugin struct {
 	Meta   Meta
 	Engine *Engine
+	// Native is set for host-provided request processing plugins. JavaScript
+	// plugins keep this nil and execute through Engine.
+	Native any
+}
+
+// IsNative reports whether the plugin is implemented by the host rather than
+// loaded from JavaScript source.
+func (p *LoadedPlugin) IsNative() bool {
+	return p != nil && p.Native != nil
+}
+
+// NewNativeRequestPlugin creates a request-processing plugin implemented by
+// the host. Its lifecycle uses hostHooks and does not pretend to export
+// JavaScript stage hooks.
+func NewNativeRequestPlugin(meta Meta, hostHooks []string, handler NativeRequestPluginHandler) (*LoadedPlugin, error) {
+	if handler == nil {
+		return nil, fmt.Errorf("native plugin %s has no handler", meta.Key)
+	}
+	if !ValidPluginKey(meta.Key) {
+		return nil, fmt.Errorf("invalid native plugin key %q", meta.Key)
+	}
+	if meta.APIVersion == 0 {
+		meta.APIVersion = APIVersion1
+	}
+	if meta.Version == "" {
+		meta.Version = "1.0.0"
+	}
+	seen := make(map[string]struct{}, len(hostHooks))
+	for _, hook := range hostHooks {
+		if !slices.Contains(nativeRequestHostHooks, hook) {
+			return nil, fmt.Errorf("native plugin %s has unsupported host hook %q", meta.Key, hook)
+		}
+		if _, exists := seen[hook]; exists {
+			return nil, fmt.Errorf("native plugin %s lists host hook %q twice", meta.Key, hook)
+		}
+		seen[hook] = struct{}{}
+		meta.hostHooks = append(meta.hostHooks, hook)
+	}
+	if len(meta.hostHooks) == 0 {
+		return nil, fmt.Errorf("native plugin %s has no host hooks", meta.Key)
+	}
+	meta.noTaskPart = true
+	meta.nativeRequestPart = true
+	return &LoadedPlugin{Meta: meta, Native: handler}, nil
 }
 
 // UsesSubmitEventDelta reports whether SSE submissions go through
@@ -888,10 +938,12 @@ func cloneMeta(meta Meta) Meta {
 	}
 	meta.Relay = cloneRelayRoutes(meta.Relay)
 	meta.RelayDefaultOff = slices.Clone(meta.RelayDefaultOff)
+	meta.hostHooks = slices.Clone(meta.hostHooks)
 	meta.transformHooks = slices.Clone(meta.transformHooks)
 	meta.Samples = slices.Clone(meta.Samples)
 	for index := range meta.Samples {
 		meta.Samples[index].Name = maps.Clone(meta.Samples[index].Name)
+		meta.Samples[index].Body = slices.Clone(meta.Samples[index].Body)
 	}
 	return meta
 }

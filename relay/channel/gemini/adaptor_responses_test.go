@@ -1,16 +1,20 @@
 package gemini
 
 import (
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestConvertOpenAIResponsesRequestToGeminiInstructionsAndInput(t *testing.T) {
@@ -45,7 +49,6 @@ func TestConvertOpenAIResponsesRequestToGeminiFunctionToolAndChoice(t *testing.T
 					},
 				},
 			},
-			{"type": "custom", "name": "freeform"},
 		}),
 		ToolChoice: mustGeminiRawMessage(t, map[string]any{
 			"type": "function",
@@ -61,6 +64,29 @@ func TestConvertOpenAIResponsesRequestToGeminiFunctionToolAndChoice(t *testing.T
 	require.NotNil(t, got.ToolConfig.FunctionCallingConfig)
 	assert.Equal(t, dto.FunctionCallingConfigMode("ANY"), got.ToolConfig.FunctionCallingConfig.Mode)
 	assert.Equal(t, []string{"lookup"}, got.ToolConfig.FunctionCallingConfig.AllowedFunctionNames)
+}
+
+func TestConvertOpenAIResponsesRequestToGeminiRejectsUndeclaredToolChoice(t *testing.T) {
+	request := dto.OpenAIResponsesRequest{
+		Model: "gemini-test",
+		Input: mustGeminiRawMessage(t, "lookup weather"),
+		ToolChoice: mustGeminiRawMessage(t, map[string]any{
+			"type": "function",
+			"name": "lookup",
+		}),
+	}
+
+	info := &relaycommon.RelayInfo{
+		OriginModelName: request.Model,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: request.Model,
+		},
+	}
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	_, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(ctx, info, request)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `undeclared tool "lookup"`)
 }
 
 func TestConvertOpenAIResponsesRequestToGeminiFunctionCallConversation(t *testing.T) {
@@ -105,71 +131,131 @@ func TestConvertOpenAIResponsesRequestToGeminiFunctionCallConversation(t *testin
 	assert.Equal(t, map[string]any{"ok": true}, got.Contents[1].Parts[0].FunctionResponse.Response)
 }
 
-func TestConvertOpenAIResponsesRequestToGeminiKeepsCustomToolCalls(t *testing.T) {
+func TestConvertOpenAIResponsesRequestToGeminiLowersClientToolHistory(t *testing.T) {
 	got := mustConvertResponsesToGemini(t, dto.OpenAIResponsesRequest{
 		Model: "gemini-test",
+		// Hosted web_search drops (CC Switch semantics); client-executed
+		// local_shell lowers to a function declaration.
+		Tools: mustGeminiRawMessage(t, []map[string]any{
+			{"type": "web_search"},
+			{"type": "local_shell"},
+		}),
 		Input: mustGeminiRawMessage(t, []map[string]any{
 			{
-				"role": "assistant",
-				"content": []map[string]any{
-					{"type": "output_text", "text": "before custom"},
-				},
+				"type":    "reasoning",
+				"summary": []map[string]any{{"type": "summary_text", "text": "inspect"}},
 			},
 			{
-				"type":    "custom_tool_call",
-				"call_id": "call_custom",
-				"name":    "apply_patch",
-				"input":   "patch body",
+				"type":  "additional_tools",
+				"tools": []map[string]any{{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}}},
 			},
 			{
-				"type":    "custom_tool_call_output",
-				"call_id": "call_custom",
-				"output":  "ok",
+				"type":      "tool_search_call",
+				"call_id":   "ts_1",
+				"arguments": map[string]any{"queries": []string{"look"}},
+			},
+			{
+				"type":    "tool_search_output",
+				"call_id": "ts_1",
+				"tools":   []map[string]any{{"type": "function", "name": "lookup"}},
 			},
 			{
 				"type":    "function_call_output",
-				"call_id": "call_custom",
-				"output":  "legacy custom output",
+				"call_id": "call_orphan",
+				"output":  "zombie output",
 			},
 			{
 				"role":    "user",
-				"content": "next turn",
+				"content": "hi",
 			},
-		}),
-		Tools: mustGeminiRawMessage(t, []map[string]any{
-			{"type": "custom", "name": "apply_patch"},
-			{"type": "unknown", "name": "unknown"},
 		}),
 	})
 
-	// The cleaned schema has no additionalProperties, and the unknown tool is dropped.
-	assert.JSONEq(t, `[{"functionDeclarations":[{
-		"name":"apply_patch",
-		"description":"This tool takes freeform text. Put the complete raw text in the \"input\" argument.",
-		"parameters":{"type":"OBJECT","properties":{"input":{"type":"STRING","description":"Raw input for the tool."}},"required":["input"]}
-	}]}]`, string(got.Tools))
+	// additional_tools declarations are lifted into the Gemini tools list; the
+	// hosted web_search is preserved alongside client-executed
+	// local_shell lowers to a callable function declaration.
+	assert.Equal(t, "local_shell", gjson.GetBytes(got.Tools, "1.functionDeclarations.0.name").String())
+	assert.Equal(t, "lookup", gjson.GetBytes(got.Tools, "1.functionDeclarations.1.name").String())
+	assert.Len(t, gjson.GetBytes(got.Tools, "1.functionDeclarations").Array(), 2)
+	assert.True(t, gjson.GetBytes(got.Tools, "0.googleSearch").Exists())
 
 	require.Len(t, got.Contents, 3)
 	assert.Equal(t, "model", got.Contents[0].Role)
-	require.Len(t, got.Contents[0].Parts, 2)
-	require.NotNil(t, got.Contents[0].Parts[0].FunctionCall)
-	assert.Equal(t, "apply_patch", got.Contents[0].Parts[0].FunctionCall.FunctionName)
-	assert.Equal(t, map[string]any{"input": "patch body"}, got.Contents[0].Parts[0].FunctionCall.Arguments)
-	assert.Equal(t, "before custom", got.Contents[0].Parts[1].Text)
+	functionCall := got.Contents[0].Parts[0].FunctionCall
+	require.NotNil(t, functionCall)
+	assert.Equal(t, "tool_search", functionCall.FunctionName)
+	assert.Equal(t, map[string]any{"queries": []any{"look"}}, functionCall.Arguments)
 
 	assert.Equal(t, "user", got.Contents[1].Role)
-	require.Len(t, got.Contents[1].Parts, 2)
-	for i, output := range []string{"ok", "legacy custom output"} {
-		response := got.Contents[1].Parts[i].FunctionResponse
-		require.NotNil(t, response)
-		assert.Equal(t, "apply_patch", response.Name)
-		assert.Equal(t, map[string]any{"content": output}, response.Response)
-		assert.JSONEq(t, `"call_custom"`, string(response.ID))
-	}
+	functionResponse := got.Contents[1].Parts[0].FunctionResponse
+	require.NotNil(t, functionResponse)
+	assert.Equal(t, "tool_search", functionResponse.Name)
+	require.NotNil(t, functionResponse.Response)
 
 	assert.Equal(t, "user", got.Contents[2].Role)
-	require.Len(t, got.Contents[2].Parts, 1)
-	assert.Equal(t, "next turn", got.Contents[2].Parts[0].Text)
+	assert.Equal(t, "hi", got.Contents[2].Parts[0].Text)
+}
+
+func TestConvertOpenAIResponsesRequestToGeminiRejectsLossyToolsAndHistory(t *testing.T) {
+	tests := []struct {
+		name  string
+		tools any
+		input any
+		want  string
+	}{
+		{
+			name:  "namespace tool without children",
+			tools: []map[string]any{{"type": "namespace", "name": "workspace", "tools": []any{}}},
+			input: "hello",
+			want:  `namespace tool "workspace" has no child tools`,
+		},
+		{
+			name: "hosted history item",
+			input: []map[string]any{{
+				"type": "web_search_call",
+			}},
+			want: `web_search_call`,
+		},
+		{
+			name: "unsupported content block",
+			input: []map[string]any{{
+				"type": "message",
+				"role": "assistant",
+				"content": []map[string]any{{
+					"type":    "refusal",
+					"refusal": "cannot comply",
+				}},
+			}},
+			want: `refusal`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := dto.OpenAIResponsesRequest{
+				Model: "gemini-test",
+				Input: mustGeminiRawMessage(t, test.input),
+			}
+			if test.tools != nil {
+				request.Tools = mustGeminiRawMessage(t, test.tools)
+			}
+			info := &relaycommon.RelayInfo{
+				OriginModelName: request.Model,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					UpstreamModelName: request.Model,
+					ChannelOtherSettings: hostdto.ChannelOtherSettings{
+						ToolLossPolicy: "strict",
+					},
+				},
+			}
+
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			_, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(ctx, info, request)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), test.want)
+		})
+	}
 }
 
 func mustConvertResponsesToGemini(t *testing.T, req dto.OpenAIResponsesRequest) *dto.GeminiChatRequest {
@@ -180,7 +266,8 @@ func mustConvertResponsesToGemini(t *testing.T, req dto.OpenAIResponsesRequest) 
 			UpstreamModelName: req.Model,
 		},
 	}
-	got, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(nil, info, req)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	got, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(ctx, info, req)
 	require.NoError(t, err)
 	geminiReq, ok := got.(*dto.GeminiChatRequest)
 	require.True(t, ok)
@@ -203,10 +290,10 @@ func TestConvertEmbeddingRequestRejectsContentParts(t *testing.T) {
 	for _, input := range []any{[]any{"a cat", imagePart}, []any{textPart}} {
 		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-embedding-001"}}
 		_, err := (&Adaptor{}).ConvertEmbeddingRequest(nil, info, dto.EmbeddingRequest{Model: "gemini-embedding-001", Input: input})
-		var apiErr *types.NewAPIError
+		var apiErr *hosttypes.NewAPIError
 		require.ErrorAs(t, err, &apiErr)
 		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
-		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.True(t, hosttypes.IsSkipRetryError(apiErr))
 	}
 
 	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-embedding-001"}}

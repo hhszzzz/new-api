@@ -48,6 +48,19 @@ function renderPermissions(viewerRole: number, allowed?: boolean) {
     .getState()
     .auth.setUser({ id: 1, username: 'operator', role: viewerRole })
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/verify/methods') {
+      return {
+        data: {
+          success: true,
+          data: {
+            scope: 'admin.user.update',
+            methods: [{ method: '2fa', available: true }],
+            oauth_providers: [],
+            password_encryption_enabled: false,
+          },
+        },
+      }
+    }
     if (url === '/api/authz/catalog') {
       return {
         data: {
@@ -74,16 +87,16 @@ function renderPermissions(viewerRole: number, allowed?: boolean) {
     if (url === '/api/group/') {
       return { data: { success: true, data: ['default'] } }
     }
-    if (url === '/api/verify/methods') {
+    if (url === '/api/pricing') {
       return {
         data: {
           success: true,
-          data: {
-            scope: 'admin.user.update',
-            methods: [{ method: '2fa', available: true }],
-            oauth_providers: [],
-            password_encryption_enabled: false,
-          },
+          data: [],
+          vendors: [],
+          group_ratio: {},
+          usable_group: {},
+          supported_endpoint: {},
+          auto_groups: [],
         },
       }
     }

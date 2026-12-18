@@ -37,11 +37,25 @@ import type {
   BatchDeleteParams,
   BatchSetTagParams,
   Channel,
+  ChannelAggregateInput,
+  ChannelAggregateDetachParams,
+  ChannelAggregateDetachResponse,
+  ChannelAggregateMergeParams,
+  ChannelAggregateMergeResponse,
+  ChannelAggregateResponse,
+  ChannelAggregatesResponse,
+  ChannelAdmissionStats,
   ChannelBalanceResponse,
+  ChannelBatchFilter,
+  ChannelBatchPreviewResponse,
+  ChannelBatchTarget,
+  ChannelBatchUpdateResponse,
+  ChannelBatchUpdates,
   ChannelOpsResponse,
   ChannelTestResponse,
   CopyChannelParams,
   CopyChannelResponse,
+  DisabledModelEntry,
   FetchModelsResponse,
   GetChannelResponse,
   GetChannelsParams,
@@ -118,6 +132,8 @@ export type TaskPluginOption = {
   optional?: boolean
   /** The request processing stages the plugin runs at. */
   transform_hooks?: string[] | null
+  /** Host lifecycle hooks used by built-in request policy plugins. */
+  native_hooks?: string[] | null
   /** The models and channel types the plugin is made for, if it names them. */
   scope?: { models?: string[] | null; channelTypes?: number[] | null } | null
   configSchema?: RequestPluginConfigSchema
@@ -151,7 +167,7 @@ export type PluginRelayRoute = {
   default_enabled: boolean
 }
 
-/** The plugins a channel can be bound to: request processing alone is not one. */
+/** The plugins a channel can be bound to. Request-processing-only plugins are not providers. */
 export async function getTaskPluginOptions(): Promise<TaskPluginOption[]> {
   const response = await api.get<{
     success: boolean
@@ -202,6 +218,25 @@ export async function getChannels(
 }
 
 /**
+ * Walk every page of the channel list. The list API caps page_size at 100, so
+ * pickers that must include every channel cannot rely on a single request.
+ */
+export async function getAllChannels(): Promise<Channel[]> {
+  const items: Channel[] = []
+  for (let page = 1; page <= 1_000; page += 1) {
+    const response = await getChannels({ p: page, page_size: 100 })
+    const data = requireServerSuccess(response).data
+    const pageItems = data?.items ?? []
+    items.push(...pageItems)
+    const total = data?.total ?? items.length
+    if (pageItems.length === 0 || items.length >= total) {
+      break
+    }
+  }
+  return items
+}
+
+/**
  * Search channels with filters
  */
 export async function searchChannels(
@@ -216,6 +251,83 @@ export async function searchChannels(
  */
 export async function getChannel(id: number): Promise<GetChannelResponse> {
   const res = await api.get(`/api/channel/${id}`)
+  return res.data
+}
+
+export async function getChannelAdmissionStats(
+  id: number,
+  range?: { start_timestamp?: number; end_timestamp?: number }
+): Promise<{ success: boolean; data?: ChannelAdmissionStats }> {
+  const res = await api.get(`/api/channel/${id}/admission/stats`, {
+    params: range,
+  })
+  return res.data
+}
+
+export async function getChannelAggregates(): Promise<ChannelAggregatesResponse> {
+  const res = await api.get('/api/channel/aggregates')
+  return res.data
+}
+
+export async function getChannelAggregateChannels(
+  id: number
+): Promise<{ success: boolean; message?: string; data?: Channel[] }> {
+  const res = await api.get(`/api/channel/aggregates/${id}/channels`)
+  return res.data
+}
+
+export async function createChannelAggregate(
+  data: ChannelAggregateInput
+): Promise<ChannelAggregateResponse> {
+  const res = await api.post(
+    '/api/channel/aggregates',
+    data,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function updateChannelAggregate(
+  id: number,
+  data: ChannelAggregateInput
+): Promise<ChannelAggregateResponse> {
+  const res = await api.put(
+    `/api/channel/aggregates/${id}`,
+    data,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function deleteChannelAggregate(
+  id: number
+): Promise<{ success: boolean; message?: string }> {
+  const res = await api.delete(
+    `/api/channel/aggregates/${id}`,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function mergeChannelsIntoAggregate(
+  data: ChannelAggregateMergeParams
+): Promise<ChannelAggregateMergeResponse> {
+  const res = await api.post(
+    '/api/channel/aggregates/merge',
+    data,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function detachChannelsFromAggregates(
+  data: ChannelAggregateDetachParams
+): Promise<ChannelAggregateDetachResponse> {
+  const res = await api.post(
+    '/api/channel/aggregates/detach',
+    data,
+    channelActionConfig()
+  )
   return res.data
 }
 
@@ -301,6 +413,31 @@ export async function batchUpdateChannelStatus(
 }
 
 /**
+ * Enable or disable one (group, model) on a channel without changing the
+ * channel-level status.
+ */
+export async function updateChannelModelStatus(
+  id: number,
+  params: {
+    group: string
+    model: string
+    disabled: boolean
+    reason?: string
+  }
+): Promise<{
+  success: boolean
+  message?: string
+  data?: { disabled_models?: DisabledModelEntry[] }
+}> {
+  const res = await api.post(
+    `/api/channel/${id}/model_status`,
+    params,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+/**
  * Delete single channel
  */
 export async function deleteChannel(
@@ -329,6 +466,29 @@ export async function batchSetChannelTag(
   const res = await api.post(
     '/api/channel/batch/tag',
     data,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function previewChannelBatch(
+  filter: ChannelBatchFilter
+): Promise<ChannelBatchPreviewResponse> {
+  const res = await api.post(
+    '/api/channel/batch/preview',
+    { filter },
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function batchUpdateChannels(
+  target: ChannelBatchTarget,
+  updates: ChannelBatchUpdates
+): Promise<ChannelBatchUpdateResponse> {
+  const res = await api.patch(
+    '/api/channel/batch',
+    { target, updates },
     channelActionConfig()
   )
   return res.data
@@ -491,12 +651,13 @@ export async function resetCodexUsage(
 // ============================================================================
 
 /**
- * keyIndex null adds a credential; an index logs in again on that line. `add`
- * keeps the account of a single-key channel and adds the new one next to it.
+ * An index replaces that credential line. With `add`, a single-key channel
+ * keeps its existing key and stores the new account on a second line.
  */
 export async function startPluginLogin(
   channelId: number,
   keyIndex: number | null,
+  proofToken: string,
   add = false
 ): Promise<{ flow: string; step: PluginLoginStep }> {
   const res = await api.post<{
@@ -505,7 +666,9 @@ export async function startPluginLogin(
   }>(
     `/api/channel/${channelId}/plugin_login`,
     add ? { add: true } : { key_index: keyIndex },
-    channelActionConfig()
+    channelActionConfig({
+      headers: { 'X-Security-Proof': proofToken },
+    })
   )
   return requireServerSuccess(res.data).data
 }

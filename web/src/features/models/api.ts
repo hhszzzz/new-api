@@ -25,6 +25,7 @@ import type {
   GetVendorsResponse,
   GetVendorResponse,
   Model,
+  ModelMutation,
   Vendor,
   SearchModelsParams,
   SyncUpstreamResponse,
@@ -37,6 +38,8 @@ import type {
   MetadataSyncRequest,
   DeploymentSettingsResponse,
   ListDeploymentsResponse,
+  DeploymentSortBy,
+  SortOrder,
 } from './types'
 
 // ============================================================================
@@ -75,7 +78,7 @@ export async function getModel(id: number): Promise<GetModelResponse> {
  * Create new model
  */
 export async function createModel(
-  data: Partial<Model>
+  data: ModelMutation
 ): Promise<{ success: boolean; message?: string; data?: Model }> {
   const res = await api.post('/api/models/', data, {
     skipBusinessError: true,
@@ -88,7 +91,7 @@ export async function createModel(
  * Update existing model
  */
 export async function updateModel(
-  data: Partial<Model> & { id: number }
+  data: ModelMutation & { id: number }
 ): Promise<{ success: boolean; message?: string; data?: Model }> {
   const res = await api.put('/api/models/', data, {
     skipBusinessError: true,
@@ -362,6 +365,8 @@ export async function listDeployments(params: {
   p?: number
   page_size?: number
   status?: string
+  sort_by?: DeploymentSortBy
+  sort_order?: SortOrder
 }): Promise<ListDeploymentsResponse> {
   const res = await api.get('/api/deployments/', { params })
   return res.data
@@ -378,6 +383,8 @@ export async function searchDeployments(params: {
   page_size?: number
   status?: string
   keyword?: string
+  sort_by?: DeploymentSortBy
+  sort_order?: SortOrder
 }): Promise<ListDeploymentsResponse> {
   const res = await api.get('/api/deployments/search', { params })
   return res.data

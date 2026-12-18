@@ -68,7 +68,8 @@ function renderDetails(isAdmin: boolean): void {
             reject_reason: 'blocked by channel policy',
           },
         })}
-        isAdmin={isAdmin}
+        isAdminView={isAdmin}
+        canViewModelRoute={isAdmin}
         isRoot={false}
         open
         onOpenChange={() => undefined}

@@ -1,12 +1,14 @@
 package dto
 
 import (
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"net/http"
+
+	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
 type Request interface {
 	GetTokenCountMeta() *types.TokenCountMeta
+	GetSensitiveText() string
 	IsStream(c *http.Request) bool
 	SetModelName(modelName string)
 }
@@ -18,6 +20,9 @@ func (b *BaseRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	return &types.TokenCountMeta{
 		TokenType: types.TokenTypeTokenizer,
 	}
+}
+func (b *BaseRequest) GetSensitiveText() string {
+	return ""
 }
 func (b *BaseRequest) IsStream(c *http.Request) bool {
 	return false

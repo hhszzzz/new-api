@@ -49,7 +49,10 @@ const originalGet = apiClient.get
 const originalPost = apiClient.post
 let renderedDrawer: RenderedDrawer | null = null
 
-function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
+function installApiFixtures(
+  createdPayloads: Array<Record<string, unknown>>,
+  options: { autoGroups?: string[]; detail?: ApiKey } = {}
+) {
   apiClient.get = async (url) => {
     switch (url) {
       case '/api/status':
@@ -71,10 +74,13 @@ function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
         return {
           data: {
             success: true,
-            data: { groups: ['vip', 'default'], max_count: 3 },
+            data: { groups: options.autoGroups ?? ['vip', 'default'] },
           },
         }
       default:
+        if (options.detail && url === `/api/token/${options.detail.id}`) {
+          return { data: { success: true, data: options.detail } }
+        }
         throw new Error(`Unexpected GET ${url}`)
     }
   }
@@ -206,24 +212,20 @@ afterEach(() => {
 })
 
 describe('API keys mutate drawer Auto group integration', () => {
-  test('inherits the root Auto order and sends an empty override for every batch-created key', async () => {
+  test('defaults to the authorized Auto snapshot and sends it for every batch-created key', async () => {
     const createdPayloads: Array<Record<string, unknown>> = []
     installApiFixtures(createdPayloads)
     await renderCreateDrawer()
 
     const groupTrigger = getControlByLabel('Group')
     expect(groupTrigger.textContent?.includes('auto')).toBe(true)
+    expect(document.body.textContent?.includes('2 groups selected')).toBe(true)
     expect(
-      document.body.textContent?.includes(
-        'Using the complete global Auto order (2 groups)'
-      )
-    ).toBe(true)
+      document.querySelector('button[aria-label="Remove vip"]')
+    ).toBeTruthy()
     expect(
-      [
-        ...document.querySelectorAll('[data-slot="global-auto-order-name"]'),
-      ].map((item) => item.textContent)
-    ).toEqual(['vip', 'default'])
-    expect(findButton('Restore global Auto', true).disabled).toBe(true)
+      document.querySelector('button[aria-label="Remove default"]')
+    ).toBeTruthy()
 
     changeInput(getControlByLabel('Name'), 'batch')
     changeInput(getControlByLabel('Quantity'), '2')
@@ -234,50 +236,94 @@ describe('API keys mutate drawer Auto group integration', () => {
     expect(createdPayloads[0]?.name).toBe('batch')
     for (const payload of createdPayloads) {
       expect(payload.group).toBe('auto')
-      expect(payload.auto_groups).toEqual([])
+      expect(payload.auto_groups).toEqual(['vip', 'default'])
       expect(payload.cross_group_retry).toBe(true)
     }
   })
 
-  test('preserves an unsaved custom order and mode after Auto to ordinary to Auto changes', async () => {
+  test('preserves a token-specific order after Auto to ordinary to Auto changes', async () => {
     const createdPayloads: Array<Record<string, unknown>> = []
     installApiFixtures(createdPayloads)
     await renderCreateDrawer()
 
-    const autoOrderControl = getControlByLabel('Auto group order')
-    const addGroupTrigger = autoOrderControl.querySelector<HTMLButtonElement>(
-      'button[role="combobox"]'
-    )
-    if (!addGroupTrigger) {
-      throw new Error('Expected Auto group order combobox')
-    }
-    selectComboboxOption(addGroupTrigger, 'Priority access')
-
+    fireEvent.click(screen.getByRole('button', { name: 'Move default up' }))
     expect(
-      document.querySelector('button[aria-label="Remove vip"]')
-    ).toBeTruthy()
-    expect(document.body.textContent?.includes('1 / 3 groups selected')).toBe(
-      true
-    )
-    expect(findButton('Restore global Auto', true).disabled).toBe(false)
+      screen.getByRole('button', { name: 'Move default up' })
+    ).toBeDisabled()
+    expect(document.body.textContent?.includes('2 groups selected')).toBe(true)
 
     const groupTrigger = getControlByLabel('Group')
     selectComboboxOption(groupTrigger, 'Standard access')
-    expect(document.querySelector('button[aria-label="Remove vip"]')).toBe(null)
     selectComboboxOption(groupTrigger, 'Automatic routing')
 
     expect(
       document.querySelector('button[aria-label="Remove vip"]')
     ).toBeTruthy()
-    expect(document.body.textContent?.includes('1 / 3 groups selected')).toBe(
-      true
-    )
-    expect(findButton('Restore global Auto', true).disabled).toBe(false)
+    expect(document.body.textContent?.includes('2 groups selected')).toBe(true)
 
     changeInput(getControlByLabel('Name'), 'custom')
     fireEvent.click(findButton('Save changes', true))
     await waitFor(() => expect(createdPayloads).toHaveLength(1))
-    expect(createdPayloads[0]?.auto_groups).toEqual(['vip'])
+    expect(createdPayloads[0]?.auto_groups).toEqual(['default', 'vip'])
+  })
+
+  test('drops saved Auto groups that are no longer authorized before editing', async () => {
+    const key: ApiKey = {
+      id: 81,
+      name: 'restricted Auto key',
+      key: '',
+      status: 1,
+      remain_quota: 0,
+      used_quota: 0,
+      unlimited_quota: true,
+      expired_time: -1,
+      created_time: 1,
+      accessed_time: 0,
+      group: 'auto',
+      auto_groups: ['default', 'vip'],
+      cross_group_retry: true,
+      model_limits_enabled: false,
+      model_limits: '',
+      allow_ips: '',
+      allow_user_quota_query: true,
+    }
+    installApiFixtures([], { autoGroups: ['vip'], detail: key })
+    const put = vi.spyOn(api, 'put').mockResolvedValue({
+      data: { success: true, data: {} },
+    })
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const freshAt = Date.now() + 60_000
+    queryClient.setQueryData(
+      ['status'],
+      { default_use_auto_group: true },
+      { updatedAt: freshAt }
+    )
+    renderedDrawer = { queryClient }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <I18nextProvider i18n={i18n}>
+          <ApiKeysProvider>
+            <ApiKeysMutateDrawer
+              open
+              currentRow={key}
+              onOpenChange={() => undefined}
+            />
+          </ApiKeysProvider>
+        </I18nextProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(findButton('Save changes', false)).toBeEnabled())
+
+    expect(screen.getByRole('button', { name: 'Remove vip' })).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Remove default' })
+    ).not.toBeInTheDocument()
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(put).toHaveBeenCalledOnce())
+    expect(put.mock.calls[0]?.[1]).toMatchObject({ auto_groups: ['vip'] })
   })
 })
 

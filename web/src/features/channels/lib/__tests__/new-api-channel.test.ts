@@ -68,7 +68,7 @@ describe('New API channel', () => {
       ) + 1
     ).toBe(CHANNEL_TYPE_OPTIONS.findIndex((item) => item.value === 58))
     expect(MODEL_FETCHABLE_TYPES.has(CHANNEL_TYPE_NEW_API)).toBe(true)
-    expect(getChannelTypeIcon(CHANNEL_TYPE_NEW_API)).toBe('NewAPI')
+    expect(getChannelTypeIcon(CHANNEL_TYPE_NEW_API)).toBe('NewAPI.Color')
     expect(getKeyPromptForType(CHANNEL_TYPE_NEW_API)).toBe(
       'Enter API key for this channel'
     )
@@ -114,7 +114,7 @@ describe.each([
       label: name,
     })
     expect(MODEL_FETCHABLE_TYPES.has(type)).toBe(true)
-    expect(getChannelTypeIcon(type)).toBe(icon)
+    expect(getChannelTypeIcon(type)).toBe(`${icon}.Color`)
     expect(getChannelTypeConfig(type).icon).toBe(icon)
     expect(getKeyPromptForType(type)).toBe(
       `${name} API key, or EMPTY if authentication is disabled`

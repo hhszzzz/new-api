@@ -24,6 +24,8 @@ import {
   ArrowRightLeft,
   PanelLeftOpen,
   AlertCircle,
+  Ban,
+  CalendarClock,
   Puzzle,
   ChevronDown,
   ClipboardPaste,
@@ -39,6 +41,7 @@ import {
   Code,
   Route,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Wand2,
 } from 'lucide-react'
@@ -55,6 +58,7 @@ import { type SubmitErrorHandler, useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ClientMultiSelect } from '@/components/client-multi-select'
 import {
   sideDrawerContentClassName,
   sideDrawerFooterClassName,
@@ -106,11 +110,19 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
+import { ChannelUserRateLimitEditor } from '@/features/channels/components/channel-user-rate-limit-editor'
+import {
+  inheritedProtocolPolicy,
+  parseProtocolPolicy,
+} from '@/features/protocols/policy'
+import { ProtocolPolicyEditor } from '@/features/protocols/protocol-policy-editor'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
+import { localizedPluginName } from '@/features/task-plugins/lib/plugin-name'
 import { fromRequestPluginConfigDraft } from '@/features/task-plugins/lib/request-plugins'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useHiddenClickUnlock } from '@/hooks/use-hidden-click-unlock'
+import { useLatestAsyncTask } from '@/hooks/use-latest-async-task'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -120,6 +132,7 @@ import {
   parseChannelConnectionInfo,
   type ChannelConnectionInfo,
 } from '@/lib/channel-connection-info'
+import { CLIENT_POLICY_MODE_LABEL_KEYS } from '@/lib/client-policy'
 import { handleServerError } from '@/lib/handle-server-error'
 import { resolveLocalizedText } from '@/lib/localized-text'
 import { ROLE } from '@/lib/roles'
@@ -134,6 +147,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import {
   getAllModels,
   getChannel,
+  getChannelAggregates,
   getChannelDefaultBaseURLs,
   getGroups,
   getPrefillGroups,
@@ -175,8 +189,10 @@ import {
   channelsQueryKeys,
   getAdvancedCustomStats,
   transformChannelToFormDefaults,
+  type ChannelFormInput,
   type ChannelFormValues,
   deduplicateKeys,
+  getChannelAggregateById,
   getKeyPromptForType,
   parseModelsString,
   formatModelsArray,
@@ -200,7 +216,9 @@ import {
   supportsChannelPluginExtensions,
   supportsNewAPIUpstream,
 } from '../../lib/channel-plugin-extensions'
+import { normalizeChannelSchedule } from '../../lib/channel-schedule'
 import { getChannelTypeConfig } from '../../lib/channel-type-config'
+import { parseChannelSettings } from '../../lib/channel-utils'
 import {
   collectInvalidStatusCodeEntries,
   collectNewDisallowedStatusCodeRedirects,
@@ -212,9 +230,11 @@ import {
 import type { Channel } from '../../types'
 import { ChannelPluginExtensions } from '../channel-plugin-extensions'
 import { ChannelQuickOptions } from '../channel-quick-options'
+import { ChannelScheduleEditor } from '../channel-schedule-editor'
 import { ChannelTypeLogo } from '../channel-type-badge'
 import { useChannels } from '../channels-provider'
 import { AdvancedCustomEditorDialog } from '../dialogs/advanced-custom-editor-dialog'
+import { ChannelDisabledModelsDialog } from '../dialogs/channel-disabled-models-dialog'
 import { ConfigureModelsDialog } from '../dialogs/configure-models-dialog'
 import {
   MissingModelsConfirmationDialog,
@@ -328,6 +348,14 @@ const SENSITIVE_FORM_FIELDS = [
   'settings',
   'setting',
   'advanced_custom',
+  'protocol_policy_json',
+  'protocol_capabilities_enabled',
+  'protocol_selection_mode',
+  'protocol_upstream_protocols',
+  'protocol_allow_conversion',
+  'protocol_allow_lossy_conversion',
+  'protocol_model_overrides',
+  'context_limits',
   'is_enterprise_account',
   'vertex_key_type',
   'vertex_project_id',
@@ -346,6 +374,7 @@ const SENSITIVE_FORM_FIELDS = [
   'responses_websocket_enabled',
   'system_prompt',
   'system_prompt_override',
+  'allow_alpha_search',
   'allow_service_tier',
   'disable_store',
   'allow_safety_identifier',
@@ -355,9 +384,17 @@ const SENSITIVE_FORM_FIELDS = [
   'claude_beta_query',
   'ollama_openai_chat',
   'disable_task_polling_sleep',
+  'dify_require_successful_workflow',
   'upstream_model_update_check_enabled',
   'upstream_model_update_auto_sync_enabled',
   'upstream_model_update_ignored_models',
+  'aggregate_id',
+  'inherit_aggregate_base_url',
+  'inherit_aggregate_proxy',
+  'inherit_aggregate_client_policy',
+  'inherit_aggregate_header_override',
+  'client_policy_mode',
+  'client_policy_clients',
   'plugin_config',
   'plugin_routes',
   'plugin_config_draft',
@@ -452,7 +489,7 @@ export function ChannelMutateDrawer({
 }: ChannelMutateDrawerProps) {
   const { t, i18n } = useTranslation()
   const queryClient = useQueryClient()
-  const { setOpen } = useChannels()
+  const { setOpen, prefillAggregateId, setPrefillAggregateId } = useChannels()
   const currentUser = useAuthStore((s) => s.auth.user)
   const canEditSensitive = hasPermission(
     currentUser,
@@ -470,6 +507,8 @@ export function ChannelMutateDrawer({
     ADMIN_PERMISSION_ACTIONS.BIND
   )
   const canRevealChannelKey = currentUser?.role === ROLE.SUPER_ADMIN
+  const [disabledModelsDialogOpen, setDisabledModelsDialogOpen] =
+    useState(false)
   const [isCodexCredentialRefreshing, setIsCodexCredentialRefreshing] =
     useState(false)
   const initialModelsRef = useRef<string[]>([])
@@ -492,6 +531,22 @@ export function ChannelMutateDrawer({
   const missingModelsResolveRef = useRef<
     ((action: MissingModelsAction) => void) | null
   >(null)
+  const resolvePendingChannelConfirmations = useCallback(() => {
+    const resolveMissingModels = missingModelsResolveRef.current
+    missingModelsResolveRef.current = null
+    resolveMissingModels?.('cancel')
+
+    const resolveStatusCodeRisk = statusCodeRiskResolveRef.current
+    statusCodeRiskResolveRef.current = null
+    resolveStatusCodeRisk?.(false)
+  }, [])
+  const cancelPendingChannelConfirmations = useCallback(() => {
+    resolvePendingChannelConfirmations()
+    setMissingModelsDialogOpen(false)
+    setMissingModelsList([])
+    setStatusCodeRiskOpen(false)
+    setStatusCodeRiskDetailItems([])
+  }, [resolvePendingChannelConfirmations])
   const channelFormRef = useRef<HTMLFormElement>(null)
   const [modelConfiguration, setModelConfiguration] = useState<{
     pluginKey?: string
@@ -507,6 +562,7 @@ export function ChannelMutateDrawer({
     keyIndex: number | null
     add?: boolean
     plugin: PluginIconInput
+    placement: 'drawer' | 'waiting-for-drawer' | 'standalone'
   } | null>(null)
 
   const isEditing = Boolean(currentRow)
@@ -518,6 +574,11 @@ export function ChannelMutateDrawer({
     setDrawerSide(requestedSide)
   }
   const channelId = currentRow?.id ?? null
+  const submitScope = open ? (channelId ?? 'create') : null
+  const {
+    begin: beginChannelSubmitTask,
+    invalidate: invalidateChannelSubmitTask,
+  } = useLatestAsyncTask(submitScope)
   const sensitiveLocked = isEditing && !canEditSensitive
   const [providerTarget, setProviderTarget] =
     useState<ChannelProviderTarget | null>(null)
@@ -607,6 +668,12 @@ export function ChannelMutateDrawer({
     enabled: open && !showProviderPicker,
   })
 
+  const { data: aggregatesData } = useQuery({
+    queryKey: channelsQueryKeys.aggregates(),
+    queryFn: getChannelAggregates,
+    enabled: open,
+  })
+
   // Fetch all available models
   const { data: allModelsData } = useQuery({
     queryKey: ['channel_models'],
@@ -631,7 +698,7 @@ export function ChannelMutateDrawer({
     isEditing && channelData?.data?.channel_info?.is_multi_key === true
 
   // Form setup
-  const form = useForm<ChannelFormValues>({
+  const form = useForm<ChannelFormInput, unknown, ChannelFormValues>({
     resolver: zodResolver(channelFormSchema),
     defaultValues: CHANNEL_FORM_DEFAULT_VALUES,
   })
@@ -666,6 +733,14 @@ export function ChannelMutateDrawer({
   const currentAdvancedCustom = formValues.advanced_custom
   const currentHeaderOverride = formValues.header_override
   const currentProxy = formValues.proxy
+  const currentAggregateId = formValues.aggregate_id
+  const currentAggregate = getChannelAggregateById(
+    aggregatesData?.data ?? [],
+    currentAggregateId
+  )
+  const currentInheritAggregateBaseURL = formValues.inherit_aggregate_base_url
+  const currentClientPolicyMode = formValues.client_policy_mode
+  const currentClientPolicyClients = formValues.client_policy_clients
   const currentHttpProtocol = formValues.http_protocol
   const {
     unlocked: doubaoApiEditUnlocked,
@@ -684,6 +759,17 @@ export function ChannelMutateDrawer({
       resetDoubaoApiUnlock()
     }
   }, [open, resetDoubaoApiUnlock])
+
+  useEffect(() => {
+    if (
+      currentType !== 37 &&
+      form.getValues('dify_require_successful_workflow')
+    ) {
+      form.setValue('dify_require_successful_workflow', false, {
+        shouldDirty: true,
+      })
+    }
+  }, [currentType, form])
 
   const applyConnectionInfo = useCallback(
     (connectionInfo: ChannelConnectionInfo) => {
@@ -749,7 +835,11 @@ export function ChannelMutateDrawer({
   // Helper computed values
   const isBatchMode =
     multiKeyMode === 'batch' || multiKeyMode === 'multi_to_single'
-  const isChannelDetailLoading = isEditing && isChannelLoading
+  const isChannelDetailLoading =
+    isEditing &&
+    (isChannelLoading ||
+      !channelData?.data ||
+      channelData.data.id !== channelId)
   const supportsMultiKeyAddMode =
     currentType !== 57 && !(currentType === 41 && vertexKeyType === 'api_key')
   const addModeOptions = useMemo(
@@ -759,7 +849,6 @@ export function ChannelMutateDrawer({
         : ADD_MODE_OPTIONS.filter((option) => option.value === 'single'),
     [supportsMultiKeyAddMode]
   )
-
   const advancedCustomStats = useMemo(
     () => getAdvancedCustomStats(currentAdvancedCustom),
     [currentAdvancedCustom]
@@ -816,6 +905,14 @@ export function ChannelMutateDrawer({
     () => parseModelsString(currentModels),
     [currentModels]
   )
+  const currentClientPolicyClientList = useMemo(
+    () =>
+      String(currentClientPolicyClients || '')
+        .split(',')
+        .map((client) => client.trim().toLowerCase())
+        .filter(Boolean),
+    [currentClientPolicyClients]
+  )
 
   const currentTypeLabel = useMemo(
     () =>
@@ -851,12 +948,20 @@ export function ChannelMutateDrawer({
         )
       : undefined
   const providerLabel =
-    boundTaskPlugin?.name ||
+    (boundTaskPlugin && localizedPluginName(boundTaskPlugin, i18n.language)) ||
     (currentType === CHANNEL_TYPE_TASK_PLUGIN && currentTaskPluginKey) ||
     t(currentTypeLabel)
   // Credentials of a plugin with its own login come from that login, so a
   // credential panel replaces the key input.
   const pluginLogin = boundTaskPlugin?.login === true
+  const currentPluginKey =
+    currentRow?.type === CHANNEL_TYPE_TASK_PLUGIN
+      ? parseChannelSettings(currentRow.setting)?.task_plugin_key
+      : undefined
+  const pluginLoginBindingChanged =
+    isEditing &&
+    (currentRow?.type !== CHANNEL_TYPE_TASK_PLUGIN ||
+      currentPluginKey !== currentTaskPluginKey)
   // Login acts on the saved channel, so a plugin picked in this edit waits
   // for the save.
   const loginChannelId =
@@ -1142,7 +1247,7 @@ export function ChannelMutateDrawer({
       resetModelMappingSync()
       return
     }
-    if (isEditing && channelData?.data) {
+    if (isEditing && channelData?.data?.id === channelId) {
       const isNewChannel = loadedForm.current?.channelId !== channelId
       // Model selectors also change values without setting RHF's dirty flag.
       // Refresh untouched forms, while retaining every kind of unsaved input.
@@ -1206,6 +1311,73 @@ export function ChannelMutateDrawer({
       }
     }
   }, [currentType, isEditing, form])
+
+  useEffect(() => {
+    if (!open || isEditing || !groupsData?.data) return
+
+    const registeredGroups = groupsData.data
+    const currentGroups = form.getValues('group') ?? []
+    const validGroups = currentGroups.filter((group) =>
+      registeredGroups.includes(group)
+    )
+    let nextGroups = validGroups
+    if (registeredGroups.length === 0) {
+      nextGroups = []
+    } else if (nextGroups.length === 0) {
+      nextGroups = [registeredGroups[0]]
+    }
+
+    if (currentGroups.join('\0') !== nextGroups.join('\0')) {
+      form.setValue('group', nextGroups, { shouldDirty: false })
+    }
+  }, [form, groupsData?.data, isEditing, open])
+
+  useEffect(() => {
+    if (!open || isEditing || !prefillAggregateId) return
+    const target = getChannelAggregateById(
+      aggregatesData?.data ?? [],
+      prefillAggregateId
+    )
+    form.setValue('aggregate_id', prefillAggregateId, { shouldDirty: false })
+    if (target) {
+      if (target.base_url) {
+        form.setValue('inherit_aggregate_base_url', true, {
+          shouldDirty: false,
+        })
+      }
+      if (target.proxy) {
+        form.setValue('inherit_aggregate_proxy', true, { shouldDirty: false })
+      }
+      if (target.client_policy) {
+        form.setValue('inherit_aggregate_client_policy', true, {
+          shouldDirty: false,
+        })
+      }
+      if (target.header_override) {
+        form.setValue('inherit_aggregate_header_override', true, {
+          shouldDirty: false,
+        })
+      }
+    }
+    setPrefillAggregateId(null)
+  }, [
+    open,
+    isEditing,
+    prefillAggregateId,
+    aggregatesData?.data,
+    form,
+    setPrefillAggregateId,
+  ])
+
+  useEffect(() => {
+    if (!currentAggregate || !currentInheritAggregateBaseURL) return
+    if (currentAggregate.base_url) {
+      form.setValue('base_url', currentAggregate.base_url, {
+        shouldDirty: false,
+        shouldValidate: true,
+      })
+    }
+  }, [currentAggregate, currentInheritAggregateBaseURL, form])
 
   useEffect(() => {
     if (currentType !== 45 || currentBaseUrl !== 'doubao-coding-plan') return
@@ -1461,11 +1633,11 @@ export function ChannelMutateDrawer({
         .filter(supportsNewAPIUpstream)
         .map((plugin) => ({
           value: plugin.key,
-          label: plugin.name,
+          label: localizedPluginName(plugin, i18n.language),
           hint: plugin.key,
           icon: <PluginIcon plugin={plugin} size={16} />,
         })),
-    [taskPluginOptionsQuery.data]
+    [taskPluginOptionsQuery.data, i18n.language]
   )
 
   // Binding an upstream plugin publishes its models like the type-61 prefill;
@@ -1623,21 +1795,61 @@ export function ChannelMutateDrawer({
   )
 
   // Handle successful submission
-  const handleSuccess = useCallback(() => {
-    queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-    if (channelId) {
+  const handleSuccess = useCallback(
+    (createdChannelId: number | undefined, data: ChannelFormValues) => {
+      if (data.type === CHANNEL_TYPE_TASK_PLUGIN) {
+        const plugin = taskPluginOptionsQuery.data?.find(
+          (item) => item.key === data.task_plugin_key
+        )
+        const loginChannelId =
+          createdChannelId ?? (isEditing ? channelId : undefined)
+        if (
+          loginChannelId &&
+          plugin?.login &&
+          (!isEditing || pluginLoginBindingChanged)
+        ) {
+          setLoginRequest({
+            channelId: loginChannelId,
+            keyIndex: null,
+            plugin,
+            placement: 'waiting-for-drawer',
+          })
+        }
+      }
+      invalidateChannelSubmitTask()
+      queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
       queryClient.invalidateQueries({
-        queryKey: channelsQueryKeys.detail(channelId),
+        queryKey: channelsQueryKeys.aggregates(),
       })
-    }
-    onOpenChange(false)
-    setOpen(null)
-  }, [channelId, queryClient, onOpenChange, setOpen])
+      if (channelId) {
+        queryClient.invalidateQueries({
+          queryKey: channelsQueryKeys.detail(channelId),
+        })
+      }
+      form.reset(CHANNEL_FORM_DEFAULT_VALUES)
+      onOpenChange(false)
+      setOpen(null)
+    },
+    [
+      channelId,
+      invalidateChannelSubmitTask,
+      onOpenChange,
+      queryClient,
+      form,
+      setOpen,
+      taskPluginOptionsQuery.data,
+      isEditing,
+      pluginLoginBindingChanged,
+    ]
+  )
 
   // Show missing models confirmation dialog
   const confirmMissingModelMappings = useCallback(
     (missingModels: string[]): Promise<MissingModelsAction> => {
       return new Promise((resolve) => {
+        const resolvePrevious = missingModelsResolveRef.current
+        missingModelsResolveRef.current = null
+        resolvePrevious?.('cancel')
         setMissingModelsList(missingModels)
         setMissingModelsDialogOpen(true)
         missingModelsResolveRef.current = resolve
@@ -1661,6 +1873,9 @@ export function ChannelMutateDrawer({
   const confirmStatusCodeRisk = useCallback(
     (detailItems: string[]): Promise<boolean> =>
       new Promise((resolve) => {
+        const resolvePrevious = statusCodeRiskResolveRef.current
+        statusCodeRiskResolveRef.current = null
+        resolvePrevious?.(false)
         statusCodeRiskResolveRef.current = resolve
         setStatusCodeRiskDetailItems(detailItems)
         setStatusCodeRiskOpen(true)
@@ -1720,12 +1935,27 @@ export function ChannelMutateDrawer({
     isMultiKeyChannel,
     onSuccess: handleSuccess,
   })
+  const resetChannelMutation = channelMutation.reset
+
+  useEffect(() => {
+    invalidateChannelSubmitTask()
+    resetChannelMutation()
+    cancelPendingChannelConfirmations()
+    return resolvePendingChannelConfirmations
+  }, [
+    cancelPendingChannelConfirmations,
+    invalidateChannelSubmitTask,
+    resetChannelMutation,
+    resolvePendingChannelConfirmations,
+    submitScope,
+  ])
 
   const isSubmitting = channelMutation.isPending || form.formState.isSubmitting
 
   // Submit handler
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
+      const isCurrent = beginChannelSubmitTask()
       if (isEditing && !channelData?.data) return
       if (!isEditing && (!providerTarget || !canEditSensitive)) return
       // Validate key is required when creating
@@ -1763,7 +1993,9 @@ export function ChannelMutateDrawer({
       ) {
         const parsed = fromRequestPluginConfigDraft(
           pluginConfigSchema,
-          data.plugin_config_draft
+          data.plugin_config_draft,
+          '',
+          data.plugin_config ?? {}
         )
         if (Object.keys(parsed.errors).length > 0) {
           setConfigurationSection('connection')
@@ -1799,6 +2031,7 @@ export function ChannelMutateDrawer({
         )
         if (riskyRedirects.length > 0) {
           const confirmed = await confirmStatusCodeRisk(riskyRedirects)
+          if (!isCurrent()) return
           if (!confirmed) return
         }
       }
@@ -1847,6 +2080,7 @@ export function ChannelMutateDrawer({
 
         if (shouldPromptMissing) {
           const confirmAction = await confirmMissingModelMappings(missingModels)
+          if (!isCurrent()) return
           if (confirmAction === 'cancel') {
             return
           }
@@ -1860,25 +2094,20 @@ export function ChannelMutateDrawer({
         }
       }
 
+      if (!isCurrent()) return
       // A login plugin never takes a typed key, even one left over from
       // another provider.
       const loginPlugin = pluginLogin ? boundTaskPlugin : undefined
       if (loginPlugin) data.key = ''
 
       try {
-        const result = await channelMutation.mutateAsync(data)
-        if (!isEditing && loginPlugin && result.channelId) {
-          setLoginRequest({
-            channelId: result.channelId,
-            keyIndex: null,
-            plugin: loginPlugin,
-          })
-        }
+        await channelMutation.mutateAsync({ data, isCurrent })
       } catch {
-        // The mutation reports the server error; keep the draft open for correction.
+        // Current-session errors are reported by the guarded mutation callback.
       }
     },
     [
+      beginChannelSubmitTask,
       isEditing,
       pluginLogin,
       boundTaskPlugin,
@@ -1943,13 +2172,30 @@ export function ChannelMutateDrawer({
         setChoosingProvider(false)
         return
       }
+      if (!v) {
+        invalidateChannelSubmitTask()
+        resetChannelMutation()
+        cancelPendingChannelConfirmations()
+        setLoginRequest((current) =>
+          current?.placement === 'drawer' ? null : current
+        )
+      }
       onOpenChange(v)
       if (!v) {
         form.reset(CHANNEL_FORM_DEFAULT_VALUES)
         setClipboardConnectionInfo(null)
       }
     },
-    [onOpenChange, form, isSubmitting, showProviderPicker, providerTarget]
+    [
+      onOpenChange,
+      form,
+      isSubmitting,
+      showProviderPicker,
+      providerTarget,
+      invalidateChannelSubmitTask,
+      resetChannelMutation,
+      cancelPendingChannelConfirmations,
+    ]
   )
 
   const proxyFields = (
@@ -2022,10 +2268,86 @@ export function ChannelMutateDrawer({
     />
   )
 
+  const sensitivePromptReplacementFields = (
+    <div
+      role='group'
+      aria-label={t('Sensitive prompt replacements')}
+      className='space-y-4 rounded-lg border p-4'
+    >
+      <CardHeading
+        title={t('Sensitive prompt replacements')}
+        icon={<Code className='size-4' />}
+        iconTone='chart-4'
+      />
+      <p className='text-muted-foreground text-sm'>
+        {t(
+          'These rules change only upstream system and developer prompts. User messages and assistant replies are unchanged.'
+        )}
+      </p>
+      <FormField
+        control={form.control}
+        name='sensitive_words_replace'
+        render={({ field }) => (
+          <FormItem className='space-y-3'>
+            <div className='space-y-1'>
+              <FormLabel>{t('Literal replacements')}</FormLabel>
+              <FormDescription>
+                {t(
+                  'Replace exact text before sending the prompt upstream. Entries run in alphabetical order by source text.'
+                )}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <JsonEditor
+                value={field.value || ''}
+                onChange={field.onChange}
+                disabled={sensitiveLocked || isSubmitting}
+                keyPlaceholder={t('Sensitive word')}
+                valuePlaceholder={t('Replacement text')}
+                keyLabel={t('Sensitive word')}
+                valueLabel={t('Replacement text')}
+                emptyMessage={t('No literal replacements configured.')}
+                template={{ 'Claude Code': 'Claude' }}
+              />
+            </FormControl>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+      <FormField
+        control={form.control}
+        name='sensitive_patterns_replace'
+        render={({ field }) => (
+          <FormItem className='space-y-3 border-t pt-4'>
+            <div className='space-y-1'>
+              <FormLabel>{t('Regex replacements')}</FormLabel>
+              <FormDescription>
+                {t(
+                  'Apply ordered Go RE2 patterns. An empty replacement removes the matched text.'
+                )}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <JsonCodeEditor
+                value={field.value || ''}
+                onChange={field.onChange}
+                disabled={sensitiveLocked || isSubmitting}
+                ariaLabel={t('Regex replacements')}
+                placeholder='[{"pattern":"(?i)\\bsecret\\b","replacement":"[redacted]"}]'
+                heightClassName='h-36 min-h-36 max-h-36'
+              />
+            </FormControl>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+    </div>
+  )
+
   const passthroughFields = (
     <FormField
       control={form.control}
-      name='pass_through_body_enabled'
+      name='protocol_policy_json'
       render={({ field }) => (
         <FormItem className='flex items-center justify-between px-4 py-3'>
           <div className='space-y-0.5'>
@@ -2038,15 +2360,43 @@ export function ChannelMutateDrawer({
           </div>
           <FormControl>
             <Switch
-              disabled={sensitiveLocked}
-              checked={field.value}
+              disabled={
+                sensitiveLocked ||
+                parseProtocolPolicy(field.value ?? '') === null
+              }
+              checked={
+                field.value === undefined
+                  ? formValues.pass_through_body_enabled === true
+                  : parseProtocolPolicy(field.value)?.request_mode ===
+                    'passthrough'
+              }
               onCheckedChange={(value) => {
+                const apply = (enabled: boolean) => {
+                  if (form.getValues('protocol_policy_json') === undefined) {
+                    form.setValue('pass_through_body_enabled', enabled, {
+                      shouldDirty: true,
+                      shouldValidate: true,
+                    })
+                    return
+                  }
+                  const policy = parseProtocolPolicy(
+                    form.getValues('protocol_policy_json') ?? ''
+                  )
+                  if (policy) {
+                    field.onChange(
+                      JSON.stringify({
+                        ...policy,
+                        request_mode: enabled ? 'passthrough' : 'structured',
+                      })
+                    )
+                  }
+                }
                 if (!value) {
-                  field.onChange(false)
+                  apply(false)
                   return
                 }
                 void confirmEnablePassthrough('body').then((confirmed) => {
-                  if (confirmed) field.onChange(true)
+                  if (confirmed) apply(true)
                 })
               }}
             />
@@ -2974,6 +3324,35 @@ export function ChannelMutateDrawer({
             )}
           />
         )}
+
+        <FormField
+          control={form.control}
+          name='context_limits'
+          render={({ field }) => (
+            <FormItem className='space-y-3 border-t pt-4'>
+              <div className='space-y-1'>
+                <FormLabel>{t('Model Context Limits')}</FormLabel>
+                <FormDescription>
+                  {t(
+                    'Declare per-model context windows in tokens as a JSON array of {"model_pattern", "context_limit"} rules. The first matching rule wins and is advertised to clients through the model list; a stricter declaration here takes precedence over the global model metadata.'
+                  )}
+                </FormDescription>
+              </div>
+              <FormControl>
+                <JsonCodeEditor
+                  value={field.value || ''}
+                  onChange={field.onChange}
+                  name={field.name}
+                  onBlur={field.onBlur}
+                  textareaRef={field.ref}
+                  disabled={sensitiveLocked || isSubmitting}
+                  placeholder='[{"model_pattern":"^kimi-","context_limit":262144}]'
+                />
+              </FormControl>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
 
         <FormField
           control={form.control}
@@ -4603,6 +4982,7 @@ export function ChannelMutateDrawer({
                       keyIndex,
                       add,
                       plugin: boundTaskPlugin,
+                      placement: 'drawer',
                     })
                   }}
                 />
@@ -4953,7 +5333,9 @@ export function ChannelMutateDrawer({
   )
 
   let submitLabel = t('Create Channel')
-  if (isEditing) {
+  if (isEditing && pluginLogin && pluginLoginBindingChanged) {
+    submitLabel = t('Save and log in')
+  } else if (isEditing) {
     submitLabel = t('Update Channel')
   } else if (pluginLogin) {
     submitLabel = t('Save and log in')
@@ -4993,6 +5375,185 @@ export function ChannelMutateDrawer({
           <>
             {basicSection}
             {connectionSection}
+            <fieldset
+              disabled={sensitiveLocked}
+              className='space-y-4 rounded-lg border p-4 disabled:opacity-60'
+            >
+              <FormField
+                control={form.control}
+                name='aggregate_id'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Parent aggregate')}</FormLabel>
+                    <FormControl>
+                      <Select
+                        value={field.value ? String(field.value) : 'none'}
+                        onValueChange={(value) =>
+                          (() => {
+                            const nextId =
+                              value === 'none' ? null : Number(value)
+                            field.onChange(nextId)
+                            if (!nextId) {
+                              form.setValue('inherit_aggregate_base_url', false)
+                              form.setValue('inherit_aggregate_proxy', false)
+                              form.setValue(
+                                'inherit_aggregate_client_policy',
+                                false
+                              )
+                              form.setValue(
+                                'inherit_aggregate_header_override',
+                                false
+                              )
+                            }
+                          })()
+                        }
+                        disabled={sensitiveLocked}
+                      >
+                        <SelectTrigger>
+                          <SelectValue placeholder={t('No aggregate')}>
+                            {currentAggregate?.name ?? t('No aggregate')}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value='none'>
+                            {t('No aggregate')}
+                          </SelectItem>
+                          {(aggregatesData?.data ?? []).map((aggregate) => (
+                            <SelectItem
+                              key={aggregate.id}
+                              value={String(aggregate.id)}
+                            >
+                              {aggregate.name} (
+                              {t('{{count}} child channels', {
+                                count: aggregate.child_count,
+                              })}
+                              )
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='inherit_aggregate_base_url'
+                render={({ field }) => (
+                  <FormItem className={sideDrawerSwitchItemClassName()}>
+                    <div>
+                      <FormLabel>{t('Inherit aggregate base URL')}</FormLabel>
+                      <FormDescription className='text-xs'>
+                        {t(
+                          'Use the parent URL for this child. Disable to keep a channel-specific endpoint.'
+                        )}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value === true}
+                        onCheckedChange={field.onChange}
+                        disabled={
+                          sensitiveLocked ||
+                          !currentAggregateId ||
+                          !currentAggregate?.base_url
+                        }
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='inherit_aggregate_proxy'
+                render={({ field }) => (
+                  <FormItem className={sideDrawerSwitchItemClassName()}>
+                    <div>
+                      <FormLabel>{t('Inherit aggregate proxy')}</FormLabel>
+                      <FormDescription className='text-xs'>
+                        {currentAggregate?.proxy
+                          ? t('Use the parent proxy for this child.')
+                          : t('Parent aggregate has no shared proxy.')}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value === true}
+                        onCheckedChange={field.onChange}
+                        disabled={
+                          sensitiveLocked ||
+                          !currentAggregateId ||
+                          !currentAggregate?.proxy
+                        }
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='inherit_aggregate_client_policy'
+                render={({ field }) => (
+                  <FormItem className={sideDrawerSwitchItemClassName()}>
+                    <div>
+                      <FormLabel>
+                        {t('Inherit aggregate client policy')}
+                      </FormLabel>
+                      <FormDescription className='text-xs'>
+                        {currentAggregate?.client_policy
+                          ? t('Use the parent client policy for this child.')
+                          : t('Parent aggregate has no shared client policy.')}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value === true}
+                        onCheckedChange={field.onChange}
+                        disabled={
+                          sensitiveLocked ||
+                          !currentAggregateId ||
+                          !currentAggregate?.client_policy
+                        }
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='inherit_aggregate_header_override'
+                render={({ field }) => (
+                  <FormItem className={sideDrawerSwitchItemClassName()}>
+                    <div>
+                      <FormLabel>
+                        {t('Inherit aggregate header override')}
+                      </FormLabel>
+                      <FormDescription className='text-xs'>
+                        {currentAggregate?.header_override
+                          ? t(
+                              'Merge parent headers as defaults; child keys override.'
+                            )
+                          : t(
+                              'Parent aggregate has no shared header override.'
+                            )}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value === true}
+                        onCheckedChange={field.onChange}
+                        disabled={
+                          sensitiveLocked ||
+                          !currentAggregateId ||
+                          !currentAggregate?.header_override
+                        }
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+            </fieldset>
           </>
         }
         models={modelsSection}
@@ -5018,11 +5579,744 @@ export function ChannelMutateDrawer({
             ) : null}
             {redirectPanelActive ? redirectPanelNotice : modelMappingFields}
             {routingFields}
+            <div className='space-y-4 rounded-lg border p-4'>
+              <CardHeading
+                title={t('Scheduled access')}
+                icon={<CalendarClock className='size-4' />}
+              />
+              <FormField
+                control={form.control}
+                name='schedule'
+                render={({ field }) => (
+                  <FormItem>
+                    <ChannelScheduleEditor
+                      value={normalizeChannelSchedule(field.value)}
+                      onChange={field.onChange}
+                      state={channelData?.data?.schedule_state}
+                    />
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            </div>
+            <fieldset
+              disabled={sensitiveLocked || isSubmitting}
+              className='space-y-4 rounded-lg border p-4 disabled:opacity-60'
+            >
+              <CardHeading
+                title={t('Quota cooldown')}
+                icon={<CalendarClock className='size-4' />}
+              />
+              <FormField
+                control={form.control}
+                name='quota_cooldown_enabled'
+                render={({ field }) => (
+                  <FormItem className='flex items-center justify-between'>
+                    <div className='space-y-0.5'>
+                      <FormLabel>
+                        {t('Cool down on hard quota limits')}
+                      </FormLabel>
+                      <FormDescription>
+                        {t(
+                          'Pause this channel after an explicit upstream quota exhaustion. Ordinary rate limits do not trigger cooldown.'
+                        )}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value}
+                        onCheckedChange={field.onChange}
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              {form.watch('quota_cooldown_enabled') && (
+                <>
+                  <FormField
+                    control={form.control}
+                    name='quota_cooldown_mode'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Cooldown mode')}</FormLabel>
+                        <FormControl>
+                          <Select
+                            value={field.value}
+                            onValueChange={field.onChange}
+                          >
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value='fixed'>
+                                {t('Fixed duration')}
+                              </SelectItem>
+                              <SelectItem value='daily_reset'>
+                                {t('Daily reset time')}
+                              </SelectItem>
+                              <SelectItem value='upstream_reset'>
+                                {t('Upstream reset time')}
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
+                  {form.watch('quota_cooldown_mode') === 'fixed' ? (
+                    <FormField
+                      control={form.control}
+                      name='quota_cooldown_duration_seconds'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>
+                            {t('Cooldown duration (seconds)')}
+                          </FormLabel>
+                          <FormControl>
+                            <Input
+                              type='number'
+                              min={60}
+                              max={2_592_000}
+                              step={60}
+                              value={field.value}
+                              onChange={(event) =>
+                                field.onChange(Number(event.target.value))
+                              }
+                            />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  ) : null}
+                  {form.watch('quota_cooldown_mode') === 'daily_reset' ? (
+                    <div className='grid gap-4 sm:grid-cols-2'>
+                      <FormField
+                        control={form.control}
+                        name='quota_cooldown_daily_reset_time'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{t('Daily reset time')}</FormLabel>
+                            <FormControl>
+                              <Input type='time' {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={form.control}
+                        name='quota_cooldown_timezone'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{t('Time zone')}</FormLabel>
+                            <FormControl>
+                              <Input placeholder='UTC' {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                    </div>
+                  ) : null}
+                  {form.watch('quota_cooldown_mode') !== 'fixed' && (
+                    <FormField
+                      control={form.control}
+                      name='quota_cooldown_fallback_duration_seconds'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>
+                            {t('Fallback cooldown (seconds)')}
+                          </FormLabel>
+                          <FormControl>
+                            <Input
+                              type='number'
+                              min={60}
+                              max={2_592_000}
+                              step={60}
+                              value={field.value}
+                              onChange={(event) =>
+                                field.onChange(Number(event.target.value))
+                              }
+                            />
+                          </FormControl>
+                          <FormDescription>
+                            {t(
+                              'Used when the upstream reset time is unavailable or invalid.'
+                            )}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  )}
+                  <FormField
+                    control={form.control}
+                    name='quota_cooldown_match_phrases'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Additional quota phrases')}</FormLabel>
+                        <FormControl>
+                          <Textarea
+                            value={field.value}
+                            onChange={field.onChange}
+                            rows={3}
+                          />
+                        </FormControl>
+                        <FormDescription>
+                          {t(
+                            'One phrase per line. These phrases are checked only on upstream 403, 429, or 402 errors.'
+                          )}
+                        </FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                </>
+              )}
+            </fieldset>
+            <fieldset
+              disabled={sensitiveLocked}
+              className='space-y-4 rounded-lg border p-4 disabled:opacity-60'
+            >
+              <CardHeading
+                title={t('Client access policy')}
+                icon={<ShieldCheck className='size-4' />}
+              />
+              <FormField
+                control={form.control}
+                name='client_policy_mode'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Policy mode')}</FormLabel>
+                    <FormControl>
+                      <Select
+                        value={field.value || 'unrestricted'}
+                        onValueChange={field.onChange}
+                      >
+                        <SelectTrigger>
+                          <SelectValue>
+                            {t(
+                              CLIENT_POLICY_MODE_LABEL_KEYS[
+                                field.value || 'unrestricted'
+                              ]
+                            )}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectGroup>
+                            <SelectItem value='unrestricted'>
+                              {t('Unrestricted')}
+                            </SelectItem>
+                            <SelectItem value='allow'>
+                              {t('Allow only')}
+                            </SelectItem>
+                            <SelectItem value='deny'>{t('Deny')}</SelectItem>
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='client_policy_clients'
+                render={() => (
+                  <FormItem>
+                    <FormLabel>{t('Client names')}</FormLabel>
+                    <FormControl>
+                      <ClientMultiSelect
+                        selected={currentClientPolicyClientList}
+                        onChange={(clients) =>
+                          form.setValue(
+                            'client_policy_clients',
+                            clients.join(', '),
+                            { shouldDirty: true }
+                          )
+                        }
+                        disabled={currentClientPolicyMode === 'unrestricted'}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Choose built-in clients or add a custom name that matches an identification rule.'
+                      )}
+                    </FormDescription>
+                  </FormItem>
+                )}
+              />
+            </fieldset>
+            <div className='space-y-4 rounded-lg border p-4'>
+              <CardHeading
+                title={t('Channel Request Limits')}
+                icon={<SlidersHorizontal className='size-4' />}
+              />
+              <FormField
+                control={form.control}
+                name='rpm_limit'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Requests per minute')}</FormLabel>
+                    <FormControl>
+                      <Input
+                        type='number'
+                        min={1}
+                        max={2_147_483_647}
+                        step={1}
+                        value={field.value ?? ''}
+                        onChange={(event) =>
+                          field.onChange(
+                            event.target.value === ''
+                              ? null
+                              : Number(event.target.value)
+                          )
+                        }
+                        placeholder={t('Unlimited')}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Counts each actual upstream relay attempt on this channel.'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='concurrency_limit'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Concurrent requests')}</FormLabel>
+                    <FormControl>
+                      <Input
+                        type='number'
+                        min={1}
+                        max={2_147_483_647}
+                        step={1}
+                        value={field.value ?? ''}
+                        onChange={(event) =>
+                          field.onChange(
+                            event.target.value === ''
+                              ? null
+                              : Number(event.target.value)
+                          )
+                        }
+                        placeholder={t('Unlimited')}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Capacity-full channels are skipped so another eligible channel can be tried.'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='user_rate_limits'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Per-user limits')}</FormLabel>
+                    <FormControl>
+                      <ChannelUserRateLimitEditor
+                        value={field.value ?? []}
+                        onChange={field.onChange}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            </div>
+            <div className='space-y-4 rounded-lg border p-4'>
+              <CardHeading
+                title={t('Channel Admission Queue')}
+                icon={<SlidersHorizontal className='size-4' />}
+              />
+              <div className='grid gap-3 sm:grid-cols-2'>
+                <FormField
+                  control={form.control}
+                  name='admission_wait_timeout_ms'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Queue wait timeout (ms)')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          type='number'
+                          min={1_000}
+                          max={300_000}
+                          step={1_000}
+                          value={field.value}
+                          onChange={(event) =>
+                            field.onChange(Number(event.target.value))
+                          }
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name='admission_heartbeat_interval_ms'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>
+                        {t('Queue heartbeat interval (ms)')}
+                      </FormLabel>
+                      <FormControl>
+                        <Input
+                          type='number'
+                          min={1_000}
+                          max={30_000}
+                          step={1_000}
+                          value={field.value}
+                          onChange={(event) =>
+                            field.onChange(Number(event.target.value))
+                          }
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name='admission_retry_after_seconds'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Retry-After (seconds)')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          type='number'
+                          min={1}
+                          max={300}
+                          step={1}
+                          value={field.value}
+                          onChange={(event) =>
+                            field.onChange(Number(event.target.value))
+                          }
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name='admission_max_waiting_total'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Maximum queued requests')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          type='number'
+                          min={1}
+                          max={1_000}
+                          step={1}
+                          value={field.value}
+                          onChange={(event) =>
+                            field.onChange(Number(event.target.value))
+                          }
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name='admission_max_waiting_per_user'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>
+                        {t('Maximum queued requests per user')}
+                      </FormLabel>
+                      <FormControl>
+                        <Input
+                          type='number'
+                          min={1}
+                          max={1_000}
+                          step={1}
+                          value={field.value}
+                          onChange={(event) =>
+                            field.onChange(Number(event.target.value))
+                          }
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name='admission_soup_mode'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Lower-priority release mode')}</FormLabel>
+                      <Select
+                        value={field.value}
+                        onValueChange={field.onChange}
+                        items={[
+                          { value: 'interval', label: t('Interval') },
+                          { value: 'ratio', label: t('Admission ratio') },
+                          { value: 'off', label: t('Off') },
+                        ]}
+                      >
+                        <FormControl>
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                        </FormControl>
+                        <SelectContent alignItemWithTrigger={false}>
+                          <SelectGroup>
+                            <SelectItem value='interval'>
+                              {t('Interval')}
+                            </SelectItem>
+                            <SelectItem value='ratio'>
+                              {t('Admission ratio')}
+                            </SelectItem>
+                            <SelectItem value='off'>{t('Off')}</SelectItem>
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                {formValues.admission_soup_mode === 'interval' && (
+                  <>
+                    <FormField
+                      control={form.control}
+                      name='admission_soup_after_ms'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>
+                            {t('Minimum queue age for a release (ms)')}
+                          </FormLabel>
+                          <FormControl>
+                            <Input
+                              type='number'
+                              min={0}
+                              max={300_000}
+                              step={1_000}
+                              value={field.value}
+                              onChange={(event) =>
+                                field.onChange(Number(event.target.value))
+                              }
+                            />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={form.control}
+                      name='admission_soup_interval_ms'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>
+                            {t('Minimum interval between releases (ms)')}
+                          </FormLabel>
+                          <FormControl>
+                            <Input
+                              type='number'
+                              min={1_000}
+                              max={600_000}
+                              step={1_000}
+                              value={field.value}
+                              onChange={(event) =>
+                                field.onChange(Number(event.target.value))
+                              }
+                            />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  </>
+                )}
+                {formValues.admission_soup_mode === 'ratio' && (
+                  <FormField
+                    control={form.control}
+                    name='admission_soup_ratio_percent'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>
+                          {t('Lower-priority admission share (%)')}
+                        </FormLabel>
+                        <FormControl>
+                          <Input
+                            type='number'
+                            min={1}
+                            max={50}
+                            step={1}
+                            value={field.value}
+                            onChange={(event) =>
+                              field.onChange(Number(event.target.value))
+                            }
+                          />
+                        </FormControl>
+                        <FormDescription>
+                          {t(
+                            'Measured by admitted requests while a higher priority is waiting.'
+                          )}
+                        </FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                )}
+              </div>
+            </div>
+            <div className='space-y-4 rounded-lg border p-4'>
+              <FormField
+                control={form.control}
+                name='disable_model_on_error'
+                render={({ field }) => (
+                  <FormItem className='flex items-center justify-between'>
+                    <div className='space-y-0.5'>
+                      <FormLabel>{t('Disable Model On Error')}</FormLabel>
+                      <FormDescription>
+                        {t(
+                          'On failure, automatically disable only the failing model on this channel instead of the whole channel. Automatic disabling applies to single-key channels; multi-key channels keep their existing key-level handling. Disabled models must be re-enabled manually.'
+                        )}
+                      </FormDescription>
+                      {isMultiKeyChannel && (
+                        <FormDescription>
+                          {t(
+                            'Automatic model-level disabling is unavailable for multi-key channels. Use Manage disabled models to disable a model manually.'
+                          )}
+                        </FormDescription>
+                      )}
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value === true}
+                        disabled={isMultiKeyChannel}
+                        onCheckedChange={field.onChange}
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='prompt_audit_exempt'
+                render={({ field }) => (
+                  <FormItem className='flex items-center justify-between'>
+                    <div className='space-y-0.5'>
+                      <FormLabel>{t('Skip prompt inspection')}</FormLabel>
+                      <FormDescription>
+                        {t(
+                          'Requests from this channel skip prompt inspection. When prompt logging is enabled, they are still recorded as uninspected.'
+                        )}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value === true}
+                        onCheckedChange={field.onChange}
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              {isEditing && channelId && (
+                <Button
+                  type='button'
+                  variant='outline'
+                  onClick={() => setDisabledModelsDialogOpen(true)}
+                >
+                  <Ban />
+                  {t('Manage disabled models')}
+                </Button>
+              )}
+            </div>
           </>
         }
         request={
           <>
             {overrideFields}
+            <fieldset
+              disabled={sensitiveLocked}
+              className='space-y-4 rounded-lg border p-4 disabled:opacity-60'
+            >
+              <CardHeading
+                title={t('Protocol Capabilities')}
+                icon={<Route className='size-4' />}
+              />
+              <FormField
+                control={form.control}
+                name='protocol_policy_json'
+                render={({ field }) => (
+                  <FormItem>
+                    <ProtocolPolicyEditor
+                      inherit
+                      disabled={sensitiveLocked}
+                      value={field.value ?? inheritedProtocolPolicy}
+                      onChange={field.onChange}
+                    />
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              {currentType === 1 && (
+                <FormField
+                  control={form.control}
+                  name='allow_alpha_search'
+                  render={({ field }) => (
+                    <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
+                      <div className='space-y-0.5'>
+                        <FormLabel>{t('Allow Alpha Search')}</FormLabel>
+                        <FormDescription>
+                          {t(
+                            'Forward /v1/alpha/search to this OpenAI-compatible upstream. Enable only when the upstream natively supports it.'
+                          )}
+                        </FormDescription>
+                      </div>
+                      <FormControl>
+                        <Switch
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                    </FormItem>
+                  )}
+                />
+              )}
+              {currentType === 37 && (
+                <FormField
+                  control={form.control}
+                  name='dify_require_successful_workflow'
+                  render={({ field }) => (
+                    <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
+                      <div className='space-y-0.5'>
+                        <FormLabel>
+                          {t('Require successful Dify workflow')}
+                        </FormLabel>
+                        <FormDescription>
+                          {t(
+                            'Require a successful Dify workflow status, a non-empty answer, and upstream token usage before billing.'
+                          )}
+                        </FormDescription>
+                      </div>
+                      <FormControl>
+                        <Switch
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                    </FormItem>
+                  )}
+                />
+              )}
+            </fieldset>
             <div
               role='group'
               aria-label={t('Request processing')}
@@ -5051,6 +6345,7 @@ export function ChannelMutateDrawer({
                 {passthroughFields}
                 {systemPromptFields}
                 {systemPromptOverrideFields}
+                {sensitivePromptReplacementFields}
               </fieldset>
             </div>
             {fieldPassthroughFields}
@@ -5102,9 +6397,49 @@ export function ChannelMutateDrawer({
     description = t('Choose a provider or plugin to configure your channel.')
   }
 
+  const loginDialog = loginRequest &&
+    loginRequest.placement !== 'waiting-for-drawer' && (
+      <PluginLoginDialog
+        open
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setLoginRequest(null)
+        }}
+        channelId={loginRequest.channelId}
+        keyIndex={loginRequest.keyIndex}
+        add={loginRequest.add}
+        plugin={loginRequest.plugin}
+        onDone={() => {
+          // A login can enable the channel, so the list refreshes too.
+          void queryClient.invalidateQueries({
+            queryKey: channelsQueryKeys.detail(loginRequest.channelId),
+          })
+          void queryClient.invalidateQueries({
+            queryKey: channelsQueryKeys.pluginCredentials(
+              loginRequest.channelId
+            ),
+          })
+          void queryClient.invalidateQueries({
+            queryKey: channelsQueryKeys.lists(),
+          })
+        }}
+      />
+    )
+
   return (
     <>
-      <Sheet open={open} onOpenChange={handleOpenChange}>
+      <Sheet
+        open={open}
+        onOpenChange={handleOpenChange}
+        onOpenChangeComplete={(nextOpen) => {
+          if (!nextOpen) {
+            setLoginRequest((current) =>
+              current?.placement === 'waiting-for-drawer'
+                ? { ...current, placement: 'standalone' }
+                : null
+            )
+          }
+        }}
+      >
         <SheetContent
           side={drawerSide}
           className={sideDrawerContentClassName('sm:max-w-7xl')}
@@ -5336,6 +6671,8 @@ export function ChannelMutateDrawer({
               </Button>
             )}
           </SheetFooter>
+          <SecureVerificationDialog {...verification.dialogProps} />
+          {loginRequest?.placement === 'drawer' && open && loginDialog}
           {redirectPanelActive && redirectPanelPlacement && (
             <ModelRedirectPanel
               defaultPosition={{
@@ -5425,14 +6762,29 @@ export function ChannelMutateDrawer({
         />
       )}
 
-      <SecureVerificationDialog {...verification.dialogProps} />
+      {/* Disabled Models Dialog */}
+      <ChannelDisabledModelsDialog
+        open={disabledModelsDialogOpen}
+        onOpenChange={setDisabledModelsDialogOpen}
+        channel={channelData?.data ?? null}
+        onChanged={async () => {
+          await queryClient.invalidateQueries({
+            queryKey: channelsQueryKeys.detail(channelId || 0),
+          })
+          await queryClient.invalidateQueries({
+            queryKey: channelsQueryKeys.lists(),
+          })
+        }}
+      />
 
       {/* Missing Models Confirmation Dialog */}
       <MissingModelsConfirmationDialog
         open={missingModelsDialogOpen}
         missingModels={missingModelsList}
         onConfirm={handleMissingModelsAction}
-        onOpenChange={setMissingModelsDialogOpen}
+        onOpenChange={(v) => {
+          if (!v) handleMissingModelsAction('cancel')
+        }}
       />
 
       <StatusCodeRiskDialog
@@ -5453,27 +6805,7 @@ export function ChannelMutateDrawer({
         handleConfirm={() => handlePassthroughWarningAction(true)}
       />
 
-      {loginRequest && (
-        <PluginLoginDialog
-          open
-          onOpenChange={(nextOpen) => {
-            if (!nextOpen) setLoginRequest(null)
-          }}
-          channelId={loginRequest.channelId}
-          keyIndex={loginRequest.keyIndex}
-          add={loginRequest.add}
-          plugin={loginRequest.plugin}
-          onDone={() => {
-            // A login can enable the channel, so the list refreshes too.
-            void queryClient.invalidateQueries({
-              queryKey: channelsQueryKeys.detail(loginRequest.channelId),
-            })
-            void queryClient.invalidateQueries({
-              queryKey: channelsQueryKeys.lists(),
-            })
-          }}
-        />
-      )}
+      {loginRequest?.placement === 'standalone' && loginDialog}
     </>
   )
 }

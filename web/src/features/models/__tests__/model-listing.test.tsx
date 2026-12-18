@@ -96,6 +96,7 @@ function Page() {
 
 function CatalogPrice(props: { model: PricingModel }) {
   const columns = usePricingColumns({ tokenUnit: 'M' })
+  // eslint-disable-next-line react/incompatible-library -- TanStack Table manages its own state; this instance is not compiler-memoized.
   const table = useReactTable({
     data: [props.model],
     columns,
@@ -450,11 +451,11 @@ it('uses backend square states for success, warning, hidden, and partial rows in
   await act(async () => {
     await i18n.changeLanguage('zhCN')
   })
-  expect(screen.getByText('无法展示')).toBeVisible()
+  expect(screen.getByText(i18n.t('Unavailable'))).toBeVisible()
   expect(screen.getByText('部分展示')).toBeVisible()
   expect(screen.getAllByText('正常展示')).toHaveLength(2)
   expect(screen.getAllByText('已隐藏')).toHaveLength(2)
-  for (const label of ['无法展示', '部分展示']) {
+  for (const label of [i18n.t('Unavailable'), '部分展示']) {
     expect(screen.getByText(label)).toHaveClass('truncate')
   }
 })
@@ -689,7 +690,7 @@ it('opens the effective expression breakdown from the price without creating met
     screen.getByRole('button', { name: 'View pricing for channel-only' })
   )
   const preview = await screen.findByRole('region', { name: 'Current Billing' })
-  expect(preview).toHaveTextContent('standard')
+  expect(preview).toHaveTextContent('Standard')
   expect(preview).toHaveTextContent('long')
   expect(preview).toHaveTextContent('0.3')
   expect(preview).toHaveTextContent('0.6')

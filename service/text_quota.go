@@ -43,10 +43,13 @@ type textQuotaSummary struct {
 	CacheCreationTokens    int
 	CacheCreationTokens5m  int
 	CacheCreationTokens1h  int
+	CacheHitTokens         int64
+	CacheMissTokens        int64
 	CacheCreationTokens12h int
 	ImageTokens            int
 	AudioTokens            int
 	ModelName              string
+	BillingModelName       string
 	TokenName              string
 	UseTimeSeconds         int64
 	CompletionRatio        float64
@@ -58,6 +61,7 @@ type textQuotaSummary struct {
 	CacheCreationRatio     float64
 	CacheCreationRatio5m   float64
 	CacheCreationRatio1h   float64
+	QuotaPerUnit           float64
 	CacheCreationRatio12h  float64
 	Quota                  int
 	IsClaudeUsageSemantic  bool
@@ -104,11 +108,65 @@ func isLegacyClaudeDerivedOpenAIUsage(relayInfo *relaycommon.RelayInfo, usage *d
 	return usage.ClaudeCacheCreation5mTokens > 0 || usage.ClaudeCacheCreation1hTokens > 0
 }
 
-func collectToolSurchargeItem(items []ToolSurchargeItem, name string, count int, modelName string) []ToolSurchargeItem {
+// cacheTokenCounts derives the cache-hit and cache-miss input token counts that
+// feed the model-square cache hit rate. Anthropic-style usage reports input
+// tokens excluding the cache read and write, while OpenAI-style usage folds them
+// into the prompt tokens; both normalize to hit = cache read and miss = the
+// remaining input, so cache writes count as misses.
+func cacheTokenCounts(usage *dto.Usage, usageSemantic string) (int64, int64) {
+	if usage == nil {
+		return 0, 0
+	}
+	hit := int64(usage.PromptTokensDetails.CachedTokens)
+	if hit <= 0 && usage.InputTokensDetails != nil {
+		hit = int64(usage.InputTokensDetails.CachedTokens)
+	}
+	if hit < 0 {
+		hit = 0
+	}
+	totalInput := int64(usagePromptTokens(usage))
+	if usageSemantic == "anthropic" {
+		totalInput += hit + int64(usage.PromptTokensDetails.CacheCreationTokensTotal())
+	}
+	miss := totalInput - hit
+	if miss < 0 {
+		miss = 0
+	}
+	if hit == 0 && miss == 0 {
+		return 0, 0
+	}
+	return hit, miss
+}
+
+// usageStatsTokenTotal normalizes the token count recorded in usage statistics
+// (quota_data, model rankings, user dashboards). Compliant Anthropic-style
+// usage reports input tokens excluding cache reads and writes, while OpenAI-style
+// usage folds them into the prompt; add the cache components back for the former
+// so every request contributes its full input + output.
+//
+// The exclusion is only applied when it is provable: a cache-inclusive prompt
+// can never be smaller than its cached subset, so cached > prompt means the
+// prompt excludes the cache. Some Anthropic-compatible proxies (for example
+// cc-proxy before its fix) misreport a cache-inclusive prompt; those requests
+// must not be adjusted, otherwise the cache would be counted twice.
+// This only affects usage statistics, never the billed quota.
+func usageStatsTokenTotal(summary *textQuotaSummary) int {
+	totalInput := summary.PromptTokens
+	if summary.IsClaudeUsageSemantic && summary.CacheTokens > summary.PromptTokens {
+		totalInput += summary.CacheTokens + cacheWriteTokensTotal(*summary)
+	}
+	return totalInput + summary.CompletionTokens
+}
+
+func collectToolSurchargeItem(items []ToolSurchargeItem, toolPrices *operation_setting.ToolPriceSnapshot, name string, count int, modelName string) []ToolSurchargeItem {
 	if count <= 0 {
 		return items
 	}
-	price := operation_setting.GetToolPriceForModel(name, modelName)
+	if count > relaycommon.MaxBillableToolCallCount {
+		common.SysError(common.LogText("tool surcharge call count exceeds limit for %s", name))
+		count = relaycommon.MaxBillableToolCallCount
+	}
+	price := toolPrices.GetToolPriceForModel(name, modelName)
 	if price <= 0 || math.IsNaN(price) || math.IsInf(price, 0) {
 		return items
 	}
@@ -150,8 +208,20 @@ func mergeToolSurchargeItems(items []ToolSurchargeItem) []ToolSurchargeItem {
 }
 
 func calculateTextToolCallSurcharge(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, summary *textQuotaSummary) decimal.Decimal {
+	modelName := summary.BillingModelName
+	if modelName == "" {
+		modelName = summary.ModelName
+	}
+	quotaPerUnit := summary.QuotaPerUnit
+	if quotaPerUnit <= 0 || math.IsNaN(quotaPerUnit) || math.IsInf(quotaPerUnit, 0) {
+		quotaPerUnit = common.GetQuotaPerUnit()
+	}
 	dGroupRatio := decimal.NewFromFloat(summary.GroupRatio)
-	dQuotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
+	dQuotaPerUnit := decimal.NewFromFloat(quotaPerUnit)
+	toolPrices := relayInfo.ToolPriceSnapshot
+	if toolPrices == nil {
+		toolPrices = operation_setting.GetToolPriceSnapshot()
+	}
 
 	var items []ToolSurchargeItem
 
@@ -160,20 +230,30 @@ func calculateTextToolCallSurcharge(ctx *gin.Context, relayInfo *relaycommon.Rel
 			if tool == nil {
 				continue
 			}
-			count := tool.CallCount
-			if count > relaycommon.MaxBillableToolCallCount {
-				logger.LogWarn(ctx, common.LogText("tool surcharge call count clamped: tool=%s count=%d", name, count))
-				count = relaycommon.MaxBillableToolCallCount
-			}
-			items = collectToolSurchargeItem(items, name, count, summary.ModelName)
+			items = collectToolSurchargeItem(items, toolPrices, name, tool.CallCount, modelName)
 		}
 	}
 	if relayInfo.RelayMode != relayconstant.RelayModeResponses &&
 		strings.HasSuffix(summary.ModelName, "search-preview") {
-		items = collectToolSurchargeItem(items, dto.BuildInToolWebSearchPreview, 1, summary.ModelName)
+		items = collectToolSurchargeItem(items, toolPrices, dto.BuildInToolWebSearchPreview, 1, modelName)
+	}
+
+	items = collectToolSurchargeItem(
+		items,
+		toolPrices,
+		dto.BuildInToolWebSearch,
+		ctx.GetInt("claude_web_search_requests"),
+		modelName,
+	)
+
+	if ctx.GetBool("gemini_google_search_call") {
+		items = collectToolSurchargeItem(items, toolPrices, dto.BuildInToolGoogleSearch, 1, modelName)
 	}
 
 	summary.ToolSurchargeItems = mergeToolSurchargeItems(items)
+	for i := range summary.ToolSurchargeItems {
+		summary.ToolSurchargeItems[i].Count = min(summary.ToolSurchargeItems[i].Count, relaycommon.MaxBillableToolCallCount)
+	}
 	var surcharge decimal.Decimal
 	for _, item := range summary.ToolSurchargeItems {
 		surcharge = surcharge.Add(decimal.NewFromFloat(item.Price).
@@ -228,20 +308,22 @@ func composeTieredTextQuota(relayInfo *relaycommon.RelayInfo, summary textQuotaS
 // the result with tiered billing, affinity observation and logging.
 func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage) textQuotaSummary {
 	summary := textQuotaSummary{
-		ModelName:             relayInfo.GetBillingModelName(),
-		TokenName:             ctx.GetString("token_name"),
-		UseTimeSeconds:        time.Now().Unix() - relayInfo.StartTime.Unix(),
-		CompletionRatio:       relayInfo.PriceData.CompletionRatio,
-		CacheRatio:            relayInfo.PriceData.CacheRatio,
-		ImageRatio:            relayInfo.PriceData.ImageRatio,
-		ModelRatio:            relayInfo.PriceData.ModelRatio,
-		GroupRatio:            relayInfo.PriceData.GroupRatioInfo.GroupRatio,
-		ModelPrice:            relayInfo.PriceData.ModelPrice,
-		CacheCreationRatio:    relayInfo.PriceData.CacheCreationRatio,
-		CacheCreationRatio5m:  relayInfo.PriceData.CacheCreation5mRatio,
-		CacheCreationRatio1h:  relayInfo.PriceData.CacheCreation1hRatio,
+		ModelName:            relayInfo.OriginModelName,
+		BillingModelName:     relayInfo.GetBillingModelName(),
+		TokenName:            ctx.GetString("token_name"),
+		UseTimeSeconds:       time.Now().Unix() - relayInfo.StartTime.Unix(),
+		CompletionRatio:      relayInfo.PriceData.CompletionRatio,
+		CacheRatio:           relayInfo.PriceData.CacheRatio,
+		ImageRatio:           relayInfo.PriceData.ImageRatio,
+		ModelRatio:           relayInfo.PriceData.ModelRatio,
+		GroupRatio:           relayInfo.PriceData.GroupRatioInfo.GroupRatio,
+		ModelPrice:           relayInfo.PriceData.ModelPrice,
+		CacheCreationRatio:   relayInfo.PriceData.CacheCreationRatio,
+		CacheCreationRatio5m: relayInfo.PriceData.CacheCreation5mRatio,
+		CacheCreationRatio1h: relayInfo.PriceData.CacheCreation1hRatio,
+		QuotaPerUnit:         quotaPerUnitFromPriceData(relayInfo.PriceData),
+		UsageSemantic:        usageSemanticFromUsage(relayInfo, usage),
 		CacheCreationRatio12h: relayInfo.PriceData.CacheCreation12hRatio,
-		UsageSemantic:         usageSemanticFromUsage(relayInfo, usage),
 	}
 	summary.IsClaudeUsageSemantic = summary.UsageSemantic == "anthropic"
 
@@ -260,6 +342,7 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 	summary.CacheCreationTokens = usage.PromptTokensDetails.CacheCreationTokensTotal()
 	summary.CacheCreationTokens5m = usage.ClaudeCacheCreation5mTokens
 	summary.CacheCreationTokens1h = usage.ClaudeCacheCreation1hTokens
+	summary.CacheHitTokens, summary.CacheMissTokens = cacheTokenCounts(usage, summary.UsageSemantic)
 	summary.ImageTokens = usage.PromptTokensDetails.ImageTokens
 	summary.AudioTokens = usage.PromptTokensDetails.AudioTokens
 	legacyClaudeDerived := isLegacyClaudeDerivedOpenAIUsage(relayInfo, usage)
@@ -272,10 +355,11 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 
 	if isOpenRouterClaudeBilling {
 		summary.PromptTokens -= summary.CacheTokens
-		isUsingCustomSettings := relayInfo.PriceData.UsePrice || hasCustomModelRatio(summary.ModelName, relayInfo.PriceData.ModelRatio)
-		if summary.CacheCreationTokens == 0 && relayInfo.PriceData.CacheCreationRatio != 1 && usage.Cost != 0 && !isUsingCustomSettings {
-			maybeCacheCreationTokens := CalcOpenRouterCacheCreateTokens(*usage, relayInfo.PriceData)
-			if maybeCacheCreationTokens >= 0 && summary.PromptTokens >= maybeCacheCreationTokens {
+		isUsingCustomSettings := relayInfo.PriceData.UsePrice || hasCustomModelRatio(summary.BillingModelName, relayInfo.PriceData.ModelRatio)
+		if summary.CacheCreationTokens == 0 && relayInfo.PriceData.CacheCreationRatio != 1 && !isUsingCustomSettings {
+			maybeCacheCreationTokens, clamp := CalcOpenRouterCacheCreateTokens(*usage, relayInfo.PriceData)
+			noteQuotaClamp(relayInfo, clamp)
+			if clamp == nil && maybeCacheCreationTokens >= 0 && summary.PromptTokens >= maybeCacheCreationTokens {
 				summary.CacheCreationTokens = maybeCacheCreationTokens
 			}
 		}
@@ -297,8 +381,8 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 	dCacheCreationRatio := decimal.NewFromFloat(summary.CacheCreationRatio)
 	dCacheCreationRatio5m := decimal.NewFromFloat(summary.CacheCreationRatio5m)
 	dCacheCreationRatio1h := decimal.NewFromFloat(summary.CacheCreationRatio1h)
+	dQuotaPerUnit := decimal.NewFromFloat(summary.QuotaPerUnit)
 	dCacheCreationRatio12h := decimal.NewFromFloat(summary.CacheCreationRatio12h)
-	dQuotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
 
 	ratio := dModelRatio.Mul(dGroupRatio)
 	summary.ToolCallSurchargeQuota = calculateTextToolCallSurcharge(ctx, relayInfo, &summary)
@@ -339,7 +423,7 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 		}
 
 		if !dAudioTokens.IsZero() {
-			summary.AudioInputPrice = operation_setting.GetGeminiInputAudioPricePerMillionTokens(summary.ModelName)
+			summary.AudioInputPrice = operation_setting.GetGeminiInputAudioPricePerMillionTokens(summary.BillingModelName)
 			if summary.AudioInputPrice > 0 {
 				baseTokens = baseTokens.Sub(dAudioTokens)
 				audioInputQuota = decimal.NewFromFloat(summary.AudioInputPrice).
@@ -443,7 +527,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			Mul(decimal.NewFromInt(int64(item.Count))).
 			Div(decimal.NewFromInt(1000)).
 			Mul(decimal.NewFromFloat(summary.GroupRatio)).
-			Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+			Mul(decimal.NewFromFloat(summary.QuotaPerUnit))
 		extraContent = append(extraContent, common.NewMessage("{{name}} called {{count}} times, cost {{quota}}", map[string]any{
 			"name":  item.Name,
 			"count": item.Count,
@@ -451,7 +535,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		}))
 	}
 	if summary.AudioInputPrice > 0 && summary.AudioTokens > 0 {
-		q := decimal.NewFromFloat(summary.AudioInputPrice).Div(decimal.NewFromInt(1000000)).Mul(decimal.NewFromInt(int64(summary.AudioTokens))).Mul(decimal.NewFromFloat(summary.GroupRatio)).Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+		q := decimal.NewFromFloat(summary.AudioInputPrice).Div(decimal.NewFromInt(1000000)).Mul(decimal.NewFromInt(int64(summary.AudioTokens))).Mul(decimal.NewFromFloat(summary.GroupRatio)).Mul(decimal.NewFromFloat(summary.QuotaPerUnit))
 		extraContent = append(extraContent, common.NewMessage("Audio input cost {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaFromDecimal(q))}))
 	}
 
@@ -543,18 +627,23 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	attachQuotaSaturation(ctx, relayInfo, other)
 
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
-		ChannelId:        relayInfo.ChannelId,
-		PromptTokens:     summary.PromptTokens,
-		CompletionTokens: summary.CompletionTokens,
-		ModelName:        logModel,
-		TokenName:        summary.TokenName,
-		Quota:            summary.Quota,
-		Content:          extraContent,
-		TokenId:          relayInfo.TokenId,
-		UseTimeSeconds:   int(summary.UseTimeSeconds),
-		IsStream:         relayInfo.IsStream,
-		Group:            relayInfo.UsingGroup,
-		Other:            other,
+		ChannelId:           relayInfo.ChannelId,
+		PromptTokens:        summary.PromptTokens,
+		CompletionTokens:    summary.CompletionTokens,
+		TokenUsed:           usageStatsTokenTotal(&summary),
+		CacheReadTokens:     int64(summary.CacheTokens),
+		CacheCreationTokens: int64(cacheWriteTokens),
+		ModelName:           logModel,
+		TokenName:           summary.TokenName,
+		Quota:               summary.Quota,
+		Content:             extraContent,
+		TokenId:             relayInfo.TokenId,
+		UseTimeSeconds:      int(summary.UseTimeSeconds),
+		IsStream:            relayInfo.IsStream,
+		Group:               relayInfo.UsingGroup,
+		Other:               other,
 	})
 	relayInfo.PerformanceOutputTokens = int64(summary.CompletionTokens)
+	relayInfo.PerformanceCacheHitTokens = summary.CacheHitTokens
+	relayInfo.PerformanceCacheMissTokens = summary.CacheMissTokens
 }

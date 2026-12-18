@@ -3,6 +3,7 @@ package relay
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -13,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
@@ -20,7 +22,7 @@ import (
 // PrepareRequestBilling estimates and reserves one request's charge. Transports
 // provide the current request body through BodyStorage or BillingRequestInput;
 // channel retries retain the resulting billing session and pricing snapshot.
-func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIError {
 	meta := &types.TokenCountMeta{TokenType: types.TokenTypeTokenizer}
 	if info.Request != nil && constant.CountToken {
 		meta = info.Request.GetTokenCountMeta()
@@ -38,15 +40,40 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		}
 	}
 
+	if !common.GetContextKeyBool(c, constant.ContextKeyPromptAuditChecked) {
+		coverageIncomplete := false
+		if responses, ok := info.Request.(*dto.OpenAIResponsesRequest); ok {
+			coverageIncomplete = strings.TrimSpace(responses.PreviousResponseID) != ""
+		}
+		auditRequest := service.PromptAuditRequest{
+			Snapshot:           dto.PromptAuditSnapshotOf(info.Request),
+			Protocol:           string(info.RelayFormat),
+			Model:              info.OriginModelName,
+			Stage:              "http",
+			Stream:             info.IsStream,
+			CoverageIncomplete: coverageIncomplete,
+		}
+		result, apiErr := service.InspectPrompt(c, auditRequest)
+		if apiErr != nil {
+			service.RecordPromptAuditError(c, result, apiErr, info.OriginModelName, info.IsStream)
+			service.RecordRequestPolicyTermination(c, apiErr)
+			return apiErr
+		}
+		if result.AuditID == 0 {
+			// No gate read this request; with recording on it is still stored,
+			// but only once a channel admits it and the request is forwarded.
+			service.DeferPromptAuditStored(c, auditRequest)
+		}
+	}
 	tokens, err := service.EstimateRequestToken(c, meta, info)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeCountTokenFailed)
+		return hosttypes.NewError(err, hosttypes.ErrorCodeCountTokenFailed)
 	}
 	info.SetEstimatePromptTokens(tokens)
 
 	priceData, err := helper.ModelPriceHelper(c, info, tokens, meta)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+		return hosttypes.NewError(err, hosttypes.ErrorCodeModelPriceError, hosttypes.ErrOptionWithStatusCode(http.StatusBadRequest))
 	}
 	if priceData.FreeModel {
 		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
@@ -57,7 +84,7 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 
 // RefundFailedRequestBilling applies the common final-failure policy after all
 // eligible attempts have ended. A settled BillingSession never refunds again.
-func RefundFailedRequestBilling(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) *types.NewAPIError {
+func RefundFailedRequestBilling(c *gin.Context, info *relaycommon.RelayInfo, apiErr *hosttypes.NewAPIError) *hosttypes.NewAPIError {
 	if apiErr == nil {
 		return nil
 	}

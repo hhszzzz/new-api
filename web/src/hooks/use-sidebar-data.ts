@@ -29,8 +29,10 @@ import {
   MessageSquare,
   PlugZap,
   Radio,
+  ScanSearch,
   ServerCog,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Ticket,
   User,
@@ -41,7 +43,17 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
+import {
+  RESOURCE_MODULES,
+  canAccessResourceModule,
+} from '@/lib/sidebar-resources-registry'
+import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -51,6 +63,65 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
+  const user = useAuthStore((state) => state.auth.user)
+  const resourceItems = RESOURCE_MODULES.filter((mod) =>
+    canAccessResourceModule(user, mod.permissionKey)
+  ).map((mod) => ({
+    title: t(mod.titleKey),
+    url: mod.url,
+    activeUrls: mod.activeUrls,
+    icon: mod.icon,
+  }))
+  const canReadPromptAudit = hasPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
+    ADMIN_PERMISSION_ACTIONS.READ
+  )
+  const canManagePromptAudit = hasPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.PROMPT_AUDIT,
+    ADMIN_PERMISSION_ACTIONS.MANAGE
+  )
+  const canReadDistributionRisk = hasPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK,
+    ADMIN_PERMISSION_ACTIONS.READ
+  )
+  const canManageDistributionRisk = hasPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.DISTRIBUTION_RISK,
+    ADMIN_PERMISSION_ACTIONS.MANAGE
+  )
+  const canManageRequestPlugins = user?.role === ROLE.SUPER_ADMIN
+  const promptAuditUrls = [
+    '/prompt-audit',
+    '/prompt-audit/settings',
+    '/prompt-audit/wordlists',
+    '/prompt-audit/storage',
+  ]
+  const distributionRiskItems = [
+    ...(canReadDistributionRisk
+      ? [
+          {
+            title: t('Risk logs'),
+            url: '/distribution-risk',
+            configUrls: ['/distribution-risk'],
+          },
+        ]
+      : []),
+    ...(canManageDistributionRisk
+      ? [
+          {
+            title: t('Risk detection settings'),
+            url: '/distribution-risk/settings',
+            configUrls: [
+              '/distribution-risk/settings',
+              '/system-settings/security/distribution-risk',
+            ],
+          },
+        ]
+      : []),
+  ]
 
   return {
     navGroups: [
@@ -90,7 +161,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             icon: Key,
           },
           {
-            title: t('Usage Logs'),
+            title: t('Logs'),
             url: '/usage-logs/common',
             icon: FileText,
           },
@@ -98,6 +169,11 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Audit Logs'),
             url: '/usage-logs/audit',
             icon: ClipboardList,
+            requiredRole: ROLE.ADMIN,
+            requiredPermission: {
+              resource: ADMIN_PERMISSION_RESOURCES.AUDIT,
+              action: ADMIN_PERMISSION_ACTIONS.READ,
+            },
           },
           {
             title: t('Task Logs'),
@@ -129,6 +205,15 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
           },
         ],
       },
+      ...(resourceItems.length > 0
+        ? [
+            {
+              id: 'resources',
+              title: t('Resources'),
+              items: resourceItems,
+            },
+          ]
+        : []),
       {
         id: 'admin',
         title: t('Admin'),
@@ -170,12 +255,43 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             icon: PlugZap,
             requiredRole: ROLE.SUPER_ADMIN,
           },
-          {
-            title: t('Request processing'),
-            url: '/request-processing',
-            icon: Workflow,
-            requiredRole: ROLE.SUPER_ADMIN,
-          },
+          ...(canManageRequestPlugins
+            ? [
+                {
+                  title: t('Request plugins'),
+                  url: '/request-processing',
+                  icon: Workflow,
+                  requiredRole: ROLE.SUPER_ADMIN,
+                },
+              ]
+            : []),
+          ...(canReadPromptAudit || canManagePromptAudit
+            ? [
+                {
+                  title: t('Prompt audit'),
+                  url: canReadPromptAudit
+                    ? '/prompt-audit'
+                    : '/prompt-audit/settings',
+                  activeUrls: promptAuditUrls,
+                  configUrls: promptAuditUrls,
+                  icon: ScanSearch,
+                },
+              ]
+            : []),
+          ...(distributionRiskItems.length > 0
+            ? [
+                {
+                  title: t('Distribution risk'),
+                  icon: ShieldAlert,
+                  activeUrls: [
+                    '/distribution-risk',
+                    '/distribution-risk/settings',
+                    '/system-settings/security/distribution-risk',
+                  ],
+                  items: distributionRiskItems,
+                },
+              ]
+            : []),
           {
             title: t('System Settings'),
             url: '/system-settings/site',

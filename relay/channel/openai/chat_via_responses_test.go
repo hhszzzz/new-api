@@ -23,7 +23,8 @@ func newResponsesChatTestContext(t *testing.T, body string, isStream bool) (*gin
 	t.Helper()
 
 	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
+	c, engine := gin.CreateTestContext(recorder)
+	engine.ContextWithFallback = true
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	c.Set(common.RequestIdKey, "responses-test")
 
@@ -88,6 +89,44 @@ func TestOaiResponsesToChatStreamHandlerConvertsSSEOrderAndUsage(t *testing.T) {
 		`"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5`,
 		`data: [DONE]`,
 	)
+}
+
+func TestResponsesStopEmulationDrainsAndBillsCompleteUpstreamUsage(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	body := strings.Join([]string{
+		`data: {"type":"response.created","response":{"id":"resp_stop","model":"gpt-test","created_at":1710000000}}`,
+		`data: {"type":"response.output_text.delta","delta":"visible<EN"}`,
+		`data: {"type":"response.output_text.delta","delta":"D>hidden output still billed"}`,
+		`data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":17,"output_tokens":31,"total_tokens":48}}}`,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	for _, streaming := range []bool{false, true} {
+		t.Run(map[bool]string{false: "buffered", true: "streaming"}[streaming], func(t *testing.T) {
+			c, recorder, resp, info := newResponsesChatTestContext(t, body, streaming)
+			info.SetConversionLossPolicy(types.ConversionLossPolicyLossy)
+			info.SetAllowDirectiveDrop(true)
+			t.Cleanup(info.CloseConversionSession)
+			_, err := info.ConversionSession().Request(c, types.RelayFormatOpenAIResponses, &dto.GeneralOpenAIRequest{Model: "gpt-test", Stop: []string{"<END>"}})
+			require.NoError(t, err)
+			handler := OaiResponsesToChatBufferedStreamHandler
+			if streaming {
+				handler = OaiResponsesToChatStreamHandler
+			}
+			usage, apiErr := handler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 17, usage.PromptTokens)
+			assert.Equal(t, 31, usage.CompletionTokens)
+			assert.Equal(t, 48, usage.TotalTokens)
+			assert.Contains(t, recorder.Body.String(), `"content":"visible"`)
+			assert.NotContains(t, recorder.Body.String(), "hidden")
+			assert.NotContains(t, recorder.Body.String(), "<END>")
+			assert.Contains(t, recorder.Body.String(), `"completion_tokens":31`)
+		})
+	}
 }
 
 func TestOaiResponsesToChatStreamHandlerConvertsClaudeSSETerminalsAndUsage(t *testing.T) {
@@ -166,6 +205,7 @@ func TestOaiResponsesToChatBufferedStreamHandlerReturnsJSONFromSSE(t *testing.T)
 	require.Equal(t, 3, usage.TotalTokens)
 
 	got := recorder.Body.String()
+	require.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
 	require.NotContains(t, got, `data:`)
 	require.Contains(t, got, `"object":"chat.completion"`)
 	require.Contains(t, got, `"content":"buffered text"`)
@@ -251,20 +291,25 @@ func TestOaiChatToResponsesStreamHandlerConvertsSSEOrderAndUsage(t *testing.T) {
 	got := recorder.Body.String()
 	require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
 	require.Contains(t, got, `event: response.created`)
+	require.Contains(t, got, `event: response.in_progress`)
 	require.Contains(t, got, `event: response.output_text.delta`)
 	require.Contains(t, got, `"delta":"hello"`)
 	require.Contains(t, got, `event: response.function_call_arguments.delta`)
 	require.Contains(t, got, `"delta":"{\"q\":\"x\"}"`)
 	require.Contains(t, got, `event: response.completed`)
+	require.Contains(t, got, `"phase":"commentary"`)
 	require.Contains(t, got, `"input_tokens":2`)
 	require.Contains(t, got, `"output_tokens":3`)
 	requireOrderedSubstrings(t, got,
 		`event: response.created`,
+		`event: response.in_progress`,
 		`event: response.output_item.added`,
+		`event: response.content_part.added`,
 		`event: response.output_text.delta`,
 		`event: response.output_item.added`,
 		`event: response.function_call_arguments.delta`,
 		`event: response.output_text.done`,
+		`event: response.content_part.done`,
 		`event: response.function_call_arguments.done`,
 		`event: response.completed`,
 	)

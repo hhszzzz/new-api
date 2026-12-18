@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/pkg/errors"
 
 	"github.com/gin-gonic/gin"
@@ -235,14 +235,16 @@ func UpstreamAddresses(c *gin.Context) []string {
 	// A channel without its own proxy dials through the environment proxy.
 	environmentProxy := httpproxy.FromEnvironment()
 	candidates := []string{environmentProxy.HTTPProxy, environmentProxy.HTTPSProxy}
-	if setting, ok := GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting); ok {
-		candidates = append(candidates, setting.Proxy)
-	}
-	baseURL := strings.TrimSpace(GetContextKeyString(c, constant.ContextKeyChannelBaseUrl))
-	candidates = append(candidates, baseURL)
-	providerPlugin, _ := GetContextKey(c, constant.ContextKeyProviderPlugin)
-	if GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeAdvancedCustom || providerPlugin != nil || (baseURL != "" && !isPresetUpstreamHost(baseURL)) {
-		candidates = append(candidates, GetContextKeyString(c, constant.ContextKeyUpstreamRequestOrigin))
+	if c != nil {
+		if setting, ok := GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting); ok {
+			candidates = append(candidates, setting.Proxy)
+		}
+		baseURL := strings.TrimSpace(GetContextKeyString(c, constant.ContextKeyChannelBaseUrl))
+		candidates = append(candidates, baseURL)
+		providerPlugin, _ := GetContextKey(c, constant.ContextKeyProviderPlugin)
+		if GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeAdvancedCustom || providerPlugin != nil || (baseURL != "" && !isPresetUpstreamHost(baseURL)) {
+			candidates = append(candidates, GetContextKeyString(c, constant.ContextKeyUpstreamRequestOrigin))
+		}
 	}
 	addresses := make([]string, 0, len(candidates))
 	for _, address := range candidates {
@@ -283,8 +285,22 @@ func GetContextKeyType[T any](c *gin.Context, key constant.ContextKey) (T, bool)
 	return t, false
 }
 
-// ApiError responds with err's text. When err is or wraps a *Message, the
-// response also carries message_key and message_params for the web console.
+// LocalizedError is an error whose text depends on the request language.
+type LocalizedError interface {
+	error
+	LocalizedMessage(c *gin.Context) string
+}
+
+// ErrorMessage renders err for the caller: in the request language when it
+// carries a message key, as its plain text otherwise.
+func ErrorMessage(c *gin.Context, err error) string {
+	var localized LocalizedError
+	if errors.As(err, &localized) {
+		return localized.LocalizedMessage(c)
+	}
+	return err.Error()
+}
+
 func ApiError(c *gin.Context, err error) {
 	ApiErrorStatus(c, http.StatusOK, err)
 }
@@ -295,7 +311,7 @@ func ApiErrorStatus(c *gin.Context, status int, err error, fields ...gin.H) {
 	err = PublicError(err)
 	body := gin.H{
 		"success": false,
-		"message": err.Error(),
+		"message": ErrorMessage(c, err),
 	}
 	var message *Message
 	if errors.As(err, &message) {

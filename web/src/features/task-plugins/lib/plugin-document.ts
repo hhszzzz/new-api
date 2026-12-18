@@ -51,10 +51,13 @@ export type PluginDocumentFile = PluginDocumentLocation & {
   /** Download address on the index's own origin. */
   url: string
   locale: string
+  /** SHA-256 of the exact downloaded bytes, when the index pins one. */
+  sha256?: string
 }
 
 export type PluginDocumentProblemCode =
   | 'encoding'
+  | 'integrity'
   | 'front_matter'
   | 'changelog_version'
   | 'identity'
@@ -132,6 +135,7 @@ export function resolvePluginDocumentFiles(
           name: `${baseName}.md`,
           sourceUrl: document.sourceUrl ?? canonicalUrl,
           locale: 'en',
+          sha256: document.sha256,
         }
       : null,
     translation:
@@ -141,6 +145,7 @@ export function resolvePluginDocumentFiles(
             name: `${baseName}.${locale}.md`,
             sourceUrl: entry.sourceUrl ?? translationUrl,
             locale,
+            sha256: entry.sha256,
           }
         : null,
   }
@@ -202,6 +207,20 @@ export async function downloadPluginDocument(
   for (const chunk of chunks) {
     bytes.set(chunk, offset)
     offset += chunk.byteLength
+  }
+  if (file.sha256) {
+    if (!globalThis.crypto?.subtle) {
+      throw new PluginDocumentFormatError(file, null, 'integrity')
+    }
+    const input = new ArrayBuffer(bytes.byteLength)
+    new Uint8Array(input).set(bytes)
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', input)
+    const actual = [...new Uint8Array(digest)]
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('')
+    if (actual !== file.sha256.toLowerCase()) {
+      throw new PluginDocumentFormatError(file, null, 'integrity')
+    }
   }
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes)

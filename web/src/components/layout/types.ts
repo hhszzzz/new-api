@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { IconSvgElement } from '@hugeicons/react'
 import type { LinkProps } from '@tanstack/react-router'
 import type { TFunction } from 'i18next'
 
@@ -34,6 +35,11 @@ type BaseNavItem = {
    * `useSidebarView`). Route-level guards still enforce access independently.
    */
   requiredRole?: number
+  /**
+   * Fine-grained backend permission required to expose this navigation item.
+   * Route guards remain authoritative; this only keeps the sidebar honest.
+   */
+  requiredPermission?: { resource: string; action: string }
 }
 
 /**
@@ -97,6 +103,7 @@ export type TopNavLink = {
   disabled?: boolean
   requiresAuth?: boolean
   external?: boolean
+  icon?: IconSvgElement | string
 }
 
 /**

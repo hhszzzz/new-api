@@ -51,6 +51,7 @@ import { localizedPluginName } from '../lib/plugin-name'
 import { declaredPluginScope, samePluginScope } from '../lib/plugin-scope'
 import {
   fromRequestPluginConfigDraft,
+  requestPluginCanDryRun,
   requestPluginConfigDefaults,
   toRequestPluginConfigDraft,
 } from '../lib/request-plugins'
@@ -81,10 +82,7 @@ type RequestPluginInstanceEditorProps = {
   onSave: (instance: RequestPluginInstance) => void
 }
 
-/**
- * Which requests an instance processes besides the channels that add it;
- * plugin follows the scope its plugin suggests.
- */
+/** Which requests an instance processes besides the channels that add it. */
 type InstanceScope = 'plugin' | 'all' | 'groups' | 'channels'
 
 const PLUGIN_SCOPE = {
@@ -205,7 +203,6 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
   const [name, setName] = useState(props.instance?.name ?? '')
   const [renaming, setRenaming] = useState(false)
   const [enabled, setEnabled] = useState(props.instance?.enabled ?? true)
-  // A new instance takes its place once a plugin is picked.
   const [scope, setScope] = useState<InstanceScope>(() => {
     if (props.instance?.plugin_scope) return 'plugin'
     if (!props.instance || props.instance.global) return 'all'
@@ -217,6 +214,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
     models.length > 0 ? 'chosen' : 'all'
   )
   const plugin = props.plugins.find((item) => item.key === pluginKey)
+  const canDryRun = requestPluginCanDryRun(plugin)
   const [draft, setDraft] = useState(() =>
     toRequestPluginConfigDraft(
       plugin?.configSchema,
@@ -224,21 +222,27 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
         requestPluginConfigDefaults(plugin?.configSchema)
     )
   )
+  const fallbackConfig =
+    props.instance?.config ?? requestPluginConfigDefaults(plugin?.configSchema)
   // Problems show as the admin edits; the rest show once a save is tried.
   const [showAllErrors, setShowAllErrors] = useState(false)
   // An instance whose plugin is gone keeps its saved settings untouched.
   const pluginMissing = Boolean(pluginKey) && !plugin
   const parsed = useMemo(
-    () => fromRequestPluginConfigDraft(plugin?.configSchema, draft),
-    [plugin?.configSchema, draft]
+    () =>
+      fromRequestPluginConfigDraft(
+        plugin?.configSchema,
+        draft,
+        '',
+        fallbackConfig
+      ),
+    [fallbackConfig, plugin?.configSchema, draft]
   )
   const pluginName = plugin
     ? localizedPluginName(plugin, i18n.language)
     : pluginKey
   const declaredScope = declaredPluginScope(plugin)
   const savedScope = props.instance?.plugin_scope ?? null
-  // The scope the instance confirms: the plugin's current one, or the one a
-  // saved instance confirmed when the plugin has none to offer any more.
   const confirmedScope: RequestPluginScope | null = declaredScope ?? savedScope
   const scopeChanged =
     savedScope !== null &&
@@ -282,7 +286,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
       models: modelScope === 'chosen' ? models : [],
       config,
     }
-    if (!followsPlugin) return instance
+    if (!followsPlugin || !confirmedScope) return instance
     return {
       ...instance,
       global: false,
@@ -313,7 +317,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
       <Dialog
         open={props.open}
         onOpenChange={props.onOpenChange}
-        title={t('Add request processing')}
+        title={t('Add request plugin')}
         description={t(
           'Pick a plugin to start. You can change its settings at any time.'
         )}
@@ -433,7 +437,9 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
     >
       <div
         className={
-          plugin ? 'grid gap-8 lg:grid-cols-[minmax(0,1fr)_360px]' : 'space-y-7'
+          canDryRun
+            ? 'grid gap-8 lg:grid-cols-[minmax(0,1fr)_360px]'
+            : 'space-y-7'
         }
       >
         <form
@@ -486,7 +492,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
               }
               onValueChange={setScope}
             />
-            {followsPlugin && (
+            {followsPlugin && confirmedScope && (
               <div className='space-y-2 rounded-xl border p-3'>
                 {scopeChanged && (
                   <p className='text-sm font-medium'>
@@ -566,7 +572,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
             </FieldError>
           )}
         </form>
-        {plugin && (
+        {plugin && canDryRun && (
           <RequestPluginTryPanel
             plugin={plugin}
             instance={

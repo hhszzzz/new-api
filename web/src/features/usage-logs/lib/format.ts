@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import type { StatusBadgeProps } from '@/components/status-badge'
 import {
   BILLING_PRICING_VARS,
+  getMatchedTierMultiplier,
   normalizeTierLabel,
   parseTiersFromExpr,
   splitBillingExprAndRequestRules,
@@ -31,10 +32,94 @@ import {
 import { translateServerText } from '@/lib/server-error-message'
 
 import type { UsageLog } from '../data/schema'
-import type { LogOtherData } from '../types'
+import type { LogOtherData, LogTransport } from '../types'
 import { buildQuotaAuditOperation } from './quota-audit-operation'
 
 export { normalizeTierLabel }
+
+export function resolveLogTransport(
+  other: LogOtherData | null | undefined,
+  isStream: boolean,
+  requestId?: string | null
+): LogTransport {
+  const storedTransport = other?.transport?.trim().toLowerCase()
+  if (storedTransport === 'websocket' || storedTransport === 'ws') {
+    return 'websocket'
+  }
+  if (storedTransport === 'sse') return 'sse'
+  if (storedTransport === 'http') return 'http'
+
+  // Older realtime logs used `ws`, while the Responses WebSocket relay used
+  // a stable request-id suffix before an explicit transport field existed.
+  if (other?.ws === true || /-ws-\d+$/.test(requestId ?? '')) {
+    return 'websocket'
+  }
+  return isStream ? 'sse' : 'http'
+}
+
+interface ResolveLogTimingMetricsInput {
+  other: LogOtherData | null | undefined
+  useTimeSeconds: number
+  completionTokens: number
+  isStream: boolean
+  requestId?: string | null
+}
+
+export interface ResolvedLogTimingMetrics {
+  transport: LogTransport
+  isStreaming: boolean
+  durationSeconds: number
+  tokensPerSecond: number | null
+}
+
+export function resolveLogTimingMetrics(
+  input: ResolveLogTimingMetricsInput
+): ResolvedLogTimingMetrics {
+  const transport = resolveLogTransport(
+    input.other,
+    input.isStream,
+    input.requestId
+  )
+  const isStreaming = input.isStream || transport !== 'http'
+  const storedDurationMs =
+    input.other?.duration_ms ?? input.other?.diagnostics?.duration_ms
+  const fallbackDurationSeconds =
+    Number.isFinite(input.useTimeSeconds) && input.useTimeSeconds >= 0
+      ? input.useTimeSeconds
+      : 0
+  const durationSeconds =
+    typeof storedDurationMs === 'number' &&
+    Number.isFinite(storedDurationMs) &&
+    storedDurationMs >= 0
+      ? storedDurationMs / 1000
+      : fallbackDurationSeconds
+
+  let generationSeconds = durationSeconds
+  const firstResponseMs = input.other?.frt
+  if (
+    isStreaming &&
+    typeof firstResponseMs === 'number' &&
+    Number.isFinite(firstResponseMs) &&
+    firstResponseMs >= 0
+  ) {
+    const postFirstResponseSeconds = durationSeconds - firstResponseMs / 1000
+    if (postFirstResponseSeconds > 0) {
+      generationSeconds = postFirstResponseSeconds
+    }
+  }
+
+  const tokensPerSecond =
+    input.completionTokens > 0 && generationSeconds > 0
+      ? input.completionTokens / generationSeconds
+      : null
+
+  return {
+    transport,
+    isStreaming,
+    durationSeconds,
+    tokensPerSecond,
+  }
+}
 
 const PARAM_OVERRIDE_ACTION_MAP: Record<string, string> = {
   set: 'Set',
@@ -174,6 +259,34 @@ export function parseLogOther(other: string): LogOtherData | null {
   }
 }
 
+/**
+ * Input tokens that were not served from the prompt cache.
+ *
+ * Providers report prompt tokens under two semantics: OpenAI folds cache reads
+ * and cache writes into `prompt_tokens`, while Anthropic reports `input_tokens`
+ * without them. Subtracting the cache components from the logged prompt only
+ * when they are actually part of it (prompt >= cache read + cache write) yields
+ * the same non-cached input for both dialects, so the usage log never shows
+ * input that appears to contain the cache.
+ */
+export function uncachedInputTokens(
+  promptTokens: number,
+  cacheReadTokens: number,
+  cacheWriteTokens: number
+): number {
+  const prompt = Number.isFinite(promptTokens) ? promptTokens : 0
+  const cacheRead = Number.isFinite(cacheReadTokens)
+    ? Math.max(cacheReadTokens, 0)
+    : 0
+  const cacheWrite = Number.isFinite(cacheWriteTokens)
+    ? Math.max(cacheWriteTokens, 0)
+    : 0
+  const cacheTotal = cacheRead + cacheWrite
+  if (prompt <= 0) return 0
+  if (cacheTotal <= 0 || cacheTotal > prompt) return prompt
+  return prompt - cacheTotal
+}
+
 export function getReasoningEffortVariant(
   effort: string | undefined
 ): StatusBadgeProps['variant'] {
@@ -191,6 +304,37 @@ export function getReasoningEffortVariant(
     default:
       return 'grey'
   }
+}
+
+// Strategy labels keyed by the value the backend stores in the log's
+// `reasoning_effort_auto` field. Mirrors AUTO_EFFORT_POLICIES in
+// `features/model-radar/lib/model-radar.ts`; kept local so opening a log
+// detail dialog does not pull the radar page bundle in.
+const REASONING_EFFORT_AUTO_POLICIES: Record<string, string> = {
+  highest_iq: 'Highest IQ',
+  iq_per_cost: 'Best value for the price',
+  min_iq_delta: 'Only when clearly better',
+}
+
+/** Translatable label for the radar strategy that picked an automatic tier. */
+export function getReasoningEffortAutoPolicyLabel(
+  policy: string | undefined
+): string | undefined {
+  return policy ? REASONING_EFFORT_AUTO_POLICIES[policy] : undefined
+}
+
+// Skip reasons worth explaining to the log reader. A skip keeps the client's own
+// tier, so only the reasons the user cannot infer are listed here; a client
+// default or an already-optimal tier stays silent.
+const REASONING_EFFORT_AUTO_SKIPS: Record<string, string> = {
+  stale: 'The radar data is stale.',
+}
+
+/** Translatable label for why the radar left the requested tier in place. */
+export function getReasoningEffortAutoSkipLabel(
+  reason: string | undefined
+): string | undefined {
+  return reason ? REASONING_EFFORT_AUTO_SKIPS[reason] : undefined
 }
 
 /**
@@ -235,30 +379,6 @@ export function getResponseTimeColor(
 ): 'success' | 'warning' | 'danger' {
   if (completionTokens < 100 || seconds <= 0) return getTimeColor(seconds)
   return getThroughputColor(completionTokens / seconds)
-}
-
-/**
- * Format model name with mapping indicator
- */
-export function formatModelName(log: UsageLog): {
-  name: string
-  isMapped: boolean
-  actualModel?: string
-  responseModel?: LogOtherData['response_model']
-} {
-  const other = parseLogOther(log.other)
-  const isMapped = !!(
-    other?.is_model_mapped &&
-    other?.upstream_model_name &&
-    other.upstream_model_name !== ''
-  )
-
-  return {
-    name: log.model_name,
-    isMapped,
-    actualModel: isMapped ? other.upstream_model_name : undefined,
-    responseModel: other?.response_model,
-  }
 }
 
 /**
@@ -427,6 +547,50 @@ export function getTieredBillingSummary(
 }
 
 /**
+ * The clock multiplier the log was billed at, derived from the expression it
+ * was billed on and narrowed to the price variables shown alongside it, so the
+ * row never states a markup for a price the breakdown hides.
+ *
+ * Returns null when the expression does not price by time of day.
+ */
+export function getTieredClockMultiplier(
+  other: LogOtherData | null,
+  fields?: string[]
+): { label: string; entries: { shortLabel: string; value: number }[] } | null {
+  if (!other || other.billing_mode !== 'tiered_expr') return null
+  const exprStr = decodeBillingExprB64(other.expr_b64)
+  if (!exprStr) return null
+  const multiplier = getMatchedTierMultiplier(
+    splitBillingExprAndRequestRules(exprStr).billingExpr,
+    other.matched_tier
+  )
+  if (!multiplier) return null
+  const entries = (
+    fields
+      ? multiplier.multipliers.filter((entry) => fields.includes(entry.field))
+      : multiplier.multipliers
+  ).map(({ shortLabel, value }) => ({ shortLabel, value }))
+  if (entries.length === 0) return null
+  return { label: multiplier.label, entries }
+}
+
+/**
+ * Render the clock multiplier for display: one number when every priced
+ * variable scales alike, otherwise each ratio named by its variable so an
+ * expression that marks up the variables differently is not misreported.
+ */
+export function formatClockMultiplier(
+  entries: { shortLabel: string; value: number }[],
+  t: (key: string) => string
+): string {
+  const values = [...new Set(entries.map((entry) => entry.value))]
+  if (values.length === 1) return `${values[0]}x`
+  return entries
+    .map((entry) => `${t(entry.shortLabel)} ${entry.value}x`)
+    .join(' · ')
+}
+
+/**
  * Calculate duration and return formatted result with color variant
  * @param submitTime - Submit timestamp
  * @param finishTime - Finish timestamp
@@ -507,6 +671,7 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'option.payment_compliance': 'Confirmed payment compliance',
   'option.reset_ratio': 'Reset model ratios',
   'option.clear_affinity_cache': 'Cleared channel affinity cache',
+  'system.update.trigger': 'Triggered system update to {{target_version}}',
   // Custom OAuth
   'custom_oauth.create': 'Created a custom OAuth provider',
   'custom_oauth.update': 'Updated a custom OAuth provider',

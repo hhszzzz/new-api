@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,11 +40,11 @@ func TestResponseModelComparisonAndLog(t *testing.T) {
 		{name: "mapped case differs", models: []string{"MAPPED"}, returned: "MAPPED"},
 		{name: "mapped prefix", models: []string{"mapped-2026-09-01"}, returned: "mapped-2026-09-01"},
 		{name: "reverse prefix still warns", models: []string{"request"}, returned: "request", mismatch: true},
-		{name: "suffix", models: []string{"other-requested"}, returned: "other-requested"},
-		{name: "provider path", models: []string{"vendor/requested"}, returned: "vendor/requested"},
-		{name: "provider path case differs", models: []string{"vendor/REQUESTED"}, returned: "vendor/REQUESTED"},
+		{name: "suffix still warns", models: []string{"other-requested"}, returned: "other-requested", mismatch: true},
+		{name: "provider path still warns", models: []string{"vendor/requested"}, returned: "vendor/requested", mismatch: true},
+		{name: "provider path case differs still warns", models: []string{"vendor/REQUESTED"}, returned: "vendor/REQUESTED", mismatch: true},
 		{name: "provider path with dated mapped model", models: []string{"vendor/mapped-2026-09-01"}, returned: "vendor/mapped-2026-09-01", mismatch: true},
-		{name: "nested provider path", models: []string{"accounts/vendor/models/requested"}, returned: "accounts/vendor/models/requested"},
+		{name: "nested provider path still warns", models: []string{"accounts/vendor/models/requested"}, returned: "accounts/vendor/models/requested", mismatch: true},
 		{name: "provider path reverse prefix still warns", models: []string{"vendor/request"}, returned: "vendor/request", mismatch: true},
 		{name: "provider path other model still warns", models: []string{"vendor/other"}, returned: "vendor/other", mismatch: true},
 		{name: "provider path only still warns", models: []string{"vendor/"}, returned: "vendor/", mismatch: true},
@@ -51,6 +52,8 @@ func TestResponseModelComparisonAndLog(t *testing.T) {
 		{name: "warning supersedes compatible difference", models: []string{"Requested", "other"}, returned: "other", mismatch: true},
 		{name: "compatible difference cannot erase warning", models: []string{"other", "Requested"}, returned: "other", mismatch: true},
 		{name: "mismatch survives later frames", models: []string{"mapped", "other", "", "requested"}, returned: "other", mismatch: true},
+		{name: "different provider path warns", models: []string{"other-vendor/mapped"}, returned: "other-vendor/mapped", mismatch: true},
+		{name: "same provider path with different model warns", models: []string{"vendor/other"}, returned: "vendor/other", mismatch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -63,39 +66,41 @@ func TestResponseModelComparisonAndLog(t *testing.T) {
 			}
 			other := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 0, 0, 1)
 			var stored struct {
-				ResponseModel *relaycommon.ResponseModel `json:"response_model"`
+				AdminInfo struct {
+					ResponseModel *relaycommon.ResponseModel `json:"response_model"`
+				} `json:"admin_info"`
 			}
 			require.NoError(t, common.UnmarshalJsonStr(other.JSONString(), &stored))
+			assert.NotContains(t, other.Snapshot(), "response_model", "routing diagnostics must stay admin-only")
 			if tc.returned == "" {
-				assert.Nil(t, stored.ResponseModel)
+				assert.Nil(t, stored.AdminInfo.ResponseModel)
 				return
 			}
-			require.NotNil(t, stored.ResponseModel)
+			require.NotNil(t, stored.AdminInfo.ResponseModel)
 			assert.Equal(t, &relaycommon.ResponseModel{
 				RequestedModel: "requested", UpstreamModel: "mapped", ReturnedModel: tc.returned,
-			}, stored.ResponseModel)
+			}, stored.AdminInfo.ResponseModel)
 			assert.NotContains(t, other.JSONString(), "mismatch")
-			assert.Equal(t, tc.mismatch, stored.ResponseModel.Mismatch())
+			assert.Equal(t, tc.mismatch, stored.AdminInfo.ResponseModel.Mismatch())
 			assert.Equal(t, "mapped", info.UpstreamModelName)
 		})
 	}
 }
 
-func TestResponseModelLogOmitsUnchangedModel(t *testing.T) {
+func TestResponseModelLogRecordsEveryObservedModel(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		upstream string
 		returned string
 		mapped   bool
-		record   bool
 	}{
 		{name: "same model", upstream: "requested", returned: "requested"},
 		{name: "no upstream name", returned: "requested"},
-		{name: "mapped model", upstream: "mapped", returned: "mapped", mapped: true, record: true},
-		{name: "mapped response echoes request", upstream: "mapped", returned: "requested", mapped: true, record: true},
-		{name: "prefix difference", upstream: "requested", returned: "requested-2026-09-01", record: true},
-		{name: "case difference", upstream: "requested", returned: "REQUESTED", record: true},
-		{name: "mismatch", upstream: "requested", returned: "other", record: true},
+		{name: "mapped model", upstream: "mapped", returned: "mapped", mapped: true},
+		{name: "mapped response echoes request", upstream: "mapped", returned: "requested", mapped: true},
+		{name: "prefix difference", upstream: "requested", returned: "requested-2026-09-01"},
+		{name: "case difference", upstream: "requested", returned: "REQUESTED"},
+		{name: "mismatch", upstream: "requested", returned: "other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -107,11 +112,9 @@ func TestResponseModelLogOmitsUnchangedModel(t *testing.T) {
 			other := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 0, 0, 1)
 			require.NotNil(t, info.ResponseModel)
 			assert.Equal(t, float64(1), other.Snapshot()["model_ratio"])
-			if tc.record {
-				assert.Equal(t, *info.ResponseModel, other.Snapshot()["response_model"])
-			} else {
-				assert.NotContains(t, other.Snapshot(), "response_model")
-			}
+			assert.NotContains(t, other.Snapshot(), "response_model")
+			admin, _ := other.Snapshot()["admin_info"].(map[string]any)
+			assert.Equal(t, *info.ResponseModel, admin["response_model"])
 		})
 	}
 }
@@ -144,6 +147,9 @@ func TestResponseModelExpectedProviderPath(t *testing.T) {
 		{name: "same provider path on both sides", requested: "vendor/requested", returned: "vendor/requested-2026-09-01"},
 		{name: "provider path alone does not match", requested: "vendor/requested", returned: "vendor", mismatch: true},
 		{name: "different model behind same provider still warns", requested: "vendor/requested", returned: "vendor/other", mismatch: true},
+		{name: "same base name behind different provider warns", requested: "vendor/mapped", returned: "other/mapped", mismatch: true},
+		{name: "provider path added for the requested model warns", requested: "requested", returned: "vendor/requested", mismatch: true},
+		{name: "provider path added for the upstream model warns", upstream: "mapped", returned: "accounts/vendor/models/mapped", mismatch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := &relaycommon.RelayInfo{
@@ -177,7 +183,7 @@ func TestResponseModelHandlersCaptureBeforeConversion(t *testing.T) {
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
 	chat := `{"id":"chat_1","model":"returned","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}`
-	chatStream := "data: " + `{"id":"chat_1","model":"returned","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}` + "\n\ndata: " + `{"id":"chat_1","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}` + "\n\ndata: [DONE]\n\n"
+	chatStream := "data: " + `{"id":"chat_1","model":"returned","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}` + "\n\ndata: " + `{"id":"chat_1","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}` + "\n\ndata: [DONE]\n\n"
 	responses := `{"id":"resp_1","model":"returned","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}`
 	responsesStream := "data: " + `{"type":"response.created","response":{"id":"resp_1","model":"returned"}}` + "\n\ndata: " + `{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}` + "\n\n"
 	claudeBody := `{"id":"msg_1","type":"message","model":"returned","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":3}}`
@@ -189,40 +195,56 @@ func TestResponseModelHandlersCaptureBeforeConversion(t *testing.T) {
 		body    string
 		format  types.RelayFormat
 		stream  bool
-		handler func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		handler func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, error)
 	}{
-		{"chat", chat, types.RelayFormatOpenAI, false, openai.OpenaiHandler},
-		{"chat stream", chatStream, types.RelayFormatOpenAI, true, openai.OaiStreamHandler},
-		{"responses", responses, types.RelayFormatOpenAIResponses, false, openai.OaiResponsesHandler},
-		{"responses stream", responsesStream, types.RelayFormatOpenAIResponses, true, openai.OaiResponsesStreamHandler},
-		{"responses to chat", responses, types.RelayFormatOpenAI, false, openai.OaiResponsesToChatHandler},
-		{"responses to chat stream", responsesStream, types.RelayFormatOpenAI, true, openai.OaiResponsesToChatStreamHandler},
-		{"responses buffered to chat", responsesStream, types.RelayFormatOpenAI, false, openai.OaiResponsesToChatBufferedStreamHandler},
-		{"chat to responses", chat, types.RelayFormatOpenAIResponses, false, openai.OaiChatToResponsesHandler},
-		{"chat to responses stream", chatStream, types.RelayFormatOpenAIResponses, true, openai.OaiChatToResponsesStreamHandler},
-		{"claude", claudeBody, types.RelayFormatClaude, false, func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+		{"chat", chat, types.RelayFormatOpenAI, false, asError(openai.OpenaiHandler)},
+		{"chat to claude", chat, types.RelayFormatClaude, false, asError(openai.OpenaiHandler)},
+		{"chat stream", chatStream, types.RelayFormatOpenAI, true, asError(openai.OaiStreamHandler)},
+		{"chat to claude stream", chatStream, types.RelayFormatClaude, true, asError(openai.OaiStreamHandler)},
+		{"responses", responses, types.RelayFormatOpenAIResponses, false, asError(openai.OaiResponsesHandler)},
+		{"responses stream", responsesStream, types.RelayFormatOpenAIResponses, true, asError(openai.OaiResponsesStreamHandler)},
+		{"responses to chat", responses, types.RelayFormatOpenAI, false, asError(openai.OaiResponsesToChatHandler)},
+		{"responses to claude", responses, types.RelayFormatClaude, false, asError(openai.OaiResponsesToChatHandler)},
+		{"responses to chat stream", responsesStream, types.RelayFormatOpenAI, true, asError(openai.OaiResponsesToChatStreamHandler)},
+		{"responses to claude stream", responsesStream, types.RelayFormatClaude, true, asError(openai.OaiResponsesToChatStreamHandler)},
+		{"responses buffered to chat", responsesStream, types.RelayFormatOpenAI, false, asError(openai.OaiResponsesToChatBufferedStreamHandler)},
+		{"chat to responses", chat, types.RelayFormatOpenAIResponses, false, asError(openai.OaiChatToResponsesHandler)},
+		{"chat to responses stream", chatStream, types.RelayFormatOpenAIResponses, true, asError(openai.OaiChatToResponsesStreamHandler)},
+		{"claude", claudeBody, types.RelayFormatClaude, false, asError(func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 			return claude.ClaudeHandler(c, resp, info)
-		}},
-		{"claude stream", claudeStream, types.RelayFormatClaude, true, func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+		})},
+		{"claude to chat", claudeBody, types.RelayFormatOpenAI, false, asError(func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+			return claude.ClaudeHandler(c, resp, info)
+		})},
+		{"claude stream", claudeStream, types.RelayFormatClaude, true, asError(func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 			return claude.ClaudeStreamHandler(c, resp, info)
-		}},
-		{"claude to responses stream", claudeStream, types.RelayFormatOpenAIResponses, true, func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+		})},
+		{"claude to chat stream", claudeStream, types.RelayFormatOpenAI, true, asError(func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+			return claude.ClaudeStreamHandler(c, resp, info)
+		})},
+		{"claude to responses stream", claudeStream, types.RelayFormatOpenAIResponses, true, asError(func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 			return claude.ClaudeResponsesStreamHandler(c, resp, info)
-		}},
-		{"gemini", geminiBody, types.RelayFormatGemini, false, gemini.GeminiTextGenerationHandler},
-		{"gemini stream", geminiStream, types.RelayFormatGemini, true, gemini.GeminiTextGenerationStreamHandler},
-		{"gemini to chat", geminiBody, types.RelayFormatOpenAI, false, gemini.GeminiChatHandler},
-		{"gemini to responses", geminiBody, types.RelayFormatOpenAIResponses, false, gemini.GeminiResponsesHandler},
-		{"gemini to responses stream", geminiStream, types.RelayFormatOpenAIResponses, true, gemini.GeminiResponsesStreamHandler},
+		})},
+		{"gemini", geminiBody, types.RelayFormatGemini, false, asError(gemini.GeminiTextGenerationHandler)},
+		{"gemini stream", geminiStream, types.RelayFormatGemini, true, asError(gemini.GeminiTextGenerationStreamHandler)},
+		{"gemini to chat", geminiBody, types.RelayFormatOpenAI, false, asError(gemini.GeminiChatHandler)},
+		{"gemini to chat stream", geminiStream, types.RelayFormatOpenAI, true, asError(gemini.GeminiChatStreamHandler)},
+		{"gemini to claude", geminiBody, types.RelayFormatClaude, false, asError(gemini.GeminiChatHandler)},
+		{"gemini to claude stream", geminiStream, types.RelayFormatClaude, true, asError(gemini.GeminiChatStreamHandler)},
+		{"gemini to responses", geminiBody, types.RelayFormatOpenAIResponses, false, asError(gemini.GeminiResponsesHandler)},
+		{"gemini to responses stream", geminiStream, types.RelayFormatOpenAIResponses, true, asError(gemini.GeminiResponsesStreamHandler)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			path := "/v1/responses"
+			if tc.format == types.RelayFormatClaude {
+				path = "/v1/messages"
+			}
+			c.Request = httptest.NewRequest(http.MethodPost, path, nil)
 			info := &relaycommon.RelayInfo{
 				OriginModelName: "requested", RelayFormat: tc.format, RelayMode: relayconstant.RelayModeChatCompletions,
 				IsStream: tc.stream, DisablePing: true, StartTime: time.Now(),
-				ChannelMeta:         &relaycommon.ChannelMeta{UpstreamModelName: "mapped"},
-				ThinkingContentInfo: relaycommon.ThinkingContentInfo{IsFirstThinkingContent: true},
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "mapped"},
 			}
 			usage, apiErr := tc.handler(c, info, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))})
 			require.Nil(t, apiErr)
@@ -232,8 +254,23 @@ func TestResponseModelHandlersCaptureBeforeConversion(t *testing.T) {
 			assert.Equal(t, &relaycommon.ResponseModel{RequestedModel: "requested", UpstreamModel: "mapped", ReturnedModel: "returned"}, info.ResponseModel)
 			assert.True(t, info.ResponseModel.Mismatch())
 			other := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 0, 0, 1)
-			assert.Equal(t, *info.ResponseModel, other.Snapshot()["response_model"])
+			assert.NotContains(t, other.Snapshot(), "response_model")
+			admin, _ := other.Snapshot()["admin_info"].(map[string]any)
+			assert.Equal(t, *info.ResponseModel, admin["response_model"])
 		})
+	}
+}
+
+func asError[E interface {
+	error
+	*types.NewAPIError | *hosttypes.NewAPIError
+}](handler func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, E)) func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, error) {
+	return func(c *gin.Context, info *relaycommon.RelayInfo, response *http.Response) (*dto.Usage, error) {
+		usage, err := handler(c, info, response)
+		if err != nil {
+			return usage, err
+		}
+		return usage, nil
 	}
 }
 
@@ -258,7 +295,7 @@ func TestResponseModelDoesNotRecordSynthesizedModel(t *testing.T) {
 		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "mapped"},
 	}
 	_, apiErr := openai.OaiResponsesToChatBufferedStreamHandler(c, info, &http.Response{
-		StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+		StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\ndata: [DONE]\n\n")),
 	})
 	require.Nil(t, apiErr)
 	assert.Nil(t, info.ResponseModel)

@@ -46,6 +46,16 @@ export const userSchema = z.object({
   used_quota: z.number(),
   request_count: z.number(),
   group: z.string(),
+  groups: z.array(z.string()).optional(),
+  topup_group: z.string().optional(),
+  model_limits_enabled: z.boolean().optional(),
+  model_limits: z.array(z.string()).optional(),
+  model_blocklist_enabled: z.boolean().optional(),
+  model_blocklist: z.array(z.string()).optional(),
+  checkin_enabled: z.boolean().nullable().optional(),
+  checkin_min_quota: z.number().nullable().optional(),
+  checkin_max_quota: z.number().nullable().optional(),
+  quota_cap: z.number().nullable().optional(),
   aff_code: z.string().optional(),
   aff_count: z.number().optional(),
   aff_quota: z.number().optional(),
@@ -124,8 +134,143 @@ export interface UserFormData {
   role?: number // Only used when creating user
   quota?: number // Only used when updating user
   group?: string // Only used when updating user
+  groups?: string[]
+  primary_group?: string
+  model_limits_enabled?: boolean
+  model_limits?: string[]
+  model_blocklist_enabled?: boolean
+  model_blocklist?: string[]
+  checkin_enabled?: boolean | null
+  checkin_min_quota?: number | null
+  checkin_max_quota?: number | null
+  quota_cap?: number | null
+  rpm_limit?: number | null
+  concurrency_limit?: number | null
+  stream_tps_limit?: number | null
+  first_token_delay_ms?: number | null
   remark?: string // Only used when updating user
   admin_permissions?: AdminPermissionMatrix
+}
+
+export interface UserPolicy {
+  groups: string[]
+  primary_group: string
+  topup_group: string
+  model_limits_enabled: boolean
+  model_limits: string[]
+  model_blocklist_enabled: boolean
+  model_blocklist: string[]
+  checkin_enabled?: boolean | null
+  checkin_min_quota?: number | null
+  checkin_max_quota?: number | null
+  quota_cap?: number | null
+  rpm_limit?: number | null
+  concurrency_limit?: number | null
+  stream_tps_limit?: number | null
+  first_token_delay_ms?: number | null
+}
+
+export type UserBatchListMode = 'append' | 'remove' | 'replace'
+
+export interface UserBatchListOp {
+  mode: UserBatchListMode
+  models: string[]
+  enabled?: boolean | null
+}
+
+export interface UserBatchCheckinOp {
+  mode: 'keep' | 'global' | 'allow' | 'deny'
+  quota_mode: 'keep' | 'global' | 'custom'
+  min_quota?: number
+  max_quota?: number
+}
+
+export interface UserBatchQuotaCapOp {
+  mode: 'unlimited' | 'custom'
+  value?: number
+}
+
+export type UserBatchRateLimitMode = 'keep' | 'clear' | 'custom'
+
+export interface UserBatchRateLimitOp {
+  mode: UserBatchRateLimitMode
+  value?: number
+}
+
+export interface UserBatchRateLimitsOp {
+  rpm_limit?: UserBatchRateLimitOp
+  concurrency_limit?: UserBatchRateLimitOp
+  stream_tps_limit?: UserBatchRateLimitOp
+  first_token_delay_ms?: UserBatchRateLimitOp
+}
+
+export interface UserBatchPolicyPayload {
+  user_ids: number[]
+  model_limits?: UserBatchListOp
+  model_blocklist?: UserBatchListOp
+  checkin?: UserBatchCheckinOp
+  quota_cap?: UserBatchQuotaCapOp
+  rate_limits?: UserBatchRateLimitsOp
+}
+
+export interface UserBatchSkip {
+  id: number
+  username?: string
+  reason: string
+}
+
+export interface UserBatchPolicyResult {
+  updated: number
+  skipped: UserBatchSkip[]
+}
+
+export interface UserBatchModelRoutesResult {
+  created: number
+  skipped: UserBatchSkip[]
+}
+
+export interface UserModelRoute {
+  id: number
+  user_id: number
+  source_model: string
+  target_model: string
+  pool_name: string
+  inject_prompt?: string
+  all_groups: boolean
+  execution_group: string
+  execution_groups?: string[]
+  enabled: boolean
+  created_at?: number
+  updated_at?: number
+  groups: string[]
+  channel_ids: number[]
+  aggregate_ids?: number[]
+}
+
+export interface UserModelRouteCandidateChannel {
+  id: number
+  name: string
+  type: number
+  priority: number | null
+  weight: number
+  execution_groups?: string[]
+  aggregate_id?: number
+  aggregate_name?: string
+  protocol_compatibility?: Partial<
+    Record<'chat' | 'messages' | 'responses' | 'gemini', ProtocolCompatibility>
+  >
+}
+
+export type ProtocolCompatibility = 'native' | 'convertible' | 'incompatible'
+
+export interface UserModelRouteCandidates {
+  source_models: string[]
+  target_models: string[]
+  applicable_groups: string[]
+  execution_groups: string[]
+  execution_group_channel_counts: Record<string, number>
+  recommended_execution_group: string
+  channels: UserModelRouteCandidateChannel[]
 }
 
 export type ManageUserAction =

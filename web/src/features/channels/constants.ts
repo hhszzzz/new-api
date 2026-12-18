@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-
 export const CHANNEL_PRIORITY_GUIDE_KEYS = {
   card: 'channels:priority-drag-guide:card:v1',
   table: 'channels:priority-drag-guide:v1',
@@ -263,6 +262,37 @@ export const CHANNEL_STATUS_CONFIG = {
   [CHANNEL_STATUS.AUTO_DISABLED]: {
     variant: 'warning' as const,
     label: 'Auto Disabled',
+  },
+}
+
+export const CHANNEL_EFFECTIVE_STATUS_CONFIG = {
+  unknown: {
+    variant: 'neutral' as const,
+    label: 'Unknown',
+  },
+  enabled: {
+    variant: 'success' as const,
+    label: 'Enabled',
+  },
+  manual_disabled: {
+    variant: 'danger' as const,
+    label: 'Disabled',
+  },
+  auto_disabled: {
+    variant: 'warning' as const,
+    label: 'Auto Disabled',
+  },
+  scheduled_disabled: {
+    variant: 'info' as const,
+    label: 'Scheduled Disabled',
+  },
+  quota_cooldown: {
+    variant: 'warning' as const,
+    label: 'Quota Cooldown',
+  },
+  partial_quota_cooldown: {
+    variant: 'info' as const,
+    label: 'Partial Quota Cooldown',
   },
 }
 

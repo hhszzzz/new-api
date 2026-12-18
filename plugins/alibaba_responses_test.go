@@ -944,17 +944,38 @@ func TestAlibabaImageResults(t *testing.T) {
 	t.Run("invalid completion counts retain the reservation", func(t *testing.T) {
 		adaptor := taskplugin.New(plugin)
 		task := &model.Task{Properties: model.Properties{UpstreamModelName: "wan2.6-t2i"}}
-		for _, count := range []any{-1, 0, 1.5, 1e30, "2"} {
-			encoded, err := common.Marshal(map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "choices": []any{map[string]any{"message": map[string]any{"content": []any{map[string]any{"image": first}}}}}}, "usage": map[string]any{"image_count": count}})
-			require.NoError(t, err)
-			result, err := adaptor.ParseTaskResult(task, &http.Response{StatusCode: http.StatusOK}, encoded)
-			require.NoError(t, err)
-			assert.Equal(t, "SUCCESS", result.Status)
-			assert.Nil(t, result.UsageFacts, "invalid count %v must not replace the reservation", count)
+		for _, tc := range []struct {
+			name       string
+			count      any
+			imageCount int
+		}{
+			{name: "negative", count: -1, imageCount: 1},
+			{name: "zero with image payload", count: 0, imageCount: 1},
+			{name: "fractional", count: 1.5, imageCount: 1},
+			{name: "oversized", count: 1e30, imageCount: 1},
+			{name: "wrong type", count: "2", imageCount: 1},
+			{name: "reports one for three images", count: 1, imageCount: 3},
+			{name: "reports three for one image", count: 3, imageCount: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				content := make([]any, tc.imageCount)
+				for i := range content {
+					content[i] = map[string]any{"image": first}
+				}
+				if len(content) == 0 {
+					content = append(content, map[string]any{"text": "No generated image"})
+				}
+				encoded, err := common.Marshal(map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "choices": []any{map[string]any{"message": map[string]any{"content": content}}}}, "usage": map[string]any{"image_count": tc.count}})
+				require.NoError(t, err)
+				result, err := adaptor.ParseTaskResult(task, &http.Response{StatusCode: http.StatusOK}, encoded)
+				require.NoError(t, err)
+				assert.Equal(t, "SUCCESS", result.Status)
+				assert.Nil(t, result.UsageFacts, "invalid count %v must not replace the reservation", tc.count)
+			})
 		}
 	})
 
-	t.Run("interleaved text without images has zero image usage", func(t *testing.T) {
+	t.Run("interleaved text without images keeps the reserved usage", func(t *testing.T) {
 		body := map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "choices": []any{map[string]any{"message": map[string]any{"content": []any{map[string]any{"text": "Text-only answer"}}}}}}}
 		encoded, err := common.Marshal(body)
 		require.NoError(t, err)
@@ -962,7 +983,7 @@ func TestAlibabaImageResults(t *testing.T) {
 		result, err := adaptor.ParseTaskResult(&model.Task{Properties: model.Properties{UpstreamModelName: "wan2.6-image"}}, &http.Response{StatusCode: http.StatusOK}, encoded)
 		require.NoError(t, err)
 		assert.Equal(t, "SUCCESS", result.Status)
-		assert.Equal(t, map[string]any{"image_count": float64(0)}, result.UsageFacts)
+		assert.Nil(t, result.UsageFacts, "zero generated images must not reduce the reserved quantity")
 		value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_responses", "renderEvents"}, map[string]any{}, map[string]any{"status": "SUCCESS", "data": body}, nil)
 		require.NoError(t, err)
 		events := alibabaObject(t, value)

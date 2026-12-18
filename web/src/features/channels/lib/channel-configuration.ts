@@ -18,6 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { FieldErrors, FieldPath } from 'react-hook-form'
 
+import {
+  hasProtocolOverrides,
+  parseProtocolPolicy,
+} from '@/features/protocols/policy'
+
 import type { TaskPluginOption } from '../api'
 import {
   CHANNEL_TYPE_OLLAMA,
@@ -27,7 +32,7 @@ import {
   OPENAI_FIELD_PASSTHROUGH_TYPES,
 } from '../constants'
 import { CHANNEL_TYPE_ADVANCED_CUSTOM } from './advanced-custom'
-import { channelFormSchema, type ChannelFormValues } from './channel-form'
+import { channelFormSchema, type ChannelFormInput } from './channel-form'
 import { supportsResponsesWebSocket } from './responses-websocket'
 
 export type ChannelProviderTarget =
@@ -50,7 +55,20 @@ const CONFIGURATION_BLOCKS = {
   modelMapping: { section: 'routing', fields: ['model_mapping'] },
   routingStrategy: {
     section: 'routing',
-    fields: ['priority', 'weight', 'test_model', 'auto_ban'],
+    fields: [
+      'priority',
+      'weight',
+      'test_model',
+      'auto_ban',
+      'schedule',
+      'client_policy_mode',
+      'client_policy_clients',
+      'rpm_limit',
+      'concurrency_limit',
+      'user_rate_limits',
+      'disable_model_on_error',
+      'prompt_audit_exempt',
+    ],
   },
   overrideRules: {
     section: 'request',
@@ -71,6 +89,9 @@ const CONFIGURATION_BLOCKS = {
       'ollama_openai_chat',
       'system_prompt',
       'system_prompt_override',
+      'protocol_policy_json',
+      'allow_alpha_search',
+      'dify_require_successful_workflow',
     ],
   },
   fieldPassthrough: {
@@ -108,7 +129,7 @@ const CONFIGURATION_BLOCKS = {
   string,
   {
     section: ChannelConfigurationSection
-    fields: readonly FieldPath<ChannelFormValues>[]
+    fields: readonly FieldPath<ChannelFormInput>[]
   }
 >
 
@@ -145,8 +166,8 @@ function hasConfiguredJson(value: string | undefined): boolean {
  * settings apply.
  */
 export function getChannelConfigurationState(
-  values: ChannelFormValues,
-  errors: FieldErrors<ChannelFormValues>,
+  values: ChannelFormInput,
+  errors: FieldErrors<ChannelFormInput>,
   keyOptional: boolean,
   plugin?: Pick<TaskPluginOption, 'provider' | 'responsesWebsocket'>
 ) {
@@ -162,6 +183,17 @@ export function getChannelConfigurationState(
       values.priority ||
       values.weight ||
       values.test_model?.trim() ||
+      values.schedule?.weekly_enabled ||
+      values.schedule?.starts_at ||
+      values.schedule?.expires_at ||
+      values.schedule?.paused_until ||
+      (values.client_policy_mode &&
+        values.client_policy_mode !== 'unrestricted') ||
+      values.rpm_limit ||
+      values.concurrency_limit ||
+      (values.user_rate_limits?.length ?? 0) > 0 ||
+      values.disable_model_on_error ||
+      values.prompt_audit_exempt ||
       (values.auto_ban ?? 1) !== 1
     ),
     overrideRules:
@@ -173,7 +205,13 @@ export function getChannelConfigurationState(
       (values.type === 1 && values.force_format) ||
       values.thinking_to_content ||
       (values.type !== CHANNEL_TYPE_ADVANCED_CUSTOM &&
-        values.pass_through_body_enabled) ||
+        (values.protocol_policy_json === undefined
+          ? values.pass_through_body_enabled
+          : parseProtocolPolicy(values.protocol_policy_json)?.request_mode ===
+            'passthrough')) ||
+      hasProtocolOverrides(values.protocol_policy_json) ||
+      values.allow_alpha_search ||
+      values.dify_require_successful_workflow ||
       ((supportsResponsesWebSocket(values.type) ||
         (pluginChannel && plugin?.responsesWebsocket === true)) &&
         values.responses_websocket_enabled) ||

@@ -42,6 +42,7 @@ const STATUS_RELATED_KEYS = new Set([
   'general_setting.custom_currency_symbol',
   'general_setting.custom_currency_exchange_rate',
   'oidc.display_name',
+  'Chats',
   'ServerAddress',
   'passkey.enabled',
   'passkey.rp_id',
@@ -49,6 +50,11 @@ const STATUS_RELATED_KEYS = new Set([
   'passkey.origins',
   'QuotaRemindEnabled',
   'QuotaRemindThreshold',
+  'site_closure.web_closed',
+  'site_closure.api_paused',
+  'site_closure.title',
+  'site_closure.message',
+  'site_closure.expected_recovery_at',
 ])
 
 export function useUpdateOption() {
@@ -61,6 +67,9 @@ export function useUpdateOption() {
       if (data.success) {
         // Always refresh system-options
         queryClient.invalidateQueries({ queryKey: ['system-options'] })
+        if (variables.key === 'global.protocol_policy') {
+          queryClient.invalidateQueries({ queryKey: ['protocol-catalog'] })
+        }
 
         // If updating frontend-display-related config, also refresh status
         if (STATUS_RELATED_KEYS.has(variables.key)) {
@@ -70,6 +79,10 @@ export function useUpdateOption() {
           } catch {
             /* empty */
           }
+        }
+
+        if (variables.key === 'Chats') {
+          queryClient.invalidateQueries({ queryKey: ['chat-presets'] })
         }
 
         toast.success(i18next.t('Setting updated successfully'))

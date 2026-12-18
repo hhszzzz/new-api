@@ -1367,9 +1367,9 @@ func (a *TaskAdaptor) channelType() int {
 
 // channelSetting is the executing channel's settings when the adaptor runs
 // with channel metadata; zero otherwise.
-func (a *TaskAdaptor) channelSetting() kitdto.ChannelSettings {
+func (a *TaskAdaptor) channelSetting() dto.ChannelSettings {
 	if a.info == nil || !a.info.HasChannelMeta() {
-		return kitdto.ChannelSettings{}
+		return dto.ChannelSettings{}
 	}
 	return a.info.ChannelSetting
 }

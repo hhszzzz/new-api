@@ -7,7 +7,6 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,18 +20,18 @@ func TestFilterCandidateIDs(t *testing.T) {
 	kling := &Channel{Id: 900004, Type: constant.ChannelTypeKling, Status: common.ChannelStatusEnabled}
 	jimeng := &Channel{Id: 900005, Type: constant.ChannelTypeJimeng, Status: common.ChannelStatusEnabled}
 	matchingCustom := &Channel{Id: 900010, Type: constant.ChannelTypeAdvancedCustom, Status: common.ChannelStatusEnabled}
-	matchingCustom.SetOtherSettings(kitdto.ChannelOtherSettings{
-		AdvancedCustom: &kitdto.AdvancedCustomConfig{
-			Routes: []kitdto.AdvancedCustomRoute{{
+	matchingCustom.SetOtherSettings(dto.ChannelOtherSettings{
+		AdvancedCustom: &dto.AdvancedCustomConfig{
+			Routes: []dto.AdvancedCustomRoute{{
 				IncomingPath: "/v1/chat/completions",
 				Models:       []string{"gpt-4"},
 			}},
 		},
 	})
 	otherCustom := &Channel{Id: 900011, Type: constant.ChannelTypeAdvancedCustom, Status: common.ChannelStatusEnabled}
-	otherCustom.SetOtherSettings(kitdto.ChannelOtherSettings{
-		AdvancedCustom: &kitdto.AdvancedCustomConfig{
-			Routes: []kitdto.AdvancedCustomRoute{{
+	otherCustom.SetOtherSettings(dto.ChannelOtherSettings{
+		AdvancedCustom: &dto.AdvancedCustomConfig{
+			Routes: []dto.AdvancedCustomRoute{{
 				IncomingPath: "/v1/responses",
 				Models:       []string{"gpt-4"},
 			}},
@@ -182,9 +181,9 @@ func TestChannelSatisfiesFilters(t *testing.T) {
 	alpha := &Channel{Id: 1, Type: constant.ChannelTypeTaskPlugin, Setting: &alphaSetting}
 	ordinary := &Channel{Id: 2, Type: constant.ChannelTypeOpenAI}
 	custom := &Channel{Id: 3, Type: constant.ChannelTypeAdvancedCustom}
-	custom.SetOtherSettings(kitdto.ChannelOtherSettings{
-		AdvancedCustom: &kitdto.AdvancedCustomConfig{
-			Routes: []kitdto.AdvancedCustomRoute{{
+	custom.SetOtherSettings(dto.ChannelOtherSettings{
+		AdvancedCustom: &dto.AdvancedCustomConfig{
+			Routes: []dto.AdvancedCustomRoute{{
 				IncomingPath: "/v1/chat/completions",
 				Models:       []string{"gpt-4"},
 			}},
@@ -216,6 +215,13 @@ func TestChannelSatisfiesFilters(t *testing.T) {
 	}})
 	assert.False(t, ok)
 	assert.Equal(t, dto.FilterRequestPath, kind)
+
+	ok, kind = ChannelSatisfiesFilters(custom, "gpt-4", []dto.ChannelFilter{{
+		Kind:        dto.FilterRequestPath,
+		RequestPath: "/pg/chat/completions",
+	}})
+	require.True(t, ok, "playground chat must reuse the chat-completions route")
+	assert.Equal(t, dto.ChannelFilterKind(""), kind)
 }
 
 // A task plugin channel takes a Responses WebSocket session when the switch
@@ -236,7 +242,7 @@ func TestTaskPluginChannelResponsesWebSocket(t *testing.T) {
 	}
 	channel := func(key string, enabled bool) *Channel {
 		ch := &Channel{Id: 1, Type: constant.ChannelTypeTaskPlugin}
-		ch.SetSetting(kitdto.ChannelSettings{TaskPluginKey: key, ResponsesWebSocketEnabled: enabled})
+		ch.SetSetting(dto.ChannelSettings{TaskPluginKey: key, ResponsesWebSocketEnabled: enabled})
 		return ch
 	}
 	filters := []dto.ChannelFilter{{Kind: dto.FilterResponsesWebSocket}}

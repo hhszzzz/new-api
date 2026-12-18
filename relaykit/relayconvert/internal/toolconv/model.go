@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	sharedbridge "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/bridge"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
@@ -51,6 +52,7 @@ type (
 )
 
 type Definition struct {
+	Identity   *sharedbridge.ToolIdentity
 	Kind       Kind
 	Execution  Execution
 	NativeType string

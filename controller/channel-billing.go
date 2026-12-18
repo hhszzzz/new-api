@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"io"
 	"math"
 	"net/http"
@@ -15,11 +16,11 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/advancedcustom"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -426,7 +427,7 @@ func updateChannelMoonshotBalance(channel *model.Channel) (float64, error) {
 		return 0, fmt.Errorf("failed to update moonshot balance, status: %v, code: %d, scode: %s", response.Status, response.Code, response.Scode)
 	}
 	availableBalanceCny := response.Data.AvailableBalance
-	availableBalanceUsd := decimal.NewFromFloat(availableBalanceCny).Div(decimal.NewFromFloat(operation_setting.Price)).InexactFloat64()
+	availableBalanceUsd := decimal.NewFromFloat(availableBalanceCny).Div(decimal.NewFromFloat(operation_setting.GetPrice())).InexactFloat64()
 	channel.UpdateBalance(availableBalanceUsd)
 	return availableBalanceUsd, nil
 }
@@ -543,7 +544,7 @@ func fetchAdvancedCustomBalance(channel *model.Channel) (channelBalanceResult, e
 	info := &relaycommon.RelayInfo{
 		RelayFormat:    types.RelayFormatOpenAI,
 		RelayMode:      relayconstant.RelayModeUnknown,
-		RequestURLPath: dto.AdvancedCustomBalancePath,
+		RequestURLPath: hostdto.AdvancedCustomBalancePath,
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType:          constant.ChannelTypeAdvancedCustom,
 			ChannelBaseUrl:       channel.GetBaseURL(),
@@ -624,23 +625,21 @@ func fetchAdvancedCustomBalance(channel *model.Channel) (channelBalanceResult, e
 	return channelBalanceResult{RawResponse: string(formatted)}, nil
 }
 
-// updateChannelBalance queries a built-in channel type's balance and stores
-// its detail next to the USD balance the query writes.
-func updateChannelBalance(channel *model.Channel) (channelBalanceResult, error) {
+func updateChannelBalance(c *gin.Context, channel *model.Channel) (channelBalanceResult, error) {
 	var result channelBalanceResult
 	var err error
 	if channel.Type == constant.ChannelTypeAdvancedCustom {
 		result, err = fetchAdvancedCustomBalance(channel)
 	} else {
 		var balance float64
-		balance, err = updateStandardChannelBalance(channel)
+		balance, err = updateStandardChannelBalance(c, channel)
 		result = channelBalanceResult{Balance: balance}
 	}
 	result.Detail = recordBuiltinBalance(channel, result, err)
 	return result, err
 }
 
-func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
+func updateStandardChannelBalance(c *gin.Context, channel *model.Channel) (float64, error) {
 	baseURL := constant.GetChannelBaseURL(channel.Type)
 	if channel.GetBaseURL() == "" {
 		channel.BaseURL = &baseURL
@@ -651,7 +650,7 @@ func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
 			baseURL = channel.GetBaseURL()
 		}
 	case constant.ChannelTypeAzure:
-		return 0, common.NewMessage("Not implemented yet")
+		return 0, errors.New(i18n.T(c, i18n.MsgChannelBalanceUnsupported))
 	case constant.ChannelTypeCustom:
 		baseURL = channel.GetBaseURL()
 	//case common.ChannelTypeOpenAISB:
@@ -675,7 +674,7 @@ func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
 	case constant.ChannelTypeNewAPI:
 		return updateChannelNewAPIBalance(channel)
 	default:
-		return 0, common.NewMessage("Not implemented yet")
+		return 0, errors.New(i18n.T(c, i18n.MsgChannelBalanceUnsupported))
 	}
 	url := fmt.Sprintf("%s/v1/dashboard/billing/subscription", baseURL)
 
@@ -746,10 +745,10 @@ func UpdateChannelBalance(c *gin.Context) {
 		return
 	}
 	if channel.ChannelInfo.IsMultiKey {
-		common.ApiErrorT(c, "Multi-key channels do not support balance queries")
+		common.ApiErrorI18n(c, i18n.MsgChannelMultiKeyBalanceUnsupported)
 		return
 	}
-	result, err := updateChannelBalance(channel)
+	result, err := updateChannelBalance(c, channel)
 	if err != nil {
 		common.ApiError(c, err)
 		return

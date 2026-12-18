@@ -22,10 +22,20 @@ import type {
   ConfirmPaymentComplianceResponse,
   FetchUpstreamRatiosRequest,
   LogCleanupTask,
+  ModelRadarManagement,
+  SystemTask,
   SystemOptionsResponse,
   SystemTaskListResponse,
   SystemTaskFilters,
   SystemTaskResponse,
+  SystemUpdateInfo,
+  SystemUpdateResponse,
+  SystemUpdateStartResponse,
+  SystemUpdateTriggerState,
+  SystemUpdateTriggerStateResponse,
+  UpdateClientPolicyOptionsRequest,
+  UpdateGroupRateLimitOptionsRequest,
+  UpdateModelPricingOptionsRequest,
   UpdateOptionRequest,
   UpdateOptionResponse,
   UpdatePasskeyDomainsRequest,
@@ -41,6 +51,36 @@ export async function getSystemOptions() {
 
 export async function updateSystemOption(request: UpdateOptionRequest) {
   const res = await api.put<UpdateOptionResponse>('/api/option/', request)
+  return res.data
+}
+
+export async function updateModelPricingOptions(
+  request: UpdateModelPricingOptionsRequest
+) {
+  const res = await api.put<UpdateOptionResponse>(
+    '/api/option/model-pricing',
+    request
+  )
+  return res.data
+}
+
+export async function updateClientPolicyOptions(
+  request: UpdateClientPolicyOptionsRequest
+) {
+  const res = await api.put<UpdateOptionResponse>(
+    '/api/option/client-policy',
+    request
+  )
+  return res.data
+}
+
+export async function updateGroupRateLimitOptions(
+  request: UpdateGroupRateLimitOptionsRequest
+) {
+  const res = await api.put<UpdateOptionResponse>(
+    '/api/option/group-rate-limits',
+    request
+  )
   return res.data
 }
 
@@ -87,11 +127,34 @@ export async function getCurrentLogCleanupTask() {
   return res.data
 }
 
-export async function getSystemTask(taskId: string) {
-  const res = await api.get<SystemTaskResponse<LogCleanupTask>>(
+export async function getSystemTask<TTask = LogCleanupTask>(taskId: string) {
+  const res = await api.get<SystemTaskResponse<TTask>>(
     `/api/system-task/${taskId}`
   )
   return res.data
+}
+
+export async function getModelRadarManagement(): Promise<ModelRadarManagement> {
+  const res = await api.get<{
+    success: boolean
+    message: string
+    data: ModelRadarManagement
+  }>('/api/model-radar/manage')
+  if (!res.data.success) throw new Error(res.data.message)
+  return res.data.data
+}
+
+export async function triggerModelRadarSync() {
+  const res = await api.post<
+    SystemTaskResponse<Pick<SystemTask, 'task_id' | 'status' | 'type'>>
+  >('/api/model-radar/sync', null, {
+    validateStatus: (status) =>
+      (status >= 200 && status < 300) || status === 409,
+  })
+  if (!res.data.data || (!res.data.success && res.status !== 409)) {
+    throw new Error(res.data.message)
+  }
+  return { task: res.data.data, created: res.status !== 409 }
 }
 
 export async function listSystemTasks(
@@ -102,6 +165,40 @@ export async function listSystemTasks(
     params: { limit, ...filters },
   })
   return res.data
+}
+
+export async function getSystemUpdateInfo(): Promise<SystemUpdateInfo> {
+  const res = await api.get<SystemUpdateResponse>('/api/system-update/check')
+  if (!res.data.success || !res.data.data) {
+    throw new Error(res.data.message || 'Failed to check GHCR image updates')
+  }
+  return res.data.data
+}
+
+export async function startSystemUpdate() {
+  const res = await api.post<SystemUpdateStartResponse>(
+    '/api/system-update/apply'
+  )
+  if (!res.data.success || !res.data.data) {
+    throw new Error(res.data.message || 'Failed to trigger system update')
+  }
+  return res.data.data
+}
+
+export async function getRunningSystemVersion(): Promise<string | null> {
+  const res = await api.get<{
+    success: boolean
+    data?: { version?: string }
+  }>('/api/status', { skipErrorHandler: true })
+  return res.data.data?.version ?? null
+}
+
+export async function getSystemUpdateTriggerState(): Promise<SystemUpdateTriggerState | null> {
+  const res = await api.get<SystemUpdateTriggerStateResponse>(
+    '/api/system-update/state',
+    { skipErrorHandler: true }
+  )
+  return res.data.data ?? null
 }
 
 export async function resetModelRatios() {

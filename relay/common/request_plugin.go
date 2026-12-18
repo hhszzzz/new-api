@@ -69,9 +69,9 @@ type RequestPluginRecord struct {
 }
 
 // RequestPluginChange is one json.patch operation in dotted path form. Value
-// is the new value when it is a number, a boolean, null or a string of at
-// most 64 characters; otherwise Type and Length describe it. Overridden
-// marks a change the channel's param override then replaced.
+// is the new value when it is a number, boolean or null; strings and
+// containers expose only their type and length. Overridden marks a change
+// the channel's param override then replaced.
 type RequestPluginChange struct {
 	Op         string          `json:"op"`
 	From       string          `json:"from,omitempty"`
@@ -155,10 +155,11 @@ func CapRequestPluginRecord(record []RequestPluginRecord) []RequestPluginRecord 
 	}
 }
 
-// billingFields are the request members whose value sets the price of a
-// relay request (billing.md): plugin effects on an upstream body must leave
-// them as they are. Max-token caps are not among them: settlement bills the
-// usage the upstream reports.
+// billingFields are the built-in request members whose value sets the price
+// of a relay request (billing.md): plugin effects on an upstream body must
+// leave them as they are. The active tiered expression's param() paths are
+// added at the call site. Max-token caps are not among them: settlement bills
+// the usage the upstream reports.
 var billingFields = []string{
 	"model",
 	"stream",
@@ -173,14 +174,78 @@ var billingFields = []string{
 	"service_tier",
 }
 
-// SameBillingFields rejects a change to any member that prices the request.
-// It compares values, not text: applying effects re-encodes the body, which
-// reformats members the effects leave alone.
-func SameBillingFields(before, after []byte) error {
-	for _, field := range billingFields {
+// maximumOutputFields are accepted output ceilings in the request formats the
+// gateway charges by tokens. A request plugin cannot raise a ceiling after
+// pre-consume was calculated, even when the body value is absent from the
+// client's raw field name because protocol conversion normalized it.
+var maximumOutputFields = []string{
+	"max_tokens",
+	"max_completion_tokens",
+	"max_tokens_to_sample",
+	"max_output_tokens",
+	"max_new_tokens",
+	"maxOutputTokens",
+	"max_tokens_to_generate",
+	"options.num_predict",
+	"generationConfig.maxOutputTokens",
+	"generationConfig.max_output_tokens",
+	"sampling.max_tokens",
+	"output_config.max_tokens",
+	"outputConfig.maxOutputTokens",
+}
+
+// SameBillingFields rejects a change to any member that prices the request,
+// including extra paths read by the active tiered expression. It compares
+// values, not text: applying effects re-encodes the body, which reformats
+// members the effects leave alone.
+func SameBillingFields(before, after []byte, requestParamPaths ...string) error {
+	fields := make([]string, len(billingFields), len(billingFields)+len(requestParamPaths))
+	copy(fields, billingFields)
+	fields = append(fields, requestParamPaths...)
+	for _, field := range fields {
 		previous, next := gjson.GetBytes(before, field), gjson.GetBytes(after, field)
 		if previous.Exists() != next.Exists() || !reflect.DeepEqual(previous.Value(), next.Value()) {
 			return fmt.Errorf("effects must not change the billing field %s", field)
+		}
+	}
+	for _, field := range maximumOutputFields {
+		previous, next := gjson.GetBytes(before, field), gjson.GetBytes(after, field)
+		if previous.Exists() && !next.Exists() {
+			return fmt.Errorf("effects must not remove the maximum output-token limit %s", field)
+		}
+		if !previous.Exists() && !next.Exists() {
+			continue
+		}
+		if previous.Type == gjson.Number {
+			if next.Type != gjson.Number || next.Num < 0 || next.Num > previous.Num {
+				return fmt.Errorf("effects must not raise or invalidate the maximum output-token limit %s", field)
+			}
+			continue
+		}
+		if next.Type == gjson.Number && next.Num > 0 {
+			return fmt.Errorf("effects must not add a maximum output-token limit %s after pre-consume", field)
+		}
+	}
+	return nil
+}
+
+// SameBillingHeaders rejects outbound effects that change headers read by
+// header() in the frozen tiered billing expression.
+func SameBillingHeaders(effects []requestpatch.Effect, requestHeaderNames []string) error {
+	for _, effect := range effects {
+		for name := range effect.Set {
+			for _, billingHeader := range requestHeaderNames {
+				if strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(billingHeader)) {
+					return fmt.Errorf("effects must not change the billing header %s", billingHeader)
+				}
+			}
+		}
+		for _, name := range effect.Remove {
+			for _, billingHeader := range requestHeaderNames {
+				if strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(billingHeader)) {
+					return fmt.Errorf("effects must not change the billing header %s", billingHeader)
+				}
+			}
 		}
 	}
 	return nil

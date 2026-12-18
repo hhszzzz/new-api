@@ -18,17 +18,24 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
-import { flexRender, type Table as TanstackTable } from '@tanstack/react-table'
+import {
+  flexRender,
+  type OnChangeFn,
+  type SortingState,
+  type Table as TanstackTable,
+} from '@tanstack/react-table'
 import { Database } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
   DISABLED_ROW_DESKTOP,
   DISABLED_ROW_MOBILE,
   DataTablePage,
+  DataTableToolbar,
   useDebouncedColumnFilter,
   useDataTable,
+  usePersistedTableSorting,
 } from '@/components/data-table'
 import { StatusBadge } from '@/components/status-badge'
 import {
@@ -51,7 +58,8 @@ import {
   API_KEY_STATUSES,
   ERROR_MESSAGES,
 } from '../constants'
-import type { ApiKey } from '../types'
+import type { ApiKey, ApiKeySortBy } from '../types'
+import { ApiAddressesBar } from './api-addresses-bar'
 import { ApiKeyQuotaCell } from './api-key-quota-cell'
 import { ApiKeyActivityCell } from './api-key-timestamp-cell'
 import {
@@ -71,8 +79,55 @@ const API_KEYS_MOBILE_SKELETON_IDS = Array.from(
   (_, index) => `api-key-mobile-skeleton-${index + 1}`
 )
 
+const API_KEY_SORT_COLUMNS: Record<string, ApiKeySortBy> = {
+  name: 'name',
+  status: 'status',
+  quota: 'remain_quota',
+  group: 'group',
+  created_time: 'created_time',
+  accessed_time: 'accessed_time',
+  expired_time: 'expired_time',
+}
+const API_KEY_SORTABLE_COLUMNS = new Set(Object.keys(API_KEY_SORT_COLUMNS))
+const API_KEYS_TABLE_STATE_STORAGE_KEY = 'api-keys:user'
+const API_KEYS_DEFAULT_PAGE_SIZE = 20
+
 function isDisabledApiKeyRow(apiKey: ApiKey) {
   return apiKey.status !== API_KEY_STATUS.ENABLED
+}
+
+/**
+ * One-time migration for the legacy default that hid every date column. The
+ * table's persisted-visibility restore filters unknown legacy keys
+ * (created_time/accessed_time) out of state before any effect can see them,
+ * so the migration must rewrite storage before useDataTable reads it.
+ */
+function migrateLegacyHiddenDateColumns(storageKey: string) {
+  if (typeof window === 'undefined') return
+  try {
+    const raw = window.localStorage.getItem(storageKey)
+    if (!raw) return
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    const visibility = parsed as Record<string, unknown>
+    if (
+      visibility.activity_time === undefined &&
+      visibility.created_time === false &&
+      visibility.accessed_time === false &&
+      visibility.expired_time === false
+    ) {
+      window.localStorage.setItem(
+        storageKey,
+        JSON.stringify({
+          ...visibility,
+          activity_time: true,
+          expired_time: true,
+        })
+      )
+    }
+  } catch {
+    // Ignore malformed persisted visibility.
+  }
 }
 
 function ApiKeysMobileSkeleton() {
@@ -219,6 +274,10 @@ export function ApiKeysTable() {
   const { t } = useTranslation()
   const { refreshTrigger } = useApiKeys()
   const [now, setNow] = useState(() => Date.now())
+  const [sorting, setSorting] = usePersistedTableSorting(
+    API_KEYS_TABLE_STATE_STORAGE_KEY,
+    API_KEY_SORTABLE_COLUMNS
+  )
   const columns = useApiKeysColumns(now)
 
   useEffect(() => {
@@ -240,7 +299,11 @@ export function ApiKeysTable() {
   } = useTableUrlState({
     search: route.useSearch(),
     navigate: route.useNavigate(),
-    pagination: { defaultPage: 1, defaultPageSize: 20 },
+    pagination: {
+      defaultPage: 1,
+      defaultPageSize: API_KEYS_DEFAULT_PAGE_SIZE,
+      pageSizeStorageKey: 'api-keys:user:page-size',
+    },
     globalFilter: { enabled: true, key: 'filter' },
     columnFilters: [
       { columnId: 'status', searchKey: 'status', type: 'array' },
@@ -258,6 +321,31 @@ export function ApiKeysTable() {
     onColumnFiltersChange,
   })
   const shouldSearch = Boolean(globalFilter?.trim() || tokenFilter.trim())
+  const statusFilter = Number(
+    (
+      columnFilters.find((filter) => filter.id === 'status')?.value as
+        | string[]
+        | undefined
+    )?.[0]
+  )
+  const status = Number.isInteger(statusFilter) ? statusFilter : undefined
+  const sortParams = useMemo(() => {
+    const activeSort = sorting[0]
+    if (!activeSort) return {}
+    const sortBy = API_KEY_SORT_COLUMNS[activeSort.id]
+    if (!sortBy) return {}
+    return {
+      sort_by: sortBy,
+      sort_order: activeSort.desc ? ('desc' as const) : ('asc' as const),
+    }
+  }, [sorting])
+
+  const handleSortingChange: OnChangeFn<SortingState> = (updater) => {
+    setSorting(updater)
+    if (pagination.pageIndex > 0) {
+      onPaginationChange({ ...pagination, pageIndex: 0 })
+    }
+  }
 
   // Fetch data with React Query
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
@@ -268,6 +356,8 @@ export function ApiKeysTable() {
       pagination.pageSize,
       globalFilter,
       tokenFilter,
+      status,
+      sortParams,
       refreshTrigger,
     ],
     queryFn: async () => {
@@ -277,10 +367,14 @@ export function ApiKeysTable() {
             token: tokenFilter,
             p: pagination.pageIndex + 1,
             size: pagination.pageSize,
+            status,
+            ...sortParams,
           })
         : await getApiKeys({
             p: pagination.pageIndex + 1,
             size: pagination.pageSize,
+            status,
+            ...sortParams,
           })
 
       if (!result.success) {
@@ -304,39 +398,37 @@ export function ApiKeysTable() {
 
   const apiKeys = data?.items || []
 
+  // Runs before useDataTable restores persisted visibility (hook order).
+  useState(() => {
+    migrateLegacyHiddenDateColumns(API_KEYS_COLUMN_VISIBILITY_STORAGE_KEY)
+    return null
+  })
+
   const { table } = useDataTable({
     data: apiKeys,
     columns,
+    tableStateStorageKey: API_KEYS_TABLE_STATE_STORAGE_KEY,
     enableRowSelection: true,
     columnFilters,
     columnVisibilityStorageKey: API_KEYS_COLUMN_VISIBILITY_STORAGE_KEY,
     globalFilter,
     pagination,
+    sorting,
+    initialPagination: {
+      pageIndex: 0,
+      pageSize: API_KEYS_DEFAULT_PAGE_SIZE,
+    },
     globalFilterFn: () => true,
     onPaginationChange,
     onGlobalFilterChange,
     onColumnFiltersChange,
+    onSortingChange: handleSortingChange,
     manualPagination: true,
+    manualSorting: true,
     totalCount: data?.total || 0,
+    getRowId: (row) => String(row.id),
     ensurePageInRange,
   })
-
-  const columnVisibility = table.getState().columnVisibility
-  useEffect(() => {
-    // Restore the dates hidden by the previous default when adopting the combined time column.
-    if (
-      columnVisibility.activity_time === undefined &&
-      columnVisibility.created_time === false &&
-      columnVisibility.accessed_time === false &&
-      columnVisibility.expired_time === false
-    ) {
-      table.setColumnVisibility((previous) => ({
-        ...previous,
-        activity_time: true,
-        expired_time: true,
-      }))
-    }
-  }, [columnVisibility, table])
 
   return (
     <DataTablePage
@@ -350,27 +442,33 @@ export function ApiKeysTable() {
       )}
       skeletonKeyPrefix='api-keys-skeleton'
       applyHeaderSize
-      toolbarProps={{
-        searchPlaceholder: t('Filter by name...'),
-        searchDebounceMs: 500,
-        additionalSearch: (
-          <Input
-            placeholder={t('Filter by API key...')}
-            aria-label={t('Filter by API key...')}
-            value={tokenFilterInput}
-            onChange={(e) => setTokenFilterInput(e.target.value)}
-            className='w-full sm:w-50 lg:w-60'
+      toolbar={
+        <div className='flex flex-col gap-2.5'>
+          <DataTableToolbar
+            table={table}
+            searchPlaceholder={t('Filter by name...')}
+            searchDebounceMs={500}
+            additionalSearch={
+              <Input
+                placeholder={t('Filter by API key...')}
+                aria-label={t('Filter by API key...')}
+                value={tokenFilterInput}
+                onChange={(e) => setTokenFilterInput(e.target.value)}
+                className='w-full sm:w-50 lg:w-60'
+              />
+            }
+            filters={[
+              {
+                columnId: 'status',
+                title: t('Status'),
+                options: API_KEY_STATUS_OPTIONS,
+                singleSelect: true,
+              },
+            ]}
           />
-        ),
-        filters: [
-          {
-            columnId: 'status',
-            title: t('Status'),
-            options: API_KEY_STATUS_OPTIONS,
-            singleSelect: true,
-          },
-        ],
-      }}
+          <ApiAddressesBar />
+        </div>
+      }
       mobile={
         <ApiKeysMobileList table={table} isLoading={isLoading} now={now} />
       }

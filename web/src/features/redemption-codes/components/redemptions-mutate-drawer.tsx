@@ -17,8 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { type FormEvent, useEffect, useState } from 'react'
-import { useForm } from 'react-hook-form'
+import { useQuery } from '@tanstack/react-query'
+import { type FormEvent, useEffect, useMemo, useState } from 'react'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -42,6 +43,13 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import {
   Sheet,
   SheetClose,
   SheetContent,
@@ -50,6 +58,9 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { getAdminPlans } from '@/features/subscriptions/api'
+import { getGroups } from '@/features/users/api'
+import { useLatestAsyncTask } from '@/hooks/use-latest-async-task'
 import {
   formatQuotaWithCurrency,
   getCurrencyDisplay,
@@ -63,8 +74,12 @@ import {
 import { handleServerError } from '@/lib/handle-server-error'
 import { addTimeToDate } from '@/lib/time'
 
-import { createRedemption, updateRedemption, getRedemption } from '../api'
-import { SUCCESS_MESSAGES } from '../constants'
+import { createRedemption, getRedemption, updateRedemption } from '../api'
+import {
+  ERROR_MESSAGES,
+  REDEMPTION_TYPES,
+  SUCCESS_MESSAGES,
+} from '../constants'
 import {
   getRedemptionFormSchema,
   type RedemptionFormValues,
@@ -72,12 +87,39 @@ import {
   transformFormDataToPayload,
   transformRedemptionToFormDefaults,
 } from '../lib'
-import type { Redemption } from '../types'
+import type { Redemption, RedemptionFormData, RedemptionType } from '../types'
 import {
   RedemptionsExportDialog,
   type RedemptionExportData,
 } from './redemptions-export-dialog'
 import { useRedemptions } from './redemptions-provider'
+
+const DEFAULT_GROUP_VALUE = 'use-default-group'
+
+function getRedemptionTypeDetails(
+  data: RedemptionFormData,
+  t: (key: string, options?: Record<string, unknown>) => string,
+  planTitle?: string
+) {
+  switch (data.type) {
+    case 'balance':
+      return t('Balance quota {{quota}}', { quota: formatQuota(data.quota) })
+    case 'subscription':
+      return t('Subscription plan {{id}}', {
+        id: planTitle || data.plan_id,
+      })
+    case 'rate_limit':
+      return t('RPM +{{rpm}}, concurrency +{{concurrency}} for {{days}} days', {
+        rpm: data.rpm_delta,
+        concurrency: data.concurrency_delta,
+        days: Math.round((data.validity_seconds ?? 0) / 86400),
+      })
+    case 'registration':
+      return t('Registration group {{group}}', {
+        group: data.target_group || t('Default'),
+      })
+  }
+}
 
 type RedemptionsMutateDrawerProps = {
   open: boolean
@@ -95,42 +137,77 @@ export function RedemptionsMutateDrawer({
   const redemptionId = currentRow?.id
   const { triggerRefresh } = useRedemptions()
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const submitScope = open ? (currentRow?.id ?? 'create') : null
+  const { begin: beginSubmitTask, invalidate: invalidateSubmitTask } =
+    useLatestAsyncTask(submitScope)
   const [createdCodes, setCreatedCodes] = useState<RedemptionExportData | null>(
     null
   )
-  const [redemptionLoadState, setRedemptionLoadState] = useState<
-    'idle' | 'loading' | 'ready' | 'error'
-  >('idle')
-  const [loadedRedemption, setLoadedRedemption] = useState<Redemption | null>(
-    null
+  const loadKey = useMemo(
+    () =>
+      Symbol(
+        `${open ? 'open' : 'closed'}:${isUpdate ? 'update' : 'create'}:${redemptionId ?? ''}`
+      ),
+    [open, isUpdate, redemptionId]
   )
+  const [redemptionLoad, setRedemptionLoad] = useState<{
+    key: symbol | null
+    state: 'idle' | 'loading' | 'ready' | 'error'
+    redemption: Redemption | null
+  }>({ key: null, state: 'idle', redemption: null })
+  let fallbackRedemptionLoadState: 'idle' | 'loading' | 'ready' = 'idle'
+  if (open && isUpdate) {
+    fallbackRedemptionLoadState = 'loading'
+  } else if (open) {
+    fallbackRedemptionLoadState = 'ready'
+  }
+  const activeRedemptionLoad =
+    redemptionLoad.key === loadKey
+      ? redemptionLoad
+      : {
+          key: loadKey,
+          state: fallbackRedemptionLoadState,
+          redemption: null,
+        }
+  const redemptionLoadState = activeRedemptionLoad.state
+  const loadedRedemption = activeRedemptionLoad.redemption
 
   const form = useForm<RedemptionFormValues>({
     resolver: zodResolver(getRedemptionFormSchema(t)),
     defaultValues: REDEMPTION_FORM_DEFAULT_VALUES,
   })
+  const selectedType = useWatch({ control: form.control, name: 'type' })
+  const { data: plansResult } = useQuery({
+    queryKey: ['admin-subscription-plans'],
+    queryFn: getAdminPlans,
+    enabled: open && !isUpdate && selectedType === 'subscription',
+  })
+  const { data: groupsResult } = useQuery({
+    queryKey: ['user-groups'],
+    queryFn: getGroups,
+    enabled: open && !isUpdate && selectedType === 'registration',
+  })
+
+  const submitKey = `${open ? 'open' : 'closed'}:${redemptionId ?? ''}`
+  const [prevSubmitKey, setPrevSubmitKey] = useState(submitKey)
+  if (prevSubmitKey !== submitKey) {
+    setPrevSubmitKey(submitKey)
+    setIsSubmitting(false)
+  }
+
+  useEffect(() => {
+    invalidateSubmitTask()
+  }, [redemptionId, invalidateSubmitTask, open])
+
+  useEffect(() => {
+    form.reset(REDEMPTION_FORM_DEFAULT_VALUES)
+  }, [form, loadKey])
 
   // Load existing data when updating
   useEffect(() => {
-    if (!open) {
-      form.reset(REDEMPTION_FORM_DEFAULT_VALUES)
-      setRedemptionLoadState('idle')
-      setLoadedRedemption(null)
-      return
-    }
-
-    if (!isUpdate || redemptionId === undefined) {
-      form.reset(REDEMPTION_FORM_DEFAULT_VALUES)
-      setRedemptionLoadState('ready')
-      setLoadedRedemption(null)
-      return
-    }
+    if (!open || !isUpdate || redemptionId === undefined) return
 
     let ignoreResult = false
-
-    form.reset(REDEMPTION_FORM_DEFAULT_VALUES)
-    setRedemptionLoadState('loading')
-    setLoadedRedemption(null)
 
     void getRedemption(redemptionId)
       .then((result) => {
@@ -141,26 +218,29 @@ export function RedemptionsMutateDrawer({
           !result.data ||
           result.data.id !== redemptionId
         ) {
-          setRedemptionLoadState('error')
+          setRedemptionLoad({ key: loadKey, state: 'error', redemption: null })
           handleServerError(result, t('Failed to load'))
           return
         }
 
         form.reset(transformRedemptionToFormDefaults(result.data))
-        setLoadedRedemption(result.data)
-        setRedemptionLoadState('ready')
+        setRedemptionLoad({
+          key: loadKey,
+          state: 'ready',
+          redemption: result.data,
+        })
       })
       .catch((error: unknown) => {
         if (ignoreResult) return
 
-        setRedemptionLoadState('error')
+        setRedemptionLoad({ key: loadKey, state: 'error', redemption: null })
         handleServerError(error)
       })
 
     return () => {
       ignoreResult = true
     }
-  }, [open, isUpdate, redemptionId, form, t])
+  }, [open, isUpdate, redemptionId, form, loadKey, t])
 
   const isUpdateReady =
     !isUpdate ||
@@ -171,7 +251,7 @@ export function RedemptionsMutateDrawer({
     if (isUpdate && (!currentRow || !loadedRedemption || !isUpdateReady)) {
       return
     }
-
+    const isCurrent = beginSubmitTask()
     setIsSubmitting(true)
     try {
       const basePayload = transformFormDataToPayload(data)
@@ -185,16 +265,18 @@ export function RedemptionsMutateDrawer({
           quota,
           id: currentRow.id,
         })
+        if (!isCurrent()) return
         if (result.success) {
           toast.success(t(SUCCESS_MESSAGES.REDEMPTION_UPDATED))
           onOpenChange(false)
           triggerRefresh()
         } else {
-          handleServerError(result)
+          handleServerError(result, t(ERROR_MESSAGES.UPDATE_FAILED))
         }
       } else {
         // Create mode
         const result = await createRedemption(basePayload)
+        if (!isCurrent()) return
         if (result.success) {
           const count = result.data?.length || 0
           toast.success(
@@ -205,31 +287,44 @@ export function RedemptionsMutateDrawer({
               : t(SUCCESS_MESSAGES.REDEMPTION_CREATED)
           )
           if (result.data?.length) {
+            const selectedPlanTitle = plansResult?.data?.find(
+              ({ plan }) => plan.id === basePayload.plan_id
+            )?.plan.title
             setCreatedCodes({
               keys: result.data,
               name: basePayload.name,
-              quota: formatQuotaWithCurrency(basePayload.quota, {
-                abbreviate: false,
-              }),
+              quota:
+                basePayload.type === 'balance'
+                  ? formatQuotaWithCurrency(basePayload.quota, {
+                      abbreviate: false,
+                    })
+                  : undefined,
+              details: getRedemptionTypeDetails(
+                basePayload,
+                t,
+                selectedPlanTitle
+              ),
+              batchId: result.batch_id,
             })
           }
           onOpenChange(false)
           triggerRefresh()
         } else {
-          handleServerError(result)
+          handleServerError(result, t(ERROR_MESSAGES.CREATE_FAILED))
         }
       }
     } catch (error) {
-      handleServerError(error)
+      if (!isCurrent()) return
+      handleServerError(error, t(ERROR_MESSAGES.UNEXPECTED))
     } finally {
-      setIsSubmitting(false)
+      if (isCurrent()) setIsSubmitting(false)
     }
   }
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     if (!isUpdate) {
       const name = form.getValues('name')
-      if (!name?.trim()) {
+      if (!name?.trim() && form.getValues('type') === 'balance') {
         const quota = parseQuotaFromDollars(form.getValues('quota_dollars'))
         form.setValue('name', formatQuota(quota), { shouldValidate: true })
       }
@@ -260,7 +355,16 @@ export function RedemptionsMutateDrawer({
 
   return (
     <>
-      <Sheet open={open} onOpenChange={onOpenChange}>
+      <Sheet
+        open={open}
+        onOpenChange={(v) => {
+          if (!v) invalidateSubmitTask()
+          onOpenChange(v)
+          if (!v) {
+            form.reset()
+          }
+        }}
+      >
         <SheetContent
           className={sideDrawerContentClassName('sm:max-w-[600px]')}
         >
@@ -301,43 +405,319 @@ export function RedemptionsMutateDrawer({
                           <Input {...field} placeholder={t('Enter a name')} />
                         </FormControl>
                         <FormDescription>
-                          {t('Name for this redemption code (1-20 characters)')}
+                          {t(
+                            'Name for this redemption batch (1-64 characters)'
+                          )}
                         </FormDescription>
                         <FormMessage />
                       </FormItem>
                     )}
                   />
 
-                  <FormField
-                    control={form.control}
-                    name='quota_dollars'
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel>{quotaLabel}</FormLabel>
-                        <FormControl>
-                          <Input
-                            {...field}
-                            type='number'
-                            step={quotaStep}
-                            placeholder={quotaPlaceholder}
-                            onChange={(e) =>
-                              field.onChange(
-                                Number.parseFloat(e.target.value) || 0
-                              )
+                  {!isUpdate && (
+                    <FormField
+                      control={form.control}
+                      name='type'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Code type')}</FormLabel>
+                          <Select
+                            value={field.value}
+                            onValueChange={(value) =>
+                              field.onChange(value as RedemptionType)
                             }
-                          />
-                        </FormControl>
-                        <FormDescription>
-                          {tokensOnly
-                            ? t('Enter the quota amount in tokens')
-                            : t('Enter the quota amount in {{currency}}', {
-                                currency: currencyLabel,
-                              })}
-                        </FormDescription>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
+                          >
+                            <FormControl>
+                              <SelectTrigger>
+                                <SelectValue
+                                  placeholder={t('Select a code type')}
+                                />
+                              </SelectTrigger>
+                            </FormControl>
+                            <SelectContent>
+                              {REDEMPTION_TYPES.map((option) => (
+                                <SelectItem
+                                  key={option.value}
+                                  value={option.value}
+                                >
+                                  {t(option.labelKey)}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  )}
+
+                  {selectedType === 'balance' && (
+                    <FormField
+                      control={form.control}
+                      name='quota_dollars'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{quotaLabel}</FormLabel>
+                          <FormControl>
+                            <Input
+                              {...field}
+                              type='number'
+                              step={quotaStep}
+                              placeholder={quotaPlaceholder}
+                              onChange={(e) =>
+                                field.onChange(
+                                  Number.parseFloat(e.target.value) || 0
+                                )
+                              }
+                            />
+                          </FormControl>
+                          <FormDescription>
+                            {tokensOnly
+                              ? t('Enter the quota amount in tokens')
+                              : t('Enter the quota amount in {{currency}}', {
+                                  currency: currencyLabel,
+                                })}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  )}
+
+                  {selectedType === 'subscription' && !isUpdate && (
+                    <FormField
+                      control={form.control}
+                      name='plan_id'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Subscription plan')}</FormLabel>
+                          <Select
+                            value={field.value > 0 ? String(field.value) : ''}
+                            onValueChange={(value) =>
+                              field.onChange(Number(value))
+                            }
+                          >
+                            <FormControl>
+                              <SelectTrigger>
+                                <SelectValue
+                                  placeholder={t('Select a subscription plan')}
+                                />
+                              </SelectTrigger>
+                            </FormControl>
+                            <SelectContent>
+                              {(plansResult?.data ?? []).map(({ plan }) => (
+                                <SelectItem
+                                  key={plan.id}
+                                  value={String(plan.id)}
+                                >
+                                  {plan.title}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                          <FormDescription>
+                            {t(
+                              'The issued code keeps a snapshot of this plan.'
+                            )}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  )}
+
+                  {selectedType === 'rate_limit' && !isUpdate && (
+                    <>
+                      <div className='grid gap-4 sm:grid-cols-2'>
+                        <FormField
+                          control={form.control}
+                          name='rpm_delta'
+                          render={({ field }) => (
+                            <FormItem>
+                              <FormLabel>{t('RPM increase')}</FormLabel>
+                              <FormControl>
+                                <Input
+                                  type='number'
+                                  min={0}
+                                  step={1}
+                                  {...field}
+                                  onChange={(event) =>
+                                    field.onChange(
+                                      Number(event.target.value) || 0
+                                    )
+                                  }
+                                />
+                              </FormControl>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                        <FormField
+                          control={form.control}
+                          name='concurrency_delta'
+                          render={({ field }) => (
+                            <FormItem>
+                              <FormLabel>{t('Concurrency increase')}</FormLabel>
+                              <FormControl>
+                                <Input
+                                  type='number'
+                                  min={0}
+                                  step={1}
+                                  {...field}
+                                  onChange={(event) =>
+                                    field.onChange(
+                                      Number(event.target.value) || 0
+                                    )
+                                  }
+                                />
+                              </FormControl>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                      </div>
+                      <FormField
+                        control={form.control}
+                        name='validity_days'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{t('Bonus validity in days')}</FormLabel>
+                            <FormControl>
+                              <Input
+                                type='number'
+                                min={1}
+                                max={3650}
+                                step={1}
+                                {...field}
+                                onChange={(event) =>
+                                  field.onChange(
+                                    Number(event.target.value) || 0
+                                  )
+                                }
+                              />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                    </>
+                  )}
+
+                  {selectedType === 'registration' && !isUpdate && (
+                    <>
+                      <FormField
+                        control={form.control}
+                        name='target_group'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{t('Initial primary group')}</FormLabel>
+                            <Select
+                              value={
+                                field.value
+                                  ? `group:${field.value}`
+                                  : DEFAULT_GROUP_VALUE
+                              }
+                              onValueChange={(value) =>
+                                field.onChange(
+                                  value == null || value === DEFAULT_GROUP_VALUE
+                                    ? ''
+                                    : value.slice('group:'.length)
+                                )
+                              }
+                            >
+                              <FormControl>
+                                <SelectTrigger>
+                                  <SelectValue
+                                    placeholder={t('Use the default group')}
+                                  />
+                                </SelectTrigger>
+                              </FormControl>
+                              <SelectContent>
+                                <SelectItem value={DEFAULT_GROUP_VALUE}>
+                                  {t('Use the default group')}
+                                </SelectItem>
+                                {(groupsResult?.data ?? []).map((group) => (
+                                  <SelectItem
+                                    key={group}
+                                    value={`group:${group}`}
+                                  >
+                                    {group}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <div className='grid gap-4 sm:grid-cols-2'>
+                        <FormField
+                          control={form.control}
+                          name='initial_rpm_limit'
+                          render={({ field }) => (
+                            <FormItem>
+                              <FormLabel>{t('Initial RPM limit')}</FormLabel>
+                              <FormControl>
+                                <Input
+                                  type='number'
+                                  min={0}
+                                  step={1}
+                                  {...field}
+                                  value={field.value ?? ''}
+                                  onChange={(event) =>
+                                    field.onChange(
+                                      event.target.value === ''
+                                        ? null
+                                        : Number(event.target.value) || 0
+                                    )
+                                  }
+                                />
+                              </FormControl>
+                              <FormDescription>
+                                {t(
+                                  'Leave blank to use the configured default; 0 means no personal limit.'
+                                )}
+                              </FormDescription>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                        <FormField
+                          control={form.control}
+                          name='initial_concurrency_limit'
+                          render={({ field }) => (
+                            <FormItem>
+                              <FormLabel>
+                                {t('Initial concurrency limit')}
+                              </FormLabel>
+                              <FormControl>
+                                <Input
+                                  type='number'
+                                  min={0}
+                                  step={1}
+                                  {...field}
+                                  value={field.value ?? ''}
+                                  onChange={(event) =>
+                                    field.onChange(
+                                      event.target.value === ''
+                                        ? null
+                                        : Number(event.target.value) || 0
+                                    )
+                                  }
+                                />
+                              </FormControl>
+                              <FormDescription>
+                                {t(
+                                  'Leave blank to use the configured default; 0 means no personal limit.'
+                                )}
+                              </FormDescription>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                      </div>
+                    </>
+                  )}
 
                   <FormField
                     control={form.control}

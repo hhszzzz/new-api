@@ -29,11 +29,11 @@ import {
 } from '@/components/ui/popover'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { resolveModelProvider } from '@/lib/model-provider'
+import { resolveDefaultProviderIconKey } from '@/lib/provider-icon'
 import { cn } from '@/lib/utils'
 
 import { isResponseModelMismatch } from '../lib/response-model'
 import type { LogOtherData } from '../types'
-import { DetailRow } from './dialogs/log-detail-layout'
 
 interface ModelBadgeProps {
   modelName: string
@@ -73,7 +73,7 @@ function ModelBadgeContent(props: ModelBadgeProps & { copyable: boolean }) {
             title={provider.label ?? provider.name}
             aria-label={provider.label ?? provider.name}
           >
-            {getLobeIcon(provider.icon, 18)}
+            {getLobeIcon(resolveDefaultProviderIconKey(provider.icon), 18)}
           </span>
         )}
         <span
@@ -100,17 +100,7 @@ export function ModelBadge(props: ModelBadgeProps) {
         })
       : ''
   const modelLabel = `${t('Model')}: ${props.modelName}${responseModelLabel ? `, ${responseModelLabel}` : ''}`
-  const hasDetails =
-    !!props.actualModel ||
-    !!(
-      props.responseModel &&
-      (mismatch ||
-        props.responseModel.returned_model !==
-          props.responseModel.requested_model ||
-        (props.responseModel.upstream_model &&
-          props.responseModel.upstream_model !==
-            props.responseModel.requested_model))
-    )
+  const hasDetails = !!props.actualModel || !!props.responseModel
 
   if (!hasDetails) {
     if (props.onInspect) {
@@ -132,19 +122,21 @@ export function ModelBadge(props: ModelBadgeProps) {
   const content = (
     <>
       <ModelBadgeContent {...props} copyable={false} />
-      {mismatch && (
-        <StatusBadge
-          icon={AlertTriangle}
-          label={responseModelLabel}
-          variant='warning'
-          copyable={false}
-        />
-      )}
-      {!mismatch && props.actualModel && (
+      {props.actualModel && (
         <Route
           className='text-muted-foreground size-3 shrink-0'
           aria-hidden='true'
         />
+      )}
+      {mismatch && (
+        <span
+          data-response-model-warning
+          className='inline-flex shrink-0 text-amber-600 dark:text-amber-400'
+          title={responseModelLabel}
+          aria-label={responseModelLabel}
+        >
+          <AlertTriangle className='size-3.5' aria-hidden='true' />
+        </span>
       )}
     </>
   )
@@ -176,7 +168,12 @@ export function ModelBadge(props: ModelBadgeProps) {
       >
         {content}
       </PopoverTrigger>
-      <PopoverContent className='w-96 max-w-[calc(100vw-2rem)]'>
+      <PopoverContent
+        className={cn(
+          'max-w-[calc(100vw-2rem)]',
+          props.responseModel ? 'w-max' : 'w-72'
+        )}
+      >
         {props.responseModel ? (
           <ResponseModelDetails observation={props.responseModel} />
         ) : (
@@ -211,60 +208,46 @@ export function ResponseModelDetails(props: {
   const mismatch = isResponseModelMismatch(props.observation)
 
   return (
-    <div className='min-w-0 space-y-2'>
-      {mismatch && (
-        <StatusBadge
-          icon={AlertTriangle}
-          label={t('Response model: {{model}}', {
-            model: props.observation.returned_model,
-          })}
-          variant='warning'
-          copyable={false}
-          className='h-auto whitespace-normal'
-        />
-      )}
-      {[
-        {
-          label: t('Request Model'),
-          value: props.observation.requested_model,
-        },
-        {
-          label: t('Upstream Model'),
-          value:
-            props.observation.upstream_model ||
-            props.observation.requested_model,
-        },
-        {
-          label: t('Response Model'),
-          value: props.observation.returned_model,
-        },
-      ].map((model) => (
-        <DetailRow
-          key={model.label}
-          label={model.label}
-          value={
-            <span className='inline-flex max-w-full items-start gap-1 align-top'>
-              <span className='min-w-0 leading-5 wrap-anywhere'>
-                {model.value}
-              </span>
-              <CopyButton
-                value={model.value}
-                className='size-5'
-                iconClassName='size-3'
-                aria-label={t('Copy {{field}}', { field: model.label })}
+    <div className='min-w-0'>
+      <div
+        data-slot='response-model-grid'
+        className='grid min-w-0 grid-cols-[max-content_minmax(0,1fr)] items-start gap-x-3 gap-y-2 text-xs sm:grid-cols-[max-content_max-content]'
+      >
+        {mismatch && (
+          <>
+            <span className='flex text-amber-600 dark:text-amber-400'>
+              <AlertTriangle
+                className='mt-px size-3.5 shrink-0'
+                aria-hidden='true'
               />
             </span>
-          }
-          mono
-        />
-      ))}
-      {mismatch && (
-        <p className='text-muted-foreground text-xs'>
-          {t(
-            'The upstream returned a model name different from both the requested and upstream models. Aliases or dated versions may also cause this; this warning alone does not prove model substitution.'
-          )}
-        </p>
-      )}
+            <span className='line-clamp-2 min-w-0 [overflow-wrap:anywhere] text-amber-600 dark:text-amber-400'>
+              {t('Response model: {{model}}', {
+                model: props.observation.returned_model,
+              })}
+            </span>
+          </>
+        )}
+        <span className='text-muted-foreground whitespace-nowrap'>
+          {t('Request Model')}
+        </span>
+        <span className='max-w-80 min-w-0 font-mono [overflow-wrap:anywhere] break-words'>
+          {props.observation.requested_model}
+        </span>
+        <span className='text-muted-foreground whitespace-nowrap'>
+          {t('Upstream Model')}
+        </span>
+        <span className='max-w-80 min-w-0 font-mono [overflow-wrap:anywhere] break-words'>
+          {props.observation.upstream_model ||
+            props.observation.requested_model}
+        </span>
+        <span className='text-muted-foreground whitespace-nowrap'>
+          {t('Response Model')}
+        </span>
+        <span className='max-w-80 min-w-0 font-mono [overflow-wrap:anywhere] break-words'>
+          {props.observation.returned_model}
+        </span>
+      </div>
     </div>
   )
 }

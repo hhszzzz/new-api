@@ -35,6 +35,10 @@ import { parseSidebarModulesAdmin } from '@/features/system-settings/maintenance
 import { useStatus } from '@/hooks/use-status'
 import { api } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
+import {
+  RESOURCE_MODULES,
+  canAccessResourceModule,
+} from '@/lib/sidebar-resources-registry'
 import { useAuthStore } from '@/stores/auth-store'
 
 type SidebarModuleConfig = {
@@ -135,6 +139,20 @@ export function SidebarModulesCard() {
           description: t('Manage your security settings and account access'),
         },
       ],
+    },
+    {
+      key: 'resources',
+      title: t('Resources'),
+      description: t('Account pool, model diagnostics, and extension tools.'),
+      modules: RESOURCE_MODULES.filter(
+        (mod) =>
+          mod.userConfigurable &&
+          canAccessResourceModule(currentUser, mod.permissionKey)
+      ).map((mod) => ({
+        key: mod.id,
+        title: t(mod.titleKey),
+        description: t(mod.descriptionKey),
+      })),
     },
   ]
 

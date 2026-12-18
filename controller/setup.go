@@ -5,6 +5,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -46,7 +47,10 @@ func GetSetup(c *gin.Context) {
 func PostSetup(c *gin.Context) {
 	// Check if setup is already completed
 	if constant.Setup {
-		common.ApiErrorT(c, "The system is already initialized")
+		c.JSON(200, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgSetupAlreadyInitialized),
+		})
 		return
 	}
 
@@ -56,7 +60,10 @@ func PostSetup(c *gin.Context) {
 	var req SetupRequest
 	err := c.ShouldBindJSON(&req)
 	if err != nil {
-		common.ApiErrorT(c, "Invalid parameters")
+		c.JSON(200, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgInvalidParams),
+		})
 		return
 	}
 
@@ -64,12 +71,18 @@ func PostSetup(c *gin.Context) {
 	if !rootExists {
 		// Validate username length: max 12 characters to align with model.User validation
 		if len(req.Username) > 12 {
-			common.ApiErrorT(c, "Username must be {{max}} characters or fewer", map[string]any{"max": 12})
+			c.JSON(200, gin.H{
+				"success": false,
+				"message": common.TranslateMessage(c, i18n.MsgSetupUsernameTooLong, map[string]any{"Max": 12}),
+			})
 			return
 		}
 		// Validate password
 		if req.Password != req.ConfirmPassword {
-			common.ApiErrorT(c, "Passwords do not match")
+			c.JSON(200, gin.H{
+				"success": false,
+				"message": common.TranslateMessage(c, i18n.MsgSetupPasswordMismatch),
+			})
 			return
 		}
 
@@ -84,7 +97,10 @@ func PostSetup(c *gin.Context) {
 		// Create root user
 		hashedPassword, err := common.HashAccountPassword(req.Password)
 		if err != nil {
-			common.ApiErrorT(c, "System error: {{error}}", map[string]any{"error": err.Error()})
+			c.JSON(200, gin.H{
+				"success": false,
+				"message": common.TranslateMessage(c, i18n.MsgSetupInternalError, map[string]any{"Error": err.Error()}),
+			})
 			return
 		}
 		rootUser := model.User{
@@ -98,7 +114,10 @@ func PostSetup(c *gin.Context) {
 		}
 		err = model.DB.Create(&rootUser).Error
 		if err != nil {
-			common.ApiErrorT(c, "Failed to create the administrator account: {{error}}", map[string]any{"error": err.Error()})
+			c.JSON(200, gin.H{
+				"success": false,
+				"message": common.TranslateMessage(c, i18n.MsgSetupCreateAdminFailed, map[string]any{"Error": err.Error()}),
+			})
 			return
 		}
 	}
@@ -110,13 +129,13 @@ func PostSetup(c *gin.Context) {
 	// Save operation modes to database for persistence
 	err = model.UpdateOption("SelfUseModeEnabled", boolToString(req.SelfUseModeEnabled))
 	if err != nil {
-		common.ApiErrorT(c, "Failed to save the self-use mode setting: {{error}}", map[string]any{"error": err.Error()})
+		common.ApiErrorI18n(c, i18n.MsgSetupSaveSelfUseModeFailed, map[string]any{"Error": err.Error()})
 		return
 	}
 
 	err = model.UpdateOption("DemoSiteEnabled", boolToString(req.DemoSiteEnabled))
 	if err != nil {
-		common.ApiErrorT(c, "Failed to save the demo site mode setting: {{error}}", map[string]any{"error": err.Error()})
+		common.ApiErrorI18n(c, i18n.MsgSetupSaveDemoSiteModeFailed, map[string]any{"Error": err.Error()})
 		return
 	}
 
@@ -129,11 +148,14 @@ func PostSetup(c *gin.Context) {
 	}
 	err = model.DB.Create(&setup).Error
 	if err != nil {
-		common.ApiErrorT(c, "Failed to initialize the system: {{error}}", map[string]any{"error": err.Error()})
+		common.ApiErrorI18n(c, i18n.MsgSetupInitializeFailed, map[string]any{"Error": err.Error()})
 		return
 	}
 
-	common.ApiSuccessT(c, "System initialized successfully", nil)
+	c.JSON(200, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgSetupInitializeSuccess),
+	})
 }
 
 func boolToString(b bool) string {

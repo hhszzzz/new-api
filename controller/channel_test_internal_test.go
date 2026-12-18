@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -16,6 +20,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
@@ -67,7 +72,7 @@ func TestValidateChannelProxy(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			setting, err := common.Marshal(dto.ChannelSettings{Proxy: test.proxy})
+			setting, err := common.Marshal(hostdto.ChannelSettings{Proxy: test.proxy})
 			require.NoError(t, err)
 			channel := &model.Channel{
 				Type:    constant.ChannelTypeOpenAI,
@@ -83,6 +88,42 @@ func TestValidateChannelProxy(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestValidateChannelUserRateLimits(t *testing.T) {
+	rpm := 60
+	zero := 0
+	channel := &model.Channel{
+		UserRateLimits: model.ChannelUserRateLimits{{UserId: 7, RPMLimit: &rpm}},
+	}
+	require.NoError(t, validateChannel(channel, false))
+
+	channel.UserRateLimits = model.ChannelUserRateLimits{{UserId: 8, Priority: 100}}
+	require.ErrorContains(t, validateChannel(channel, false), "a positive channel concurrency_limit is required")
+	channel.ConcurrencyLimit = &rpm
+	require.NoError(t, validateChannel(channel, false), "a priority-only override is valid with channel concurrency")
+
+	channel.UserRateLimits = model.ChannelUserRateLimits{{UserId: 7, RPMLimit: &zero}}
+	require.ErrorContains(t, validateChannel(channel, false), "rpm_limit must be between")
+
+	channel.UserRateLimits = model.ChannelUserRateLimits{{UserId: 0, RPMLimit: &rpm}}
+	require.ErrorContains(t, validateChannel(channel, false), "user_id must be positive")
+}
+
+func TestPerformChannelTestsSkipsChannelsOutsideSchedule(t *testing.T) {
+	future := time.Now().Add(time.Hour).Unix()
+	channel := &model.Channel{
+		Id:       9001,
+		Name:     "scheduled test skip",
+		Status:   common.ChannelStatusEnabled,
+		Schedule: model.ChannelSchedule{StartsAt: &future},
+	}
+
+	summary := performChannelTests(t.Context(), []*model.Channel{channel}, 0, true, true, 1, nil)
+
+	assert.Zero(t, summary.Tested)
+	assert.Zero(t, summary.Failed)
+	assert.Zero(t, summary.Disabled)
 }
 
 func TestValidateChannelRequiresNewAPIBaseURL(t *testing.T) {
@@ -163,7 +204,7 @@ func TestMultiprotocolGatewayEndpointTypes(t *testing.T) {
 
 func TestCopyChannelRejectsInvalidLegacyProxySettings(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
-	settingBytes, err := common.Marshal(dto.ChannelSettings{
+	settingBytes, err := common.Marshal(hostdto.ChannelSettings{
 		Proxy: "socks5://proxy.example/legacy-path",
 	})
 	require.NoError(t, err)
@@ -250,6 +291,197 @@ func TestDeleteChannelBatchReportsAndAuditsActualDeletedCount(t *testing.T) {
 	assert.Equal(t, float64(1), auditData.Operation.Params["count"])
 }
 
+func TestUpdateChannelScheduleOmissionAndExplicitClear(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	startsAt := time.Now().Add(time.Hour).Unix()
+	channel := &model.Channel{
+		Name:   "scheduled channel",
+		Key:    "test-key",
+		Type:   constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusEnabled,
+		Models: "gpt-test",
+		Group:  "default",
+		Schedule: model.ChannelSchedule{
+			StartsAt: &startsAt,
+		},
+	}
+	require.NoError(t, db.Create(channel).Error)
+
+	update := func(body string) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", bytes.NewBufferString(body))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+
+		UpdateChannel(ctx)
+
+		var response struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		require.True(t, response.Success, response.Message)
+	}
+
+	update(fmt.Sprintf(`{"id":%d,"priority":9}`, channel.Id))
+	var preserved model.Channel
+	require.NoError(t, db.First(&preserved, "id = ?", channel.Id).Error)
+	require.NotNil(t, preserved.Schedule.StartsAt)
+	assert.Equal(t, startsAt, *preserved.Schedule.StartsAt)
+
+	update(fmt.Sprintf(`{"id":%d,"schedule":{}}`, channel.Id))
+	var cleared model.Channel
+	require.NoError(t, db.First(&cleared, "id = ?", channel.Id).Error)
+	assert.Nil(t, cleared.Schedule.StartsAt)
+}
+
+func TestUpdateChannelUserRateLimitsOmissionAndExplicitClear(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	rpmLimit := 30
+	channel := &model.Channel{
+		Name:   "per-user limited channel",
+		Key:    "test-key",
+		Type:   constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusEnabled,
+		Models: "gpt-test",
+		Group:  "default",
+		UserRateLimits: model.ChannelUserRateLimits{
+			{UserId: 7, RPMLimit: &rpmLimit, Priority: 100},
+		},
+	}
+	require.NoError(t, db.Create(channel).Error)
+
+	update := func(body string) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", bytes.NewBufferString(body))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+
+		UpdateChannel(ctx)
+
+		var response struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		require.True(t, response.Success, response.Message)
+	}
+
+	update(fmt.Sprintf(`{"id":%d,"priority":9}`, channel.Id))
+	var preserved model.Channel
+	require.NoError(t, db.First(&preserved, "id = ?", channel.Id).Error)
+	limit, ok := preserved.UserRateLimits.ForUser(7)
+	require.True(t, ok, "a partial update must preserve per-user limits")
+	require.NotNil(t, limit.RPMLimit)
+	assert.Equal(t, 30, *limit.RPMLimit)
+	assert.Equal(t, 100, limit.Priority)
+
+	update(fmt.Sprintf(`{"id":%d,"user_rate_limits":[]}`, channel.Id))
+	var cleared model.Channel
+	require.NoError(t, db.First(&cleared, "id = ?", channel.Id).Error)
+	assert.Empty(t, cleared.UserRateLimits)
+}
+
+func TestAggregateAwareChannelPagination(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.ChannelAggregate{}))
+	firstAggregate := &model.ChannelAggregate{Name: "First aggregate"}
+	secondAggregate := &model.ChannelAggregate{Name: "Second aggregate"}
+	require.NoError(t, db.Create(firstAggregate).Error)
+	require.NoError(t, db.Create(secondAggregate).Error)
+	require.NoError(t, db.Create(&[]model.Channel{
+		{Id: 101, Name: "needle-first-high", Key: "secret-101", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Priority: common.GetPointer(int64(100)), AggregateId: &firstAggregate.Id},
+		{Id: 102, Name: "needle-first-low", Key: "secret-102", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Priority: common.GetPointer(int64(10)), AggregateId: &firstAggregate.Id},
+		{Id: 103, Name: "needle-second-high", Key: "secret-103", Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Priority: common.GetPointer(int64(90)), AggregateId: &secondAggregate.Id},
+		{Id: 104, Name: "needle-second-low", Key: "secret-104", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Priority: common.GetPointer(int64(80)), AggregateId: &secondAggregate.Id},
+		{Id: 105, Name: "needle-standalone", Key: "secret-105", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Priority: common.GetPointer(int64(95))},
+	}).Error)
+
+	type responseBody struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items      []model.Channel `json:"items"`
+			Total      int64           `json:"total"`
+			Page       int             `json:"page"`
+			PageSize   int             `json:"page_size"`
+			TypeCounts map[int64]int64 `json:"type_counts"`
+		} `json:"data"`
+	}
+
+	firstPageRecorder := httptest.NewRecorder()
+	firstPageContext, _ := gin.CreateTestContext(firstPageRecorder)
+	firstPageContext.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/channel?aggregate_mode=true&p=1&page_size=2&sort_by=priority&sort_order=desc",
+		nil,
+	)
+	GetAllChannels(firstPageContext)
+
+	var firstPage responseBody
+	require.NoError(t, common.Unmarshal(firstPageRecorder.Body.Bytes(), &firstPage))
+	require.True(t, firstPage.Success)
+	assert.EqualValues(t, 3, firstPage.Data.Total)
+	assert.Equal(t, 1, firstPage.Data.Page)
+	assert.Equal(t, 2, firstPage.Data.PageSize)
+	require.Len(t, firstPage.Data.Items, 3)
+	assert.Equal(t, []int{101, 102, 105}, []int{
+		firstPage.Data.Items[0].Id,
+		firstPage.Data.Items[1].Id,
+		firstPage.Data.Items[2].Id,
+	})
+	assert.EqualValues(t, 4, firstPage.Data.TypeCounts[constant.ChannelTypeOpenAI])
+	assert.EqualValues(t, 1, firstPage.Data.TypeCounts[constant.ChannelTypeAnthropic])
+	for _, channel := range firstPage.Data.Items {
+		assert.Empty(t, channel.Key)
+	}
+
+	secondPageRecorder := httptest.NewRecorder()
+	secondPageContext, _ := gin.CreateTestContext(secondPageRecorder)
+	secondPageContext.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/channel?aggregate_mode=true&p=2&page_size=2&sort_by=priority&sort_order=desc",
+		nil,
+	)
+	GetAllChannels(secondPageContext)
+
+	var secondPage responseBody
+	require.NoError(t, common.Unmarshal(secondPageRecorder.Body.Bytes(), &secondPage))
+	require.True(t, secondPage.Success)
+	assert.EqualValues(t, 3, secondPage.Data.Total)
+	require.Len(t, secondPage.Data.Items, 2)
+	assert.Equal(t, []int{103, 104}, []int{
+		secondPage.Data.Items[0].Id,
+		secondPage.Data.Items[1].Id,
+	})
+
+	searchRecorder := httptest.NewRecorder()
+	searchContext, _ := gin.CreateTestContext(searchRecorder)
+	searchContext.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/channel/search?aggregate_mode=true&keyword=needle&p=1&page_size=2&sort_by=priority&sort_order=desc",
+		nil,
+	)
+	SearchChannels(searchContext)
+
+	var search responseBody
+	require.NoError(t, common.Unmarshal(searchRecorder.Body.Bytes(), &search))
+	require.True(t, search.Success)
+	assert.EqualValues(t, 3, search.Data.Total)
+	require.Len(t, search.Data.Items, 3)
+	assert.Equal(t, []int{101, 102, 105}, []int{
+		search.Data.Items[0].Id,
+		search.Data.Items[1].Id,
+		search.Data.Items[2].Id,
+	})
+	assert.EqualValues(t, 4, search.Data.TypeCounts[constant.ChannelTypeOpenAI])
+	assert.EqualValues(t, 1, search.Data.TypeCounts[constant.ChannelTypeAnthropic])
+	for _, channel := range search.Data.Items {
+		assert.Empty(t, channel.Key)
+	}
+}
+
 func TestSettleTestQuotaUsesTieredBilling(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
@@ -258,7 +490,7 @@ func TestSettleTestQuotaUsesTieredBilling(t *testing.T) {
 			ExprHash:      billingexpr.ExprHashString(`param("stream") == true ? tier("stream", p * 3) : tier("base", p * 2)`),
 			GroupRatio:    1,
 			EstimatedTier: "stream",
-			QuotaPerUnit:  common.QuotaPerUnit,
+			QuotaPerUnit:  common.GetQuotaPerUnit(),
 			ExprVersion:   1,
 		},
 		BillingRequestInput: &billingexpr.RequestInput{
@@ -278,6 +510,20 @@ func TestSettleTestQuotaUsesTieredBilling(t *testing.T) {
 	require.Equal(t, "stream", result.MatchedTier)
 }
 
+func TestSettleTestQuotaSaturatesAndAuditsFixedPrice(t *testing.T) {
+	info := &relaycommon.RelayInfo{}
+
+	quota, result := settleTestQuota(info, types.PriceData{
+		UsePrice:   true,
+		ModelPrice: math.MaxFloat64,
+	}, &dto.Usage{})
+
+	assert.Equal(t, common.MaxQuota, quota)
+	assert.Nil(t, result)
+	require.NotNil(t, info.QuotaClamp)
+	assert.Equal(t, common.QuotaClampOverflow, info.QuotaClamp.Kind)
+}
+
 func TestBuildTestLogOtherInjectsTieredInfo(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -288,6 +534,11 @@ func TestBuildTestLogOtherInjectsTieredInfo(t *testing.T) {
 			ExprString:  `tier("base", p * 2)`,
 		},
 		ChannelMeta: &relaycommon.ChannelMeta{},
+		QuotaClamp: &common.QuotaClamp{
+			Op:      "QuotaFromFloat",
+			Kind:    common.QuotaClampOverflow,
+			Clamped: common.MaxQuota,
+		},
 	}
 	priceData := types.PriceData{
 		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
@@ -313,6 +564,9 @@ func TestBuildTestLogOtherInjectsTieredInfo(t *testing.T) {
 	require.Equal(t, "base", fields["matched_tier"])
 	require.Equal(t, requestRules, fields["request_rules"])
 	require.NotEmpty(t, fields["expr_b64"])
+	adminInfo, ok := fields["admin_info"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Contains(t, adminInfo, "quota_saturation")
 }
 
 func TestResolveChannelTestUserIDUsesRequestUser(t *testing.T) {
@@ -491,5 +745,78 @@ func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
-	require.Contains(t, recorder.Body.String(), "A channel test task is already running or queued")
+	require.Contains(t, recorder.Body.String(), "A channel test task is already running or queued, so this manual run cannot start")
+}
+
+// A partial channel edit (a models-only save, an inline priority or weight change,
+// ...) sends no settings field. validateChannel normalizes that absent value into a
+// generated default policy, so the update has to keep the stored settings rather than
+// persist the skeleton and silently drop every key the client did not send.
+func TestUpdateChannelPartialEditKeepsStoredSettings(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+
+	global := model_setting.GetGlobalSettings()
+	previousPolicy := global.ProtocolPolicy
+	global.ProtocolPolicy = &hostdto.ProtocolPolicy{Version: hostdto.ProtocolPolicyVersion}
+	t.Cleanup(func() { global.ProtocolPolicy = previousPolicy })
+
+	t.Run("keeps stored settings when the request omits them", func(t *testing.T) {
+		stored := `{"allow_service_tier":true,"protocol_policy":{"version":1,"conversion":"safe"}}`
+		channel := model.Channel{
+			Id:            41,
+			Type:          constant.ChannelTypeOpenAI,
+			Name:          "openai",
+			Key:           "sk-test",
+			Models:        "gpt-4o",
+			Group:         "default",
+			OtherSettings: stored,
+		}
+		require.NoError(t, model.DB.Create(&channel).Error)
+
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", 1)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", strings.NewReader(
+			fmt.Sprintf(`{"id":%d,"type":1,"name":"openai","models":"gpt-4o","priority":9}`, channel.Id)))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+
+		UpdateChannel(ctx)
+
+		require.Contains(t, recorder.Body.String(), `"success":true`)
+		updated, err := model.GetChannelById(channel.Id, true)
+		require.NoError(t, err)
+		require.NotNil(t, updated.Priority)
+		assert.Equal(t, int64(9), *updated.Priority)
+		assert.Equal(t, stored, updated.OtherSettings)
+	})
+
+	t.Run("advanced custom channel rejects a partial edit instead of losing its routes", func(t *testing.T) {
+		stored := `{"advanced_custom":{"advanced_routes":[{"incoming_path":"/v1/chat/completions","upstream_path":"/v1/chat/completions","target_protocol":"native"}]},"protocol_policy":{"version":1,"conversion":"lossy"}}`
+		channel := model.Channel{
+			Id:            42,
+			Type:          constant.ChannelTypeAdvancedCustom,
+			Name:          "advanced-custom",
+			Key:           "sk-test",
+			Models:        "deepseek-v4.1-flash",
+			Group:         "default",
+			OtherSettings: stored,
+		}
+		require.NoError(t, model.DB.Create(&channel).Error)
+
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", 1)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", strings.NewReader(
+			fmt.Sprintf(`{"id":%d,"type":58,"name":"advanced-custom","models":"deepseek-v4.1-flash","priority":9}`, channel.Id)))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+
+		UpdateChannel(ctx)
+
+		require.Contains(t, recorder.Body.String(), "advanced_custom is required")
+		updated, err := model.GetChannelById(channel.Id, true)
+		require.NoError(t, err)
+		assert.Equal(t, stored, updated.OtherSettings)
+	})
 }

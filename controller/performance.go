@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/gin-gonic/gin"
 )
@@ -148,21 +149,30 @@ func ClearDiskCache(c *gin.Context) {
 		return
 	}
 
-	common.ApiSuccessT(c, "Inactive disk cache cleared", nil)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgPerfDiskCacheCleared),
+	})
 }
 
 // ResetPerformanceStats 重置性能统计
 func ResetPerformanceStats(c *gin.Context) {
 	common.ResetDiskCacheStats()
 
-	common.ApiSuccessT(c, "Statistics reset", nil)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgPerfStatsReset),
+	})
 }
 
 // ForceGC 强制执行 GC
 func ForceGC(c *gin.Context) {
 	runtime.GC()
 
-	common.ApiSuccessT(c, "GC executed", nil)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgPerfGcExecuted),
+	})
 }
 
 // LogFileInfo 日志文件信息
@@ -259,16 +269,16 @@ func CleanupLogFiles(c *gin.Context) {
 	mode := c.Query("mode")
 	valueStr := c.Query("value")
 	if mode != "by_count" && mode != "by_days" {
-		common.ApiErrorMsg(c, "invalid mode, must be by_count or by_days")
+		common.ApiErrorI18n(c, i18n.MsgPerfInvalidCleanupMode)
 		return
 	}
 	value, err := strconv.Atoi(valueStr)
 	if err != nil || value < 1 {
-		common.ApiErrorMsg(c, "invalid value, must be a positive integer")
+		common.ApiErrorI18n(c, i18n.MsgPerfInvalidCleanupValue)
 		return
 	}
 	if *common.LogDir == "" {
-		common.ApiErrorMsg(c, "log directory not configured")
+		common.ApiErrorI18n(c, i18n.MsgPerfLogDirNotConfigured)
 		return
 	}
 
@@ -327,11 +337,11 @@ func CleanupLogFiles(c *gin.Context) {
 	}
 
 	if len(failedFiles) > 0 {
-		msg := common.NewMessage("Some files could not be deleted ({{failed}}/{{total}})", map[string]any{
-			"failed": len(failedFiles),
-			"total":  len(toDelete),
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgPerfPartialDeleteFailed, map[string]any{"Failed": len(failedFiles), "Total": len(toDelete)}),
+			"data":    result,
 		})
-		common.ApiErrorStatus(c, http.StatusOK, msg, gin.H{"data": result})
 		return
 	}
 

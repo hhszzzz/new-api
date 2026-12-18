@@ -3,8 +3,8 @@ export const meta = {
   key: "request-filter",
   name: { en: "Request filter", zh: "请求过滤" },
   description: {
-    en: "Rejects requests whose text matches a keyword or regular expression",
-    zh: "拒绝文本命中关键词或正则表达式的请求",
+    en: "Filters matching request or reply text and can reject unchecked documents",
+    zh: "拦截命中的请求和回复文本，也可拒绝无法检查的文档请求",
   },
   version: "1.0.0",
   author: { name: "QuantumNous" },
@@ -14,19 +14,28 @@ export const meta = {
       rules: {
         type: "array",
         title: { en: "Rules", zh: "规则" },
-        description: { en: "The request is rejected when any rule matches", zh: "命中任一规则时拒绝请求" },
+        description: {
+          en: "The request is rejected when any rule matches",
+          zh: "命中任一规则时拒绝请求",
+        },
         default: [],
         maxItems: 500,
         items: {
           type: "object",
           title: { en: "Rule", zh: "规则" },
-          description: { en: "Text that causes a rejection", zh: "会导致拒绝的文本" },
+          description: {
+            en: "Text that causes a rejection",
+            zh: "会导致拒绝的文本",
+          },
           required: ["pattern"],
           properties: {
             pattern: {
               type: "string",
               title: { en: "Keyword or expression", zh: "关键词或表达式" },
-              description: { en: "Keyword or regular expression to match", zh: "要匹配的关键词或正则表达式" },
+              description: {
+                en: "Keyword or regular expression to match",
+                zh: "要匹配的关键词或正则表达式",
+              },
               minLength: 1,
               maxLength: 1024,
               examples: ["internal use only"],
@@ -34,7 +43,10 @@ export const meta = {
             type: {
               type: "string",
               title: { en: "Match type", zh: "匹配方式" },
-              description: { en: "How the pattern is matched", zh: "匹配内容的方式" },
+              description: {
+                en: "How the pattern is matched",
+                zh: "匹配内容的方式",
+              },
               enum: ["keyword", "regex"],
               enumTitles: [
                 { en: "Keyword", zh: "关键词" },
@@ -45,15 +57,18 @@ export const meta = {
             caseSensitive: {
               type: "boolean",
               title: { en: "Case sensitive", zh: "区分大小写" },
-              description: { en: "Whether letter case must match", zh: "是否区分大小写" },
+              description: {
+                en: "Whether letter case must match",
+                zh: "是否区分大小写",
+              },
               default: false,
             },
             id: {
               type: "string",
               title: { en: "Rule ID", zh: "规则 ID" },
               description: {
-                en: "Recorded in logs when the rule matches; leave empty to number rules in order",
-                zh: "命中时记录在日志中，留空时按顺序编号",
+                en: "Log label for a match, defaulting to its rule position",
+                zh: "命中时记录为日志标签，留空时使用规则顺序",
               },
               maxLength: 64,
               examples: ["internal-docs"],
@@ -66,8 +81,8 @@ export const meta = {
         format: "keywords",
         title: { en: "Keyword list", zh: "关键词列表" },
         description: {
-          en: "One per line; the request is rejected when any of them appears",
-          zh: "每行一个，请求中出现任意一个时拒绝",
+          en: "Rejects requests containing any listed keyword",
+          zh: "请求中出现任一关键词时拒绝",
         },
         default: "",
         maxLength: 1048576,
@@ -81,8 +96,8 @@ export const meta = {
         type: "string",
         title: { en: "Rejection message", zh: "拒绝提示" },
         description: {
-          en: "Shown to the client; leave empty for the default message",
-          zh: "返回给客户端，留空时使用默认提示",
+          en: "Client message, or the default when empty",
+          zh: "返回给客户端的提示，留空时使用默认内容",
         },
         default: "",
         maxLength: 256,
@@ -106,7 +121,12 @@ export const meta = {
       format: "openai",
       body: {
         model: "gpt-4o-mini",
-        messages: [{ role: "user", content: "Summarize this memo. It is marked internal use only: Q3 revenue grew 12 percent." }],
+        messages: [
+          {
+            role: "user",
+            content: "Summarize this memo. It is marked internal use only: Q3 revenue grew 12 percent.",
+          },
+        ],
       },
       reply: "This memo is for internal use only. It reports that Q3 revenue grew 12 percent.",
     },
@@ -116,7 +136,12 @@ export const meta = {
       format: "openai",
       body: {
         model: "gpt-4o-mini",
-        messages: [{ role: "user", content: "总结这份备忘录，它标注了仅限内部使用：第三季度收入增长 12%。" }],
+        messages: [
+          {
+            role: "user",
+            content: "总结这份备忘录，它标注了仅限内部使用：第三季度收入增长 12%。",
+          },
+        ],
       },
       reply: "这份备忘录仅限内部使用，内容是第三季度收入增长 12%。",
     },
@@ -319,7 +344,7 @@ function compileRule(rule, id) {
   }
   try {
     return { id: id, regex: new RegExp(source, insensitive ? "i" : "") };
-  } catch (error) {
+  } catch {
     throw new Error('Rule "' + id + '" has an invalid regular expression');
   }
 }
@@ -360,7 +385,9 @@ function firstMatch(config, rules, texts) {
   // A keyword is one line, so joining the texts by line breaks finds no
   // keyword that none of them holds.
   if (hasKeywords(config) && texts.length > 0) {
-    const found = utils.keywords("keywords", texts.join("\n"), { caseSensitive: config.keywordsCaseSensitive === true });
+    const found = utils.keywords("keywords", texts.join("\n"), {
+      caseSensitive: config.keywordsCaseSensitive === true,
+    });
     if (found.length > 0) return "keywords";
   }
   return "";
@@ -372,11 +399,15 @@ function firstMatch(config, rules, texts) {
 function attachmentTexts() {
   const texts = [];
   for (const attachment of utils.attachments()) {
-    if (!attachment.ref || attachment.kind !== "document") continue;
+    if (attachment.kind !== "document") continue;
+    if (!attachment.ref) return { texts: texts, incomplete: true };
     const read = utils.mediaText(attachment.ref);
-    if (read && typeof read.text === "string") pushText(texts, read.text);
+    if (!read || read.unchecked || read.truncated || typeof read.text !== "string") {
+      return { texts: texts, incomplete: true };
+    }
+    pushText(texts, read.text);
   }
-  return texts;
+  return { texts: texts, incomplete: false };
 }
 
 // check reads the attachments only when the text passed, and only when
@@ -386,7 +417,18 @@ function check(ctx, req, attachments) {
   const rules = compileRules(config);
   if (rules.length === 0 && !hasKeywords(config)) return { action: "continue" };
   let ruleId = firstMatch(config, rules, collectTexts(req.body, ctx.format));
-  if (ruleId === "" && attachments) ruleId = firstMatch(config, rules, attachmentTexts());
+  if (ruleId === "" && attachments) {
+    const documents = attachmentTexts();
+    ruleId = firstMatch(config, rules, documents.texts);
+    if (ruleId === "" && documents.incomplete) {
+      return {
+        action: "reject",
+        code: "request_filter_unchecked",
+        ruleId: "attachment_unchecked",
+        message: "A request attachment could not be fully checked by the request filter",
+      };
+    }
+  }
   if (ruleId === "") return { action: "continue" };
   const result = { action: "reject", code: "request_filtered", ruleId: ruleId };
   if (config.message) result.message = config.message;
@@ -432,7 +474,11 @@ export function reply(ctx, res) {
     if (output.text === "") continue;
     const ruleId = firstMatch(config, rules, [output.text]);
     if (ruleId === "") continue;
-    const result = { action: "stop", code: "request_filtered", findings: [{ rule: ruleId, count: 1 }] };
+    const result = {
+      action: "stop",
+      code: "request_filtered",
+      findings: [{ rule: ruleId, count: 1 }],
+    };
     if (config.message) result.message = config.message;
     return result;
   }

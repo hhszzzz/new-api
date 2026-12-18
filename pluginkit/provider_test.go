@@ -3,6 +3,7 @@ package pluginkit
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -110,6 +111,31 @@ export function ingress() { return {action: "continue"}; }`, Options{})
 	require.ErrorContains(t, err, `export "outbound" is not a function`)
 }
 
+type testNativeRequestPluginHandler struct{}
+
+func (testNativeRequestPluginHandler) ValidateConfig(config json.RawMessage) (json.RawMessage, error) {
+	return config, nil
+}
+
+func TestNativeRequestPluginUsesHostHooksWithoutJavaScriptStages(t *testing.T) {
+	plugin, err := NewNativeRequestPlugin(Meta{Key: "client-policy"}, []string{NativeHookCandidate}, testNativeRequestPluginHandler{})
+	require.NoError(t, err)
+	assert.True(t, plugin.IsNative())
+	assert.False(t, plugin.Meta.HasTaskPart())
+	assert.False(t, plugin.Meta.HasProviderPart())
+	assert.True(t, plugin.Meta.HasTransformPart())
+	assert.Empty(t, plugin.TransformHooks())
+	assert.Equal(t, []string{NativeHookCandidate}, plugin.HostHooks())
+	assert.True(t, plugin.HasHostHook(NativeHookCandidate))
+	assert.False(t, plugin.HasHostHook("report"))
+	cloned := plugin.Meta.Clone()
+	cloned.hostHooks[0] = "changed"
+	assert.Equal(t, []string{NativeHookCandidate}, plugin.HostHooks(), "a registry snapshot must not share native hook metadata")
+
+	_, err = NewNativeRequestPlugin(Meta{Key: "invalid-policy"}, []string{"unsupported"}, testNativeRequestPluginHandler{})
+	require.ErrorContains(t, err, `unsupported host hook "unsupported"`)
+}
+
 func TestPluginWithoutTaskPartRejectsTaskFields(t *testing.T) {
 	parts := map[string]struct{ meta, exports string }{
 		"provider part":  {`, relay: ` + simpleRelay, ""},
@@ -205,6 +231,30 @@ func TestPluginConverterNeedsAllHooksAndARoute(t *testing.T) {
 		"/v1beta/models/{model}:embedContent", "/v1/embeddings", "/v1/rerank", "/v1/completions", "/v1/images/generations", "/v1/images/edits",
 		"/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/alpha/search", "/v1/tools/search", "/v1/tools/fetch"} {
 		compileProviderPlugin(t, `[{incoming_path: "`+incoming+`", upstream_path: "/g", converter: "plugin"}]`, providerConverters)
+	}
+}
+
+func TestDecodeConvertedRequestBoundsDelayBeforeDurationConversion(t *testing.T) {
+	tooLarge := math.Nextafter(float64(math.MaxInt64), 0)
+	_, err := decodeConvertedRequest(
+		map[string]any{"delayMs": tooLarge},
+		nil,
+		"next request",
+		requestNext,
+	)
+	require.ErrorContains(t, err, "delayMs must be an integer from 0 to 10000")
+}
+
+func TestRequestsWithoutBodyAllowOnlyBodylessMethods(t *testing.T) {
+	for _, kind := range []int{requestFirst, requestNext, requestBalance} {
+		for _, method := range []string{"POST", "PUT", "PATCH", "OPTIONS"} {
+			_, err := decodeConvertedRequest(map[string]any{"method": method}, nil, "request", kind)
+			require.ErrorContains(t, err, "needs a body, form or file", "kind=%d method=%s", kind, method)
+		}
+		for _, method := range []string{"GET", "HEAD", "DELETE"} {
+			_, err := decodeConvertedRequest(map[string]any{"method": method}, nil, "request", kind)
+			require.NoError(t, err, "kind=%d method=%s", kind, method)
+		}
 	}
 }
 

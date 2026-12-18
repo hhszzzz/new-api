@@ -81,17 +81,30 @@ export const THEME_PRESETS = [
 
 export type ThemePreset = (typeof THEME_PRESETS)[number]['value']
 export type ThemeRadius = 'default' | 'none' | 'sm' | 'md' | 'lg' | 'xl'
+/**
+ * Density axis for the theme.
+ *
+ * - `default` — Tailwind's stock type/spacing scale. This is the shipped
+ *   default, so a fresh install renders at the stock density.
+ * - `sm` — compact UI. Opt-in for users who want dense surfaces (model
+ *   cards, metric rows) tighter than the stock scale.
+ * - `lg` / `xl` — progressively roomier.
+ */
 export type ThemeScale = 'default' | 'sm' | 'lg' | 'xl'
 export type ContentLayout = 'full' | 'centered'
 
 /**
  * Font axis for the theme.
  *
- * - `default` — use the browser's sans-serif unless the active preset
- *   specifies its own font (Anthropic uses serif).
- * - `sans` — explicitly use Public Sans.
- * - `serif` — use Lora + CJK fallbacks. Monospace contexts keep their
- *   own family via Tailwind preflight and `.font-mono`.
+ * - `default` — resolve at runtime from the active preset
+ *   (see `PRESET_DEFAULT_FONT`). Every preset resolves to serif unless
+ *   it lists a different choice, so the editorial Lora voice is the
+ *   out-of-the-box typography. Mirrors how `radius: 'default'` defers
+ *   to a per-preset hint.
+ * - `sans` — humanist sans (Public Sans), the project's UI fallback.
+ * - `serif` — editorial serif (Lora + CJK fallbacks), the project's
+ *   "soul" typography. Inherits across the whole UI; monospace contexts
+ *   keep their own family via Tailwind preflight and `.font-mono`.
  */
 export type ThemeFont = 'default' | 'sans' | 'serif'
 
@@ -154,12 +167,17 @@ export const CONTENT_LAYOUT_VALUES: ReadonlySet<ContentLayout> = new Set([
  * Preset → default font mapping. Used by the provider to resolve the user's
  * `font: 'default'` preference against the active preset.
  *
- * Presets without a font override use the browser's sans-serif. Public
- * Sans is reserved for an explicit user choice.
+ * Co-located with the preset registry so a preset's signature typography
+ * is declared in one place. Presets not listed here fall back to the
+ * `resolveThemeFont` default of `serif`. The shipped `default` preset
+ * opts into serif so the editorial Lora voice is the out-of-the-box
+ * experience; `anthropic` does too. A preset that prefers the humanist
+ * sans can list it explicitly here.
  */
 export const PRESET_DEFAULT_FONT: Partial<
   Record<ThemePreset, ResolvedThemeFont>
 > = {
+  default: 'serif',
   anthropic: 'serif',
 }
 
@@ -174,7 +192,7 @@ export function resolveThemeFont(
   preset: ThemePreset
 ): ResolvedThemeFont {
   if (font === 'default') {
-    return PRESET_DEFAULT_FONT[preset] ?? 'system'
+    return PRESET_DEFAULT_FONT[preset] ?? 'serif'
   }
   return font
 }

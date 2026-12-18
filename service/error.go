@@ -1,10 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"math"
 	"net/http"
@@ -84,8 +86,8 @@ func ClaudeErrorWrapperLocal(err error, code string, statusCode int) *dto.Claude
 	return claudeErr
 }
 
-func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
-	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *hosttypes.NewAPIError) {
+	newApiErr = hosttypes.InitOpenAIError(hosttypes.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -94,6 +96,18 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 	CloseResponseBodyGracefully(resp)
 	var errResponse dto.GeneralErrorResponse
 	responseBodyText := string(responseBody)
+	protocolUnsupported := hosttypes.IsProtocolUnsupportedMessage(responseBodyText)
+	protocolUnsupportedChecked := strings.TrimSpace(responseBodyText) != ""
+	defer func() {
+		if newApiErr == nil || !protocolUnsupportedChecked {
+			return
+		}
+		if protocolUnsupported {
+			newApiErr.MarkProtocolUnsupported()
+		} else {
+			newApiErr.MarkProtocolUnsupportedChecked()
+		}
+	}()
 	responseBodyPreview := common.LocalLogPreview(responseBodyText)
 	buildErrWithBody := func(message string) error {
 		if message == "" {
@@ -102,8 +116,15 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		return fmt.Errorf("bad response status code %d, message: %s, body: %s", resp.StatusCode, message, responseBodyText)
 	}
 
-	err = common.Unmarshal(responseBody, &errResponse)
+	decodeBody := responseBody
+	if payload, ok := firstEventStreamJSONPayload(responseBody); ok {
+		decodeBody = payload
+	}
+	err = common.Unmarshal(decodeBody, &errResponse)
 	if err != nil {
+		if resp.StatusCode == http.StatusNotFound && isBareProtocolNotFoundBody(responseBodyText) {
+			protocolUnsupported = true
+		}
 		if showBodyWhenFail {
 			newApiErr.Err = buildErrWithBody("")
 		} else {
@@ -117,7 +138,10 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		// General format error (OpenAI, Anthropic, Gemini, etc.)
 		oaiError := errResponse.TryToOpenAIError()
 		if oaiError != nil {
-			newApiErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
+			newApiErr = hosttypes.WithOpenAIError(*oaiError, resp.StatusCode)
+			if resp.StatusCode == http.StatusNotFound && isBareProtocolNotFoundBody(newApiErr.Error()) {
+				protocolUnsupported = true
+			}
 			if showBodyWhenFail {
 				newApiErr.Err = buildErrWithBody(newApiErr.Error())
 			}
@@ -126,18 +150,76 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 	}
 	message := errResponse.ToMessage()
 	if message == "" {
-		// The body parsed as JSON but carried no usable error message; log the
-		// raw body so the upstream failure remains diagnosable.
-		logger.LogError(ctx, common.LogText("bad response status code %d with empty error message, body: %s", resp.StatusCode, responseBodyPreview))
+		// A structurally valid response can still contain credentials or private
+		// provider details. Without an explicit message, keep the body out of the
+		// returned error and persistent logs.
+		logger.LogError(ctx, fmt.Sprintf("bad response status code %d with empty error message", resp.StatusCode))
+		message = fmt.Sprintf("bad response status code %d", resp.StatusCode)
+		return hosttypes.NewOpenAIError(errors.New(message), hosttypes.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 	}
-	newApiErr = types.NewOpenAIError(errors.New(message), types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+	if resp.StatusCode == http.StatusNotFound && isBareProtocolNotFoundBody(message) {
+		protocolUnsupported = true
+	}
+	newApiErr = hosttypes.NewOpenAIError(errors.New(message), hosttypes.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 	if showBodyWhenFail {
 		newApiErr.Err = buildErrWithBody(newApiErr.Error())
 	}
 	return
 }
 
-func ResetStatusCode(newApiErr *types.NewAPIError, statusCodeMappingStr string) {
+func isBareProtocolNotFoundBody(body string) bool {
+	value := strings.ToLower(strings.TrimSpace(body))
+	switch value {
+	case "404", "not found", "404 not found", "404 page not found":
+		return true
+	}
+	return strings.Contains(value, "<title>404 not found</title>") ||
+		strings.Contains(value, "<h1>404 not found</h1>")
+}
+
+func firstEventStreamJSONPayload(body []byte) ([]byte, bool) {
+	lines := bytes.Split(bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf}), []byte("\n"))
+	dataLines := make([][]byte, 0, 1)
+	for _, line := range lines {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(line) == 0 {
+			if len(dataLines) == 0 {
+				continue
+			}
+			payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+			if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
+				var decoded any
+				if common.Unmarshal(payload, &decoded) == nil {
+					return payload, true
+				}
+			}
+			dataLines = dataLines[:0]
+			continue
+		}
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		value := line[len("data:"):]
+		if len(value) > 0 && value[0] == ' ' {
+			value = value[1:]
+		}
+		dataLines = append(dataLines, value)
+	}
+	if len(dataLines) == 0 {
+		return nil, false
+	}
+	payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+		return nil, false
+	}
+	var decoded any
+	if common.Unmarshal(payload, &decoded) != nil {
+		return nil, false
+	}
+	return payload, true
+}
+
+func ResetStatusCode(newApiErr *hosttypes.NewAPIError, statusCodeMappingStr string) {
 	if newApiErr == nil {
 		return
 	}
@@ -219,7 +301,7 @@ func TaskErrorWrapper(err error, code string, statusCode int, upstreamURLs ...st
 }
 
 // TaskErrorFromAPIError 将 PreConsumeBilling 返回的 NewAPIError 转换为 TaskError。
-func TaskErrorFromAPIError(apiErr *types.NewAPIError) *taskdto.TaskError {
+func TaskErrorFromAPIError(apiErr *hosttypes.NewAPIError) *taskdto.TaskError {
 	if apiErr == nil {
 		return nil
 	}

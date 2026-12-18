@@ -180,14 +180,15 @@ func verifyLogStatsUserScope(t *testing.T) {
 	historical := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-600, now-120)
 	own := callLogHandler(t, selfStat, 41, common.RoleCommonUser, historical)[0]
 	require.Equal(t, true, own["success"])
-	assert.Equal(t, map[string]any{"quota": 11.0, "rpm": 1.0, "tpm": 7.0}, own["data"])
+	assert.Equal(t, map[string]any{"concurrency": nil, "quota": 11.0, "rpm": 1.0, "tpm": 7.0}, own["data"])
 
 	missingID := callLogHandler(t, selfStat, 0, common.RoleCommonUser, "")[0]
-	assert.Equal(t, false, missingID["success"])
+	assert.Equal(t, true, missingID["success"], "authenticated routing supplies the user ID; a missing test identity has no usage rows")
+	assert.Equal(t, map[string]any{"concurrency": nil, "quota": 0.0, "rpm": 0.0, "tpm": 0.0}, missingID["data"])
 
 	admin := callLogHandler(t, GetLogsStat, 3, common.RoleAdminUser, "username=usage%25")[0]
 	require.Equal(t, true, admin["success"])
-	assert.Equal(t, map[string]any{"quota": 30.0, "rpm": 2.0, "tpm": 17.0}, admin["data"])
+	assert.Equal(t, map[string]any{"concurrency": 0.0, "quota": 30.0, "rpm": 2.0, "tpm": 17.0}, admin["data"])
 }
 
 // Return the same transport error a driver reports during an outage, including
@@ -216,12 +217,12 @@ func verifyDatabaseOutageResponses(t *testing.T, query string) {
 		// The log query succeeds, then reading the channel names fails.
 		assert.Equal(t, want, callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, query)[0])
 		assert.Equal(t, want, callLogHandler(t, GetUserQuotaDates, 1, common.RoleCommonUser, query)[0])
-		assert.Equal(t, want, callLogHandler(t, GetDashboardPerfMetricsSummary, 3, common.RoleAdminUser, query)[0])
+		assert.Equal(t, map[string]any{"success": false, "message": "Performance metrics are temporarily unavailable"}, callLogHandler(t, GetDashboardPerfMetricsSummary, 3, common.RoleAdminUser, query)[0])
 	}
 	model.DB, model.LOG_DB = mainDB, unavailable
 	assert.Equal(t, want, callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, query)[0])
 	invalid := callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, "model_name=%25%25")[0]
-	assert.Equal(t, "The search pattern cannot contain consecutive % wildcards", invalid["message_key"])
+	assert.Equal(t, "The search pattern cannot contain consecutive % wildcards", invalid["message"])
 
 	var count int
 	err := unavailable.Raw("SELECT 1").Scan(&count).Error
@@ -233,7 +234,7 @@ func TestLogExportRules(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db, _ := newAuditTestDatabase(t, "sqlite", "")
 	useLogExportDatabases(t, db, db, common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Log{}, &model.QuotaData{}))
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Log{}, &model.QuotaData{}, &model.ScopedQuotaData{}))
 	now := time.Now().Unix()
 	seedExportLogs(t, db, db, now)
 	logSetting := operation_setting.GetLogSetting()

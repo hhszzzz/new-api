@@ -7,10 +7,16 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
 )
+
+type modelMutationRequest struct {
+	model.Model
+	PricingOptions []OptionUpdateRequest `json:"pricing_options,omitempty"`
+}
 
 // GetAllModelsMeta 获取模型列表（分页）
 func GetAllModelsMeta(c *gin.Context) {
@@ -27,13 +33,13 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 	switch squareState {
 	case "", model.ModelSquareVisible, model.ModelSquareUnavailable, model.ModelSquareHidden, model.ModelSquarePartial:
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid model square state"})
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgModelInvalidSquareState)})
 		return
 	}
 
 	pageInfo := common.GetPageQuery(c)
 	if squareState != "" && (pageInfo.GetPage() < 1 || pageInfo.GetPageSize() < 1) {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid pagination"})
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
 		return
 	}
 	offset, limit := pageInfo.GetStartIdx(), pageInfo.GetPageSize()
@@ -42,11 +48,12 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 		// enriched candidate set before counting and paginating the results.
 		offset, limit = 0, -1
 	}
+	sortOptions := model.NewModelSortOptions(c.Query("sort_by"), c.Query("sort_order"))
 	search := model.SearchModels
 	if c.Query("include_channel_models") == "true" {
 		search = model.SearchModelsWithChannels
 	}
-	modelsMeta, total, err := search(keyword, vendor, c.Query("status"), c.Query("sync_official"), offset, limit)
+	modelsMeta, total, err := search(keyword, vendor, c.Query("status"), c.Query("sync_official"), offset, limit, sortOptions)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -88,7 +95,7 @@ func GetModelMeta(c *gin.Context) {
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorI18n(c, i18n.MsgInvalidId)
 		return
 	}
 	var m model.Model
@@ -105,13 +112,14 @@ func GetModelMeta(c *gin.Context) {
 
 // CreateModelMeta 新建模型
 func CreateModelMeta(c *gin.Context) {
-	var m model.Model
-	if err := c.ShouldBindJSON(&m); err != nil {
+	var request modelMutationRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	m := &request.Model
 	if m.ModelName == "" {
-		common.ApiErrorT(c, "Model name cannot be empty")
+		common.ApiErrorI18n(c, i18n.MsgModelNameEmpty)
 		return
 	}
 	if err := model.ValidateMetadataValues(model.MetadataValues{Endpoints: m.Endpoints, Status: m.Status, NameRule: m.NameRule}); err != nil {
@@ -123,36 +131,47 @@ func CreateModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	} else if dup {
-		common.ApiErrorT(c, "Model name already exists")
+		common.ApiErrorI18n(c, i18n.MsgModelNameExists)
 		return
 	}
 
-	if err := m.Insert(); err != nil {
+	pricingValues, err := normalizeModelPricingOptions(request.PricingOptions)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := m.InsertWithPricingOptions(pricingValues); err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	model.RefreshPricing()
 	m.HasMetadata = m.Id > 0
-	common.ApiSuccess(c, &m)
+	common.ApiSuccess(c, m)
 }
 
 // UpdateModelMeta 更新模型
 func UpdateModelMeta(c *gin.Context) {
 	statusOnly := c.Query("status_only") == "true"
 
-	var m model.Model
-	if err := c.ShouldBindJSON(&m); err != nil {
+	var request modelMutationRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	m := &request.Model
 	if m.Id == 0 {
-		common.ApiErrorT(c, "Missing model ID")
+		common.ApiErrorI18n(c, i18n.MsgModelIdMissing)
 		return
 	}
 
 	if statusOnly {
+		if len(request.PricingOptions) > 0 {
+			common.ApiErrorI18n(c, i18n.MsgModelStatusOnlyPricingImmutable)
+			return
+		}
+
 		if m.Status != 0 && m.Status != 1 {
-			common.ApiErrorMsg(c, "invalid catalog visibility")
+			common.ApiErrorI18n(c, i18n.MsgModelInvalidCatalogVisibility)
 			return
 		}
 		// 只更新状态，防止误清空其他字段
@@ -163,7 +182,7 @@ func UpdateModelMeta(c *gin.Context) {
 		model.BumpSyncTopic(model.SyncTopicModels)
 	} else {
 		if strings.TrimSpace(m.ModelName) == "" {
-			common.ApiErrorT(c, "Model name cannot be empty")
+			common.ApiErrorI18n(c, i18n.MsgModelNameEmpty)
 			return
 		}
 		if err := model.ValidateMetadataValues(model.MetadataValues{Endpoints: m.Endpoints, Status: m.Status, NameRule: m.NameRule}); err != nil {
@@ -175,18 +194,23 @@ func UpdateModelMeta(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		} else if dup {
-			common.ApiErrorT(c, "Model name already exists")
+			common.ApiErrorI18n(c, i18n.MsgModelNameExists)
 			return
 		}
 
-		if err := m.Update(); err != nil {
+		pricingValues, err := normalizeModelPricingOptions(request.PricingOptions)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if err := m.UpdateWithPricingOptions(pricingValues); err != nil {
 			common.ApiError(c, err)
 			return
 		}
 	}
 	model.RefreshPricing()
 	m.HasMetadata = m.Id > 0
-	common.ApiSuccess(c, &m)
+	common.ApiSuccess(c, m)
 }
 
 // DeleteModelMeta 删除模型
@@ -194,7 +218,7 @@ func DeleteModelMeta(c *gin.Context) {
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorI18n(c, i18n.MsgInvalidId)
 		return
 	}
 	removeFromChannels, err := strconv.ParseBool(c.DefaultQuery("remove_from_channels", "false"))
@@ -208,7 +232,7 @@ func DeleteModelMeta(c *gin.Context) {
 		return
 	}
 	if removePricing && c.GetInt("role") != common.RoleRootUser {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
+		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgModelPricingRootOnly)})
 		return
 	}
 	result, err := model.DeleteModelMetadata([]int{id}, removeFromChannels, removePricing)
@@ -231,7 +255,7 @@ func BatchDeleteModelMeta(c *gin.Context) {
 		return
 	}
 	if request.RemovePricing && c.GetInt("role") != common.RoleRootUser {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
+		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgModelPricingRootOnly)})
 		return
 	}
 	result, err := model.DeleteModelMetadata(request.ModelIDs, request.RemoveFromChannels, request.RemovePricing)

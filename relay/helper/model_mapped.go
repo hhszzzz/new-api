@@ -1,13 +1,13 @@
 package helper
 
 import (
-	"errors"
-	"fmt"
+	"strings"
 
-	rootcommon "github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
+	"github.com/QuantumNous/new-api/service/modelmapping"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -16,52 +16,38 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 		info.ChannelMeta = &relaycommon.ChannelMeta{}
 	}
 
+	isResponsesCompact := info.RelayMode == relayconstant.RelayModeResponsesCompact
+	originModelName := info.OriginModelName
+	mappingModelName := info.SelectionModelName()
+	if isResponsesCompact && strings.HasSuffix(mappingModelName, ratio_setting.CompactModelSuffix) {
+		mappingModelName = strings.TrimSuffix(mappingModelName, ratio_setting.CompactModelSuffix)
+	}
+	info.UpstreamModelName = mappingModelName
+	info.IsModelMapped = info.HasUserModelRoute() && mappingModelName != strings.TrimSuffix(originModelName, ratio_setting.CompactModelSuffix)
+
 	// map model name
 	modelMapping := c.GetString("model_mapping")
-	if modelMapping != "" && modelMapping != "{}" {
-		modelMap := make(map[string]string)
-		err := rootcommon.Unmarshal([]byte(modelMapping), &modelMap)
-		if err != nil {
-			return fmt.Errorf("unmarshal_model_mapping_failed")
-		}
+	resolved, err := modelmapping.Resolve(modelMapping, mappingModelName)
+	if err != nil {
+		return err
+	}
+	if resolved.Mapped {
+		info.IsModelMapped = true
+	}
+	info.UpstreamModelName = resolved.Model
 
-		// 支持链式模型重定向，最终使用链尾的模型
-		currentModel := info.OriginModelName
-		visitedModels := map[string]bool{
-			currentModel: true,
+	if isResponsesCompact {
+		finalUpstreamModelName := mappingModelName
+		if info.IsModelMapped && info.UpstreamModelName != "" {
+			finalUpstreamModelName = info.UpstreamModelName
 		}
-		for {
-			mappedModel, exists := modelMap[currentModel]
-			baseModel := hostreasoning.BaseModelName(currentModel)
-			if (!exists || mappedModel == "") && baseModel != currentModel {
-				mappedModel, exists = modelMap[baseModel]
-			}
-			if exists && mappedModel != "" {
-				// 模型重定向循环检测，避免无限循环
-				if visitedModels[mappedModel] {
-					if mappedModel == currentModel {
-						if currentModel == info.OriginModelName {
-							info.IsModelMapped = false
-							return nil
-						}
-
-						info.IsModelMapped = true
-						break
-					}
-					return errors.New("model_mapping_contains_cycle")
-				}
-				visitedModels[mappedModel] = true
-				currentModel = mappedModel
-				info.IsModelMapped = true
-			} else {
-				break
-			}
-		}
-		if info.IsModelMapped {
-			info.UpstreamModelName = currentModel
+		info.UpstreamModelName = finalUpstreamModelName
+		if info.HasUserModelRoute() {
+			info.BillingModelName = originModelName
+		} else {
+			info.BillingModelName = ratio_setting.WithCompactModelSuffix(finalUpstreamModelName)
 		}
 	}
-
 	if request != nil {
 		request.SetModelName(info.UpstreamModelName)
 	}

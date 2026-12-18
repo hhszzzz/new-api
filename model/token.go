@@ -6,9 +6,12 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Token struct {
@@ -36,6 +39,59 @@ type Token struct {
 	CacheMAC            string `json:"-" gorm:"-"`
 }
 
+type TokenSortOptions struct {
+	SortBy    string
+	SortOrder string
+}
+
+var tokenSortColumns = map[string]string{
+	"id":            "id",
+	"name":          "name",
+	"status":        "status",
+	"remain_quota":  "remain_quota",
+	"group":         "group",
+	"created_time":  "created_time",
+	"accessed_time": "accessed_time",
+	"expired_time":  "expired_time",
+}
+
+func NewTokenSortOptions(sortBy string, sortOrder string) TokenSortOptions {
+	normalizedSortBy := strings.ToLower(strings.TrimSpace(sortBy))
+	normalizedSortOrder := strings.ToLower(strings.TrimSpace(sortOrder))
+	if _, ok := tokenSortColumns[normalizedSortBy]; !ok {
+		normalizedSortBy = "id"
+		normalizedSortOrder = "desc"
+	} else if normalizedSortOrder != "asc" {
+		normalizedSortOrder = "desc"
+	}
+	return TokenSortOptions{SortBy: normalizedSortBy, SortOrder: normalizedSortOrder}
+}
+
+func (options TokenSortOptions) Apply(query *gorm.DB) *gorm.DB {
+	columnName, ok := tokenSortColumns[options.SortBy]
+	if !ok {
+		columnName = "id"
+	}
+	query = query.Order(clause.OrderByColumn{
+		Column: clause.Column{Name: columnName},
+		Desc:   options.SortOrder != "asc",
+	})
+	if columnName != "id" {
+		query = query.Order(clause.OrderByColumn{
+			Column: clause.Column{Name: "id"},
+			Desc:   true,
+		})
+	}
+	return query
+}
+
+func resolveTokenSortOptions(sortOptions []TokenSortOptions) TokenSortOptions {
+	if len(sortOptions) == 0 {
+		return NewTokenSortOptions("", "")
+	}
+	return sortOptions[0]
+}
+
 func (token *Token) GetAutoGroups() ([]string, error) {
 	if token.AutoGroups == "" {
 		return nil, nil
@@ -48,8 +104,12 @@ func (token *Token) GetAutoGroups() ([]string, error) {
 }
 
 func (token *Token) SetAutoGroups(groups []string) error {
-	if len(groups) == 0 {
+	if groups == nil {
 		token.AutoGroups = ""
+		return nil
+	}
+	if len(groups) == 0 {
+		token.AutoGroups = "[]"
 		return nil
 	}
 	data, err := common.Marshal(groups)
@@ -58,6 +118,29 @@ func (token *Token) SetAutoGroups(groups []string) error {
 	}
 	token.AutoGroups = string(data)
 	return nil
+}
+
+func (token *Token) registeredGroupReferences() ([]string, error) {
+	token.Group = strings.TrimSpace(token.Group)
+	groups := make([]string, 0, 1)
+	if token.Group != "" && token.Group != "auto" {
+		groups = append(groups, token.Group)
+	}
+	autoGroups, err := token.GetAutoGroups()
+	if err != nil {
+		return nil, err
+	}
+	autoGroups = normalizeOrderedPolicyValues(autoGroups)
+	// Preserve the blank value that marks a pre-snapshot Auto token as inheriting
+	// the user's current groups. An explicit empty slice is stored as [] and
+	// must continue to fail closed after group deletion.
+	if token.AutoGroups != "" {
+		if err := token.SetAutoGroups(autoGroups); err != nil {
+			return nil, err
+		}
+	}
+	groups = append(groups, autoGroups...)
+	return groups, nil
 }
 
 func (token *Token) Clean() {
@@ -107,11 +190,16 @@ func (token *Token) GetIpLimits() []string {
 	return ipLimits
 }
 
-func GetAllUserTokens(userId int, startIdx int, num int) ([]*Token, error) {
-	var tokens []*Token
-	var err error
-	err = DB.Where("user_id = ?", userId).Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
-	return tokens, err
+func GetAllUserTokens(userId int, startIdx int, num int, status int, sortOptions ...TokenSortOptions) (tokens []*Token, total int64, err error) {
+	baseQuery := DB.Model(&Token{}).Where("user_id = ?", userId)
+	if status != 0 {
+		baseQuery = baseQuery.Where("status = ?", status)
+	}
+	if err = baseQuery.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	err = resolveTokenSortOptions(sortOptions).Apply(baseQuery).Limit(num).Offset(startIdx).Find(&tokens).Error
+	return tokens, total, err
 }
 
 // sanitizeLikePattern 校验并清洗用户输入的 LIKE 搜索模式。
@@ -138,20 +226,20 @@ func sanitizeLikePattern(input string) (string, error) {
 func validateLikePattern(input string) error {
 	// 1. 连续的 % 直接拒绝
 	if strings.Contains(input, "%%") {
-		return common.NewMessage("The search pattern cannot contain consecutive % wildcards")
+		return i18n.NewError(i18n.MsgSearchConsecutiveWildcards, nil)
 	}
 
 	// 2. 统计 % 数量，不得超过 2
 	count := strings.Count(input, "%")
 	if count > 2 {
-		return common.NewMessage("The search pattern can contain at most 2 % wildcards")
+		return i18n.NewError(i18n.MsgSearchTooManyWildcards, nil)
 	}
 
 	// 3. 含 % 时，去掉 % 后关键词长度必须 >= 2
 	if count > 0 {
 		stripped := strings.ReplaceAll(input, "%", "")
 		if len(stripped) < 2 {
-			return common.NewMessage("Fuzzy search keywords must be at least 2 characters long")
+			return i18n.NewError(i18n.MsgSearchKeywordTooShort, nil)
 		}
 	}
 
@@ -160,7 +248,7 @@ func validateLikePattern(input string) error {
 
 const searchHardLimit = 100
 
-func SearchUserTokens(userId int, keyword string, token string, offset int, limit int) (tokens []*Token, total int64, err error) {
+func SearchUserTokens(userId int, keyword string, token string, status int, offset int, limit int, sortOptions ...TokenSortOptions) (tokens []*Token, total int64, err error) {
 	// model 层强制截断
 	if limit <= 0 || limit > searchHardLimit {
 		limit = searchHardLimit
@@ -179,15 +267,18 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 	if hasFuzzy {
 		count, err := CountUserTokens(userId)
 		if err != nil {
-			common.SysLog(common.LogText("failed to count user tokens: %s", err.Error()))
-			return nil, 0, common.NewMessage("Failed to get the token count")
+			common.SysLog("failed to count user tokens: " + err.Error())
+			return nil, 0, i18n.NewError(i18n.MsgTokenCountFailed, nil)
 		}
 		if int(count) > maxTokens {
-			return nil, 0, common.NewMessage("Token count exceeds the limit. Only exact search is allowed, do not use the % wildcard")
+			return nil, 0, i18n.NewError(i18n.MsgTokenSearchExactOnly, nil)
 		}
 	}
 
 	baseQuery := DB.Model(&Token{}).Where("user_id = ?", userId)
+	if status != 0 {
+		baseQuery = baseQuery.Where("status = ?", status)
+	}
 
 	// 非空才加 LIKE 条件，空则跳过（不过滤该字段）
 	if keyword != "" {
@@ -208,15 +299,15 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 	// 先查匹配总数（用于分页，受 maxTokens 上限保护，避免全表 COUNT）
 	err = baseQuery.Limit(maxTokens).Count(&total).Error
 	if err != nil {
-		common.SysError(common.LogText("failed to count search tokens: %s", err.Error()))
-		return nil, 0, common.NewMessage("Failed to search tokens")
+		common.SysError("failed to count search tokens: " + err.Error())
+		return nil, 0, i18n.NewError(i18n.MsgTokenSearchFailed, nil)
 	}
 
 	// 再分页查数据
-	err = baseQuery.Order("id desc").Offset(offset).Limit(limit).Find(&tokens).Error
+	err = resolveTokenSortOptions(sortOptions).Apply(baseQuery).Offset(offset).Limit(limit).Find(&tokens).Error
 	if err != nil {
-		common.SysError(common.LogText("failed to search tokens: %s", err.Error()))
-		return nil, 0, common.NewMessage("Failed to search tokens")
+		common.SysError("failed to search tokens: " + err.Error())
+		return nil, 0, i18n.NewError(i18n.MsgTokenSearchFailed, nil)
 	}
 	return tokens, total, nil
 }
@@ -305,9 +396,16 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 }
 
 func (token *Token) Insert() error {
-	var err error
-	err = DB.Create(token).Error
-	return err
+	groups, err := token.registeredGroupReferences()
+	if err != nil {
+		return err
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockGroupNamesWithTx(tx, groups); err != nil {
+			return err
+		}
+		return tx.Create(token).Error
+	})
 }
 
 // Update Make sure your token's fields is completed, because this will update non-zero values
@@ -316,7 +414,29 @@ func (token *Token) Update() (err error) {
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before update: %s", cacheErr.Error()))
 	}
-	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
+	return token.updateFields(DB)
+}
+
+// UpdateGroupPolicy serializes a token group assignment with registry rename
+// and deletion so a validated group cannot disappear before the token write.
+func (token *Token) UpdateGroupPolicy() error {
+	groups, err := token.registeredGroupReferences()
+	if err != nil {
+		return err
+	}
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog(common.LogText("failed to invalidate token cache before update: %s", cacheErr.Error()))
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockGroupNamesWithTx(tx, groups); err != nil {
+			return err
+		}
+		return token.updateFields(tx)
+	})
+}
+
+func (token *Token) updateFields(db *gorm.DB) error {
+	return db.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
 		"allow_user_quota_query").Updates(token).Error
 }
@@ -327,6 +447,13 @@ func (token *Token) SelectUpdate() (err error) {
 	}
 	// This can update zero values
 	return DB.Model(token).Select("accessed_time", "status").Updates(token).Error
+}
+
+func (token *Token) UpdateStatus() error {
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog(common.LogText("failed to invalidate token cache before status update: %s", cacheErr.Error()))
+	}
+	return DB.Model(token).Select("status").Updates(token).Error
 }
 
 func (token *Token) Delete() (err error) {
@@ -351,7 +478,14 @@ func (token *Token) GetModelLimitsMap() map[string]bool {
 	limits := token.GetModelLimits()
 	limitsMap := make(map[string]bool)
 	for _, limit := range limits {
+		limit = strings.TrimSpace(limit)
+		if limit == "" {
+			continue
+		}
 		limitsMap[limit] = true
+		if normalized := ratio_setting.FormatMatchingModelName(limit); normalized != "" {
+			limitsMap[normalized] = true
+		}
 	}
 	return limitsMap
 }

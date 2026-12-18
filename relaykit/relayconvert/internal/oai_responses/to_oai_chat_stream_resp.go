@@ -35,6 +35,23 @@ type ResponsesToChatStreamState struct {
 	usageText                  strings.Builder
 }
 
+func reasoningOutputText(output *dto.ResponsesOutput) string {
+	if output == nil {
+		return ""
+	}
+	var text strings.Builder
+	for _, part := range output.Summary {
+		if part.Text == "" {
+			continue
+		}
+		if text.Len() > 0 {
+			text.WriteByte('\n')
+		}
+		text.WriteString(part.Text)
+	}
+	return text.String()
+}
+
 type responsesStreamTool struct {
 	Key        string
 	CallID     string
@@ -136,6 +153,10 @@ func FinalizeResponsesToChatStream(state *ResponsesToChatStreamState) []dto.Chat
 		return nil
 	}
 	return state.finalize(nil)
+}
+
+func FinalizeResponsesToChatStreamChecked(state *ResponsesToChatStreamState) ([]dto.ChatCompletionsStreamResponse, error) {
+	return FinalizeResponsesToChatStream(state), nil
 }
 
 func (s *ResponsesToChatStreamState) applyResponseMetadata(response *dto.OpenAIResponsesResponse) {
@@ -350,8 +371,8 @@ func (s *ResponsesToChatStreamState) flushPendingTool(event *dto.ResponsesStream
 	switch event.Type {
 	case responsesEventCustomToolInputDone:
 		tool.Custom = true
-		if event.Input != nil && len(*event.Input) > len(tool.Arguments) {
-			tool.Arguments = *event.Input
+		if len(event.Input) > len(tool.Arguments) {
+			tool.Arguments = event.Input
 		}
 	case responsesEventFunctionArgsDone:
 		if event.Arguments != nil && len(*event.Arguments) > len(tool.Arguments) {
@@ -806,9 +827,9 @@ func (a *ResponsesBufferedAccumulator) ProcessEvent(event *dto.ResponsesStreamRe
 			}
 		}
 	case responsesEventCustomToolInputDone:
-		if event.Input != nil && *event.Input != "" {
+		if event.Input != "" {
 			if idx, ok := a.findToolIndex(event); ok && a.tools[idx].Arguments.Len() == 0 {
-				a.tools[idx].Arguments.WriteString(*event.Input)
+				a.tools[idx].Arguments.WriteString(event.Input)
 			}
 		}
 	}

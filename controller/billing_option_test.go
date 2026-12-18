@@ -192,11 +192,13 @@ export function parseTaskResult() { return {}; }
 // through the same public entry points used by the relay.
 func TestPreConsumePolicyDatabaseMatrix(t *testing.T) {
 	previousConfig := config.GlobalConfig.ExportAllConfigs()
-	previousUnit, previousBatch := common.QuotaPerUnit, common.BatchUpdateEnabled
-	common.QuotaPerUnit, common.BatchUpdateEnabled = 500000, false
+	previousUnit, previousBatch := common.GetQuotaPerUnit(), common.BatchUpdateEnabled
+	require.NoError(t, common.SetQuotaPerUnit(500000))
+	common.BatchUpdateEnabled = false
 	t.Cleanup(func() {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(previousConfig))
-		common.QuotaPerUnit, common.BatchUpdateEnabled = previousUnit, previousBatch
+		require.NoError(t, common.SetQuotaPerUnit(previousUnit))
+		common.BatchUpdateEnabled = previousBatch
 	})
 	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
 		t.Run(dialect.kind, func(t *testing.T) {
@@ -204,7 +206,7 @@ func TestPreConsumePolicyDatabaseMatrix(t *testing.T) {
 				t.Skip("set " + dialect.env + " to run this database")
 			}
 			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
-			require.NoError(t, db.AutoMigrate(&model.Token{}))
+			require.NoError(t, db.AutoMigrate(&model.Token{}, &model.UserSubscription{}))
 			for key, value := range map[string]string{
 				"quota_setting.trust_quota_usd":        "10.5",
 				"quota_setting.pre_consume_multiplier": "1.5",
@@ -223,8 +225,10 @@ func TestPreConsumePolicyDatabaseMatrix(t *testing.T) {
 				stored[option.Key] = option.Value
 			}
 			for range 2 {
-				operation_setting.GetQuotaSetting().TrustQuotaUSD = 10
-				operation_setting.GetQuotaSetting().PreConsumeMultiplier = 1
+				quotaSetting := operation_setting.GetQuotaSetting()
+				quotaSetting.TrustQuotaUSD = 10
+				quotaSetting.PreConsumeMultiplier = 1
+				quotaSetting.PublishConfig()
 				require.NoError(t, config.GlobalConfig.LoadFromDB(stored))
 				assert.Equal(t, 10.5, operation_setting.GetQuotaSetting().TrustQuotaUSD)
 				assert.Equal(t, 1.5, operation_setting.GetQuotaSetting().PreConsumeMultiplier)
@@ -314,7 +318,9 @@ func TestPreConsumeMultiplierRejectsInvalidRuntimeAndOverflow(t *testing.T) {
 		"group_ratio_setting.group_ratio": `{"default":1}`,
 	}))
 	for _, multiplier := range []float64{0, -0.5, math.NaN(), math.Inf(1), math.MaxFloat64} {
-		operation_setting.GetQuotaSetting().PreConsumeMultiplier = multiplier
+		quotaSetting := operation_setting.GetQuotaSetting()
+		quotaSetting.PreConsumeMultiplier = multiplier
+		quotaSetting.PublishConfig()
 		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		info := &relaycommon.RelayInfo{OriginModelName: "policy-overflow", UserGroup: "default", UsingGroup: "default", BillingRequestInput: &billingexpr.RequestInput{}}

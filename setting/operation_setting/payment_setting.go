@@ -2,6 +2,7 @@ package operation_setting
 
 import (
 	"strings"
+	"sync/atomic"
 
 	"github.com/Calcium-Ion/go-epay/epay"
 	"github.com/QuantumNous/new-api/common"
@@ -43,18 +44,48 @@ var paymentSetting = PaymentSetting{
 	EpaySignType: EpaySignTypeMD5,
 }
 
+var paymentSettingSnapshot atomic.Pointer[PaymentSetting]
+
 func init() {
 	// 注册到全局配置管理器
 	config.GlobalConfig.Register("payment_setting", &paymentSetting)
+	paymentSetting.PublishConfig()
 }
 
-func GetPaymentSetting() *PaymentSetting {
-	return &paymentSetting
+func (setting *PaymentSetting) PublishConfig() {
+	snapshot := clonePaymentSetting(*setting)
+	paymentSettingSnapshot.Store(&snapshot)
+}
+
+func clonePaymentSetting(setting PaymentSetting) PaymentSetting {
+	amountDiscount := setting.AmountDiscount
+	setting.AmountOptions = append([]int(nil), setting.AmountOptions...)
+	setting.AmountDiscount = make(map[int]float64, len(amountDiscount))
+	for amount, discount := range amountDiscount {
+		setting.AmountDiscount[amount] = discount
+	}
+	return setting
+}
+
+func getPaymentSettingSnapshot() *PaymentSetting {
+	return paymentSettingSnapshot.Load()
+}
+
+// GetPaymentSetting returns a mutable copy so callers cannot alter the
+// published runtime snapshot.
+func GetPaymentSetting() PaymentSetting {
+	return clonePaymentSetting(*getPaymentSettingSnapshot())
+}
+
+func GetTopUpDiscount(amount int) (float64, bool) {
+	discount, ok := getPaymentSettingSnapshot().AmountDiscount[amount]
+	return discount, ok
 }
 
 func IsPaymentComplianceConfirmed() bool {
-	return paymentSetting.ComplianceConfirmed &&
-		paymentSetting.ComplianceTermsVersion == CurrentComplianceTermsVersion
+	snapshot := getPaymentSettingSnapshot()
+	return snapshot.ComplianceConfirmed &&
+		snapshot.ComplianceTermsVersion == CurrentComplianceTermsVersion
 }
 
 // ValidateEpaySignOption checks a change to the Epay signing settings against
@@ -64,30 +95,39 @@ func ValidateEpaySignOption(key, value string) error {
 	if key != EpaySignTypeOptionKey && key != EpayMerchantPrivateKeyOptionKey && key != EpayPlatformPublicKeyOptionKey {
 		return nil
 	}
-	// Saved values are written under OptionMapRWMutex by the option update path.
-	common.OptionMapRWMutex.RLock()
-	signType := paymentSetting.EpaySignType
-	privateKey := paymentSetting.EpayMerchantPrivateKey
-	publicKey := paymentSetting.EpayPlatformPublicKey
-	common.OptionMapRWMutex.RUnlock()
-	switch key {
-	case EpaySignTypeOptionKey:
-		if value != EpaySignTypeMD5 && value != EpaySignTypeRSA {
-			return common.NewMessage("Epay signature type must be MD5 or RSA")
+	return ValidateEpaySignOptionsUpdate(map[string]string{strings.TrimPrefix(key, "payment_setting."): value})
+}
+
+func ValidateEpaySignOptionsUpdate(fields map[string]string) error {
+	setting := GetPaymentSetting()
+	privateKeyUpdated := false
+	publicKeyUpdated := false
+	for key, value := range fields {
+		switch key {
+		case "epay_sign_type":
+			setting.EpaySignType = value
+		case "epay_merchant_private_key":
+			setting.EpayMerchantPrivateKey = value
+			privateKeyUpdated = true
+		case "epay_platform_public_key":
+			setting.EpayPlatformPublicKey = value
+			publicKeyUpdated = true
 		}
-		signType = value
-	case EpayMerchantPrivateKeyOptionKey:
-		privateKey = value
-	case EpayPlatformPublicKeyOptionKey:
-		publicKey = value
+	}
+	return validateEpaySignSettings(setting.EpaySignType, setting.EpayMerchantPrivateKey, setting.EpayPlatformPublicKey, privateKeyUpdated, publicKeyUpdated)
+}
+
+func validateEpaySignSettings(signType, privateKey, publicKey string, privateKeyUpdated, publicKeyUpdated bool) error {
+	if signType != EpaySignTypeMD5 && signType != EpaySignTypeRSA {
+		return common.NewMessage("Epay signature type must be MD5 or RSA")
 	}
 	rsaActive := signType == EpaySignTypeRSA
-	if rsaActive || (key == EpayMerchantPrivateKeyOptionKey && strings.TrimSpace(value) != "") {
+	if rsaActive || (privateKeyUpdated && strings.TrimSpace(privateKey) != "") {
 		if _, err := epay.ParseRSAPrivateKey(privateKey); err != nil {
 			return common.NewMessage("The Epay merchant private key is missing or invalid")
 		}
 	}
-	if rsaActive || (key == EpayPlatformPublicKeyOptionKey && strings.TrimSpace(value) != "") {
+	if rsaActive || (publicKeyUpdated && strings.TrimSpace(publicKey) != "") {
 		if _, err := epay.ParseRSAPublicKey(publicKey); err != nil {
 			return common.NewMessage("The Epay platform public key is missing or invalid")
 		}

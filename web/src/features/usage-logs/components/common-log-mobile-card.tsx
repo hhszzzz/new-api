@@ -32,15 +32,22 @@ import dayjs from '@/lib/dayjs'
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 
 import type { UsageLog } from '../data/schema'
-import { formatModelName, logTokenName, parseLogOther } from '../lib/format'
+import {
+  logTokenName,
+  parseLogOther,
+  resolveLogTransport,
+  uncachedInputTokens,
+} from '../lib/format'
+import { formatModelName } from '../lib/model-route'
 import {
   getLogTypeConfig,
   isDisplayableLogType,
   isTimingLogType,
 } from '../lib/utils'
 import { ModelBadge, ResponseModelDetails } from './model-badge'
+import { ProtocolTranslationBadge } from './protocol-translation-badge'
 import { StreamTpsCell, TimingMetricsCell } from './timing-metrics-cell'
-import { useUsageLogsContext } from './usage-logs-provider'
+import { useLogsViewScope, useUsageLogsContext } from './usage-logs-provider'
 
 type FieldName =
   | 'model'
@@ -64,12 +71,13 @@ export function CommonLogMobileCard<TData>(props: {
 }) {
   const { t } = useTranslation()
   const context = useUsageLogsContext()
+  const { canViewModelRoute, isAdminView } = useLogsViewScope()
   const [selectedField, setSelectedField] = useState<FieldName | null>(null)
   const log = props.log
   const other = parseLogOther(log.other)
   const displayable = isDisplayableLogType(log.type)
   const timing = isTimingLogType(log.type)
-  const model = formatModelName(log)
+  const model = formatModelName(log.model_name, other, canViewModelRoute)
   const config = getLogTypeConfig(log.type, other)
   const group = log.group || other?.group || ''
   const groupRatio =
@@ -100,7 +108,14 @@ export function CommonLogMobileCard<TData>(props: {
     },
     channel: {
       label: t('Channel'),
-      value: [log.channel_name, `#${log.channel}`].filter(Boolean).join(' '),
+      value: [
+        other?.admin_info?.surface_channel_name ||
+          other?.admin_info?.aggregate_name ||
+          log.channel_name,
+        `#${log.channel}`,
+      ]
+        .filter(Boolean)
+        .join(' '),
       visible: displayable && props.cells.has('channel'),
       sensitive: true,
     },
@@ -145,13 +160,18 @@ export function CommonLogMobileCard<TData>(props: {
     <div className='min-w-0 space-y-2.5 text-sm leading-5'>
       <div className='flex min-w-0 flex-wrap items-start gap-x-3 gap-y-2'>
         {fields.model.visible && (
-          <div className='min-w-0 flex-[1_1_10rem]'>
+          <div className='flex min-w-0 flex-[1_1_10rem] flex-col items-start gap-0.5'>
             <ModelBadge
               modelName={model.name}
               actualModel={model.actualModel}
               responseModel={model.responseModel}
               wrapText
               onInspect={() => setSelectedField('model')}
+            />
+            <ProtocolTranslationBadge
+              logType={log.type}
+              other={other}
+              isAdminView={isAdminView}
             />
           </div>
         )}
@@ -193,6 +213,11 @@ export function CommonLogMobileCard<TData>(props: {
                   compact
                   className='min-h-5 max-w-full min-w-0 justify-end'
                   isStream={log.is_stream}
+                  transport={resolveLogTransport(
+                    other,
+                    log.is_stream,
+                    log.request_id
+                  )}
                   isTask={other?.is_task === true}
                   isSyncTask={other?.task_sync === true}
                   tokensPerSecond={
@@ -293,7 +318,11 @@ export function CommonLogMobileCard<TData>(props: {
           <span>
             {t('Input')}{' '}
             <span className='text-foreground tabular-nums'>
-              {log.prompt_tokens.toLocaleString()}
+              {uncachedInputTokens(
+                log.prompt_tokens,
+                cacheRead,
+                cacheWrite
+              ).toLocaleString()}
             </span>
           </span>
           <span>

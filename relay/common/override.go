@@ -3,6 +3,7 @@ package common
 import (
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"maps"
 	"net/http"
 	"slices"
@@ -14,9 +15,12 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
 )
 
 var negativeIndexRegexp = regexp.MustCompile(`\.(-\d+)`)
@@ -133,12 +137,12 @@ func AsParamOverrideReturnError(err error) (*ParamOverrideReturnError, bool) {
 	return nil, false
 }
 
-func NewAPIErrorFromParamOverride(err *ParamOverrideReturnError) *types.NewAPIError {
+func NewAPIErrorFromParamOverride(err *ParamOverrideReturnError) *hosttypes.NewAPIError {
 	if err == nil {
-		return types.NewError(
+		return hosttypes.NewError(
 			errors.New("param override return error is nil"),
-			types.ErrorCodeChannelParamOverrideInvalid,
-			types.ErrOptionWithSkipRetry(),
+			hosttypes.ErrorCodeChannelParamOverrideInvalid,
+			hosttypes.ErrOptionWithSkipRetry(),
 		)
 	}
 
@@ -149,7 +153,7 @@ func NewAPIErrorFromParamOverride(err *ParamOverrideReturnError) *types.NewAPIEr
 
 	errorCode := err.Code
 	if strings.TrimSpace(errorCode) == "" {
-		errorCode = string(types.ErrorCodeInvalidRequest)
+		errorCode = string(hosttypes.ErrorCodeInvalidRequest)
 	}
 
 	errorType := err.Type
@@ -162,12 +166,12 @@ func NewAPIErrorFromParamOverride(err *ParamOverrideReturnError) *types.NewAPIEr
 		message = "request blocked by param override"
 	}
 
-	opts := make([]types.NewAPIErrorOptions, 0, 1)
+	opts := make([]hosttypes.NewAPIErrorOptions, 0, 1)
 	if err.SkipRetry {
-		opts = append(opts, types.ErrOptionWithSkipRetry())
+		opts = append(opts, hosttypes.ErrOptionWithSkipRetry())
 	}
 
-	return types.WithOpenAIError(types.OpenAIError{
+	return hosttypes.WithOpenAIError(types.OpenAIError{
 		Message: message,
 		Type:    errorType,
 		Code:    errorCode,
@@ -230,6 +234,19 @@ func ApplyParamOverrideWithRelayInfo(jsonData []byte, info *RelayInfo) ([]byte, 
 	result, err := ApplyParamOverride(jsonData, paramOverride, overrideCtx)
 	if err != nil {
 		return nil, err
+	}
+	if info != nil && info.ChannelMeta != nil {
+		finalModelResult := gjson.GetBytes(result, "model")
+		if finalModelResult.Exists() && finalModelResult.Type == gjson.String {
+			finalModelName := finalModelResult.String()
+			publicUpstreamModelName := info.OriginModelName
+			if info.RelayMode == relayconstant.RelayModeResponsesCompact {
+				publicUpstreamModelName = strings.TrimSuffix(publicUpstreamModelName, ratio_setting.CompactModelSuffix)
+				info.BillingModelName = ratio_setting.WithCompactModelSuffix(finalModelName)
+			}
+			info.UpstreamModelName = finalModelName
+			info.IsModelMapped = finalModelName != publicUpstreamModelName
+		}
 	}
 	syncReasoningEffortAfterParamOverride(info, jsonData, result)
 	markRequestPluginOverrides(info, jsonData, result)
@@ -1141,7 +1158,7 @@ func applyOperations(doc *ojson.Doc, operations []ParamOperation, conditionConte
 func parseParamOverrideReturnError(value any) (*ParamOverrideReturnError, error) {
 	result := &ParamOverrideReturnError{
 		StatusCode: http.StatusBadRequest,
-		Code:       string(types.ErrorCodeInvalidRequest),
+		Code:       string(hosttypes.ErrorCodeInvalidRequest),
 		Type:       "invalid_request_error",
 		SkipRetry:  true,
 	}
@@ -2254,7 +2271,7 @@ func BuildParamOverrideContext(info *RelayInfo) map[string]any {
 			"error_code":  code,
 			"type":        errorType,
 			"error_type":  errorType,
-			"skip_retry":  types.IsSkipRetryError(info.LastError),
+			"skip_retry":  hosttypes.IsSkipRetryError(info.LastError),
 		}
 		ctx["last_error"] = lastError
 		ctx["last_error_status_code"] = info.LastError.StatusCode

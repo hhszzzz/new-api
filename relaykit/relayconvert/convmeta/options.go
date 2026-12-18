@@ -10,12 +10,32 @@ type Options struct {
 	Claude ClaudeOptions
 	Gemini GeminiOptions
 
+	// ProviderStateSecret authenticates provider-bound opaque state embedded in
+	// cross-protocol responses. A stable shared secret is required to restore
+	// Anthropic signed-thinking blocks on the same channel without allowing a
+	// client to rewrite their channel binding. Empty disables state emission.
+	ProviderStateSecret string
+	// IncludeReasoningEncryptedContent requests OpenAI Responses reasoning state
+	// from strict stateless backends that require the explicit include marker.
+	// Generic Responses-compatible servers may reject the marker, so hosts must
+	// enable it only for upstreams whose wire contract is known to support it.
+	IncludeReasoningEncryptedContent bool
+	// PreserveChatReasoningContent enables the non-standard reasoning_content
+	// field on assistant tool-call history. CC Switch enables this only for
+	// upstreams known to require it (Moonshot/Kimi, DeepSeek, and MiMo); generic
+	// OpenAI-compatible servers may reject the field.
+	PreserveChatReasoningContent bool
 	// ToolLossPolicy controls whether a cross-protocol conversion may omit or
-	// approximate built-in-tool semantics. The zero value uses the allow
-	// policy: conversion succeeds and every loss is returned as a diagnostic.
-	// safe/strict rejection is request-phase opt-in only; response and stream
-	// conversion never reject regardless of this field.
+	// approximate built-in-tool semantics. The zero value is safe, which rejects
+	// unclassified and semantic losses before upstream dispatch. The lossy policy
+	// additionally tolerates execution-tuning loss for channels that opted into
+	// lossy conversion.
 	ToolLossPolicy types.ConversionLossPolicy
+	// AllowDirectiveDrop permits dropping best-effort server-side directives
+	// (Messages context_management) during request conversion. The host sets it
+	// from the channel's lossy-conversion opt-in; the zero value keeps the
+	// directives required.
+	AllowDirectiveDrop bool
 
 	// OpenRouterDialect marks the upstream as OpenRouter's OpenAI-compatible
 	// surface, which accepts extra fields (reasoning config, cache_control on
@@ -126,7 +146,7 @@ func (o *Options) ShouldPreserveEffortTail(modelName string) bool {
 
 func (o *Options) EffectiveToolLossPolicy() types.ConversionLossPolicy {
 	if o == nil || o.ToolLossPolicy == "" {
-		return types.ConversionLossPolicyAllow
+		return types.ConversionLossPolicySafe
 	}
 	return o.ToolLossPolicy
 }

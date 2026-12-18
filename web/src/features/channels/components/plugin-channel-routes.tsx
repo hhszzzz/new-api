@@ -22,6 +22,8 @@ import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
 import { Switch } from '@/components/ui/switch'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import type { PluginRelayRoute } from '../api'
@@ -41,7 +43,8 @@ type PluginChannelRoutesProps = {
  * or off for this channel. The switches are kept in plugin_routes.
  */
 export function PluginChannelRoutes(props: PluginChannelRoutesProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const form = useFormContext<ChannelFormValues>()
   const toggles = useWatch({ control: form.control, name: 'plugin_routes' })
   const isOn = (route: PluginRelayRoute) =>
@@ -62,8 +65,8 @@ export function PluginChannelRoutes(props: PluginChannelRoutesProps) {
         </div>
         <Badge variant='secondary'>
           {t('{{on}} of {{total}} on', {
-            on: onCount,
-            total: props.routes.length,
+            on: formatNumber(onCount, locale),
+            total: formatNumber(props.routes.length, locale),
           })}
         </Badge>
       </div>

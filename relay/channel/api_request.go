@@ -1,8 +1,10 @@
 package channel
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
 	"net/url"
@@ -18,7 +20,6 @@ import (
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -228,17 +229,20 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 			}
 
 			if pattern == "" {
-				return nil, types.NewError(fmt.Errorf("header passthrough regex pattern is empty: %q", k), types.ErrorCodeChannelHeaderOverrideInvalid)
+				return nil, hosttypes.NewError(fmt.Errorf("header passthrough regex pattern is empty: %q", k), hosttypes.ErrorCodeChannelHeaderOverrideInvalid)
 			}
 			compiled, err := getHeaderPassthroughRegex(pattern)
 			if err != nil {
-				return nil, types.NewError(err, types.ErrorCodeChannelHeaderOverrideInvalid)
+				return nil, hosttypes.NewError(err, hosttypes.ErrorCodeChannelHeaderOverrideInvalid)
 			}
 			passthroughRegex = append(passthroughRegex, compiled)
 		}
 	}
 
 	if passAll || len(passthroughRegex) > 0 {
+		if c == nil || c.Request == nil {
+			return nil, hosttypes.NewError(fmt.Errorf("missing request context for header passthrough"), hosttypes.ErrorCodeChannelHeaderOverrideInvalid)
+		}
 		for name := range c.Request.Header {
 			if shouldSkipPassthroughHeader(name) {
 				continue
@@ -274,7 +278,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 
 		str, ok := v.(string)
 		if !ok {
-			return nil, types.NewError(nil, types.ErrorCodeChannelHeaderOverrideInvalid)
+			return nil, hosttypes.NewError(nil, hosttypes.ErrorCodeChannelHeaderOverrideInvalid)
 		}
 		if !hasClientRequest && strings.HasPrefix(strings.TrimSpace(str), clientHeaderPlaceholderPrefix) {
 			continue
@@ -282,7 +286,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 
 		value, include, err := applyHeaderOverridePlaceholders(str, c, info.ApiKey)
 		if err != nil {
-			return nil, types.NewError(err, types.ErrorCodeChannelHeaderOverrideInvalid)
+			return nil, hosttypes.NewError(err, hosttypes.ErrorCodeChannelHeaderOverrideInvalid)
 		}
 		if !include {
 			continue
@@ -356,6 +360,48 @@ func applyHeaderOverrideToRequest(req *http.Request, headerOverride map[string]s
 	}
 }
 
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	b.once.Do(b.cancel)
+	return b.ReadCloser.Close()
+}
+
+func newUpstreamRequest(c *gin.Context, method, target string, body io.Reader, detached bool) (*http.Request, context.CancelFunc, error) {
+	parent := context.Background()
+	if c != nil && c.Request != nil {
+		parent = c.Request.Context()
+		if detached {
+			// Streaming requests need a short grace period after the downstream
+			// disconnects so the scanner can collect terminal/usage diagnostics.
+			// The response body Close below remains the explicit cancellation point.
+			parent = context.WithoutCancel(parent)
+		}
+	}
+	requestContext, cancel := context.WithCancel(parent)
+	req, err := http.NewRequestWithContext(requestContext, method, target, body)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return req, cancel, nil
+}
+
+func bindUpstreamCancelToBody(resp *http.Response, cancel context.CancelFunc) {
+	if cancel == nil {
+		return
+	}
+	if resp == nil || resp.Body == nil {
+		cancel()
+		return
+	}
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+}
+
 // RequestSigner is an adaptor that signs every upstream request it sends.
 // The request senders call it last, after the header overrides; it may
 // change only the headers and the URL query.
@@ -380,10 +426,16 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
 	logger.LogDebug(c, "fullRequestURL: %s", common.SanitizeURLForLog(fullRequestURL))
-	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
+	req, cancel, err := newUpstreamRequest(c, c.Request.Method, fullRequestURL, requestBody, info != nil && info.IsStream)
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
+	cancelBoundToResponse := false
+	defer func() {
+		if !cancelBoundToResponse {
+			cancel()
+		}
+	}()
 	ApplyUpstreamBodyMetadata(req, requestBody)
 	headers := req.Header
 	err = a.SetupRequestHeader(c, &headers, info)
@@ -402,6 +454,8 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if err != nil {
 		return nil, fmt.Errorf("do request failed: %w", err)
 	}
+	bindUpstreamCancelToBody(resp, cancel)
+	cancelBoundToResponse = true
 	return resp, nil
 }
 
@@ -411,10 +465,16 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
 	logger.LogDebug(c, "fullRequestURL: %s", common.SanitizeURLForLog(fullRequestURL))
-	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
+	req, cancel, err := newUpstreamRequest(c, c.Request.Method, fullRequestURL, requestBody, info != nil && info.IsStream)
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
+	cancelBoundToResponse := false
+	defer func() {
+		if !cancelBoundToResponse {
+			cancel()
+		}
+	}()
 	ApplyUpstreamBodyMetadata(req, requestBody)
 	// set form data
 	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
@@ -435,6 +495,8 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	if err != nil {
 		return nil, fmt.Errorf("do request failed: %w", err)
 	}
+	bindUpstreamCancelToBody(resp, cancel)
+	cancelBoundToResponse = true
 	return resp, nil
 }
 
@@ -446,8 +508,8 @@ type WebSocketPreparer interface {
 
 // DoWssRequest dials the adaptor's upstream over WebSocket for the realtime
 // and Responses WebSocket relays. It honors the channel proxy, is bound to the
-// request context, and reports a rejected handshake as a *types.NewAPIError
-// carrying the upstream status code (types.NewError preserves it).
+// request context, and reports a rejected handshake as a *hosttypes.NewAPIError
+// carrying the upstream status code (hosttypes.NewError preserves it).
 func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*websocket.Conn, error) {
 	if preparer, ok := a.(WebSocketPreparer); ok {
 		if err := preparer.PrepareWebSocket(c, info); err != nil {
@@ -467,27 +529,37 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if err != nil {
 		return nil, fmt.Errorf("setup request header failed: %w", err)
 	}
-	// 在 SetupRequestHeader 之后应用 Header Override，确保用户设置优先级最高
-	// 这样可以覆盖默认的 Authorization header 设置
-	headerOverride, err := processHeaderOverride(info, c)
+	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	targetURL, err := url.Parse(fullRequestURL)
 	if err != nil {
+		return nil, fmt.Errorf("get request url failed: %w", err)
+	}
+	request := &http.Request{Method: http.MethodGet, URL: targetURL, Header: targetHeader}
+	// Keep the handshake's order identical to HTTP relays: request plugin
+	// header changes first, channel overrides second, and provider signing last.
+	if err = ApplyHeaderOverride(info, c, request); err != nil {
 		return nil, err
 	}
-	for key, value := range headerOverride {
-		targetHeader.Set(key, value)
-	}
-	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
-	if _, signs := a.(RequestSigner); signs {
-		targetURL, parseErr := url.Parse(fullRequestURL)
-		if parseErr != nil {
-			return nil, fmt.Errorf("get request url failed: %w", parseErr)
-		}
-		if err = signUpstreamRequest(a, c, info, http.MethodGet, targetURL, targetHeader); err != nil {
-			return nil, err
-		}
-		fullRequestURL = targetURL.String()
-	}
 	dialer := *websocket.DefaultDialer
+	if info.RelayMode == constant.RelayModeResponses {
+		const beta = "responses_websockets=2026-02-06"
+		current := request.Header.Get("OpenAI-Beta")
+		if !strings.Contains(current, beta) {
+			if current == "" {
+				current = beta
+			} else {
+				current += ", " + beta
+			}
+			request.Header.Set("OpenAI-Beta", current)
+		}
+		request.Header.Del("Sec-WebSocket-Protocol")
+		dialer.Subprotocols = []string{"responses"}
+	}
+	if err = signUpstreamRequest(a, c, info, request.Method, request.URL, request.Header); err != nil {
+		return nil, err
+	}
+	fullRequestURL = request.URL.String()
+	targetHeader = request.Header
 	if info.ChannelSetting.Proxy != "" {
 		proxyURL, _, proxyErr := common2.ParseProxyURLRuntime(info.ChannelSetting.Proxy)
 		if proxyErr != nil {
@@ -507,7 +579,7 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 				_ = resp.Body.Close()
 			}
 		}
-		return nil, types.NewErrorWithStatusCode(fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err), types.ErrorCodeDoRequestFailed, statusCode)
+		return nil, hosttypes.NewErrorWithStatusCode(fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err), hosttypes.ErrorCodeDoRequestFailed, statusCode, hosttypes.ErrOptionWithUpstreamURLs(common2.UpstreamAddresses(c)...))
 	}
 	return targetConn, nil
 }
@@ -536,6 +608,13 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 }
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
+	if req != nil {
+		upstreamRequestSize := req.ContentLength
+		if upstreamRequestSize >= 0 {
+			common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestSize, upstreamRequestSize)
+		}
+	}
+
 	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
@@ -557,7 +636,6 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 
 	if info.IsStream {
 		helper.SetEventStreamHeaders(c)
-		// 处理流式请求的 ping 保活
 		generalSettings := operation_setting.GetGeneralSetting()
 		if generalSettings.PingIntervalEnabled && !info.DisablePing {
 			pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
@@ -567,6 +645,10 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	if c != nil {
+		c.Set("upstream_quota_reset_headers", map[string]string{})
+	}
+	service.CommitPromptAuditStored(c)
 	resp, err := relayClient.Do(req)
 	if err != nil {
 		// A url.Error quotes the request URL, whose query may carry a
@@ -577,10 +659,25 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			reason = fmt.Sprintf("%s %s: %v", urlErr.Op, req.URL.Host, urlErr.Err)
 		}
 		logger.LogError(c, common2.LogText("do request failed: %s", reason))
-		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
+		return nil, hosttypes.NewError(err, hosttypes.ErrorCodeDoRequestFailed, hosttypes.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
 	if resp == nil {
 		return nil, errors.New("resp is nil")
+	}
+	if c != nil {
+		resetHeaders := map[string]string{}
+		for _, header := range []string{
+			"X-RateLimit-Reset-Requests",
+			"Anthropic-Ratelimit-Requests-Reset",
+			"X-RateLimit-Reset",
+			"RateLimit-Reset",
+			"Retry-After",
+		} {
+			if value := resp.Header.Get(header); value != "" {
+				resetHeaders[strings.ToLower(header)] = value
+			}
+		}
+		c.Set("upstream_quota_reset_headers", resetHeaders)
 	}
 	if common2.DebugEnabled {
 		policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)

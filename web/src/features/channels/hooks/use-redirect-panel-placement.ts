@@ -46,6 +46,7 @@ export function useRedirectPanelPlacement(
 
   useLayoutEffect(() => {
     if (!enabled || window.innerWidth < REDIRECT_PANEL_MIN_VIEWPORT) {
+      // eslint-disable-next-line react/set-state-in-effect -- Placement is measured from the committed sheet DOM before paint.
       setPlacement(null)
       return
     }
@@ -53,6 +54,7 @@ export function useRedirectPanelPlacement(
       anchorRef.current?.closest<HTMLElement>('[data-slot="sheet-content"]') ??
       anchorRef.current
     if (!anchor) {
+      // eslint-disable-next-line react/set-state-in-effect -- The anchor may disappear when the sheet closes.
       setPlacement(null)
       return
     }
@@ -60,6 +62,7 @@ export function useRedirectPanelPlacement(
     const beside =
       sheetSide === 'left' ? rect.right + GAP : rect.left - GAP - WIDTH
     const x = Math.min(Math.max(GAP, beside), window.innerWidth - WIDTH - GAP)
+    // eslint-disable-next-line react/set-state-in-effect -- Synchronize React state with the measured DOM rectangle.
     setPlacement({ x, y: rect.top + GAP, width: WIDTH })
   }, [anchorRef, enabled, sheetSide])
 

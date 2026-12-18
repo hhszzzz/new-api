@@ -22,7 +22,6 @@ import type {
   PaginationState,
   RowSelectionState,
   VisibilityState,
-  SortingState,
 } from '@tanstack/react-table'
 import { Copy, Plus } from 'lucide-react'
 import {
@@ -44,7 +43,9 @@ import {
   DataTablePagination,
   DataTableRow,
   DataTableView,
+  getInitialTablePageSize,
   useDataTable,
+  usePersistedTableSorting,
 } from '@/components/data-table'
 import { Button } from '@/components/ui/button'
 import { useModelPricing } from '@/features/model-pricing/api'
@@ -82,6 +83,14 @@ import {
 } from './model-ratio-table-columns'
 import { PriceChangeCard } from './price-change-diff'
 import { type ModelPricingIssue, useModelPricingIssues } from './pricing-issues'
+
+const MODEL_RATIO_TABLE_STATE_STORAGE_KEY = 'model-ratio-editor:admin'
+const MODEL_RATIO_DEFAULT_PAGE_SIZE = 20
+const MODEL_RATIO_SORTABLE_COLUMNS = new Set([
+  'name',
+  'billingMode',
+  'priceSummary',
+])
 
 type ModelRatioVisualEditorProps = {
   savedModelPrice: string
@@ -163,33 +172,38 @@ const ModelRatioVisualEditorComponent = forwardRef<
   const { t } = useTranslation()
   const { models: pricingModels } = usePricingData()
   const isMobile = useMediaQuery('(max-width: 767px)')
-  const [sheetOpen, setSheetOpen] = useState(false)
-  const [editorOpen, setEditorOpen] = useState(false)
-  const [editData, setEditData] = useState<ModelRatioData | null>(null)
+  const [{ sheetOpen, editorOpen, editData }, setEditorState] = useState<{
+    sheetOpen: boolean
+    editorOpen: boolean
+    editData: ModelRatioData | null
+  }>({ sheetOpen: false, editorOpen: false, editData: null })
   const [panelDirty, setPanelDirty] = useState(false)
   const pricingConfig = useModelPricing(
     editData?.name ? [editData.name] : [],
     Boolean(editData?.name)
   )
+  const [sorting, setSorting] = usePersistedTableSorting(
+    MODEL_RATIO_TABLE_STATE_STORAGE_KEY,
+    MODEL_RATIO_SORTABLE_COLUMNS
+  )
   const pricingIssuesQuery = useModelPricingIssues()
-  const [sorting, setSorting] = useState<SortingState>([])
   const [columnFiltersOverride, setColumnFiltersOverride] =
     useState<ColumnFiltersState | null>(null)
   const [globalFilter, setGlobalFilter] = useState('')
   const [toolbarVersion, setToolbarVersion] = useState(0)
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
   const editorPanelRef = useRef<ModelPricingEditorPanelHandle>(null)
-  // Read through a ref so the table column definitions (and therefore every
-  // rendered cell) do not need to be rebuilt each time a row is opened for
-  // editing; rebuilding them remounts cells and drops the user's text selection.
   const editingModelNameRef = useRef<string | null>(null)
   useEffect(() => {
     editingModelNameRef.current = editData?.name ?? null
   }, [editData])
-  const [pagination, setPagination] = useState<PaginationState>({
+  const [pagination, setPagination] = useState<PaginationState>(() => ({
     pageIndex: 0,
-    pageSize: 20,
-  })
+    pageSize: getInitialTablePageSize(
+      MODEL_RATIO_TABLE_STATE_STORAGE_KEY,
+      MODEL_RATIO_DEFAULT_PAGE_SIZE
+    ),
+  }))
   const [columnVisibility, setColumnVisibility] = useState<VisibilityState>(
     () => {
       const saved = localStorage.getItem(STORAGE_KEY)
@@ -417,31 +431,33 @@ const ModelRatioVisualEditorComponent = forwardRef<
       } else if (editableModel.price && editableModel.price !== '') {
         editBillingMode = 'per-request'
       }
-      setEditData({
-        name: editableModel.name,
-        price: editableModel.price,
-        ratio: editableModel.ratio,
-        cacheRatio: editableModel.cacheRatio,
-        createCacheRatio: editableModel.createCacheRatio,
-        completionRatio: editableModel.completionRatio,
-        imageRatio: editableModel.imageRatio,
-        audioRatio: editableModel.audioRatio,
-        audioCompletionRatio: editableModel.audioCompletionRatio,
-        billingMode: editBillingMode,
-        billingExpr: editableModel.billingExpr,
-        pluginBillingExpr: editableModel.pluginBillingExpr,
-        requestRuleExpr: editableModel.requestRuleExpr,
+      setEditorState({
+        sheetOpen: isMobile,
+        editorOpen: true,
+        editData: {
+          name: editableModel.name,
+          price: editableModel.price,
+          ratio: editableModel.ratio,
+          cacheRatio: editableModel.cacheRatio,
+          createCacheRatio: editableModel.createCacheRatio,
+          completionRatio: editableModel.completionRatio,
+          imageRatio: editableModel.imageRatio,
+          audioRatio: editableModel.audioRatio,
+          audioCompletionRatio: editableModel.audioCompletionRatio,
+          billingMode: editBillingMode,
+          billingExpr: editableModel.billingExpr,
+          pluginBillingExpr: editableModel.pluginBillingExpr,
+          requestRuleExpr: editableModel.requestRuleExpr,
+        },
       })
-      setEditorOpen(true)
-      if (isMobile) setSheetOpen(true)
+      setPanelDirty(false)
     },
     [isMobile]
   )
 
   const closeEditor = useCallback(() => {
-    setEditData(null)
-    setEditorOpen(false)
-    setSheetOpen(false)
+    setEditorState({ editData: null, editorOpen: false, sheetOpen: false })
+    setPanelDirty(false)
   }, [])
 
   // The panel does not report when it closes, so only an open one counts.
@@ -451,9 +467,8 @@ const ModelRatioVisualEditorComponent = forwardRef<
   }, [editorShown, panelDirty, onEditorDirtyChange])
 
   const handleAdd = useCallback(() => {
-    setEditData(null)
-    setEditorOpen(true)
-    if (isMobile) setSheetOpen(true)
+    setEditorState({ editData: null, editorOpen: true, sheetOpen: isMobile })
+    setPanelDirty(false)
   }, [isMobile])
 
   const handleGlobalFilterChange = useCallback<OnChangeFn<string>>(
@@ -461,9 +476,12 @@ const ModelRatioVisualEditorComponent = forwardRef<
       setGlobalFilter((previous) => {
         const next = typeof updater === 'function' ? updater(previous) : updater
         if (next !== previous) {
-          setEditData(null)
-          setEditorOpen(false)
-          setSheetOpen(false)
+          setEditorState({
+            editData: null,
+            editorOpen: false,
+            sheetOpen: false,
+          })
+          setPanelDirty(false)
         }
         return next
       })
@@ -558,10 +576,15 @@ const ModelRatioVisualEditorComponent = forwardRef<
         JSON.stringify(billingExprMap, null, 2)
       )
 
-      if (editingModelNameRef.current === name) closeEditor()
+      // Keep this event handler stable so opening the editor does not rebuild
+      // table cells and discard the user's text selection.
+      setEditorState((previous) =>
+        previous.editData?.name === name
+          ? { editData: null, editorOpen: false, sheetOpen: false }
+          : previous
+      )
     },
     [
-      closeEditor,
       modelPrice,
       modelRatio,
       cacheRatio,
@@ -604,6 +627,8 @@ const ModelRatioVisualEditorComponent = forwardRef<
         }
         onChange(key, JSON.stringify(draft, null, 2))
       }
+      // The callback executes from the table's row action, outside render.
+      // oxlint-disable-next-line react/refs
       if (editingModelNameRef.current !== name) return
       const saved = pricingRows(savedOptions).find((row) => row.name === name)
       if (saved) handleEdit(buildModelRow(name, saved, saved))
@@ -612,8 +637,12 @@ const ModelRatioVisualEditorComponent = forwardRef<
     [draftOptions, savedOptions, onChange, handleEdit, closeEditor]
   )
 
+  // This callback reads the ref only when a user activates the row action.
+  // Keep the stable column memo so opening the editor preserves table state.
+  // oxlint-disable-next-line react/refs
   const columns = useMemo(
     () =>
+      // oxlint-disable-next-line react/refs
       buildModelRatioColumns({
         onDelete: handleDelete,
         onRestore: handleRestore,
@@ -645,6 +674,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
   const { table } = useDataTable({
     data: models,
     columns,
+    tableStateStorageKey: MODEL_RATIO_TABLE_STATE_STORAGE_KEY,
     getRowId: (row) => row.name,
     ensurePageInRange,
     sorting,
@@ -652,6 +682,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
     globalFilter,
     columnVisibility,
     pagination,
+    initialPagination: {
+      pageIndex: 0,
+      pageSize: MODEL_RATIO_DEFAULT_PAGE_SIZE,
+    },
     rowSelection,
     enableRowSelection: true,
     onSortingChange: setSorting,
@@ -686,7 +720,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       const committed = await editorPanelRef.current.commitDraft()
       if (!committed) return
       sourceData = committed
-      setEditData(committed)
+      setEditorState((previous) => ({ ...previous, editData: committed }))
     }
 
     const targetNames = table
@@ -720,7 +754,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
         const data = await editorPanelRef.current.commitDraft()
         if (!data) return false
         persistPricingData(data)
-        setEditData(data)
+        setEditorState((previous) => ({ ...previous, editData: data }))
         return true
       },
       closeEditor,
@@ -959,7 +993,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
         <ModelPricingSheet
           ref={editorPanelRef}
           open={sheetOpen}
-          onOpenChange={setSheetOpen}
+          onOpenChange={(sheetOpen) =>
+            setEditorState((previous) => ({ ...previous, sheetOpen }))
+          }
           editData={editData}
           scrollHeader={scrollHeader}
           onDirtyChange={setPanelDirty}

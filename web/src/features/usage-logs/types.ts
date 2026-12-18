@@ -33,6 +33,33 @@ import type { UsageLog } from './data/schema'
  */
 export type LogCategory = 'common' | 'drawing' | 'task'
 
+export type LogSortOrder = 'asc' | 'desc'
+export type CommonLogSortBy =
+  | 'created_at'
+  | 'channel'
+  | 'user'
+  | 'token_name'
+  | 'model_name'
+  | 'is_stream'
+  | 'prompt_tokens'
+  | 'quota'
+  | 'use_time'
+export type DrawingLogSortBy =
+  | 'submit_time'
+  | 'channel_id'
+  | 'action'
+  | 'mj_id'
+  | 'code'
+  | 'progress'
+export type TaskLogSortBy =
+  | 'submit_time'
+  | 'channel_id'
+  | 'user'
+  | 'task_id'
+  | 'status'
+  | 'progress'
+export type UsageLogSortBy = CommonLogSortBy | DrawingLogSortBy | TaskLogSortBy
+
 // ============================================================================
 // Filter Types
 // ============================================================================
@@ -44,6 +71,7 @@ export interface CommonFilters {
   startTime?: Date
   endTime?: Date
   channel?: string
+  aggregateId?: string
 }
 
 /**
@@ -108,6 +136,8 @@ export const USAGE_BILLING_PATH = {
 
 export type UsageBillingPath =
   (typeof USAGE_BILLING_PATH)[keyof typeof USAGE_BILLING_PATH]
+
+export type LogTransport = 'websocket' | 'sse' | 'http'
 
 export interface ToolSurchargeItem {
   name: string
@@ -200,7 +230,16 @@ export type RequestPluginAdminStep = {
 }
 
 export interface LogOtherData {
+  subscription_consumed?: number
+  transport?: LogTransport | string
+  duration_ms?: number
   admin_info?: {
+    response_model?: LogOtherData['response_model']
+    // Model routing is nested here so the backend can strip it from
+    // non-admin responses together with other administrator-only metadata.
+    is_model_mapped?: boolean
+    upstream_model_name?: string
+    po?: string[]
     request_policy?: PolicyEvent[]
     request_plugins?: RequestPluginAdminStep[]
     is_multi_key?: boolean
@@ -230,9 +269,42 @@ export interface LogOtherData {
       original: number
       clamped: number
     }
+    request_headers?: Record<string, string>
+    retry_chain?: string[]
+    surface_channel_name?: string
+    aggregate_name?: string
+    actual_channel_id?: number
+    actual_channel_name?: string
+    upstream_protocol?: string
+    protocol_converter?: string
+    protocol_state_mode?: string
+    compaction_mode?: 'native' | 'summary'
+    protocol_lossy_conversion?: string
+    conversion_diagnostics?: ConversionDiagnostic[]
+    conversion_diagnostics_truncated?: boolean
+    route_pool_name?: string
+    route_rule_id?: number
     // Reject / intercept reason (admin only)
     reject_reason?: string
     task_plugin?: TaskPluginInfo
+  }
+  diagnostics?: {
+    method?: string
+    path?: string
+    request_size?: number
+    upstream_request_size?: number
+    response_size?: number
+    status_code?: number
+    client?: string
+    request_protocol?: string
+    upstream_protocol?: string
+    protocol_converter?: string
+    route_pool_name?: string
+    route_rule_id?: number
+    duration_ms?: number
+    first_response_ms?: number
+    ip?: string
+    node?: string
   }
   root_info?: {
     task_plugin?: TaskPluginRuntimeInfo
@@ -288,6 +360,7 @@ export interface LogOtherData {
   cache_creation_ratio?: number
   cache_creation_ratio_5m?: number
   cache_creation_ratio_1h?: number
+  // Legacy administrator-only model routing fields. New logs use admin_info.
   cache_creation_ratio_12h?: number
   is_model_mapped?: boolean
   upstream_model_name?: string
@@ -314,6 +387,18 @@ export interface LogOtherData {
   request_rules?: RequestRuleTrace[]
   usage_facts?: Record<string, string | number>
   reasoning_effort?: string
+  /**
+   * Radar auto-effort outcome for this request: whether the reasoning tier was
+   * replaced before it was sent upstream, and why when it was not.
+   */
+  reasoning_effort_auto?: {
+    applied: boolean
+    reason?: string
+    policy?: string
+    iq?: number
+    from?: string
+    to?: string
+  }
   image?: boolean
   image_ratio?: number
   image_output?: number
@@ -331,6 +416,8 @@ export interface LogOtherData {
   image_generation_call_price?: number
   image_generation_call_count?: number
   is_system_prompt_overwritten?: boolean
+  // Legacy administrator-only parameter override audit. New logs use
+  // admin_info.po so the backend can strip it for non-admin responses.
   po?: string[]
   request_plugins?: RequestPluginRecordItem[]
   billing_source?: string
@@ -360,14 +447,23 @@ export interface LogOtherData {
   task_id?: string
   reason?: string
   // Subscription billing fields
-  subscription_plan_id?: string
   subscription_plan_title?: string
-  subscription_id?: string
-  subscription_pre_consumed?: number
-  subscription_post_delta?: number
-  subscription_consumed?: number
-  subscription_remain?: number
-  subscription_total?: number
+  subscription_group?: string
+}
+
+export type ConversionDiagnostic = {
+  code: string
+  path?: string
+  message: string
+  // message_key is message with its per-request values replaced by {{name}}
+  // slots; params carries those values. Absent when the sentence has no values,
+  // where message is its own key.
+  message_key?: string
+  params?: Record<string, string>
+  severity: 'warning' | 'error'
+  loss_class?: 'presentation' | 'tuning' | 'semantic'
+  from?: string
+  to?: string
 }
 
 /**
@@ -377,6 +473,7 @@ export interface LogStatistics {
   quota: number
   rpm: number
   tpm: number
+  concurrency?: number | null
 }
 
 // ============================================================================
@@ -526,9 +623,12 @@ export interface GetLogsParams {
   start_timestamp?: number
   end_timestamp?: number
   channel?: number
+  aggregate_id?: number
   group?: string
   request_id?: string
   upstream_request_id?: string
+  sort_by?: CommonLogSortBy
+  sort_order?: LogSortOrder
 }
 
 export interface GetLogsResponse {
@@ -550,6 +650,7 @@ export interface GetLogStatsParams {
   start_timestamp?: number
   end_timestamp?: number
   channel?: number
+  aggregate_id?: number
   group?: string
   request_id?: string
   upstream_request_id?: string
@@ -572,6 +673,8 @@ export interface GetMidjourneyLogsParams {
   mj_id?: string
   start_timestamp?: number
   end_timestamp?: number
+  sort_by?: DrawingLogSortBy
+  sort_order?: LogSortOrder
 }
 
 // ============================================================================
@@ -585,6 +688,8 @@ export interface GetTaskLogsParams {
   task_id?: string
   start_timestamp?: number
   end_timestamp?: number
+  sort_by?: TaskLogSortBy
+  sort_order?: LogSortOrder
 }
 
 // ============================================================================
@@ -601,6 +706,8 @@ export interface FetchLogsConfig {
   pageSize: number
   searchParams: Record<string, unknown>
   columnFilters: Array<{ id: string; value: unknown }>
+  sortBy?: UsageLogSortBy
+  sortOrder?: LogSortOrder
 }
 
 // ============================================================================

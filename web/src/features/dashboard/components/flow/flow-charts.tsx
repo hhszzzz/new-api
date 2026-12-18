@@ -31,14 +31,7 @@ import {
   Route,
   WalletCards,
 } from 'lucide-react'
-import {
-  Fragment,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react'
+import { Fragment, useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { MultiSelect } from '@/components/multi-select'
@@ -150,6 +143,10 @@ const FLOW_STAGE_META: Record<
     labelKey: 'Model',
     descKey: 'The model that was requested',
   },
+  aggregate: {
+    labelKey: 'Aggregate',
+    descKey: 'Channel aggregate pool for the upstream channel',
+  },
   channel: {
     labelKey: 'Channel',
     descKey: 'The upstream channel that served the requests',
@@ -162,6 +159,7 @@ const FLOW_STAGE_LABEL_KEYS: Record<FlowNodeKind, string> = {
   token: FLOW_STAGE_META.token.labelKey,
   group: FLOW_STAGE_META.group.labelKey,
   model: FLOW_STAGE_META.model.labelKey,
+  aggregate: FLOW_STAGE_META.aggregate.labelKey,
   channel: FLOW_STAGE_META.channel.labelKey,
 }
 
@@ -171,6 +169,7 @@ const FLOW_OTHER_NODE_LABEL_KEYS: Record<FlowNodeKind, string> = {
   token: 'Other tokens',
   group: 'Other groups',
   model: 'Other models',
+  aggregate: 'Other aggregates',
   channel: 'Other channels',
 }
 
@@ -287,7 +286,9 @@ export function FlowCharts(props: FlowChartsProps) {
     () => stages.filter((stage) => !hiddenStages.includes(stage)),
     [stages, hiddenStages]
   )
-  useEffect(() => {
+  const [prunedVisibleStages, setPrunedVisibleStages] = useState(visibleStages)
+  if (prunedVisibleStages !== visibleStages) {
+    setPrunedVisibleStages(visibleStages)
     const visible = new Set(visibleStages)
     setSelectedNodes((prev) => {
       const next = prev.filter((filter) => visible.has(filter.kind))
@@ -299,7 +300,7 @@ export function FlowCharts(props: FlowChartsProps) {
     // The graph reshapes when columns are toggled, so any highlighted edge may
     // no longer exist. Drop the link selection rather than leave it dangling.
     setActiveFlowLink(undefined)
-  }, [visibleStages])
+  }
   const toggleStage = (stage: FlowNodeKind) => {
     setHiddenStages((prev) => {
       const hidden = new Set(prev)

@@ -33,7 +33,10 @@ export const subscriptionPlanSchema = z.object({
   custom_seconds: z.number().optional(),
   quota_reset_period: z.enum(['never', 'daily', 'weekly', 'monthly', 'custom']),
   quota_reset_custom_seconds: z.number().optional(),
+  quota_5h_amount: z.number().optional().default(0),
+  quota_weekly_amount: z.number().optional().default(0),
   enabled: z.boolean(),
+  purchasable: z.boolean().optional().default(true),
   sort_order: z.number(),
   allow_balance_pay: z.boolean().optional().default(true),
   allow_wallet_overflow: z.boolean().optional().default(true),
@@ -62,11 +65,21 @@ export const userSubscriptionSchema = z.object({
   plan_id: z.number(),
   status: z.string(),
   source: z.string().optional(),
+  source_note: z.string().optional(),
   start_time: z.number(),
   end_time: z.number(),
   amount_total: z.number(),
   amount_used: z.number(),
   next_reset_time: z.number().optional(),
+  upgrade_group: z.string().optional(),
+  allow_wallet_overflow: z.boolean().optional(),
+  window_5h_amount: z.number().optional(),
+  window_5h_used: z.number().optional(),
+  window_5h_end_time: z.number().optional(),
+  weekly_amount: z.number().optional(),
+  weekly_used: z.number().optional(),
+  weekly_end_time: z.number().optional(),
+  paused_at: z.number().optional(),
 })
 
 export type UserSubscription = z.infer<typeof userSubscriptionSchema>
@@ -115,6 +128,7 @@ export interface SubscriptionPayResponse {
 
 export interface CreateUserSubscriptionRequest {
   plan_id: number
+  source_note?: string
 }
 
 export interface ResetUserSubscriptionsRequest {
@@ -132,6 +146,43 @@ export interface SubscriptionResetResult {
   reset_count: number
   user_count: number
   advance_reset_time: boolean
+}
+
+// ============================================================================
+// Admin Batch User Subscriptions
+// ============================================================================
+
+export type UserBatchSubscriptionAction = 'invalidate' | 'delete'
+
+export interface UserBatchSubscriptionSkip {
+  id: number
+  username?: string
+  reason: string
+}
+
+export interface UserBatchSubscriptionAssignRequest {
+  user_ids: number[]
+  plan_id: number
+  source_note?: string
+}
+
+export interface UserBatchSubscriptionRevokeRequest {
+  user_ids: number[]
+  plan_id: number
+  action: UserBatchSubscriptionAction
+}
+
+export interface UserBatchSubscriptionResetRequest {
+  user_ids: number[]
+  plan_id: number
+  advance_reset_time: boolean
+}
+
+export interface UserBatchSubscriptionResult {
+  updated: number
+  skipped: UserBatchSubscriptionSkip[]
+  revoked?: number
+  reset_count?: number
 }
 
 // ============================================================================

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
@@ -35,7 +36,10 @@ func ClearChannelAffinityCache(c *gin.Context) {
 	}
 
 	if ruleName == "" {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Missing parameter rule_name, or use all=true to clear everything"))
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"message": i18n.T(c, i18n.MsgChannelAffinityRuleNameOrAllRequired),
+		})
 		return
 	}
 
@@ -62,14 +66,14 @@ func GetChannelAffinityUsageCacheStats(c *gin.Context) {
 	if ruleName == "" {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
-			"message": "missing param: rule_name",
+			"message": i18n.T(c, i18n.MsgChannelAffinityParamRequired, map[string]any{"Param": "rule_name"}),
 		})
 		return
 	}
 	if keyFp == "" {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
-			"message": "missing param: key_fp",
+			"message": i18n.T(c, i18n.MsgChannelAffinityParamRequired, map[string]any{"Param": "key_fp"}),
 		})
 		return
 	}

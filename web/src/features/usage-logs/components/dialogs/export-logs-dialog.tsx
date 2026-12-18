@@ -55,6 +55,7 @@ export function ExportLogsDialog() {
   const { status } = useStatus()
   const [open, setOpen] = useState(false)
   const [range, setRange] = useState<{ start?: Date; end?: Date }>({})
+  const [now, setNow] = useState(0)
   const [exportedCount, setExportedCount] = useState<number | null>(null)
   const abortRef = useRef<AbortController | null>(null)
 
@@ -67,7 +68,7 @@ export function ExportLogsDialog() {
   if (startMs !== undefined && endMs !== undefined) {
     if (endMs < startMs) {
       rangeError = t('End time must be after start time')
-    } else if (Math.min(endMs, Date.now()) - startMs > maxDays * DAY_MS) {
+    } else if (Math.min(endMs, now) - startMs > maxDays * DAY_MS) {
       rangeError = t('The time range cannot exceed {{days}} days', {
         days: maxDays,
       })
@@ -79,6 +80,7 @@ export function ExportLogsDialog() {
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
+      setNow(Date.now())
       const defaults = getDefaultTimeRange()
       setRange({
         start: searchParams.startTime
@@ -177,7 +179,10 @@ export function ExportLogsDialog() {
         <CompactDateTimeRangePicker
           start={range.start}
           end={range.end}
-          onChange={setRange}
+          onChange={(nextRange) => {
+            setRange(nextRange)
+            setNow(Date.now())
+          }}
         />
         {rangeError && (
           <p role='alert' className='text-destructive text-sm'>

@@ -38,6 +38,7 @@ import {
   requestRuleGroupsFromTrace,
   splitBillingExprAndRequestRules,
   tryParseRequestRuleExpr,
+  localizedTierLabel,
   type ParsedTaskTier,
   type ParsedTier,
   type RequestCondition,
@@ -45,7 +46,7 @@ import {
   type RequestRuleTrace,
   type TierCondition,
 } from '../lib/billing-expr'
-import { formatBillingCondition } from '../lib/billing-expression/condition-display'
+import { formatBillingConditionLines } from '../lib/billing-expression/condition-display'
 import { compileBillingExpression } from '../lib/billing-expression/parser'
 import { isBreakdownTierMatched } from '../lib/breakdown-tier-match'
 import {
@@ -184,20 +185,18 @@ function formatBreakdownConditionSummary(
   schema: BillingUsageSchema | undefined,
   language: string,
   tierCount: number
-): string {
+): string[] | null {
   if (!isTaskBreakdownTier(tier)) {
     if (tier.conditionText) {
-      return (
-        formatBillingCondition(tier.conditionText, t, language) ??
-        t(tier.conditionText)
-      )
+      return formatBillingConditionLines(tier.conditionText, t, language)
     }
-    return formatConditionSummary(tier.conditions, t)
+    const summary = formatConditionSummary(tier.conditions, t)
+    return summary ? [summary] : null
   }
-  return (
+  const summary =
     taskTierConditions(tier, schema, language, t) ||
     t(tierCount > 1 ? 'Other cases' : 'All requests')
-  )
+  return [summary]
 }
 
 function formatBreakdownPrice(
@@ -267,8 +266,8 @@ function describeGroup(
   locale: string
 ): string {
   if (group.conditionText) {
-    const formatted = formatBillingCondition(group.conditionText, t, locale)
-    if (formatted) return formatted
+    const lines = formatBillingConditionLines(group.conditionText, t, locale)
+    if (lines) return lines.join(' / ')
   }
   const description = (group.conditions || [])
     .map((condition) => describeCondition(condition, t))
@@ -283,6 +282,10 @@ function nextOccurrenceKey(
   const occurrence = occurrences.get(baseKey) || 0
   occurrences.set(baseKey, occurrence + 1)
   return `${baseKey}:${occurrence}`
+}
+
+function getTierKey(tier: BreakdownTier): string {
+  return `tier-${JSON.stringify(tier)}`
 }
 
 export function DynamicPricingBreakdown({
@@ -533,7 +536,7 @@ export function DynamicPricingBreakdown({
                         variant='secondary'
                         className='bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
                       >
-                        {tier.label || t('Default')}
+                        {localizedTierLabel(tier.label, t)}
                       </Badge>
                     )}
                     {isMatched && (
@@ -545,11 +548,14 @@ export function DynamicPricingBreakdown({
                       </Badge>
                     )}
                   </div>
-                  {condSummary && (
-                    <div className='text-muted-foreground mb-1.5 text-xs'>
-                      {condSummary}
+                  {condSummary?.map((line) => (
+                    <div
+                      key={line}
+                      className='text-muted-foreground mb-1.5 text-xs'
+                    >
+                      {line}
                     </div>
-                  )}
+                  ))}
                   <div
                     className={cn(
                       'grid gap-x-3 gap-y-1.5',
@@ -602,7 +608,7 @@ export function DynamicPricingBreakdown({
             }
             headerRowClassName='hover:bg-transparent'
             data={tiers}
-            getRowKey={(_tier, index) => `tier-${index}`}
+            getRowKey={getTierKey}
             getRowClassName={(tier) => {
               const isMatched = isBreakdownTierMatched(
                 tier,
@@ -653,7 +659,7 @@ export function DynamicPricingBreakdown({
                             variant='secondary'
                             className='bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
                           >
-                            {tier.label || t('Default')}
+                            {localizedTierLabel(tier.label, t)}
                           </Badge>
                         )}
                         {isMatched && (
@@ -665,11 +671,14 @@ export function DynamicPricingBreakdown({
                           </Badge>
                         )}
                       </div>
-                      {condSummary && (
-                        <div className='text-muted-foreground mt-1 text-xs'>
-                          {condSummary}
+                      {condSummary?.map((line) => (
+                        <div
+                          key={line}
+                          className='text-muted-foreground mt-1 text-xs'
+                        >
+                          {line}
                         </div>
-                      )}
+                      ))}
                     </>
                   )
                 },

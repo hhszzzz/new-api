@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 
 	"github.com/gin-gonic/gin"
 )
@@ -35,7 +36,10 @@ func redisEmailVerificationRateLimiter(c *gin.Context) {
 		waitSeconds = ttlSeconds
 	}
 
-	common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please wait {{seconds}} seconds before requesting another verification code.", map[string]any{"seconds": waitSeconds}))
+	c.JSON(http.StatusTooManyRequests, gin.H{
+		"success": false,
+		"message": i18n.T(c, i18n.MsgRateLimitEmailVerificationWait, map[string]any{"Seconds": waitSeconds}),
+	})
 	c.Abort()
 }
 
@@ -43,7 +47,10 @@ func memoryEmailVerificationRateLimiter(c *gin.Context) {
 	key := EmailVerificationRateLimitMark + ":" + c.ClientIP()
 
 	if !inMemoryRateLimiter.Request(key, EmailVerificationMaxRequests, EmailVerificationDuration) {
-		common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please wait before requesting another verification code."))
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"success": false,
+			"message": i18n.T(c, i18n.MsgRateLimitEmailVerificationTooFrequent),
+		})
 		c.Abort()
 		return
 	}

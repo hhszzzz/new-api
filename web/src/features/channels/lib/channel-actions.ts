@@ -29,9 +29,13 @@ import {
   testChannel,
   updateChannel,
   updateChannelStatus,
+  updateChannelBalance,
   batchUpdateChannelStatus,
+  batchUpdateChannels,
   batchDeleteChannels,
   batchSetChannelTag,
+  detachChannelsFromAggregates,
+  deleteChannelAggregate,
   enableTagChannels,
   disableTagChannels,
   deleteDisabledChannels,
@@ -56,6 +60,7 @@ export const channelsQueryKeys = {
   lists: () => [...channelsQueryKeys.all, 'list'] as const,
   list: (params: Record<string, unknown>) =>
     [...channelsQueryKeys.lists(), params] as const,
+  aggregates: () => [...channelsQueryKeys.all, 'aggregates'] as const,
   details: () => [...channelsQueryKeys.all, 'detail'] as const,
   detail: (id: number) => [...channelsQueryKeys.details(), id] as const,
   pluginCredentials: (id: number) =>
@@ -172,11 +177,11 @@ export async function handleDisableChannel(
  */
 export async function handleToggleChannelStatus(
   id: number,
-  currentStatus: number,
+  currentlyEnabled: boolean,
   queryClient?: QueryClient,
   onSuccess?: () => void
 ): Promise<void> {
-  if (currentStatus === CHANNEL_STATUS.ENABLED) {
+  if (currentlyEnabled) {
     await handleDisableChannel(id, queryClient, onSuccess)
   } else {
     await handleEnableChannel(id, queryClient, onSuccess)
@@ -196,6 +201,9 @@ export async function handleDeleteChannel(
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.DELETED))
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      queryClient?.invalidateQueries({
+        queryKey: channelsQueryKeys.aggregates(),
+      })
       onSuccess?.()
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.DELETE_FAILED))
@@ -363,6 +371,9 @@ export async function handleCopyChannel(
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.COPIED))
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      queryClient?.invalidateQueries({
+        queryKey: channelsQueryKeys.aggregates(),
+      })
       onSuccess?.(response.data?.id ?? 0)
     } else {
       handleServerError(response, i18next.t('Failed to copy channel'))
@@ -398,6 +409,9 @@ export async function handleBatchDelete(
         })
       )
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      queryClient?.invalidateQueries({
+        queryKey: channelsQueryKeys.aggregates(),
+      })
       onSuccess?.(response.data || ids.length)
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.DELETE_FAILED))
@@ -588,6 +602,9 @@ export async function handleDeleteAllDisabled(
         })
       )
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      queryClient?.invalidateQueries({
+        queryKey: channelsQueryKeys.aggregates(),
+      })
       onSuccess?.(response.data || 0)
     } else {
       handleServerError(
@@ -747,5 +764,173 @@ export async function handleUpdateAllBalances(
     }
   } catch (error) {
     handleServerError(error, i18next.t('Failed to update all balances'))
+  }
+}
+
+// ============================================================================
+// Aggregate-Based Actions
+// ============================================================================
+
+export async function handleUpdateAggregateField(
+  ids: number[],
+  field: 'priority' | 'weight',
+  value: number,
+  queryClient?: QueryClient,
+  onSuccess?: () => void
+): Promise<void> {
+  if (ids.length === 0) {
+    toast.error(i18next.t('No channels in aggregate'))
+    return
+  }
+
+  try {
+    const response = await batchUpdateChannels(
+      { mode: 'selected', ids },
+      field === 'priority' ? { priority: { value } } : { weight: { value } }
+    )
+    if (response.success) {
+      toast.success(
+        field === 'priority'
+          ? i18next.t('Updated priority for {{count}} channel(s)', {
+              count: ids.length,
+            })
+          : i18next.t('Updated weight for {{count}} channel(s)', {
+              count: ids.length,
+            })
+      )
+      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      queryClient?.invalidateQueries({
+        queryKey: channelsQueryKeys.aggregates(),
+      })
+      onSuccess?.()
+    } else {
+      handleServerError(response, i18next.t('Failed to update aggregate'))
+    }
+  } catch (error) {
+    handleServerError(error, i18next.t('Failed to update aggregate'))
+  }
+}
+
+export async function handleTestAggregateChannels(
+  ids: number[],
+  queryClient?: QueryClient,
+  onSuccess?: () => void
+): Promise<void> {
+  if (ids.length === 0) {
+    toast.error(i18next.t('No channels in aggregate'))
+    return
+  }
+
+  let successCount = 0
+  let failCount = 0
+  for (const id of ids) {
+    try {
+      const response = await testChannel(id)
+      if (response.success) {
+        successCount += 1
+      } else {
+        failCount += 1
+      }
+    } catch {
+      failCount += 1
+    }
+  }
+
+  if (successCount > 0) {
+    toast.success(
+      i18next.t('Tested {{success}} channel(s), {{failed}} failed', {
+        success: successCount,
+        failed: failCount,
+      })
+    )
+  } else {
+    toast.error(
+      i18next.t('All {{count}} channel test(s) failed', { count: failCount })
+    )
+  }
+  queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+  onSuccess?.()
+}
+
+export async function handleUpdateAggregateBalance(
+  ids: number[],
+  queryClient?: QueryClient,
+  onSuccess?: () => void
+): Promise<void> {
+  if (ids.length === 0) {
+    return
+  }
+  let successCount = 0
+  for (const id of ids) {
+    try {
+      const response = await updateChannelBalance(id)
+      if (response.success) {
+        successCount += 1
+      }
+    } catch {
+      // continue refreshing remaining channels
+    }
+  }
+  if (successCount > 0) {
+    toast.success(
+      i18next.t('Refreshed balance for {{count}} channel(s)', {
+        count: successCount,
+      })
+    )
+    queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+    onSuccess?.()
+  } else {
+    toast.error(i18next.t('Failed to update channel balance'))
+  }
+}
+
+export async function handleDetachAggregateChannels(
+  ids: number[],
+  queryClient?: QueryClient,
+  onSuccess?: () => void
+): Promise<void> {
+  if (ids.length === 0) {
+    return
+  }
+  try {
+    const response = await detachChannelsFromAggregates({ ids })
+    if (response.success) {
+      toast.success(
+        i18next.t('Detached {{count}} channel(s) from aggregate', {
+          count: response.data?.updated ?? ids.length,
+        })
+      )
+      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      queryClient?.invalidateQueries({
+        queryKey: channelsQueryKeys.aggregates(),
+      })
+      onSuccess?.()
+    } else {
+      handleServerError(response, i18next.t('Failed to detach channels'))
+    }
+  } catch (error) {
+    handleServerError(error, i18next.t('Failed to detach channels'))
+  }
+}
+
+export async function handleDeleteChannelAggregate(
+  id: number,
+  queryClient?: QueryClient,
+  onSuccess?: () => void
+): Promise<void> {
+  try {
+    const response = await deleteChannelAggregate(id)
+    if (response.success) {
+      toast.success(i18next.t('Channel aggregate deleted'))
+      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      queryClient?.invalidateQueries({
+        queryKey: channelsQueryKeys.aggregates(),
+      })
+      onSuccess?.()
+    } else {
+      handleServerError(response, i18next.t('Failed to delete aggregate'))
+    }
+  } catch (error) {
+    handleServerError(error, i18next.t('Failed to delete aggregate'))
   }
 }

@@ -14,11 +14,11 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -152,7 +152,7 @@ func useCredentialTestDB(t *testing.T, models ...any) {
 func insertCredentialChannel(t *testing.T, pluginKey, baseURL, key string, multiKey bool) *model.Channel {
 	t.Helper()
 	stored := &model.Channel{Type: constant.ChannelTypeTaskPlugin, Key: key, Status: common.ChannelStatusEnabled, Models: "cred-video", Group: "default", BaseURL: &baseURL}
-	stored.SetSetting(dto.ChannelSettings{TaskPluginKey: pluginKey})
+	stored.SetSetting(hostdto.ChannelSettings{TaskPluginKey: pluginKey})
 	if multiKey {
 		stored.ChannelInfo = model.ChannelInfo{IsMultiKey: true, MultiKeySize: len(strings.Split(key, "\n"))}
 	}
@@ -297,7 +297,7 @@ func TestBatchPollsGroupTasksByAccount(t *testing.T) {
 		var body struct {
 			IDs []string `json:"ids"`
 		}
-		require.NoError(t, json.Unmarshal([]byte(request.Body), &body))
+		require.NoError(t, common.Unmarshal([]byte(request.Body), &body))
 		batches = append(batches, request.Header.Get("Authorization")+" "+strings.Join(body.IDs, ","))
 	}
 	upstream.mu.Unlock()
@@ -320,9 +320,21 @@ func TestTaskOnlyPluginLoginServesTasks(t *testing.T) {
 	plugin := registerCredentialTaskPlugin(t, "task-cred-login")
 	require.False(t, plugin.Meta.HasProviderPart())
 	upstream := newTaskUpstream(t)
-	useCredentialTestDB(t, &model.Channel{}, &model.Ability{}, &model.AuthFlow{})
+	useCredentialTestDB(t, &model.Channel{}, &model.Ability{}, &model.AuthFlow{}, &model.User{}, &model.UserSession{})
 	stored := insertCredentialChannel(t, "task-cred-login", upstream.URL, "", false)
-	identity := service.PluginLoginIdentity{UserID: 1, SessionID: "browser-session"}
+	user := model.User{
+		Id: 1, Username: "task-plugin-admin", Password: "unused", Role: common.RoleAdminUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
+	}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.UserSession{
+		SID: "browser-session", UserID: user.Id, Version: 1, UserAuthVersion: user.AuthVersion,
+		Status: model.UserSessionStatusActive, RefreshHash: strings.Repeat("a", 64), LoginMethod: "test",
+		LastActiveAt: time.Now().Unix(), ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}).Error)
+	identity := service.PluginLoginIdentity{
+		UserID: user.Id, SessionID: "browser-session", UserAuthVersion: user.AuthVersion, SessionVersion: 1,
+	}
 
 	started, err := service.StartPluginLogin(t.Context(), identity, stored.Id, nil, false)
 	require.NoError(t, err)

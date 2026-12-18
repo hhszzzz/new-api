@@ -79,25 +79,28 @@ func (w *WalletFunding) Refund() error {
 // ---------------------------------------------------------------------------
 
 type SubscriptionFunding struct {
-	requestId      string
-	userId         int
-	modelName      string
-	amount         int64 // 预扣的订阅额度（subConsume）
+	requestId string
+	userId    int
+	modelName string
+	amount    int64 // 预扣的订阅额度（subConsume）
+	// group 非空时限定只有授予该分组的订阅可以为本请求付费。
+	group          string
 	subscriptionId int
 	preConsumed    int64
 	settledDelta   int64
 	// 以下字段在 PreConsume 成功后填充，供 RelayInfo 同步使用
 	AmountTotal     int64
 	AmountUsedAfter int64
-	PlanId          int
 	PlanTitle       string
+	// GrantedGroup 是该订阅授予的分组（upgrade_group），用于日志展示订阅名。
+	GrantedGroup string
 }
 
 func (s *SubscriptionFunding) Source() string { return BillingSourceSubscription }
 
 func (s *SubscriptionFunding) PreConsume(_ int) error {
 	// amount 参数被忽略，使用内部 s.amount（已在构造时根据 preConsumedQuota 计算）
-	res, err := model.PreConsumeUserSubscription(s.requestId, s.userId, s.modelName, 0, s.amount)
+	res, err := model.PreConsumeUserSubscription(s.requestId, s.userId, s.modelName, 0, s.amount, s.group)
 	if err != nil {
 		return err
 	}
@@ -107,8 +110,8 @@ func (s *SubscriptionFunding) PreConsume(_ int) error {
 	s.AmountUsedAfter = res.AmountUsedAfter
 	// 获取订阅计划信息
 	if planInfo, err := model.GetSubscriptionPlanInfoByUserSubscriptionId(res.UserSubscriptionId); err == nil && planInfo != nil {
-		s.PlanId = planInfo.PlanId
 		s.PlanTitle = planInfo.PlanTitle
+		s.GrantedGroup = planInfo.UpgradeGroup
 	}
 	return nil
 }

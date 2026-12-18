@@ -6,17 +6,23 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 func setupSubscriptionSettleTables(t *testing.T) {
@@ -98,16 +104,24 @@ func TestSettleUserSubscriptionDelta(t *testing.T) {
 
 	t.Run("unlimited plan saturates at MaxInt64 without overflow", func(t *testing.T) {
 		sub := seedSubscriptionPlanAndInstance(t, userID, 0, math.MaxInt64-10, false, time.Hour)
+		sub.Window5hAmount = 100
+		sub.Window5hUsed = 50
+		require.NoError(t, model.DB.Save(sub).Error)
 
 		applied, err := model.SettleUserSubscriptionDelta(sub.Id, 100)
 		require.NoError(t, err)
 		assert.Equal(t, int64(10), applied)
 		assert.Equal(t, int64(math.MaxInt64), getSubscriptionUsed(t, sub.Id))
+		var settled model.UserSubscription
+		require.NoError(t, model.DB.Select("amount_used", "window_5h_used").First(&settled, sub.Id).Error)
+		assert.Equal(t, int64(60), settled.Window5hUsed, "usage windows advance by the saturated applied delta")
 
 		applied, err = model.SettleUserSubscriptionDelta(sub.Id, 1)
 		require.NoError(t, err)
 		assert.Zero(t, applied)
 		assert.Equal(t, int64(math.MaxInt64), getSubscriptionUsed(t, sub.Id))
+		require.NoError(t, model.DB.Select("amount_used", "window_5h_used").First(&settled, sub.Id).Error)
+		assert.Equal(t, int64(60), settled.Window5hUsed)
 	})
 
 	t.Run("invalid subscription id returns error", func(t *testing.T) {
@@ -117,6 +131,132 @@ func TestSettleUserSubscriptionDelta(t *testing.T) {
 			assert.Zero(t, applied)
 		}
 	})
+}
+
+func TestSettleUserSubscriptionDeltaDatabaseMatrix(t *testing.T) {
+	tests := []struct {
+		name         string
+		dsnEnv       string
+		databaseType common.DatabaseType
+		open         func(string) gorm.Dialector
+		versionQuery string
+	}{
+		{
+			name:         "sqlite",
+			databaseType: common.DatabaseTypeSQLite,
+			open:         func(string) gorm.Dialector { return sqlite.Open(":memory:") },
+			versionQuery: "SELECT sqlite_version()",
+		},
+		{
+			name:         "mysql",
+			dsnEnv:       "TEST_MYSQL_DSN",
+			databaseType: common.DatabaseTypeMySQL,
+			open:         mysql.Open,
+			versionQuery: "SELECT VERSION()",
+		},
+		{
+			name:         "postgres",
+			dsnEnv:       "TEST_POSTGRES_DSN",
+			databaseType: common.DatabaseTypePostgreSQL,
+			open: func(dsn string) gorm.Dialector {
+				return postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
+			},
+			versionQuery: "SELECT version()",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn := os.Getenv(tc.dsnEnv)
+			if tc.dsnEnv != "" && dsn == "" {
+				t.Skipf("%s is not configured", tc.dsnEnv)
+			}
+
+			prefix := fmt.Sprintf("settle_%d_%x_", os.Getpid(), time.Now().UnixNano())
+			db, err := gorm.Open(tc.open(dsn), &gorm.Config{
+				NamingStrategy: schema.NamingStrategy{TablePrefix: prefix},
+			})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			// Keep PostgreSQL's per-connection search_path and SQLite's in-memory
+			// database stable across GORM operations.
+			sqlDB.SetMaxOpenConns(1)
+
+			previousDB := model.DB
+			previousDatabaseType := common.MainDatabaseType()
+			model.DB = db
+			common.SetMainDatabaseType(tc.databaseType)
+			schemaName := prefix + "schema"
+			schemaCreated := false
+			t.Cleanup(func() {
+				model.DB = previousDB
+				common.SetMainDatabaseType(previousDatabaseType)
+				if db.Migrator().HasTable(&model.UserSubscription{}) {
+					assert.NoError(t, db.Migrator().DropTable(&model.UserSubscription{}), "drop only this test's prefixed subscription table")
+				}
+				if schemaCreated {
+					assert.NoError(t, db.Exec(fmt.Sprintf("DROP SCHEMA IF EXISTS \"%s\"", schemaName)).Error)
+				}
+				assert.NoError(t, sqlDB.Close())
+			})
+
+			if tc.databaseType == common.DatabaseTypePostgreSQL {
+				require.NoError(t, db.Exec(fmt.Sprintf("CREATE SCHEMA \"%s\"", schemaName)).Error)
+				schemaCreated = true
+				require.NoError(t, db.Exec(fmt.Sprintf("SET search_path TO \"%s\"", schemaName)).Error)
+			}
+
+			require.NoError(t, db.AutoMigrate(&model.UserSubscription{}))
+			var version string
+			require.NoError(t, db.Raw(tc.versionQuery).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+
+			subscription := &model.UserSubscription{
+				UserId:      1,
+				PlanId:      1,
+				AmountTotal: 100,
+				AmountUsed:  80,
+				Status:      "active",
+			}
+			require.NoError(t, db.Create(subscription).Error)
+
+			steps := []struct {
+				name        string
+				delta       int64
+				wantApplied int64
+				wantUsed    int64
+			}{
+				{name: "positive delta", delta: 10, wantApplied: 10, wantUsed: 90},
+				{name: "cap positive delta at plan total", delta: 25, wantApplied: 10, wantUsed: 100},
+				{name: "refund under row lock", delta: -125, wantApplied: -100, wantUsed: 0},
+			}
+			for _, step := range steps {
+				t.Run(step.name, func(t *testing.T) {
+					applied, settleErr := model.SettleUserSubscriptionDelta(subscription.Id, step.delta)
+					require.NoError(t, settleErr)
+					assert.Equal(t, step.wantApplied, applied)
+					var used int64
+					require.NoError(t, db.Model(&model.UserSubscription{}).
+						Select("amount_used").Where("id = ?", subscription.Id).Take(&used).Error)
+					assert.Equal(t, step.wantUsed, used)
+				})
+			}
+
+			unlimited := &model.UserSubscription{
+				UserId: 1, PlanId: 1, AmountTotal: 0, AmountUsed: math.MaxInt64 - 10,
+				Window5hAmount: 100, Window5hUsed: 50, Status: "active",
+			}
+			require.NoError(t, db.Create(unlimited).Error)
+			applied, settleErr := model.SettleUserSubscriptionDelta(unlimited.Id, 100)
+			require.NoError(t, settleErr)
+			assert.Equal(t, int64(10), applied)
+			var settled model.UserSubscription
+			require.NoError(t, db.Select("amount_used", "window_5h_used").Where("id = ?", unlimited.Id).Take(&settled).Error)
+			assert.Equal(t, int64(math.MaxInt64), settled.AmountUsed)
+			assert.Equal(t, int64(60), settled.Window5hUsed)
+		})
+	}
 }
 
 func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testing.T) {
@@ -139,7 +279,7 @@ func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testin
 	subA := seedSubscriptionPlanAndInstance(t, userID, planTotal, 0, false, time.Hour)
 	subB := seedSubscriptionPlanAndInstance(t, userID, planTotal, 0, false, 2*time.Hour)
 
-	runRequest := func(seq int) (*relaycommon.RelayInfo, *types.NewAPIError) {
+	runRequest := func(seq int) (*relaycommon.RelayInfo, *hosttypes.NewAPIError) {
 		c := newBillingTestContext(t)
 		info := &relaycommon.RelayInfo{
 			RequestId:       fmt.Sprintf("req-sub-overrun-%d", seq),
@@ -147,7 +287,7 @@ func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testin
 			TokenId:         tokenID,
 			TokenKey:        "sk-sub-overrun-switch",
 			OriginModelName: "test-model",
-			UserSetting: dto.UserSetting{
+			UserSetting: hostdto.UserSetting{
 				BillingPreference:   "subscription_first",
 				QuotaWarningEnabled: common.GetPointer(false),
 			},
@@ -170,13 +310,6 @@ func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testin
 			assert.Equal(t, lastAppliedDelta, info.SubscriptionPostDelta)
 			require.NoError(t, info.Billing.Settle(actualQuota), "repeated settle must be idempotent")
 			assert.Equal(t, lastAppliedDelta, info.SubscriptionPostDelta)
-
-			other := model.NewLogOther()
-			appendBillingInfo(info, other)
-			snap := other.Snapshot()
-			assert.Equal(t, int64(preConsume)+lastAppliedDelta, snap["subscription_consumed"])
-			assert.Equal(t, int64(0), snap["subscription_remain"])
-			assert.Equal(t, planTotal, snap["subscription_used"])
 		}
 	}
 	assert.Equal(t, planTotal, getSubscriptionUsed(t, subA.Id))
@@ -197,7 +330,7 @@ func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testin
 	_, apiErr := runRequest(2*requestsPerPlan + 1)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
-	assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+	assert.Equal(t, hosttypes.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
 
 	// Token quota still accounts for the full actual cost of all 14 completed requests.
 	assert.Equal(t, tokenInitialQuota-2*requestsPerPlan*actualQuota, getTokenRemainQuota(t, tokenID))

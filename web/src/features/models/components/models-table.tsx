@@ -18,10 +18,15 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
+import type { OnChangeFn, SortingState } from '@tanstack/react-table'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { DataTablePage, useDataTable } from '@/components/data-table'
+import {
+  DataTablePage,
+  useDataTable,
+  usePersistedTableSorting,
+} from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
 import { useModelPricing } from '@/features/model-pricing/api'
 import { useMediaQuery } from '@/hooks'
@@ -34,17 +39,34 @@ import {
 import { getModels, searchModels, getVendors } from '../api'
 import { DEFAULT_PAGE_SIZE } from '../constants'
 import { modelsQueryKeys, vendorsQueryKeys } from '../lib'
-import type { ModelSquareState } from '../types'
+import type { ModelSortBy, ModelSquareState } from '../types'
 import { DataTableBulkActions } from './data-table-bulk-actions'
 import { useModelsColumns } from './models-columns'
 import { useModels } from './models-provider'
 
 const route = getRouteApi('/_authenticated/models/$section')
+const MODELS_TABLE_STATE_STORAGE_KEY = 'models:admin'
+
+const MODEL_SORTABLE_COLUMNS = new Set<ModelSortBy>([
+  'id',
+  'model_name',
+  'name_rule',
+  'status',
+  'vendor_id',
+  'sync_official',
+  'created_time',
+  'updated_time',
+])
 
 export function ModelsTable() {
   const { t } = useTranslation()
   const { selectedVendor } = useModels()
   const isMobile = useMediaQuery('(max-width: 640px)')
+  const defaultPageSize = isMobile ? 10 : DEFAULT_PAGE_SIZE
+  const [sorting, setSorting] = usePersistedTableSorting(
+    MODELS_TABLE_STATE_STORAGE_KEY,
+    MODEL_SORTABLE_COLUMNS
+  )
 
   // URL state management
   const {
@@ -60,7 +82,8 @@ export function ModelsTable() {
     navigate: route.useNavigate(),
     pagination: {
       defaultPage: 1,
-      defaultPageSize: isMobile ? 10 : DEFAULT_PAGE_SIZE,
+      defaultPageSize,
+      pageSizeStorageKey: 'models:admin:page-size',
     },
     globalFilter: { enabled: true, key: 'filter' },
     columnFilters: [
@@ -129,6 +152,27 @@ export function ModelsTable() {
     syncFilterValue
   )
 
+  const sortParams = useMemo(() => {
+    const activeSort = sorting[0]
+    if (
+      !activeSort ||
+      !MODEL_SORTABLE_COLUMNS.has(activeSort.id as ModelSortBy)
+    ) {
+      return {}
+    }
+    return {
+      sort_by: activeSort.id as ModelSortBy,
+      sort_order: activeSort.desc ? 'desc' : 'asc',
+    } as const
+  }, [sorting])
+
+  const handleSortingChange: OnChangeFn<SortingState> = (updater) => {
+    setSorting(updater)
+    if (pagination.pageIndex > 0) {
+      onPaginationChange({ ...pagination, pageIndex: 0 })
+    }
+  }
+
   // Fetch models data
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
   const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
@@ -139,6 +183,7 @@ export function ModelsTable() {
       status: statusFilterValue,
       square_state: squareState,
       sync_official: syncFilterValue,
+      ...sortParams,
       p: pagination.pageIndex + 1,
       page_size: pagination.pageSize,
     }),
@@ -160,6 +205,7 @@ export function ModelsTable() {
       return requireServerSuccess(
         await getModels({
           include_channel_models: true,
+          ...sortParams,
           p: pagination.pageIndex + 1,
           page_size: pagination.pageSize,
         })
@@ -189,7 +235,10 @@ export function ModelsTable() {
     getRowId: (model) =>
       model.id > 0 ? `metadata:${model.id}` : `channel:${model.model_name}`,
     columns,
+    tableStateStorageKey: MODELS_TABLE_STATE_STORAGE_KEY,
     totalCount,
+    sorting,
+    initialPagination: { pageIndex: 0, pageSize: defaultPageSize },
     initialColumnVisibility: {
       description: false,
       id: false,
@@ -207,7 +256,9 @@ export function ModelsTable() {
     onColumnFiltersChange,
     onPaginationChange,
     onGlobalFilterChange,
+    onSortingChange: handleSortingChange,
     manualPagination: true,
+    manualSorting: true,
     manualFiltering: true,
     ensurePageInRange,
   })

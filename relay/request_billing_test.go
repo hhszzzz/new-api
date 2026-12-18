@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,7 +56,7 @@ func TestWaiveEmptyStreamFailure(t *testing.T) {
 		assert.Equal(t, types.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
 		assert.Contains(t, apiErr.Error(), "Overloaded")
 		assert.False(t, types.IsSkipRetryError(apiErr), "nothing reached the client, so another channel may answer")
-		service.RecordRelayErrorLog(c, 1, apiErr, info)
+		service.RecordRelayErrorLog(c, 1, hosttypes.FromRelayKitError(apiErr), info)
 		var log model.Log
 		require.NoError(t, database.Where("type = ?", model.LogTypeError).Last(&log).Error)
 		var other map[string]any

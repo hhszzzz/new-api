@@ -51,6 +51,10 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/user/passkey/login/begin",
 	"POST /api/user/passkey/login/finish",
 	"GET /api/oauth/wechat",
+	// WeChat login endpoints are public entry points. A PAT is not an identity
+	// for either flow and must remain anonymous rather than gaining session use.
+	"POST /api/oauth/wechat/state",
+	"POST /api/oauth/wechat",
 	"GET /api/oauth/telegram/login",
 	"GET /api/oauth/telegram/bind/:flow_token",
 
@@ -146,9 +150,44 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 	}
 }
 
+func TestWeChatLoginPostRoutesAreExplicitlyAnonymousToPATs(t *testing.T) {
+	for _, key := range []string{
+		"POST /api/oauth/wechat/state",
+		"POST /api/oauth/wechat",
+	} {
+		assert.Contains(t, accessTokenExemptRoutes, key, "%s must be an explicitly anonymous login endpoint", key)
+		_, hasAccessTokenRule := middleware.AccessTokenRouteRule(key)
+		assert.False(t, hasAccessTokenRule, "%s must not imply PAT session authentication", key)
+	}
+}
+
+func TestWeChatRegistrationPostRejectsCrossOriginBrowserRequests(t *testing.T) {
+	previousSecure := common.SessionCookieSecure
+	previousTrustedURLs := common.SessionCookieTrustedURLs
+	common.SessionCookieSecure = true
+	common.SessionCookieTrustedURLs = nil
+	t.Cleanup(func() {
+		common.SessionCookieSecure = previousSecure
+		common.SessionCookieTrustedURLs = previousTrustedURLs
+	})
+
+	engine := newAccessTokenScopeTestEngine(t)
+	request := httptest.NewRequest(http.MethodPost, "http://panel.example.com/api/oauth/wechat", strings.NewReader(`{"code":"wechat-code"}`))
+	request.Header.Set("Origin", "https://attacker.example")
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, request)
+
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	var body struct {
+		Code string `json:"code"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+	assert.Equal(t, "AUTH_ORIGIN_FORBIDDEN", body.Code)
+}
+
 func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 	setupRelayRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.PerfMetric{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.PerfMetric{}, &model.PerfMetricInstance{}))
 	engine := gin.New()
 	SetApiRouter(engine)
 	for _, tc := range []struct {

@@ -19,6 +19,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
@@ -200,6 +201,7 @@ func TestDoAwsClientRequest_ForwardsThinkingBlockBindingAndBetaList(t *testing.T
 
 	info := &relaycommon.RelayInfo{
 		OriginModelName: "claude-opus-5-5",
+		RelayFormat:     relaytypes.RelayFormatClaude,
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ApiKey:            "access-key|secret-key|us-east-1",
 			UpstreamModelName: "claude-opus-5-5",
@@ -534,12 +536,57 @@ func TestAwsStreamFailureAfterOutput(t *testing.T) {
 			status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 			require.True(t, ok)
 			require.Same(t, info.StreamStatus, status)
-			assert.Equal(t, tc.wantEnd, status.EndReason)
+			assert.Equal(t, tc.wantEnd, status.Snapshot().EndReason)
 			other := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 0, 0, 1).Snapshot()
 			require.Contains(t, other, "stream_status")
 			assert.Equal(t, "failed", other["stream_status"].(map[string]any)["response_status"])
 		})
 	}
+}
+
+func TestAwsSDKTransportStreamFailureAfterOutput(t *testing.T) {
+	originalRelayTimeout := common.RelayTimeout
+	common.RelayTimeout = 0
+	originalStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		common.RelayTimeout = originalRelayTimeout
+		constant.StreamingTimeout = originalStreamingTimeout
+	})
+
+	var body bytes.Buffer
+	for _, event := range []string{
+		`{"type":"message_start","message":{"id":"msg_test","model":"claude-test","usage":{"input_tokens":100,"output_tokens":1}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":23}}`,
+		`{"type":"message_stop"}`,
+	} {
+		require.NoError(t, writeAwsStreamEvent(&body, event))
+	}
+	body.Truncate(body.Len() - 1)
+	client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+		return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+	}))
+	recorder := httptest.NewRecorder()
+	c := newAwsTestContext(recorder, context.Background())
+	info := newAwsTestRelayInfo()
+	info.RelayFormat = relaytypes.RelayFormatOpenAI
+	adaptor := &Adaptor{AwsClient: client, StreamInput: newAwsStreamInput()}
+
+	result, err := adaptor.invoke(c, info)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	usageResult, apiErr := adaptor.DoResponse(c, result.Response, info)
+	require.Nil(t, apiErr)
+	usage, ok := usageResult.(*dto.Usage)
+	require.True(t, ok)
+	require.NotNil(t, usage)
+	assert.Equal(t, 100, usage.PromptTokens)
+	assert.Equal(t, 23, usage.CompletionTokens)
+	assert.Contains(t, recorder.Body.String(), "partial")
+	assert.False(t, info.StreamStatus.IsNormalEnd())
+	assert.Equal(t, relaycommon.StreamEndReasonScannerErr, info.StreamStatus.Snapshot().EndReason)
 }
 
 func TestAwsStreamHandlerStopsAtClientCancellation(t *testing.T) {
@@ -642,7 +689,7 @@ func newMantleTestInfo() *relaycommon.RelayInfo {
 	info.RelayFormat = relaytypes.RelayFormatClaude
 	info.UpstreamModelName = "claude-opus-4-7"
 	info.ApiKey = "test-api-key|us-east-1"
-	info.ChannelOtherSettings.AwsApiType = dto.AwsApiTypeMantle
+	info.ChannelOtherSettings.AwsApiType = hostdto.AwsApiTypeMantle
 	return info
 }
 
@@ -780,9 +827,8 @@ func TestMantleHTTPResponsesPreserveCacheUsage(t *testing.T) {
 				require.NoError(t, err)
 				response, err := a.DoRequest(c, info, bytes.NewReader(body))
 				require.NoError(t, err)
-				httpResponse, ok := response.(*http.Response)
-				require.True(t, ok)
-				result, apiErr := a.DoResponse(c, httpResponse, info)
+				require.NotNil(t, response)
+				result, apiErr := a.DoResponse(c, response.Response, info)
 				require.Nil(t, apiErr)
 				usage, ok := result.(*dto.Usage)
 				require.True(t, ok)
@@ -822,7 +868,7 @@ func TestMantleDoesNotFollowRedirectsOrFallbackOnAuthFailure(t *testing.T) {
 			c := newAwsTestContext(httptest.NewRecorder(), context.Background())
 			response, err := (&Adaptor{}).DoRequest(c, info, strings.NewReader(`{"messages":[]}`))
 			require.NoError(t, err)
-			httpResponse := response.(*http.Response)
+			httpResponse := response.Response
 			defer httpResponse.Body.Close()
 			assert.Equal(t, status, httpResponse.StatusCode)
 			assert.Equal(t, 1, calls)
@@ -831,19 +877,21 @@ func TestMantleDoesNotFollowRedirectsOrFallbackOnAuthFailure(t *testing.T) {
 }
 
 func TestAWSLegacyInterfaceRemainsDefault(t *testing.T) {
-	for _, mode := range []dto.AwsApiType{"", dto.AwsApiTypeInvokeModel} {
+	for _, mode := range []hostdto.AwsApiType{"", hostdto.AwsApiTypeInvokeModel} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", mode, stream), func(t *testing.T) {
 				info := newMantleTestInfo()
 				info.ChannelOtherSettings.AwsApiType = mode
+				if strings.Count(info.ApiKey, "|") == 1 {
+					info.ChannelOtherSettings.AwsKeyType = hostdto.AwsKeyTypeApiKey
+				}
 				info.IsStream = stream
 				info.UpstreamModelName = "claude-3-5-sonnet-20240620"
 				c := newAwsTestContext(httptest.NewRecorder(), context.Background())
 				a := &Adaptor{}
 				a.Init(info)
-				response, err := a.DoRequest(c, info, strings.NewReader(`{"max_tokens":128,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"cache_control":{"type":"ephemeral"}}`))
+				_, err := doAwsClientRequest(c, info, a, strings.NewReader(`{"max_tokens":128,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"cache_control":{"type":"ephemeral"}}`))
 				require.NoError(t, err)
-				assert.Nil(t, response)
 				var body []byte
 				if stream {
 					input, ok := a.AwsReq.(*bedrockruntime.InvokeModelWithResponseStreamInput)
@@ -960,8 +1008,8 @@ func TestMantleSignatureMatchesWireHeaders(t *testing.T) {
 			c := newAwsTestContext(httptest.NewRecorder(), context.Background())
 			response, err := (&Adaptor{}).DoRequest(c, info, strings.NewReader(`{"messages":[],"max_tokens":128,"cache_control":{"type":"ephemeral","ttl":"1h"}}`))
 			require.NoError(t, err)
-			httpResponse, ok := response.(*http.Response)
-			require.True(t, ok)
+			httpResponse := response.Response
+			require.NotNil(t, httpResponse)
 			defer httpResponse.Body.Close()
 			wire := <-received
 			require.NoError(t, wire.err)
@@ -1005,7 +1053,7 @@ func TestMantleSignatureMatchesWireHeaders(t *testing.T) {
 func TestAWSLegacyHaikuMappingPreservesVersionAndRegion(t *testing.T) {
 	for _, test := range []struct {
 		name   string
-		mode   dto.AwsApiType
+		mode   hostdto.AwsApiType
 		stream bool
 		key    string
 	}{
@@ -1013,22 +1061,24 @@ func TestAWSLegacyHaikuMappingPreservesVersionAndRegion(t *testing.T) {
 		{name: "default API key stream", stream: true, key: "test-api-key|us-east-1"},
 		{name: "default AK/SK", key: "access-key|secret-key|us-east-1"},
 		{name: "default AK/SK stream", stream: true, key: "access-key|secret-key|us-east-1"},
-		{name: "explicit API key", mode: dto.AwsApiTypeInvokeModel, key: "test-api-key|us-east-1"},
-		{name: "explicit API key stream", mode: dto.AwsApiTypeInvokeModel, stream: true, key: "test-api-key|us-east-1"},
-		{name: "explicit AK/SK", mode: dto.AwsApiTypeInvokeModel, key: "access-key|secret-key|us-east-1"},
-		{name: "explicit AK/SK stream", mode: dto.AwsApiTypeInvokeModel, stream: true, key: "access-key|secret-key|us-east-1"},
+		{name: "explicit API key", mode: hostdto.AwsApiTypeInvokeModel, key: "test-api-key|us-east-1"},
+		{name: "explicit API key stream", mode: hostdto.AwsApiTypeInvokeModel, stream: true, key: "test-api-key|us-east-1"},
+		{name: "explicit AK/SK", mode: hostdto.AwsApiTypeInvokeModel, key: "access-key|secret-key|us-east-1"},
+		{name: "explicit AK/SK stream", mode: hostdto.AwsApiTypeInvokeModel, stream: true, key: "access-key|secret-key|us-east-1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			info := newMantleTestInfo()
 			info.ChannelOtherSettings.AwsApiType = test.mode
+			if strings.Count(test.key, "|") == 1 {
+				info.ChannelOtherSettings.AwsKeyType = hostdto.AwsKeyTypeApiKey
+			}
 			info.ApiKey, info.IsStream = test.key, test.stream
 			info.UpstreamModelName = "claude-haiku-4-5-20251001"
 			c := newAwsTestContext(httptest.NewRecorder(), context.Background())
 			a := &Adaptor{}
 			a.Init(info)
-			response, err := a.DoRequest(c, info, strings.NewReader(`{"messages":[{"role":"user","content":"hello"}],"max_tokens":128}`))
+			_, err := doAwsClientRequest(c, info, a, strings.NewReader(`{"messages":[{"role":"user","content":"hello"}],"max_tokens":128}`))
 			require.NoError(t, err)
-			assert.Nil(t, response)
 			const wantModel = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 			if test.stream {
 				request, ok := a.AwsReq.(*bedrockruntime.InvokeModelWithResponseStreamInput)
@@ -1060,7 +1110,7 @@ func TestAWSApiKeyTypeInvokesThroughSDKWithBearerToken(t *testing.T) {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
 			info := newMantleTestInfo()
 			info.ChannelOtherSettings.AwsApiType = ""
-			info.ChannelOtherSettings.AwsKeyType = dto.AwsKeyTypeApiKey
+			info.ChannelOtherSettings.AwsKeyType = hostdto.AwsKeyTypeApiKey
 			info.IsStream = stream
 			info.UpstreamModelName = "claude-3-5-sonnet-20240620"
 			c := newAwsTestContext(httptest.NewRecorder(), context.Background())
@@ -1071,9 +1121,8 @@ func TestAWSApiKeyTypeInvokesThroughSDKWithBearerToken(t *testing.T) {
 			require.NoError(t, err)
 			assert.Empty(t, requestURL)
 
-			response, err := a.DoRequest(c, info, strings.NewReader(`{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+			_, err = doAwsClientRequest(c, info, a, strings.NewReader(`{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
 			require.NoError(t, err)
-			assert.Nil(t, response)
 			require.NotNil(t, a.AwsClient)
 
 			var seen *http.Request
@@ -1101,6 +1150,54 @@ func TestAWSApiKeyTypeInvokesThroughSDKWithBearerToken(t *testing.T) {
 			assert.Equal(t, "bedrock-runtime.us-east-1.amazonaws.com", seen.URL.Host)
 			assert.Equal(t, "/model/us."+awsTestModel+"/"+action, seen.URL.Path)
 			assert.Equal(t, "Bearer test-api-key", seen.Header.Get("Authorization"))
+		})
+	}
+}
+
+func TestDecodeNovaResponsePreservesMessagesToolsAndReportedUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c := newAwsTestContext(httptest.NewRecorder(), context.Background())
+	info := newAwsTestRelayInfo()
+	info.OriginModelName = "nova-pro-v1:0"
+	info.UpstreamModelName = "amazon.nova-pro-v1:0"
+
+	const body = `{"output":{"message":{"content":[{"text":"hello "},{"text":"world"},{"toolUse":{"toolUseId":"tool-1","name":"lookup","input":{"query":"weather"}}}]}},"stopReason":"tool_use","usage":{"inputTokens":100,"outputTokens":23,"totalTokens":123,"cacheReadInputTokenCount":40,"cacheWriteInputTokenCount":12}}`
+	response, apiErr := decodeNovaResponse(c, info, []byte(body))
+	require.Nil(t, apiErr)
+	require.NotNil(t, response)
+	defer response.Body.Close()
+
+	var decoded dto.OpenAITextResponse
+	require.NoError(t, common.DecodeJson(response.Body, &decoded))
+	require.Len(t, decoded.Choices, 1)
+	assert.Equal(t, "nova-pro-v1:0", decoded.Model)
+	assert.Equal(t, "hello world", decoded.Choices[0].Message.StringContent())
+	assert.Equal(t, "tool_calls", decoded.Choices[0].FinishReason)
+	toolCalls := decoded.Choices[0].Message.ParseToolCalls()
+	require.Len(t, toolCalls, 1)
+	assert.Equal(t, "tool-1", toolCalls[0].ID)
+	assert.Equal(t, "lookup", toolCalls[0].Function.Name)
+	assert.JSONEq(t, `{"query":"weather"}`, toolCalls[0].Function.Arguments)
+	assert.Equal(t, 100, decoded.Usage.PromptTokens)
+	assert.Equal(t, 23, decoded.Usage.CompletionTokens)
+	assert.Equal(t, 123, decoded.Usage.TotalTokens)
+	assert.Equal(t, 40, decoded.Usage.PromptTokensDetails.CachedTokens)
+	assert.Equal(t, 12, decoded.Usage.PromptTokensDetails.CachedCreationTokens)
+}
+
+func TestDecodeNovaResponseRejectsMalformedOrEmptyContent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c := newAwsTestContext(httptest.NewRecorder(), context.Background())
+	info := newAwsTestRelayInfo()
+	for _, body := range []string{
+		`{"output":{"message":{"content":[]}}}`,
+		`{"output":{"message":{"content":[{"toolUse":{"toolUseId":"tool-1","input":{}}}]}}}`,
+		`{`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			response, apiErr := decodeNovaResponse(c, info, []byte(body))
+			assert.Nil(t, response)
+			require.NotNil(t, apiErr)
 		})
 	}
 }

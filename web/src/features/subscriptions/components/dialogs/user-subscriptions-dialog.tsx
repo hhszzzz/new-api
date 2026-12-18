@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Ban, Plus, RotateCcw, Trash2 } from 'lucide-react'
+import { Ban, Pause, Play, Plus, RotateCcw, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -40,6 +40,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuShortcut,
 } from '@/components/ui/dropdown-menu'
+import { Input } from '@/components/ui/input'
 import {
   Sheet,
   SheetContent,
@@ -57,10 +58,17 @@ import {
   getUserSubscriptions,
   createUserSubscription,
   invalidateUserSubscription,
+  pauseUserSubscription,
+  resumeUserSubscription,
   deleteUserSubscription,
   resetUserSubscriptionsByPlan,
 } from '../../api'
-import { formatTimestamp } from '../../lib'
+import { USAGE_WINDOW_LABELS } from '../../constants'
+import {
+  formatTimestamp,
+  getSubscriptionState,
+  getUsageMeters,
+} from '../../lib'
 import type { PlanRecord, UserSubscriptionRecord } from '../../types'
 
 interface Props {
@@ -70,15 +78,20 @@ interface Props {
   onSuccess?: () => void
 }
 
+function isSubscriptionActive(
+  subscription: UserSubscriptionRecord['subscription'],
+  nowSeconds: number
+) {
+  return getSubscriptionState(subscription, nowSeconds) === 'active'
+}
+
 function SubscriptionStatusBadge(props: {
   sub: UserSubscriptionRecord['subscription']
+  nowSeconds: number
   t: (key: string) => string
 }) {
-  // eslint-disable-next-line react-hooks/purity
-  const now = Date.now() / 1000
-  const isExpired = (props.sub.end_time || 0) > 0 && props.sub.end_time < now
-  const isActive = props.sub.status === 'active' && !isExpired
-  if (isActive) {
+  const state = getSubscriptionState(props.sub, props.nowSeconds)
+  if (state === 'active') {
     return (
       <StatusBadge
         label={props.t('Active')}
@@ -87,7 +100,16 @@ function SubscriptionStatusBadge(props: {
       />
     )
   }
-  if (props.sub.status === 'cancelled') {
+  if (state === 'paused') {
+    return (
+      <StatusBadge
+        label={props.t('Paused')}
+        variant='warning'
+        copyable={false}
+      />
+    )
+  }
+  if (state === 'cancelled') {
     return (
       <StatusBadge
         label={props.t('Invalidated')}
@@ -105,13 +127,47 @@ function SubscriptionStatusBadge(props: {
   )
 }
 
+function SubscriptionUsageCell(props: {
+  sub: UserSubscriptionRecord['subscription']
+  nowSeconds: number
+}) {
+  const { t } = useTranslation()
+  const meters = getUsageMeters(props.sub, props.nowSeconds)
+  if (meters.length === 0) {
+    return <span className='text-muted-foreground'>{t('Unlimited')}</span>
+  }
+  return (
+    <div className='space-y-0.5 text-xs'>
+      {meters.map((meter) => (
+        <div key={meter.key} className='whitespace-nowrap'>
+          <span className='text-muted-foreground'>
+            {t(USAGE_WINDOW_LABELS[meter.key])}
+          </span>{' '}
+          <span className='tabular-nums'>
+            {formatQuota(meter.used)}/{formatQuota(meter.amount)}
+          </span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 export function UserSubscriptionsDialog(props: Props) {
   const { t } = useTranslation()
   const [loading, setLoading] = useState(false)
   const [creating, setCreating] = useState(false)
   const [plans, setPlans] = useState<PlanRecord[]>([])
   const [subs, setSubs] = useState<UserSubscriptionRecord[]>([])
+  // Snapshot taken whenever the list loads, so status checks stay stable
+  // across re-renders instead of drifting with the wall clock.
+  const [nowSeconds, setNowSeconds] = useState(() => Date.now() / 1000)
   const [selectedPlanId, setSelectedPlanId] = useState<string>('')
+  const [sourceNote, setSourceNote] = useState('')
+  const [pendingAssignment, setPendingAssignment] = useState<{
+    planId: number
+    planTitle: string
+    sourceNote: string
+  } | null>(null)
   const [resetting, setResetting] = useState(false)
   const [advanceResetTime, setAdvanceResetTime] = useState(true)
   const [resetAction, setResetAction] = useState<{
@@ -119,9 +175,10 @@ export function UserSubscriptionsDialog(props: Props) {
     planTitle: string
   } | null>(null)
   const [confirmAction, setConfirmAction] = useState<{
-    type: 'invalidate' | 'delete'
+    type: 'invalidate' | 'delete' | 'pause'
     subId: number
   } | null>(null)
+  const [resumingId, setResumingId] = useState<number | null>(null)
 
   const planTitleMap = useMemo(() => {
     const map = new Map<number, string>()
@@ -130,53 +187,75 @@ export function UserSubscriptionsDialog(props: Props) {
     })
     return map
   }, [plans])
+  const assignablePlans = useMemo(
+    () => plans.filter((record) => record.plan.enabled),
+    [plans]
+  )
 
-  const loadData = useCallback(async () => {
-    if (!props.user?.id) return
+  const userId = props.user?.id
+
+  const loadData = useCallback(() => {
+    if (!userId) return Promise.resolve()
+    return Promise.all([getAdminPlans(), getUserSubscriptions(userId)])
+      .then(([plansRes, subsRes]) => {
+        if (plansRes.success) {
+          setPlans(plansRes.data || [])
+        } else {
+          handleServerError(plansRes)
+        }
+        if (subsRes.success) {
+          setSubs(subsRes.data || [])
+          setNowSeconds(Date.now() / 1000)
+        } else {
+          handleServerError(subsRes)
+        }
+      })
+      .catch((error: unknown) => {
+        handleServerError(error, t('Loading failed'))
+      })
+      .finally(() => {
+        setLoading(false)
+      })
+  }, [userId, t])
+
+  const refreshData = useCallback(async () => {
     setLoading(true)
-    try {
-      const [plansRes, subsRes] = await Promise.all([
-        getAdminPlans(),
-        getUserSubscriptions(props.user.id),
-      ])
-      if (plansRes.success) {
-        setPlans(plansRes.data || [])
-      } else {
-        handleServerError(plansRes)
-      }
-      if (subsRes.success) {
-        setSubs(subsRes.data || [])
-      } else {
-        handleServerError(subsRes)
-      }
-    } catch (error) {
-      handleServerError(error, t('Loading failed'))
-    } finally {
-      setLoading(false)
+    await loadData()
+  }, [loadData])
+
+  const openUserKey = `${props.open ? 'open' : 'closed'}:${userId ?? ''}`
+  const [prevOpenUserKey, setPrevOpenUserKey] = useState<string | null>(null)
+  if (prevOpenUserKey !== openUserKey) {
+    setPrevOpenUserKey(openUserKey)
+    if (props.open && userId) {
+      setSelectedPlanId('')
+      setSourceNote('')
+      setLoading(true)
     }
-  }, [props.user?.id, t])
+  }
 
   useEffect(() => {
-    if (props.open && props.user?.id) {
-      setSelectedPlanId('')
-      loadData()
+    if (props.open && userId) {
+      void loadData()
     }
-  }, [props.open, props.user?.id, loadData])
+  }, [props.open, userId, loadData])
 
-  const handleCreate = async () => {
-    if (!props.user?.id || !selectedPlanId) {
-      toast.error(t('Please select a subscription plan'))
-      return
-    }
+  const createAssignment = async (assignment: {
+    planId: number
+    sourceNote: string
+  }) => {
+    if (!props.user?.id) return
     setCreating(true)
     try {
       const res = await createUserSubscription(props.user.id, {
-        plan_id: Number(selectedPlanId),
+        plan_id: assignment.planId,
+        source_note: assignment.sourceNote,
       })
       if (res.success) {
         toast.success(getServerMessage(res.data) || t('Added successfully'))
         setSelectedPlanId('')
-        await loadData()
+        setSourceNote('')
+        await refreshData()
         props.onSuccess?.()
       } else {
         handleServerError(res)
@@ -188,14 +267,43 @@ export function UserSubscriptionsDialog(props: Props) {
     }
   }
 
+  const handleCreate = async () => {
+    if (!props.user?.id || !selectedPlanId) {
+      toast.error(t('Please select a subscription plan'))
+      return
+    }
+    const note = sourceNote.trim()
+    const planId = Number(selectedPlanId)
+    const planTitle = planTitleMap.get(planId) || `#${planId}`
+    const hasActiveDuplicate = subs.some(
+      (record) =>
+        record.subscription.plan_id === planId &&
+        isSubscriptionActive(record.subscription, nowSeconds)
+    )
+    if (hasActiveDuplicate) {
+      setPendingAssignment({ planId, planTitle, sourceNote: note })
+      return
+    }
+    await createAssignment({ planId, sourceNote: note })
+  }
+
   const handleConfirmAction = async () => {
     if (!confirmAction) return
     try {
       if (confirmAction.type === 'invalidate') {
         const res = await invalidateUserSubscription(confirmAction.subId)
         if (res.success) {
-          toast.success(getServerMessage(res.data) || t('Has been invalidated'))
-          await loadData()
+          toast.success(res.data?.message || t('Has been invalidated'))
+          await refreshData()
+          props.onSuccess?.()
+        } else {
+          handleServerError(res)
+        }
+      } else if (confirmAction.type === 'pause') {
+        const res = await pauseUserSubscription(confirmAction.subId)
+        if (res.success) {
+          toast.success(res.data?.message || t('Subscription paused'))
+          await refreshData()
           props.onSuccess?.()
         } else {
           handleServerError(res)
@@ -204,7 +312,7 @@ export function UserSubscriptionsDialog(props: Props) {
         const res = await deleteUserSubscription(confirmAction.subId)
         if (res.success) {
           toast.success(t('Deleted'))
-          await loadData()
+          await refreshData()
           props.onSuccess?.()
         } else {
           handleServerError(res)
@@ -214,6 +322,24 @@ export function UserSubscriptionsDialog(props: Props) {
       handleServerError(error, t('Operation failed'))
     } finally {
       setConfirmAction(null)
+    }
+  }
+
+  const handleResume = async (subId: number) => {
+    setResumingId(subId)
+    try {
+      const res = await resumeUserSubscription(subId)
+      if (res.success) {
+        toast.success(res.data?.message || t('Subscription resumed'))
+        await refreshData()
+        props.onSuccess?.()
+      } else {
+        handleServerError(res)
+      }
+    } catch (error) {
+      handleServerError(error, t('Operation failed'))
+    } finally {
+      setResumingId(null)
     }
   }
 
@@ -231,7 +357,7 @@ export function UserSubscriptionsDialog(props: Props) {
             count: res.data?.reset_count || 0,
           })
         )
-        await loadData()
+        await refreshData()
         props.onSuccess?.()
       } else {
         handleServerError(res)
@@ -242,6 +368,30 @@ export function UserSubscriptionsDialog(props: Props) {
       setResetting(false)
       setResetAction(null)
     }
+  }
+
+  const confirmActionCopy = {
+    invalidate: {
+      title: t('Confirm invalidate'),
+      desc: t(
+        'Invalidating ends this subscription now and cannot be undone. Use Pause if the user should get it back later. Continue?'
+      ),
+      confirm: t('Invalidate'),
+    },
+    pause: {
+      title: t('Pause subscription'),
+      desc: t(
+        'While paused, the subscription stops funding requests and its group is released. Resuming restores the group and extends the end time by the paused duration.'
+      ),
+      confirm: t('Pause'),
+    },
+    delete: {
+      title: t('Confirm delete'),
+      desc: t(
+        'Deleting will permanently remove this subscription record (including benefit details). Continue?'
+      ),
+      confirm: t('Delete'),
+    },
   }
 
   return (
@@ -256,9 +406,9 @@ export function UserSubscriptionsDialog(props: Props) {
           </SheetHeader>
 
           <div className={sideDrawerFormClassName()}>
-            <div className='flex gap-2'>
+            <div className='flex flex-col gap-2 sm:flex-row'>
               <Combobox
-                options={plans.map((p) => ({
+                options={assignablePlans.map((p) => ({
                   value: String(p.plan.id),
                   label: `${p.plan.title} ($${Number(p.plan.price_amount || 0).toFixed(2)})`,
                 }))}
@@ -266,6 +416,15 @@ export function UserSubscriptionsDialog(props: Props) {
                 onValueChange={(v) => v !== null && setSelectedPlanId(v)}
                 className='flex-1'
                 placeholder={t('Select subscription plan')}
+                aria-label={t('Subscription plan')}
+              />
+              <Input
+                value={sourceNote}
+                onChange={(event) => setSourceNote(event.target.value)}
+                maxLength={255}
+                placeholder={t('Administrator assignment note (optional)')}
+                aria-label={t('Administrator assignment note (optional)')}
+                className='sm:max-w-64'
               />
               <Button
                 onClick={handleCreate}
@@ -301,7 +460,18 @@ export function UserSubscriptionsDialog(props: Props) {
                           {planTitleMap.get(sub.plan_id) || `#${sub.plan_id}`}
                         </div>
                         <div className='text-muted-foreground text-sm'>
-                          {t('Source')}: {sub.source || '-'}
+                          {t('Source')}:{' '}
+                          {sub.source === 'admin'
+                            ? t('Administrator assignment')
+                            : sub.source || '-'}
+                          {sub.source_note ? (
+                            <span
+                              className='block truncate'
+                              title={sub.source_note}
+                            >
+                              {sub.source_note}
+                            </span>
+                          ) : null}
                         </div>
                       </div>
                     )
@@ -311,7 +481,11 @@ export function UserSubscriptionsDialog(props: Props) {
                   id: 'status',
                   header: t('Status'),
                   cell: (record) => (
-                    <SubscriptionStatusBadge sub={record.subscription} t={t} />
+                    <SubscriptionStatusBadge
+                      sub={record.subscription}
+                      nowSeconds={nowSeconds}
+                      t={t}
+                    />
                   ),
                 },
                 {
@@ -334,15 +508,13 @@ export function UserSubscriptionsDialog(props: Props) {
                 },
                 {
                   id: 'quota',
-                  header: t('Total Quota'),
-                  cell: (record) => {
-                    const sub = record.subscription
-                    const total = Number(sub.amount_total || 0)
-                    const used = Number(sub.amount_used || 0)
-                    return total > 0
-                      ? `${formatQuota(used)}/${formatQuota(total)}`
-                      : t('Unlimited')
-                  },
+                  header: t('Quota'),
+                  cell: (record) => (
+                    <SubscriptionUsageCell
+                      sub={record.subscription}
+                      nowSeconds={nowSeconds}
+                    />
+                  ),
                 },
                 {
                   id: 'actions',
@@ -351,13 +523,34 @@ export function UserSubscriptionsDialog(props: Props) {
                   cellClassName: 'text-right',
                   cell: (record) => {
                     const sub = record.subscription
-                    const now = Date.now() / 1000
-                    const isExpired =
-                      (sub.end_time || 0) > 0 && sub.end_time < now
-                    const isActive = sub.status === 'active' && !isExpired
+                    const isActive = isSubscriptionActive(sub, nowSeconds)
+                    const isPaused = sub.status === 'paused'
 
                     return (
                       <DataTableRowActionMenu ariaLabel={t('Actions')}>
+                        {isPaused ? (
+                          <DropdownMenuItem
+                            disabled={resumingId === sub.id}
+                            onClick={() => void handleResume(sub.id)}
+                          >
+                            {t('Resume')}
+                            <DropdownMenuShortcut>
+                              <Play size={16} />
+                            </DropdownMenuShortcut>
+                          </DropdownMenuItem>
+                        ) : (
+                          <DropdownMenuItem
+                            disabled={!isActive}
+                            onClick={() =>
+                              setConfirmAction({ type: 'pause', subId: sub.id })
+                            }
+                          >
+                            {t('Pause')}
+                            <DropdownMenuShortcut>
+                              <Pause size={16} />
+                            </DropdownMenuShortcut>
+                          </DropdownMenuItem>
+                        )}
                         <DropdownMenuItem
                           disabled={!isActive}
                           onClick={() => {
@@ -376,7 +569,7 @@ export function UserSubscriptionsDialog(props: Props) {
                           </DropdownMenuShortcut>
                         </DropdownMenuItem>
                         <DropdownMenuItem
-                          disabled={!isActive}
+                          disabled={!isActive && !isPaused}
                           onClick={() =>
                             setConfirmAction({
                               type: 'invalidate',
@@ -418,22 +611,30 @@ export function UserSubscriptionsDialog(props: Props) {
         <ConfirmDialog
           open
           onOpenChange={(v) => !v && setConfirmAction(null)}
-          title={
-            confirmAction.type === 'invalidate'
-              ? t('Confirm invalidate')
-              : t('Confirm delete')
-          }
-          desc={
-            confirmAction.type === 'invalidate'
-              ? t(
-                  'After invalidating, this subscription will be immediately deactivated. Historical records are not affected. Continue?'
-                )
-              : t(
-                  'Deleting will permanently remove this subscription record (including benefit details). Continue?'
-                )
-          }
+          title={confirmActionCopy[confirmAction.type].title}
+          desc={confirmActionCopy[confirmAction.type].desc}
+          confirmText={confirmActionCopy[confirmAction.type].confirm}
           handleConfirm={handleConfirmAction}
           destructive={confirmAction.type === 'delete'}
+        />
+      )}
+
+      {pendingAssignment && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => !open && setPendingAssignment(null)}
+          title={t('Add another subscription')}
+          desc={t(
+            'This user already has an active subscription for {{plan}}. Add another one?',
+            { plan: pendingAssignment.planTitle }
+          )}
+          confirmText={t('Add subscription')}
+          handleConfirm={async () => {
+            const assignment = pendingAssignment
+            setPendingAssignment(null)
+            await createAssignment(assignment)
+          }}
+          isLoading={creating}
         />
       )}
 

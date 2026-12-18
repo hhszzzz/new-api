@@ -37,7 +37,13 @@ const defaultSiteSettings: SiteSettings = {
   'legal.user_agreement': '',
   'legal.privacy_policy': '',
   HeaderNavModules: '',
+  ModelRadarSettings: '',
   SidebarModulesAdmin: '',
+  'site_closure.web_closed': false,
+  'site_closure.api_paused': false,
+  'site_closure.title': '',
+  'site_closure.message': '',
+  'site_closure.expected_recovery_at': 0,
 }
 
 export function SiteSettings() {

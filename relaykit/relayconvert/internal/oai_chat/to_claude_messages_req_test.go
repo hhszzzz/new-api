@@ -11,17 +11,65 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOpenAIChatRequestToClaudeMessagesLinksLegacyFunctionResult(t *testing.T) {
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"model":"claude-test",
+		"max_tokens":128,
+		"messages":[
+			{"role":"assistant","content":null,"function_call":{"name":"lookup","arguments":"{\"q\":\"x\"}"}},
+			{"role":"function","name":"lookup","content":"found"}
+		]
+	}`), &req))
+
+	got, err := OpenAIChatRequestToClaudeMessages(context.Background(), nil, req)
+	require.NoError(t, err)
+	require.Len(t, got.Messages, 3)
+	assert.Equal(t, "user", got.Messages[0].Role)
+	assert.Equal(t, "assistant", got.Messages[1].Role)
+	assistantContent, ok := got.Messages[1].Content.([]dto.ClaudeMediaMessage)
+	require.True(t, ok)
+	require.Len(t, assistantContent, 1)
+	assert.Equal(t, "tool_use", assistantContent[0].Type)
+	assert.Equal(t, "call_0", assistantContent[0].Id)
+	assert.Equal(t, "lookup", assistantContent[0].Name)
+	assert.Equal(t, map[string]any{"q": "x"}, assistantContent[0].Input)
+
+	assert.Equal(t, "user", got.Messages[2].Role)
+	resultContent, ok := got.Messages[2].Content.([]dto.ClaudeMediaMessage)
+	require.True(t, ok)
+	require.Len(t, resultContent, 1)
+	assert.Equal(t, "tool_result", resultContent[0].Type)
+	assert.Equal(t, "call_0", resultContent[0].ToolUseId)
+	assert.Equal(t, "found", resultContent[0].Content)
+}
+
+func TestOpenAIChatRequestToClaudeMessagesRejectsUnmatchedToolResult(t *testing.T) {
+	maxTokens := uint(128)
+	_, err := OpenAIChatRequestToClaudeMessages(context.Background(), nil, dto.GeneralOpenAIRequest{
+		Model:     "claude-test",
+		MaxTokens: &maxTokens,
+		Messages: []dto.Message{{
+			Role:    "function",
+			Content: "orphaned result",
+		}},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing tool_call_id")
+}
+
 func TestOpenAIChatRequestToClaudeMessagesStopSequences(t *testing.T) {
 	tests := []struct {
-		name string
-		stop any
-		want []string
+		name      string
+		stop      any
+		want      []string
+		wantError bool
 	}{
 		{name: "string", stop: "END", want: []string{"END"}},
 		{name: "empty string", stop: "", want: []string{""}},
 		{name: "string slice", stop: []string{"END", ""}, want: []string{"END", ""}},
-		{name: "mixed slice", stop: []any{"END", 1, nil, "", "STOP"}, want: []string{"END", "", "STOP"}},
-		{name: "non-string slice", stop: []any{1, nil}},
+		{name: "mixed slice rejects non-string values", stop: []any{"END", 1, nil, "STOP"}, wantError: true},
+		{name: "non-string slice rejects values", stop: []any{1, nil}, wantError: true},
 	}
 
 	for _, tt := range tests {
@@ -33,7 +81,11 @@ func TestOpenAIChatRequestToClaudeMessagesStopSequences(t *testing.T) {
 				Messages:  []dto.Message{{Role: "user", Content: "hello"}},
 				Stop:      tt.stop,
 			})
-			require.NoError(t, err)
+				if tt.wantError {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
 			require.NotNil(t, got)
 			if len(tt.want) == 0 {
 				assert.Empty(t, got.StopSequences)

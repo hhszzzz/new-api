@@ -55,7 +55,14 @@ describe('searchable single selection', () => {
       const field = <Fixture />
       render(
         container === 'dialog' ? (
-          <Dialog open title='Choose a provider'>
+          <Dialog
+            open
+            title='Choose a provider'
+            initialFocus={() =>
+              document.querySelector<HTMLInputElement>('[role="combobox"]') ??
+              true
+            }
+          >
             {field}
           </Dialog>
         ) : (

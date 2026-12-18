@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { formatCurrencyFromUSD, formatQuotaWithCurrency } from '@/lib/currency'
 import { formatTimestampToDate } from '@/lib/format'
+import { resolveDefaultProviderIconKey } from '@/lib/provider-icon'
 
 import {
   CHANNEL_STATUS_CONFIG,
@@ -27,7 +28,13 @@ import {
   RESPONSE_TIME_THRESHOLDS,
   TYPE_TO_KEY_PROMPT,
 } from '../constants'
-import type { Channel, ChannelSettings, ChannelOtherSettings } from '../types'
+import type {
+  Channel,
+  ChannelAggregate,
+  ChannelSettings,
+  ChannelOtherSettings,
+} from '../types'
+import { isChannelEffectivelyEnabled } from './channel-schedule'
 
 // ============================================================================
 // Channel Type Utilities
@@ -41,8 +48,8 @@ export function getChannelTypeLabel(type: number): string {
 }
 
 /**
- * Get channel type icon name for getLobeIcon
- * Maps channel types to Lobe icon names using type number (language-independent)
+ * Get the default channel type icon key for getLobeIcon.
+ * Maps channel types to provider icons using type number (language-independent).
  */
 export function getChannelTypeIcon(type: number): string {
   const TYPE_TO_ICON: Record<number, string> = {
@@ -122,7 +129,7 @@ export function getChannelTypeIcon(type: number): string {
     9: 'OpenAI', // AILS
   }
 
-  return TYPE_TO_ICON[type] || 'OpenAI'
+  return resolveDefaultProviderIconKey(TYPE_TO_ICON[type] || 'OpenAI')
 }
 
 // ============================================================================
@@ -153,7 +160,7 @@ export function getMultiKeyStatusBadge(status: number) {
  * Check if channel is enabled
  */
 export function isChannelEnabled(channel: Channel): boolean {
-  return channel.status === 1
+  return isChannelEffectivelyEnabled(channel)
 }
 
 /**
@@ -603,24 +610,44 @@ export function getAttentionReason(channel: Channel): string | null {
 }
 
 // ============================================================================
-// Tag Aggregation Utilities
+// Channel aggregation utilities
 // ============================================================================
 
 /**
- * Tag row type (extends Channel with children)
+ * Synthetic tag row type (extends Channel with children).
  */
 export type TagRow = Channel & {
   children: Channel[]
+  row_kind: 'tag'
 }
 
 /**
- * Type guard to check whether a row is a tag aggregate row
+ * Synthetic parent row used to fold child channels that belong to the same
+ * channel aggregate. The children remain real Channel objects, so selection,
+ * editing, health and routing continue to operate on concrete channel IDs.
  */
-export function isTagAggregateRow(row: Channel | TagRow): row is TagRow {
-  return Array.isArray((row as TagRow).children)
+export type ChannelAggregateRow = Channel & {
+  children: Channel[]
+  active_count: number
+  auto_disabled_count: number
+  manual_disabled_count: number
+  row_kind: 'channel_aggregate'
 }
 
-export function getChannelTableRowId(row: Channel | TagRow): string {
+export function getChannelAggregateById(
+  aggregates: ChannelAggregate[],
+  aggregateId: number | null | undefined
+): ChannelAggregate | undefined {
+  if (!aggregateId) return undefined
+  return aggregates.find((aggregate) => aggregate.id === aggregateId)
+}
+
+export function getChannelTableRowId(
+  row: Channel | TagRow | ChannelAggregateRow
+): string {
+  if (isChannelAggregateRow(row)) {
+    return row.key
+  }
   if (isTagAggregateRow(row)) {
     return `tag:${row.tag || ''}`
   }
@@ -629,7 +656,167 @@ export function getChannelTableRowId(row: Channel | TagRow): string {
 }
 
 /**
- * Aggregate channels by tag for tag mode display
+ * Type guard to check whether a row is a channel aggregate row.
+ */
+export function isChannelAggregateRow(
+  row: Channel | TagRow | ChannelAggregateRow
+): row is ChannelAggregateRow {
+  return (
+    Array.isArray((row as ChannelAggregateRow).children) &&
+    (row as ChannelAggregateRow).row_kind === 'channel_aggregate'
+  )
+}
+
+/**
+ * Type guard to check whether a row is a tag aggregate row. The children
+ * fallback keeps this compatible with older cached table data that did not
+ * carry an explicit row kind.
+ */
+export function isTagAggregateRow(
+  row: Channel | TagRow | ChannelAggregateRow
+): row is TagRow {
+  return Array.isArray((row as TagRow).children) && !isChannelAggregateRow(row)
+}
+
+/**
+ * Aggregate channels by parent aggregate for the normal channel list. Rows
+ * without an aggregate remain flat, while each parent gets one expandable
+ * row. No scheduling semantics are changed: only the presentation tree is
+ * synthesized here. When the aggregate entities are supplied, each row also
+ * carries the aggregate layer's own limits so the parent row can show the
+ * shared total independently of any child's caps.
+ */
+export function aggregateChannelsByAggregate(
+  channels: Channel[],
+  aggregates?: ChannelAggregate[]
+): (Channel | ChannelAggregateRow)[] {
+  const aggregateRows = new Map<number, ChannelAggregateRow>()
+  const result: (Channel | ChannelAggregateRow)[] = []
+
+  for (const channel of channels) {
+    const aggregateId = channel.aggregate_id
+    if (!aggregateId || aggregateId <= 0) {
+      result.push(channel)
+      continue
+    }
+
+    let aggregateRow = aggregateRows.get(aggregateId)
+    if (!aggregateRow) {
+      const aggregate = aggregates?.find((entry) => entry.id === aggregateId)
+      aggregateRow = {
+        ...channel,
+        id: -aggregateId,
+        key: `aggregate:${aggregateId}`,
+        name: channel.aggregate_name || '',
+        type: 0,
+        status: isChannelEffectivelyEnabled(channel) ? 1 : 2,
+        group: channel.group || '',
+        models: channel.models || '',
+        tag: null,
+        used_quota: 0,
+        balance: 0,
+        response_time: 0,
+        priority: -1 as unknown as number | null,
+        weight: -1 as unknown as number | null,
+        test_time: 0,
+        created_time: 0,
+        balance_updated_time: 0,
+        aggregate_id: aggregateId,
+        aggregate_name: channel.aggregate_name || '',
+        aggregate_base_url: channel.aggregate_base_url || '',
+        aggregate_remark: channel.aggregate_remark || '',
+        aggregate_balance_mode: channel.aggregate_balance_mode || 'sum',
+        aggregate_rpm_limit: aggregate?.rpm_limit ?? null,
+        aggregate_concurrency_limit: aggregate?.concurrency_limit ?? null,
+        aggregate_user_rate_limits: aggregate?.user_rate_limits ?? [],
+        rpm_limit: null,
+        concurrency_limit: null,
+        user_rate_limits: [],
+        row_kind: 'channel_aggregate',
+        children: [],
+        active_count: 0,
+        auto_disabled_count: 0,
+        manual_disabled_count: 0,
+      } as ChannelAggregateRow
+      aggregateRows.set(aggregateId, aggregateRow)
+      result.push(aggregateRow)
+    }
+
+    aggregateRow.children.push(channel)
+    aggregateRow.used_quota += channel.used_quota || 0
+    if (aggregateRow.aggregate_balance_mode === 'shared') {
+      if ((channel.balance || 0) > aggregateRow.balance) {
+        aggregateRow.balance = channel.balance || 0
+      }
+    } else {
+      aggregateRow.balance += channel.balance || 0
+    }
+    const childCount = aggregateRow.children.length
+    aggregateRow.response_time =
+      (aggregateRow.response_time * (childCount - 1) +
+        (channel.response_time || 0)) /
+      childCount
+    if (aggregateRow.priority === -1) {
+      aggregateRow.priority = channel.priority
+    } else if (aggregateRow.priority !== channel.priority) {
+      aggregateRow.priority = null
+    }
+    if (aggregateRow.weight === -1) {
+      aggregateRow.weight = channel.weight
+    } else if (aggregateRow.weight !== channel.weight) {
+      aggregateRow.weight = null
+    }
+    if (isChannelEffectivelyEnabled(channel)) {
+      aggregateRow.active_count += 1
+      aggregateRow.status = 1
+    } else {
+      if (
+        channel.status === 3 ||
+        channel.effective_status === 'auto_disabled' ||
+        channel.effective_status === 'quota_cooldown'
+      ) {
+        aggregateRow.auto_disabled_count += 1
+      } else if (
+        channel.status === 2 ||
+        channel.effective_status === 'manual_disabled'
+      ) {
+        aggregateRow.manual_disabled_count += 1
+      }
+      if (aggregateRow.status === undefined) {
+        aggregateRow.status = channel.status
+      }
+    }
+
+    const groups = new Set(
+      aggregateRow.group
+        .split(',')
+        .map((value) => value.trim())
+        .filter(Boolean)
+    )
+    for (const group of channel.group.split(',').map((value) => value.trim())) {
+      if (group) groups.add(group)
+    }
+    aggregateRow.group = [...groups].join(',')
+
+    const models = new Set(
+      aggregateRow.models
+        .split(',')
+        .map((value) => value.trim())
+        .filter(Boolean)
+    )
+    for (const model of channel.models
+      .split(',')
+      .map((value) => value.trim())) {
+      if (model) models.add(model)
+    }
+    aggregateRow.models = [...models].join(',')
+  }
+
+  return result
+}
+
+/**
+ * Aggregate channels by tag for tag mode display.
  * Converts flat array into tree structure grouped by tag
  */
 export function aggregateChannelsByTag(
@@ -661,6 +848,7 @@ export function aggregateChannelsByTag(
         created_time: 0,
         balance_updated_time: 0,
         models: '',
+        row_kind: 'tag',
         children: [],
       } as TagRow
       tagMap.set(tag, tagRow)
@@ -712,7 +900,7 @@ export function aggregateChannelsByTag(
     }
 
     // Aggregate status (enabled if any child is enabled)
-    if (channel.status === 1) {
+    if (isChannelEffectivelyEnabled(channel)) {
       tagRow.status = 1
     } else if (tagRow.status === undefined) {
       tagRow.status = channel.status

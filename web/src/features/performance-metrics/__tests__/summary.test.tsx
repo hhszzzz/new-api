@@ -86,7 +86,7 @@ const groups = [
 ]
 
 function renderModelDetails() {
-  client.setQueryData(['perf-metrics', 'test-model'], {
+  client.setQueryData(['pricing-group-performance', null, null, 'test-model'], {
     success: true,
     data: {
       model_name: 'test-model',
@@ -108,6 +108,29 @@ function renderModelDetails() {
   return render(
     <QueryClientProvider client={client}>
       <ModelDetailsPerformance
+        generatedAt={windowEnd}
+        status={{
+          model_name: 'test-model',
+          vendor: '',
+          icon: '',
+          request_count: 101,
+          success_count: 100,
+          status: 'degraded',
+          ...summary,
+          avg_ttft_ms: 100,
+          cache_hit_rate: null,
+          timeline: [
+            {
+              ts: windowStart,
+              status: 'degraded',
+              request_count: 101,
+              success_count: 100,
+              ...summary,
+              avg_ttft_ms: 100,
+              cache_hit_rate: null,
+            },
+          ],
+        }}
         model={{
           id: 1,
           model_name: 'test-model',
@@ -158,14 +181,39 @@ describe('server performance summaries', () => {
     expect(screen.getByText('1 incidents in the last 24 hours')).toBeVisible()
   })
 
-  it('feeds the uptime chart from the backend series rather than group averages', async () => {
+  it('feeds the latency chart from the status snapshot rather than group averages', async () => {
     renderModelDetails()
     await waitFor(() => expect(chart).toHaveBeenCalled())
     const specs = chart.mock.calls.map(([props]) => props.spec)
-    const uptime = specs.find((value) => value.data[0].id === 'uptime')
-    const uptimeValues = uptime?.data[0].values.map((value) => value.uptime)
-    expect(uptimeValues).toContain(99.01)
-    expect(uptimeValues).not.toContain(50)
+    const values = specs.flatMap((value) =>
+      value.data.flatMap((data) => data.values)
+    )
+    expect(values).toEqual(
+      expect.arrayContaining([expect.objectContaining({ ttft: 100 })])
+    )
+    expect(values).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ ttft: 50 })])
+    )
+  })
+
+  it('feeds availability from observed status buckets and leaves missing hours out', async () => {
+    renderModelDetails()
+    await waitFor(() => {
+      expect(
+        chart.mock.calls.some(([props]) => props.spec.data[0]?.id === 'uptime')
+      ).toBe(true)
+    })
+
+    expect(screen.getByText('Availability (last 24h)')).toBeVisible()
+
+    const uptimeSpec = chart.mock.calls
+      .map(([props]) => props.spec)
+      .find((spec) => spec.data[0]?.id === 'uptime')
+    expect(uptimeSpec).toBeDefined()
+    expect(uptimeSpec?.data[0]?.values).toEqual([
+      expect.objectContaining({ uptime: 99.01, incidents: 1 }),
+      expect.objectContaining({ uptime: 99.01, incidents: 1 }),
+    ])
   })
 
   it('shows each group success rate in its own sparkline label', () => {

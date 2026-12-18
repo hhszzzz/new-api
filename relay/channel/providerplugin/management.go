@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 )
 
@@ -97,6 +97,9 @@ func FetchModelList(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *re
 		a.useTarget(step.Path, step.URL)
 		requestURL, header, err := a.Adaptor.BuildModelListRequest(info)
 		if err != nil {
+			return nil, err
+		}
+		if err = jsplugin.ValidateRequestURL(requestURL, info.ChannelBaseUrl, plugin.Meta.AllowedHosts); err != nil {
 			return nil, err
 		}
 		resp, err := a.sendManagement(ctx, info, requestURL, header, step, client)

@@ -24,10 +24,12 @@ import {
   serializeSidebarModulesAdmin,
 } from '../maintenance/config'
 import { HeaderNavigationSection } from '../maintenance/header-navigation-section'
+import { ModelRadarSection } from '../maintenance/model-radar-section'
 import { NoticeSection } from '../maintenance/notice-section'
 import { SidebarModulesSection } from '../maintenance/sidebar-modules-section'
 import type { SiteSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { SiteClosureSection } from './site-closure-section'
 
 const SITE_SECTIONS = [
   {
@@ -62,6 +64,24 @@ const SITE_SECTIONS = [
     ),
   },
   {
+    id: 'site-closure',
+    titleKey: 'Site Closure',
+    build: (settings: SiteSettings) => (
+      <SiteClosureSection
+        defaultValues={{
+          site_closure: {
+            web_closed: settings['site_closure.web_closed'] ?? false,
+            api_paused: settings['site_closure.api_paused'] ?? false,
+            title: settings['site_closure.title'] ?? '',
+            message: settings['site_closure.message'] ?? '',
+            expected_recovery_at:
+              settings['site_closure.expected_recovery_at'] ?? 0,
+          },
+        }}
+      />
+    ),
+  },
+  {
     id: 'header-navigation',
     titleKey: 'Header navigation',
     build: (settings: SiteSettings) => {
@@ -74,6 +94,13 @@ const SITE_SECTIONS = [
         />
       )
     },
+  },
+  {
+    id: 'model-radar',
+    titleKey: 'Model Radar',
+    build: (settings: SiteSettings) => (
+      <ModelRadarSection initialSerialized={settings.ModelRadarSettings} />
+    ),
   },
   {
     id: 'sidebar-modules',

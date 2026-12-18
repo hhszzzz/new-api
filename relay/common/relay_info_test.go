@@ -3,6 +3,9 @@ package common
 import (
 	"context"
 	"encoding/json"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	hosttypes "github.com/QuantumNous/new-api/types"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -16,6 +19,34 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSameBillingFieldsDoesNotAllowRequestPluginsToRaiseOutputTokenCaps(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		before  string
+		after   string
+		wantErr bool
+	}{
+		{name: "OpenAI chat cap raised", before: `{"max_tokens":128}`, after: `{"max_tokens":256}`, wantErr: true},
+		{name: "Responses cap raised from absent", before: `{"model":"m"}`, after: `{"model":"m","max_output_tokens":256}`, wantErr: true},
+		{name: "Gemini cap raised", before: `{"generationConfig":{"maxOutputTokens":128}}`, after: `{"generationConfig":{"maxOutputTokens":256}}`, wantErr: true},
+		{name: "audio generation cap raised", before: `{"max_new_tokens":128}`, after: `{"max_new_tokens":256}`, wantErr: true},
+		{name: "unrelated larger cap does not hide a raise", before: `{"max_tokens":128,"options":{"num_predict":2048}}`, after: `{"max_tokens":256,"options":{"num_predict":2048}}`, wantErr: true},
+		{name: "unrelated larger cap does not hide a removal", before: `{"max_tokens":128,"options":{"num_predict":2048}}`, after: `{"options":{"num_predict":2048}}`, wantErr: true},
+		{name: "cap can be lowered beside a larger unrelated cap", before: `{"max_tokens":128,"options":{"num_predict":2048}}`, after: `{"max_tokens":64,"options":{"num_predict":2048}}`},
+		{name: "lowering cap is safe", before: `{"max_completion_tokens":256}`, after: `{"max_completion_tokens":128}`},
+		{name: "unchanged cap is safe", before: `{"max_tokens_to_sample":128}`, after: `{"max_tokens_to_sample":128}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := SameBillingFields([]byte(test.before), []byte(test.after))
+			if test.wantErr {
+				require.ErrorContains(t, err, "maximum output-token limit")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
 
 func TestRelayInfoGetFinalRequestRelayFormatPrefersExplicitFinal(t *testing.T) {
 	info := &RelayInfo{
@@ -47,6 +78,74 @@ func TestRelayInfoGetFinalRequestRelayFormatFallsBackToRelayFormat(t *testing.T)
 func TestRelayInfoGetFinalRequestRelayFormatNilReceiver(t *testing.T) {
 	var info *RelayInfo
 	require.Equal(t, types.RelayFormat(""), info.GetFinalRequestRelayFormat())
+}
+
+func TestInitChannelMetaResetsAttemptScopedProtocolState(t *testing.T) {
+	stream := true
+	request := &dto.OpenAIResponsesRequest{
+		Model:  "public-model",
+		Stream: &stream,
+		Tools:  []byte(`[{"type":"web_search_preview","search_context_size":"high"}]`),
+	}
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+	info := GenRelayInfoResponses(ctx, request)
+	info.InitRequestConversionChain()
+	info.InitChannelMeta(ctx)
+	info.AppendRequestConversion(types.RelayFormatClaude)
+	info.FinalRequestRelayFormat = types.RelayFormatClaude
+	info.StreamStatus = NewStreamStatus()
+	info.SendResponseCount = 4
+	info.ReceivedResponseCount = 5
+	info.ShouldIncludeUsage = true
+	info.DisablePing = true
+	info.RuntimeHeadersOverride = map[string]interface{}{"x-test": "stale"}
+	info.UseRuntimeHeadersOverride = true
+	info.ParamOverrideAudit = []string{"stale"}
+	info.ReasoningEffort = "high"
+	info.ClaudeConvertInfo = &ClaudeConvertInfo{Done: true, Index: 9}
+	info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolWebSearchPreview].CallCount = 2
+	info.ResponsesUsageInfo.BuiltInTools["stale_function"] = &BuildInToolInfo{ToolName: "stale_function", CallCount: 1}
+
+	info.InitChannelMeta(ctx)
+
+	assert.Equal(t, []types.RelayFormat{types.RelayFormatOpenAIResponses}, info.RequestConversionChain)
+	assert.Empty(t, info.FinalRequestRelayFormat)
+	assert.Nil(t, info.StreamStatus)
+	assert.Zero(t, info.SendResponseCount)
+	assert.Zero(t, info.ReceivedResponseCount)
+	assert.False(t, info.ShouldIncludeUsage)
+	assert.False(t, info.DisablePing)
+	assert.Nil(t, info.RuntimeHeadersOverride)
+	assert.False(t, info.UseRuntimeHeadersOverride)
+	assert.Nil(t, info.ParamOverrideAudit)
+	assert.Empty(t, info.ReasoningEffort)
+	assert.True(t, info.IsStream)
+	assert.Nil(t, info.ClaudeConvertInfo)
+	require.NotNil(t, info.ResponsesUsageInfo)
+	assert.Zero(t, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolWebSearchPreview].CallCount)
+	assert.Equal(t, "high", info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolWebSearchPreview].SearchContextSize)
+	assert.NotContains(t, info.ResponsesUsageInfo.BuiltInTools, "stale_function")
+}
+
+func TestInitChannelMetaRecreatesClaudeStreamConversionState(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := GenRelayInfoClaude(ctx, &dto.ClaudeRequest{Model: "claude-test"})
+	stale := info.ClaudeConvertInfo
+	stale.Done = true
+	stale.Index = 7
+
+	info.InitChannelMeta(ctx)
+
+	require.NotNil(t, info.ClaudeConvertInfo)
+	assert.NotSame(t, stale, info.ClaudeConvertInfo)
+	assert.Equal(t, LastMessageTypeNone, info.ClaudeConvertInfo.LastMessagesType)
+	assert.False(t, info.ClaudeConvertInfo.Done)
+	assert.Zero(t, info.ClaudeConvertInfo.Index)
 }
 
 func TestRelayInfoMetaTypedNilReceiver(t *testing.T) {
@@ -91,17 +190,31 @@ func TestRelayInfoMetaTypedNilReceiver(t *testing.T) {
 	assert.NotNil(t, firstOptions.PreserveEffortTail)
 }
 
-func TestRelayInfoResponsesToolStateRoundTrip(t *testing.T) {
-	info := &RelayInfo{}
-	state := &convmeta.ResponsesToolState{CustomToolNames: map[string]struct{}{"exec": {}}}
+func TestRelayInfoConvOptionsUsesCCSwitchReasoningVendorHints(t *testing.T) {
+	tests := []struct {
+		name        string
+		channelType int
+		model       string
+		baseURL     string
+		want        bool
+	}{
+		{name: "generic strict chat", channelType: constant.ChannelTypeOpenAI, model: "openpangu-2.0-flash", baseURL: "https://example.test/v1", want: false},
+		{name: "deepseek channel", channelType: constant.ChannelTypeDeepSeek, model: "provider-alias", want: true},
+		{name: "kimi model through openrouter", channelType: constant.ChannelTypeOpenRouter, model: "moonshotai/kimi-k2-thinking", baseURL: "https://openrouter.ai/api/v1", want: true},
+		{name: "mimo endpoint", channelType: constant.ChannelTypeOpenAI, model: "provider-alias", baseURL: "https://api.xiaomimimo.com/v1", want: true},
+	}
 
-	info.SetResponsesToolState(state)
-	assert.Same(t, state, info.ResponsesToolState())
-	assert.True(t, convmeta.ResponsesToolStateOf(info).IsCustomTool("exec"))
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			info := &RelayInfo{ChannelMeta: &ChannelMeta{
+				ChannelType:       test.channelType,
+				ChannelBaseUrl:    test.baseURL,
+				UpstreamModelName: test.model,
+			}}
 
-	info.SetResponsesToolState(nil)
-	assert.Nil(t, info.ResponsesToolState())
-	assert.False(t, convmeta.ResponsesToolStateOf(info).IsCustomTool("exec"))
+			assert.Equal(t, test.want, info.ConvOptions().PreserveChatReasoningContent)
+		})
+	}
 }
 
 func TestGenRelayInfoCapturesRequestReasoningEffort(t *testing.T) {
@@ -232,8 +345,8 @@ func TestInitChannelMetaRestoresRequestReasoningEffortForRetry(t *testing.T) {
 
 func TestInitChannelMetaAppliesAdvancedCustomRoutePassThrough(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	advancedCustom := &dto.AdvancedCustomConfig{
-		Routes: []dto.AdvancedCustomRoute{
+	advancedCustom := &hostdto.AdvancedCustomConfig{
+		Routes: []hostdto.AdvancedCustomRoute{
 			{
 				IncomingPath:           "/v1/chat/completions",
 				UpstreamPath:           "/v1/chat/completions",
@@ -252,7 +365,7 @@ func TestInitChannelMetaAppliesAdvancedCustomRoutePassThrough(t *testing.T) {
 	tests := []struct {
 		name            string
 		channelType     int
-		channelSetting  dto.ChannelSettings
+		channelSetting  hostdto.ChannelSettings
 		model           string
 		wantPassThrough bool
 		wantEffort      string
@@ -274,7 +387,7 @@ func TestInitChannelMetaAppliesAdvancedCustomRoutePassThrough(t *testing.T) {
 		{
 			name:            "channel-level pass-through still applies to converter route",
 			channelType:     constant.ChannelTypeAdvancedCustom,
-			channelSetting:  dto.ChannelSettings{PassThroughBodyEnabled: true},
+			channelSetting:  hostdto.ChannelSettings{PassThroughBodyEnabled: true},
 			model:           "other-model",
 			wantPassThrough: true,
 			wantEffort:      "",
@@ -295,7 +408,7 @@ func TestInitChannelMetaAppliesAdvancedCustomRoutePassThrough(t *testing.T) {
 			ctx.Set("original_model", tt.model)
 			common.SetContextKey(ctx, constant.ContextKeyChannelType, tt.channelType)
 			common.SetContextKey(ctx, constant.ContextKeyChannelSetting, tt.channelSetting)
-			common.SetContextKey(ctx, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AdvancedCustom: advancedCustom})
+			common.SetContextKey(ctx, constant.ContextKeyChannelOtherSetting, hostdto.ChannelOtherSettings{AdvancedCustom: advancedCustom})
 
 			info, err := GenRelayInfo(ctx, types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: tt.model, ReasoningEffort: "high"}, nil)
 			require.NoError(t, err)
@@ -346,7 +459,7 @@ func TestInitChannelMetaResetsPerAttemptStreamStateAndPreservesRequestState(t *t
 	info.SendResponseCount = 3
 	info.ClaudeToChatStreamState = claudeState
 	info.ChatToGeminiStreamState = geminiState
-	info.LastError = types.NewError(assert.AnError, types.ErrorCodeBadResponseBody)
+	info.LastError = hosttypes.NewError(assert.AnError, hosttypes.ErrorCodeBadResponseBody)
 	info.StreamStatus = NewStreamStatus()
 	info.StreamStatus.RecordError("attempt 1 soft error")
 	info.RecordConversionDiagnostics(context.Background(), []types.ConversionDiagnostic{{

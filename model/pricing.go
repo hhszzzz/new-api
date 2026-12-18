@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -8,9 +9,9 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -68,12 +69,17 @@ var (
 	vendorsList          []PricingVendor
 	supportedEndpointMap map[string]common.EndpointInfo
 	lastGetPricingTime   time.Time
-	updatePricingLock    sync.Mutex
+	pricingCacheValid    bool
+	updatePricingLock    sync.RWMutex
 
 	// 缓存映射：模型名 -> 启用分组 / 计费类型
 	modelEnableGroups     = make(map[string][]string)
 	modelQuotaTypeMap     = make(map[string]int)
 	modelEnableGroupsLock = sync.RWMutex{}
+
+	// 缓存映射：模型名 -> 声明的上下文上限（models.context_limit）
+	modelContextLimits     = make(map[string]int)
+	modelContextLimitsLock = sync.RWMutex{}
 )
 
 var (
@@ -81,51 +87,164 @@ var (
 	modelSupportEndpointsLock = sync.RWMutex{}
 )
 
-func GetPricing() []Pricing {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		updatePricingLock.Lock()
-		defer updatePricingLock.Unlock()
-		// Double check after acquiring the lock
-		if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-			modelSupportEndpointsLock.Lock()
-			defer modelSupportEndpointsLock.Unlock()
-			updatePricing()
+func pricingCacheFreshLocked() bool {
+	return pricingCacheValid && time.Since(lastGetPricingTime) <= time.Minute
+}
+
+func ensurePricingCache() bool {
+	updatePricingLock.RLock()
+	cacheFresh := pricingCacheFreshLocked()
+	updatePricingLock.RUnlock()
+	if cacheFresh {
+		return true
+	}
+
+	updatePricingLock.Lock()
+	defer updatePricingLock.Unlock()
+	if pricingCacheFreshLocked() {
+		return true
+	}
+
+	modelSupportEndpointsLock.Lock()
+	updated := updatePricing()
+	modelSupportEndpointsLock.Unlock()
+	return updated
+}
+
+func clonePricingList(pricing []Pricing) []Pricing {
+	cloned := make([]Pricing, len(pricing))
+	for i := range pricing {
+		cloned[i] = pricing[i]
+		cloned[i].EnableGroup = make([]string, len(pricing[i].EnableGroup))
+		copy(cloned[i].EnableGroup, pricing[i].EnableGroup)
+		cloned[i].SupportedEndpointTypes = make([]constant.EndpointType, len(pricing[i].SupportedEndpointTypes))
+		copy(cloned[i].SupportedEndpointTypes, pricing[i].SupportedEndpointTypes)
+		cloned[i].BillingUsageSchema = jsplugin.CloneUsageSchema(pricing[i].BillingUsageSchema)
+		cloned[i].BillingUsageExamples = jsplugin.CloneUsageExamples(pricing[i].BillingUsageExamples)
+		if pricing[i].BillingPluginVariants != nil {
+			cloned[i].BillingPluginVariants = make([]PricingPluginVariant, len(pricing[i].BillingPluginVariants))
+			for variantIndex, variant := range pricing[i].BillingPluginVariants {
+				cloned[i].BillingPluginVariants[variantIndex] = variant
+				cloned[i].BillingPluginVariants[variantIndex].BillingUsageSchema = jsplugin.CloneUsageSchema(variant.BillingUsageSchema)
+				cloned[i].BillingPluginVariants[variantIndex].BillingUsageExamples = jsplugin.CloneUsageExamples(variant.BillingUsageExamples)
+			}
+		}
+		if pricing[i].CacheRatio != nil {
+			cloned[i].CacheRatio = common.GetPointer(*pricing[i].CacheRatio)
+		}
+		if pricing[i].CreateCacheRatio != nil {
+			cloned[i].CreateCacheRatio = common.GetPointer(*pricing[i].CreateCacheRatio)
+		}
+		if pricing[i].ImageRatio != nil {
+			cloned[i].ImageRatio = common.GetPointer(*pricing[i].ImageRatio)
+		}
+		if pricing[i].AudioRatio != nil {
+			cloned[i].AudioRatio = common.GetPointer(*pricing[i].AudioRatio)
+		}
+		if pricing[i].AudioCompletionRatio != nil {
+			cloned[i].AudioCompletionRatio = common.GetPointer(*pricing[i].AudioCompletionRatio)
 		}
 	}
-	return pricingMap
+	return cloned
+}
+
+func GetPricing() []Pricing {
+	for {
+		updatePricingLock.RLock()
+		if pricingCacheFreshLocked() {
+			pricing := clonePricingList(pricingMap)
+			updatePricingLock.RUnlock()
+			return pricing
+		}
+		updatePricingLock.RUnlock()
+
+		if ensurePricingCache() {
+			continue
+		}
+
+		updatePricingLock.RLock()
+		pricing := clonePricingList(pricingMap)
+		updatePricingLock.RUnlock()
+		return pricing
+	}
 }
 
 func InvalidatePricingCache() {
 	updatePricingLock.Lock()
 	defer updatePricingLock.Unlock()
+	modelSupportEndpointsLock.Lock()
+	defer modelSupportEndpointsLock.Unlock()
+	modelEnableGroupsLock.Lock()
+	defer modelEnableGroupsLock.Unlock()
+	modelContextLimitsLock.Lock()
+	defer modelContextLimitsLock.Unlock()
 
 	pricingMap = nil
 	vendorsList = nil
+	supportedEndpointMap = nil
 	lastGetPricingTime = time.Time{}
+	pricingCacheValid = false
+	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
+	modelEnableGroups = make(map[string][]string)
+	modelQuotaTypeMap = make(map[string]int)
+	modelContextLimits = make(map[string]int)
 }
 
 // GetVendors 返回当前定价接口使用到的供应商信息
 func GetVendors() []PricingVendor {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		// 保证先刷新一次
-		GetPricing()
+	for {
+		updatePricingLock.RLock()
+		if pricingCacheFreshLocked() {
+			vendors := make([]PricingVendor, len(vendorsList))
+			copy(vendors, vendorsList)
+			updatePricingLock.RUnlock()
+			return vendors
+		}
+		updatePricingLock.RUnlock()
+
+		if ensurePricingCache() {
+			continue
+		}
+
+		updatePricingLock.RLock()
+		vendors := make([]PricingVendor, len(vendorsList))
+		copy(vendors, vendorsList)
+		updatePricingLock.RUnlock()
+		return vendors
 	}
-	return vendorsList
 }
 
 func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
 	if model == "" {
 		return make([]constant.EndpointType, 0)
 	}
-	modelSupportEndpointsLock.RLock()
-	defer modelSupportEndpointsLock.RUnlock()
-	if endpoints, ok := modelSupportEndpointTypes[model]; ok {
+	for {
+		updatePricingLock.RLock()
+		if pricingCacheFreshLocked() {
+			modelSupportEndpointsLock.RLock()
+			endpoints := make([]constant.EndpointType, len(modelSupportEndpointTypes[model]))
+			copy(endpoints, modelSupportEndpointTypes[model])
+			modelSupportEndpointsLock.RUnlock()
+			updatePricingLock.RUnlock()
+			return endpoints
+		}
+		updatePricingLock.RUnlock()
+
+		if ensurePricingCache() {
+			continue
+		}
+
+		updatePricingLock.RLock()
+		modelSupportEndpointsLock.RLock()
+		endpoints := make([]constant.EndpointType, len(modelSupportEndpointTypes[model]))
+		copy(endpoints, modelSupportEndpointTypes[model])
+		modelSupportEndpointsLock.RUnlock()
+		updatePricingLock.RUnlock()
 		return endpoints
 	}
-	return make([]constant.EndpointType, 0)
 }
 
-func getPricingEndpointTypesForAbility(ability AbilityWithChannel, advancedCustomConfigs map[int]*dto.AdvancedCustomConfig) []constant.EndpointType {
+func getPricingEndpointTypesForAbility(ability AbilityWithChannel, advancedCustomConfigs map[int]*hostdto.AdvancedCustomConfig) []constant.EndpointType {
 	if !pricingUsesRelayRoutes(ability.ChannelType) {
 		return common.GetEndpointTypesByChannelType(ability.ChannelType, ability.Model)
 	}
@@ -154,7 +273,7 @@ func pricingUsesRelayRoutes(channelType int) bool {
 // The returned configs are pointers shared with the channel cache; they are
 // replaced wholesale on update and never mutated in place, so reading them after
 // RUnlock is safe.
-func loadPricingAdvancedCustomConfigs(enableAbilities []AbilityWithChannel) map[int]*dto.AdvancedCustomConfig {
+func loadPricingAdvancedCustomConfigs(enableAbilities []AbilityWithChannel) map[int]*hostdto.AdvancedCustomConfig {
 	channelIDs := make([]int, 0)
 	seen := make(map[int]struct{})
 	for _, ability := range enableAbilities {
@@ -171,7 +290,7 @@ func loadPricingAdvancedCustomConfigs(enableAbilities []AbilityWithChannel) map[
 		return nil
 	}
 
-	configs := make(map[int]*dto.AdvancedCustomConfig, len(channelIDs))
+	configs := make(map[int]*hostdto.AdvancedCustomConfig, len(channelIDs))
 	if common.MemoryCacheEnabled {
 		channelSyncLock.RLock()
 		defer channelSyncLock.RUnlock()
@@ -214,25 +333,42 @@ func appendPricingEndpoint(endpoints []string, endpoint string) []string {
 	return append(endpoints, endpoint)
 }
 
-func updatePricing() {
+func updatePricing() bool {
+	if DB == nil {
+		return false
+	}
 	//modelRatios := common.GetModelRatios()
 	enableAbilities, err := GetAllEnableAbilityWithChannels()
 	if err != nil {
-		common.SysLog(common.LogText("GetAllEnableAbilityWithChannels error: %v", err))
-		return
+		common.SysLog(fmt.Sprintf("GetAllEnableAbilityWithChannels error: %v", err))
+		return false
 	}
 	// 预加载模型元数据与供应商一次，避免循环查询
 	var allMeta []Model
-	_ = DB.Find(&allMeta).Error
+	if err := DB.Find(&allMeta).Error; err != nil {
+		common.SysLog(fmt.Sprintf("load pricing model metadata error: %v", err))
+		return false
+	}
 	names := make([]string, 0, len(enableAbilities))
 	for _, ability := range enableAbilities {
 		names = append(names, ability.Model)
 	}
 	metaMap := resolveModelMetadata(allMeta, names)
 
+	// 提取各模型声明的上下文上限，供 relay 入口快速查询
+	newContextLimits := make(map[string]int)
+	for name, meta := range metaMap {
+		if meta.ContextLimit > 0 {
+			newContextLimits[name] = meta.ContextLimit
+		}
+	}
+
 	// 预加载供应商
 	var vendors []Vendor
-	_ = DB.Find(&vendors).Error
+	if err := DB.Find(&vendors).Error; err != nil {
+		common.SysLog(fmt.Sprintf("load pricing vendors error: %v", err))
+		return false
+	}
 	vendorMap := make(map[int]*Vendor)
 	for i := range vendors {
 		vendorMap[vendors[i].Id] = &vendors[i]
@@ -362,10 +498,14 @@ func updatePricing() {
 	}
 
 	pricingMap = make([]Pricing, 0)
+	pricingSnapshot := ratio_setting.GetPricingSnapshot()
 	for model, groups := range modelGroupsMap {
+		// Set.Items() 遍历 map，顺序随机；固定按字典序输出，保证 API 与前端展示稳定
+		enableGroups := groups.Items()
+		slices.Sort(enableGroups)
 		pricing := Pricing{
 			ModelName:              model,
-			EnableGroup:            groups.Items(),
+			EnableGroup:            enableGroups,
 			SupportedEndpointTypes: modelSupportEndpointTypes[model],
 		}
 
@@ -380,31 +520,31 @@ func updatePricing() {
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
 		}
-		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
+		modelPrice, findPrice := pricingSnapshot.GetModelPrice(model, false)
 		if findPrice {
 			pricing.ModelPrice = modelPrice
 			pricing.QuotaType = 1
 		} else {
-			modelRatio, _, _ := ratio_setting.GetModelRatio(model)
+			modelRatio, _, _ := pricingSnapshot.GetModelRatio(model)
 			pricing.ModelRatio = modelRatio
-			pricing.CompletionRatio = ratio_setting.GetCompletionRatio(model)
+			pricing.CompletionRatio = pricingSnapshot.GetCompletionRatio(model)
 			pricing.QuotaType = 0
 		}
-		if cacheRatio, ok := ratio_setting.GetCacheRatio(model); ok {
+		if cacheRatio, ok := pricingSnapshot.GetCacheRatio(model); ok {
 			pricing.CacheRatio = &cacheRatio
 		}
-		if createCacheRatio, ok := ratio_setting.GetCreateCacheRatio(model); ok {
+		if createCacheRatio, ok := pricingSnapshot.GetCreateCacheRatio(model); ok {
 			pricing.CreateCacheRatio = &createCacheRatio
 		}
-		if imageRatio, ok := ratio_setting.GetImageRatio(model); ok {
+		if imageRatio, ok := pricingSnapshot.GetImageRatio(model); ok {
 			pricing.ImageRatio = &imageRatio
 		}
-		if ratio_setting.ContainsAudioRatio(model) {
-			audioRatio := ratio_setting.GetAudioRatio(model)
+		if pricingSnapshot.ContainsAudioRatio(model) {
+			audioRatio := pricingSnapshot.GetAudioRatio(model)
 			pricing.AudioRatio = &audioRatio
 		}
-		if ratio_setting.ContainsAudioCompletionRatio(model) {
-			audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(model)
+		if pricingSnapshot.ContainsAudioCompletionRatio(model) {
+			audioCompletionRatio := pricingSnapshot.GetAudioCompletionRatio(model)
 			pricing.AudioCompletionRatio = &audioCompletionRatio
 		}
 		if billingMode := billing_setting.GetBillingMode(model); billingMode == "tiered_expr" {
@@ -493,10 +633,43 @@ func updatePricing() {
 	}
 	modelEnableGroupsLock.Unlock()
 
+	modelContextLimitsLock.Lock()
+	modelContextLimits = newContextLimits
+	modelContextLimitsLock.Unlock()
+
 	lastGetPricingTime = time.Now()
+	pricingCacheValid = true
+	return true
 }
 
 // GetSupportedEndpointMap 返回全局端点到路径的映射
 func GetSupportedEndpointMap() map[string]common.EndpointInfo {
-	return supportedEndpointMap
+	for {
+		updatePricingLock.RLock()
+		if pricingCacheFreshLocked() {
+			modelSupportEndpointsLock.RLock()
+			cloned := make(map[string]common.EndpointInfo, len(supportedEndpointMap))
+			for endpoint, info := range supportedEndpointMap {
+				cloned[endpoint] = info
+			}
+			modelSupportEndpointsLock.RUnlock()
+			updatePricingLock.RUnlock()
+			return cloned
+		}
+		updatePricingLock.RUnlock()
+
+		if ensurePricingCache() {
+			continue
+		}
+
+		updatePricingLock.RLock()
+		modelSupportEndpointsLock.RLock()
+		cloned := make(map[string]common.EndpointInfo, len(supportedEndpointMap))
+		for endpoint, info := range supportedEndpointMap {
+			cloned[endpoint] = info
+		}
+		modelSupportEndpointsLock.RUnlock()
+		updatePricingLock.RUnlock()
+		return cloned
+	}
 }

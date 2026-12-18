@@ -22,16 +22,23 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
+	_ "github.com/QuantumNous/new-api/plugins"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
-	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -56,7 +63,7 @@ function run(ctx, req) {
       format: ctx.format, channel: ctx.channel || null, upstreamModel: ctx.upstreamModel || null,
       headers: req.headers || null, media: req.media || null}}]}]);
   }
-  const result = {action: "continue", effects, findings: [{rule: "r1", category: "test", count: 2}]};
+	const result = {action: "continue", effects, findings: c.noticeOnly ? [] : [{rule: "r1", category: "test", count: 2}]};
   if (c.notice) result.notice = c.notice;
   return result;
 }
@@ -86,9 +93,11 @@ func setupPlugins(t *testing.T, instances string) {
 
 func setInstances(t *testing.T, instances string) {
 	t.Helper()
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
 	t.Cleanup(func() {
-		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
 	})
 }
 
@@ -100,13 +109,23 @@ func newContext(body, group string) *gin.Context {
 	return c
 }
 
+func TestIngressRecordsNoticeWithoutOtherEffects(t *testing.T) {
+	setupPlugins(t, `[{"id":"notice","name":"Notice","plugin":"rp-stages","enabled":true,"global":true,"config":{"noticeOnly":true,"notice":{"en":"Request was normalized","zh":"请求已规范化"}}}]`)
+	c := newContext(`{"model":"gpt","messages":[]}`, "default")
+	_, _, record, apiErr := SubmitIngress(c, relaytypes.RelayFormatOpenAI, "gpt")
+	require.Nil(t, apiErr)
+	require.Len(t, record, 1)
+	assert.Equal(t, map[string]string{"en": "Request was normalized", "zh": "请求已规范化"}, map[string]string(record[0].Notice))
+	assert.Empty(t, record[0].Findings)
+}
+
 func newInfo(bound ...string) *relaycommon.RelayInfo {
 	return &relaycommon.RelayInfo{
 		OriginModelName: "gpt",
-		RelayFormat:     types.RelayFormatOpenAI,
+		RelayFormat:     relaytypes.RelayFormatOpenAI,
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelId: 7, ChannelType: 1, UpstreamModelName: "gpt-up",
-			ChannelSetting: dto.ChannelSettings{RequestPlugins: bound},
+			ChannelSetting: hostdto.ChannelSettings{RequestPlugins: bound},
 		},
 	}
 }
@@ -156,7 +175,7 @@ func TestOutboundEffectsAndAudit(t *testing.T) {
 		{"id":"seen","name":"Seen","plugin":"rp-stages","enabled":true,"config":{"echo":"outbound"}}
 	]`)
 	c := newContext(`{}`, "default")
-	_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	_, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
 	info := newInfo("seen")
 
@@ -190,20 +209,186 @@ func TestOutboundEffectsAndAudit(t *testing.T) {
 	assert.NotContains(t, string(record), "r1")
 }
 
+func TestOutboundHookFormatMatchesTheBodyProtocol(t *testing.T) {
+	tests := []struct {
+		name           string
+		finalFormat    relaytypes.RelayFormat
+		bodyFormat     relaytypes.RelayFormat
+		useExplicit    bool
+		wantBodyFormat string
+	}{
+		{name: "converted upstream body", finalFormat: relaytypes.RelayFormatClaude, wantBodyFormat: "claude"},
+		{name: "chat body before conversion", finalFormat: relaytypes.RelayFormatOpenAIResponses, bodyFormat: relaytypes.RelayFormatOpenAI, useExplicit: true, wantBodyFormat: "openai"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			setupPlugins(t, `[
+				{"id":"late","name":"Late","plugin":"rp-stages","enabled":true,"config":{"echo":"ingress"}},
+				{"id":"outbound","name":"Outbound","plugin":"rp-stages","enabled":true,"config":{"echo":"outbound"}}
+			]`)
+			c := newContext(`{"model":"gpt","messages":[]}`, "default")
+			_, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
+			require.Nil(t, apiErr)
+			info := newInfo("late", "outbound")
+			info.FinalRequestRelayFormat = test.finalFormat
+
+			var body []byte
+			if test.useExplicit {
+				body, apiErr = OutboundWithFormat(c, info, []byte(`{"model":"gpt-up","messages":[]}`), test.bodyFormat)
+			} else {
+				body, apiErr = Outbound(c, info, []byte(`{"model":"gpt-up","messages":[]}`))
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, test.wantBodyFormat, gjson.GetBytes(body, "echo_late.format").Str)
+			assert.Equal(t, test.wantBodyFormat, gjson.GetBytes(body, "echo_outbound.format").Str)
+		})
+	}
+}
+
+func TestOutboundPromptChangesAreReinspectedAtEgress(t *testing.T) {
+	previousAuditSetting := prompt_audit_setting.GetSetting()
+	t.Cleanup(func() { previousAuditSetting.PublishConfig() })
+	configured := previousAuditSetting
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.RecordAll = false
+	configured.ProbeBlockEnabled = false
+	configured.Endpoints = nil
+	configured.PublishConfig()
+
+	setupPlugins(t, `[{"id":"rewrite","name":"Rewrite","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"replace","path":"/messages/0/content","value":"rewritten prompt"}]}]}}}]`)
+	originalBody := []byte(`{"model":"gpt","messages":[{"role":"user","content":"original prompt"}]}`)
+	c := newContext(string(originalBody), "default")
+	originalSnapshot, err := service.PromptAuditSnapshotFromBody(relaytypes.RelayFormatOpenAI, c.Request.URL.Path, originalBody)
+	require.NoError(t, err)
+	_, apiErr := service.InspectPrompt(c, service.PromptAuditRequest{Snapshot: originalSnapshot, Protocol: string(relaytypes.RelayFormatOpenAI), Model: "gpt", Stage: "pre_distribution"})
+	require.Nil(t, apiErr)
+	common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+	_, _, apiErr = Ingress(c, relaytypes.RelayFormatOpenAI)
+	require.Nil(t, apiErr)
+	info := newInfo()
+	info.FinalRequestRelayFormat = relaytypes.RelayFormatOpenAI
+
+	upstreamBody, apiErr := Outbound(c, info, originalBody)
+	require.Nil(t, apiErr)
+	require.Equal(t, "rewritten prompt", gjson.GetBytes(upstreamBody, "messages.0.content").Str)
+	require.Nil(t, Egress(c, info, upstreamBody))
+
+	processedSnapshot, err := service.PromptAuditSnapshotFromBody(relaytypes.RelayFormatOpenAI, c.Request.URL.Path, upstreamBody)
+	require.NoError(t, err)
+	assert.False(t, service.PromptAuditSnapshotChanged(c, processedSnapshot), "the transformed text must become the next audit baseline")
+}
+
+func TestEgressReinspectsPromptChangedByChannelOverride(t *testing.T) {
+	previousAuditSetting := prompt_audit_setting.GetSetting()
+	previousWords := setting.SensitiveWordsToString()
+	previousEnabled, previousPromptEnabled := setting.CheckSensitiveEnabled, setting.CheckSensitiveOnPromptEnabled
+	t.Cleanup(func() {
+		previousAuditSetting.PublishConfig()
+		setting.SensitiveWordsFromString(previousWords)
+		setting.SetCheckSensitiveEnabled(previousEnabled)
+		setting.SetCheckSensitiveOnPromptEnabled(previousPromptEnabled)
+	})
+	setting.SensitiveWordsFromString("blocked-marker")
+	setting.SetCheckSensitiveEnabled(true)
+	setting.SetCheckSensitiveOnPromptEnabled(true)
+	configured := previousAuditSetting
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.RecordAll = false
+	configured.ProbeBlockEnabled = false
+	configured.Endpoints = nil
+	configured.ScopePolicies = map[relaydto.PromptAuditScope]prompt_audit_setting.ScopePolicy{
+		relaydto.PromptScopeUser: {LibraryIDs: []string{prompt_audit_setting.ManualWordlistID}},
+	}
+	configured.PublishConfig()
+	setupPlugins(t, `[]`)
+
+	originalBody := []byte(`{"model":"gpt","messages":[{"role":"user","content":"safe prompt"}]}`)
+	c := newContext(string(originalBody), "default")
+	originalSnapshot, err := service.PromptAuditSnapshotFromBody(relaytypes.RelayFormatOpenAI, c.Request.URL.Path, originalBody)
+	require.NoError(t, err)
+	result, apiErr := service.InspectPrompt(c, service.PromptAuditRequest{Snapshot: originalSnapshot, Protocol: string(relaytypes.RelayFormatOpenAI), Model: "gpt", Stage: "pre_distribution"})
+	require.Nil(t, apiErr)
+	assert.False(t, result.Blocked)
+	common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+
+	info := newInfo()
+	info.ChannelMeta.ParamOverride = map[string]any{"operations": []any{
+		map[string]any{"mode": "set", "path": "messages.0.content", "value": "blocked-marker"},
+	}}
+	finalBody, err := relaycommon.ApplyParamOverrideWithRelayInfo(originalBody, info)
+	require.NoError(t, err)
+	assert.Equal(t, "blocked-marker", gjson.GetBytes(finalBody, "messages.0.content").Str)
+
+	apiErr = Egress(c, info, finalBody)
+	require.NotNil(t, apiErr, "the prompt actually sent upstream must pass through the input gate")
+	assert.Equal(t, types.ErrorCodeSensitiveWordsDetected, apiErr.GetErrorCode())
+}
+
+func TestOutboundPreservesTieredBillingRequestParams(t *testing.T) {
+	t.Run("blocks a changed expression parameter", func(t *testing.T) {
+		setupPlugins(t, `[{"id":"priced","name":"Priced","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"replace","path":"/fast","value":true}]}]}}}]`)
+		c := newContext(`{"model":"gpt","fast":false}`, "default")
+		info := newInfo()
+		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{ExprString: `p * (param("fast") == true ? 2 : 1)`}
+		c.Set(planContextKey, NewPlan())
+
+		_, apiErr := Outbound(c, info, []byte(`{"model":"gpt","fast":false}`))
+		require.NotNil(t, apiErr)
+		assert.Equal(t, types.ErrorCodeRequestPluginFailed, apiErr.GetErrorCode())
+	})
+
+	t.Run("allows a change outside the expression parameter", func(t *testing.T) {
+		setupPlugins(t, `[{"id":"redact","name":"Redact","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"replace","path":"/messages/0/content","value":"[redacted]"}]}]}}}]`)
+		c := newContext(`{"model":"gpt","messages":[{"content":"secret"}]}`, "default")
+		info := newInfo()
+		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{ExprString: `p * (param("messages.#") > 20 ? 1.2 : 1)`}
+		c.Set(planContextKey, NewPlan())
+
+		body, apiErr := Outbound(c, info, []byte(`{"model":"gpt","messages":[{"content":"secret"}]}`))
+		require.Nil(t, apiErr)
+		assert.Equal(t, "[redacted]", gjson.GetBytes(body, "messages.0.content").Str)
+	})
+
+	t.Run("blocks a changed expression header", func(t *testing.T) {
+		setupPlugins(t, `[{"id":"priced-header","name":"Priced header","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"outbound":[{"type":"header.patch","set":{"X-Boost":"true"}}]}}}]`)
+		c := newContext(`{"model":"gpt"}`, "default")
+		info := newInfo()
+		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{ExprString: `p * (header("x-boost") == "true" ? 2 : 1)`}
+		c.Set(planContextKey, NewPlan())
+
+		_, apiErr := Outbound(c, info, []byte(`{"model":"gpt"}`))
+		require.NotNil(t, apiErr)
+		assert.Equal(t, types.ErrorCodeRequestPluginFailed, apiErr.GetErrorCode())
+	})
+
+	t.Run("blocks whitespace around a billing header name", func(t *testing.T) {
+		setupPlugins(t, `[{"id":"priced-header","name":"Priced header","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"outbound":[{"type":"header.patch","set":{" X-Boost ":"true"}}]}}}]`)
+		c := newContext(`{"model":"gpt"}`, "default")
+		info := newInfo()
+		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{ExprString: `p * (header("x-boost") == "true" ? 2 : 1)`}
+		c.Set(planContextKey, NewPlan())
+
+		_, apiErr := Outbound(c, info, []byte(`{"model":"gpt"}`))
+		require.NotNil(t, apiErr)
+		assert.Equal(t, types.ErrorCodeRequestPluginFailed, apiErr.GetErrorCode())
+	})
+}
+
 func TestStageGuardsAndFailures(t *testing.T) {
 	tests := map[string]struct {
 		stage  string
 		config string
 		class  string
 	}{
-		"ingress changes model":      {StageIngress, `{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"replace","path":"/model","value":"other"}]}]}}`, errorGuard},
-		"ingress changes stream":     {StageIngress, `{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"add","path":"/stream","value":true}]}]}}`, errorGuard},
-		"outbound changes billing":   {StageOutbound, `{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"add","path":"/n","value":4}]}]}}`, errorGuard},
-		"egress returns an effect":   {StageEgress, `{"effects":{"egress":[{"type":"json.patch","ops":[{"op":"add","path":"/x","value":1}]}]}}`, errorInvalidEffect},
-		"ingress returns a header":   {StageIngress, `{"effects":{"ingress":[{"type":"header.patch","set":{"X-A":"1"}}]}}`, errorInvalidEffect},
-		"media placeholder in patch": {StageOutbound, `{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"add","path":"/x","value":"[media:0]"}]}]}}`, errorInvalidEffect},
-		"hook throws":                {StageOutbound, `{"throw":"outbound"}`, jsplugin.TransformErrorThrow},
-		"hook runs out of memory":    {StageOutbound, `{"alloc":"outbound"}`, jsplugin.TransformErrorMemory},
+		"ingress changes model":                     {StageIngress, `{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"replace","path":"/model","value":"other"}]}]}}`, errorGuard},
+		"ingress changes stream":                    {StageIngress, `{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"add","path":"/stream","value":true}]}]}}`, errorGuard},
+		"outbound changes billing":                  {StageOutbound, `{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"add","path":"/n","value":4}]}]}}`, errorGuard},
+		"egress returns an effect":                  {StageEgress, `{"effects":{"egress":[{"type":"json.patch","ops":[{"op":"add","path":"/x","value":1}]}]}}`, errorInvalidEffect},
+		"ingress returns a header":                  {StageIngress, `{"effects":{"ingress":[{"type":"header.patch","set":{"X-A":"1"}}]}}`, errorInvalidEffect},
+		"media placeholder in patch":                {StageOutbound, `{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"add","path":"/x","value":"[media:0]"}]}]}}`, errorInvalidEffect},
+		"collision-safe media placeholder in patch": {StageOutbound, `{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"add","path":"/x","value":"[media:0:0123456789abcdef0123456789abcdef]"}]}]}}`, errorInvalidEffect},
+		"hook throws":                               {StageOutbound, `{"throw":"outbound"}`, jsplugin.TransformErrorThrow},
+		"hook runs out of memory":                   {StageOutbound, `{"alloc":"outbound"}`, jsplugin.TransformErrorMemory},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -292,7 +477,7 @@ func TestSettleAnswers(t *testing.T) {
 		setupPlugins(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true,"config":{"throw":"egress"}},
 			{"id":"late","name":"Late","plugin":"rp-stages","enabled":true}]`)
 		c := newContext(`{"model":"gpt"}`, "default")
-		_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+		_, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 		require.Nil(t, apiErr)
 		storage, err := common.GetBodyStorage(c)
 		require.NoError(t, err)
@@ -328,7 +513,7 @@ func TestUnreadableBodyAndMissingPlugin(t *testing.T) {
 	c.Request.Header.Set("Content-Type", "multipart/form-data; boundary=x")
 	c.Set("group", "default")
 
-	steps, record, apiErr := Ingress(c, types.RelayFormatOpenAIImage)
+	steps, record, apiErr := Ingress(c, relaytypes.RelayFormatOpenAIImage)
 	require.Nil(t, apiErr)
 	require.Len(t, steps, 1)
 	assert.Equal(t, relaycommon.RequestPluginStep{Instance: "rp", Name: "Rp", Plugin: "rp-stages", Version: "1.2.3", Stage: StageIngress, Action: "unchecked"}, steps[0])
@@ -361,7 +546,7 @@ func TestEmptyConfigurationChangesNothing(t *testing.T) {
 
 	body := `{"model":"gpt", "messages" : [ ]}`
 	c := newContext(body, "default")
-	steps, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	steps, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
 	assert.Nil(t, steps)
 	_, planned := c.Get(planContextKey)
@@ -383,7 +568,7 @@ func TestIngressWritesBackTheBody(t *testing.T) {
 		{"id":"late","name":"Late","plugin":"rp-stages","enabled":true,"config":{"echo":"ingress"}}
 	]`)
 	c := newContext(`{"model":"gpt","messages":[{"role":"user","content":"mail me at a@b.c"}]}`, "default")
-	steps, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	steps, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
 	require.Len(t, steps, 1)
 	storage, err := common.GetBodyStorage(c)
@@ -395,7 +580,7 @@ func TestIngressWritesBackTheBody(t *testing.T) {
 	// The bound instance's ingress hook runs late, on the upstream body of
 	// the attempt; the global one, which ran at ingress, does not run again.
 	info := newInfo("late")
-	info.FinalRequestRelayFormat = types.RelayFormatClaude
+	info.FinalRequestRelayFormat = relaytypes.RelayFormatClaude
 	body, apiErr := Outbound(c, info, []byte(`{"model":"gpt-up","messages":[]}`))
 	require.Nil(t, apiErr)
 	assert.JSONEq(t, `{"format":"claude","channel":{"id":7,"type":1},"upstreamModel":"gpt-up","headers":null,"media":null}`, gjson.GetBytes(body, "echo_late").Raw)
@@ -415,7 +600,7 @@ func TestPatchOverTheBodyLimit(t *testing.T) {
 	padding := strings.Repeat("a", 1<<20)
 	setupPlugins(t, `[{"id":"grow","name":"Grow","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"add","path":"/padding","value":"`+padding+`"}]}]}}}]`)
 	c := newContext(`{"model":"gpt","messages":[]}`, "default")
-	_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	_, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, apiErr.StatusCode)
 	assert.Equal(t, types.ErrorCodeReadRequestBodyFailed, apiErr.GetErrorCode())
@@ -424,7 +609,7 @@ func TestPatchOverTheBodyLimit(t *testing.T) {
 	// refused the same way and is not retried on another channel.
 	setupPlugins(t, `[{"id":"grow","name":"Grow","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"add","path":"/padding","value":"`+padding+`"}]}]}}}]`)
 	c = newContext(`{"model":"gpt","messages":[]}`, "default")
-	_, _, apiErr = Ingress(c, types.RelayFormatOpenAI)
+	_, _, apiErr = Ingress(c, relaytypes.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
 	_, apiErr = Outbound(c, newInfo(), []byte(`{"model":"gpt-up","messages":[]}`))
 	require.NotNil(t, apiErr)
@@ -438,7 +623,7 @@ func TestPatchOverTheBodyLimit(t *testing.T) {
 		copies[index] = `{"op":"copy","from":"","path":"/k` + strconv.Itoa(index) + `"}`
 	}
 	setupPlugins(t, `[{"id":"grow","name":"Grow","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[{"type":"json.patch","ops":[`+strings.Join(copies, ",")+`]}]}}}]`)
-	steps, _, apiErr := Ingress(newContext(`{"model":"gpt","messages":[]}`, "default"), types.RelayFormatOpenAI)
+	steps, _, apiErr := Ingress(newContext(`{"model":"gpt","messages":[]}`, "default"), relaytypes.RelayFormatOpenAI)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, apiErr.StatusCode)
 	assert.True(t, types.IsSkipRetryError(apiErr))
@@ -661,10 +846,11 @@ func TestPublicRecord(t *testing.T) {
 		{"op":"add","path":"tools","type":"array","length":2},
 		{"op":"add","path":"extra","type":"object","length":3},
 		{"op":"add","path":"messages[-]","type":"object","length":2},
-		{"op":"replace","path":"messages[0].content","value":"short text"}],
+		{"op":"replace","path":"messages[0].content","type":"string","length":10}],
 		"findings":[{"category":"test","count":2}],
 		"notice":{"en":"Personal data was hidden","zh":"已隐藏个人信息"}}]`, string(record))
-	// Old values and matched text never appear.
+	// Prompt text, old values and matched text never appear.
+	assert.NotContains(t, string(record), "short text")
 	assert.NotContains(t, string(record), "a@b.c")
 	assert.NotContains(t, string(record), `"v"`)
 }
@@ -876,7 +1062,7 @@ func TestReportSuccess(t *testing.T) {
 
 	started := time.Now().Add(-time.Second)
 	c, recorder := reportContext(t, `{"model":"gpt","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`, started)
-	steps, record, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	steps, record, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
 	info := newInfo("bad", "sink")
 	info.SetRequestPluginIngress(steps, record)
@@ -887,10 +1073,10 @@ func TestReportSuccess(t *testing.T) {
 	other.SetPublic("model_ratio", 1.5)
 	model.RecordConsumeLog(c, 5, model.RecordConsumeLogParams{PromptTokens: 10, CompletionTokens: 4, Quota: 1500, Other: other})
 	// The channel attempt brings the report instances: it starts the capture.
-	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{RequestPlugins: []string{"bad", "sink"}})
-	Reply(c, types.RelayFormatOpenAI, info)()
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, hostdto.ChannelSettings{RequestPlugins: []string{"bad", "sink"}})
+	Reply(c, relaytypes.RelayFormatOpenAI, info)()
 	c.JSON(http.StatusOK, gin.H{"id": "chatcmpl-1", "object": "chat.completion"})
-	Report(c, types.RelayFormatOpenAI, info, nil, nil)
+	Report(c, relaytypes.RelayFormatOpenAI, info, nil, nil)
 
 	request := receive(t, received)
 	assert.Equal(t, "/report", request.Path)
@@ -968,12 +1154,12 @@ func TestReportResponses(t *testing.T) {
 			setInstances(t, `[{"id":"sink","name":"Sink","plugin":"rp-net","enabled":true,"global":true,"config":`+string(config)+`}]`)
 			started := time.Now()
 			c, recorder := reportContext(t, `{"model":"gpt","input":"hello"}`, started)
-			_, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+			_, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 			require.Nil(t, apiErr)
 			info := newInfo()
 			info.StartTime, info.FirstResponseTime = started, started.Add(-time.Second)
 			tc.write(c)
-			Report(c, types.RelayFormatOpenAI, info, nil, tc.apiErr)
+			Report(c, relaytypes.RelayFormatOpenAI, info, nil, tc.apiErr)
 
 			assert.Equal(t, "/ingress", receive(t, received).Path)
 			sent := gjson.Parse(receive(t, received).Body)
@@ -1064,7 +1250,7 @@ func setupReplyPlugins(t *testing.T, instances string) {
 
 // replyContext is a relay request on path from user alice with token ci,
 // past its ingress stage.
-func replyContext(t *testing.T, path string, format types.RelayFormat) (*gin.Context, *httptest.ResponseRecorder) {
+func replyContext(t *testing.T, path string, format relaytypes.RelayFormat) (*gin.Context, *httptest.ResponseRecorder) {
 	t.Helper()
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -1081,7 +1267,7 @@ func replyContext(t *testing.T, path string, format types.RelayFormat) (*gin.Con
 	return c, recorder
 }
 
-func replyInfo(format types.RelayFormat, mode int) *relaycommon.RelayInfo {
+func replyInfo(format relaytypes.RelayFormat, mode int) *relaycommon.RelayInfo {
 	info := newInfo()
 	info.RelayFormat, info.RelayMode = format, mode
 	return info
@@ -1141,12 +1327,12 @@ func TestReplyLeavesThePathAloneWithoutReplyInstances(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		path   string
-		format types.RelayFormat
+		format relaytypes.RelayFormat
 		mode   int
 	}{
-		{"models do not match", "/v1/chat/completions", types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions},
-		{"endpoint not covered", "/v1/embeddings", types.RelayFormatOpenAI, relayconstant.RelayModeEmbeddings},
-		{"gemini count tokens", "/v1beta/models/gpt:countTokens", types.RelayFormatGemini, relayconstant.RelayModeGemini},
+		{"models do not match", "/v1/chat/completions", relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions},
+		{"endpoint not covered", "/v1/embeddings", relaytypes.RelayFormatOpenAI, relayconstant.RelayModeEmbeddings},
+		{"gemini count tokens", "/v1beta/models/gpt:countTokens", relaytypes.RelayFormatGemini, relayconstant.RelayModeGemini},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c, recorder := replyContext(t, test.path, test.format)
@@ -1169,10 +1355,10 @@ func TestReplyMasksNonStreamAnswers(t *testing.T) {
 		{"id":"first","name":"First","plugin":"rp-reply","enabled":true,"global":true,"models":["gpt"],"config":{"words":["alpha"]}},
 		{"id":"second","name":"Second","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["beta"],"stop":"alpha","who":true}}
 	]`)
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
+	c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
 	writer, parent := c.Writer, c.Request.Context()
-	info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
-	finish := Reply(c, types.RelayFormatOpenAI, info)
+	info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
 	assert.False(t, c.Writer == writer)
 	writeAnswer(c, chatAnswer("alpha and beta, alphabet"))
 	finish()
@@ -1205,9 +1391,9 @@ func TestReplyStopsNonStreamAnswers(t *testing.T) {
 		{"a forbidden answer", "Not allowed (code: reply.blocked) (request id: req-1)", "policy"},
 		{"a blocked answer", "Response stopped by policy (code: reply.blocked) (request id: req-1)", "plain"},
 	} {
-		c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-		info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
-		finish := Reply(c, types.RelayFormatOpenAI, info)
+		c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+		info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+		finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
 		writeAnswer(c, chatAnswer(test.content))
 		finish()
 
@@ -1232,9 +1418,9 @@ func TestReplyFailures(t *testing.T) {
 		{"id":"broken","name":"Broken","plugin":"rp-reply","enabled":true,"global":true,"models":["broken"],"config":{"throw":true}}
 	]`)
 	// An optional plugin's failure skips its instance; the text passes on.
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
-	finish := Reply(c, types.RelayFormatOpenAI, info)
+	c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+	info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
 	writeAnswer(c, chatAnswer("alpha beta"))
 	finish()
 	assert.Equal(t, http.StatusOK, recorder.Code)
@@ -1246,10 +1432,10 @@ func TestReplyFailures(t *testing.T) {
 	assert.Equal(t, 1, info.RequestPluginRecord[0].Masked)
 
 	// Any other failure stops the answer.
-	c, recorder = replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	info = replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	c, recorder = replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+	info = replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
 	info.OriginModelName = "broken"
-	finish = Reply(c, types.RelayFormatOpenAI, info)
+	finish = Reply(c, relaytypes.RelayFormatOpenAI, info)
 	writeAnswer(c, chatAnswer("alpha beta"))
 	finish()
 	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
@@ -1274,9 +1460,9 @@ func TestReplyUnchecked(t *testing.T) {
 		{"not an answer", map[string]string{"Content-Type": "application/json"}, `["alpha"]`, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-			info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
-			finish := Reply(c, types.RelayFormatOpenAI, info)
+			c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+			info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+			finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
 			for name, value := range test.header {
 				c.Writer.Header().Set(name, value)
 			}
@@ -1291,9 +1477,9 @@ func TestReplyUnchecked(t *testing.T) {
 	}
 
 	// An error response is no answer: nothing runs and nothing is logged.
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
-	finish := Reply(c, types.RelayFormatOpenAI, info)
+	c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+	info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
 	c.JSON(http.StatusTooManyRequests, gin.H{"error": gin.H{"message": "alpha"}})
 	finish()
 	assert.Equal(t, http.StatusTooManyRequests, recorder.Code)
@@ -1302,14 +1488,58 @@ func TestReplyUnchecked(t *testing.T) {
 	assert.Empty(t, info.RequestPluginSteps)
 }
 
+func TestReplyMalformedNonStreamJSONIsUnchecked(t *testing.T) {
+	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["alpha"]}}]`)
+	c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+	info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
+	c.Writer.Header().Set("Content-Type", "application/json")
+	c.Writer.WriteHeader(http.StatusOK)
+	body := `{"choices":[{"message":{"content":"alpha"}},`
+	_, err := c.Writer.Write([]byte(body))
+	require.NoError(t, err)
+	finish()
+
+	assert.Equal(t, body, recorder.Body.String())
+	require.Len(t, info.RequestPluginRecord, 1)
+	assert.True(t, info.RequestPluginRecord[0].Unchecked)
+	assert.Equal(t, "unchecked", stepOf(t, info.RequestPluginSteps, "mask", StageReply).Action)
+}
+
+func TestReplyMalformedStreamEventsAreUnchecked(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		body string
+	}{
+		{name: "invalid event payload", body: "data: {not-json}\n\n"},
+		{name: "unfinished event", body: `data: {"choices":[{"delta":{"content":"alpha"}}]`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["alpha"]}}]`)
+			c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+			info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+			finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
+			c.Writer.Header().Set("Content-Type", "text/event-stream")
+			_, err := c.Writer.Write([]byte(test.body))
+			require.NoError(t, err)
+			finish()
+
+			assert.Equal(t, test.body, recorder.Body.String())
+			require.Len(t, info.RequestPluginRecord, 1)
+			assert.True(t, info.RequestPluginRecord[0].Unchecked)
+			assert.Equal(t, "unchecked", stepOf(t, info.RequestPluginSteps, "mask", StageReply).Action)
+		})
+	}
+}
+
 func TestReplyStreamHoldsTextAcrossChunks(t *testing.T) {
 	setupReplyPlugins(t, `[
 		{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["secret"],"hold":8}},
 		{"id":"more","name":"More","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["here"],"hold":4}}
 	]`)
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
-	finish := Reply(c, types.RelayFormatOpenAI, info)
+	c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+	info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	write := func(text string) { _, _ = c.Writer.Write([]byte(text)) }
 
@@ -1343,9 +1573,9 @@ func TestReplyStreamHoldsTextAcrossChunks(t *testing.T) {
 
 func TestReplyStreamCallsOnTheFirstText(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["secret"]}}]`)
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
-	finish := Reply(c, types.RelayFormatOpenAI, info)
+	c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+	info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	write := func(text string) { _, _ = c.Writer.Write([]byte(text)) }
 
@@ -1367,9 +1597,9 @@ func TestReplyStreamCallsOnTheFirstText(t *testing.T) {
 // the rest of the stream goes out as the handler writes it, unread.
 func TestReplyPassHandsTheStreamOver(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"off","name":"Off","plugin":"rp-reply","enabled":true,"global":true,"config":{"pass":true}}]`)
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
-	finish := Reply(c, types.RelayFormatOpenAI, info)
+	c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+	info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
 	writer := c.Writer.(*replyWriter)
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	var sent strings.Builder
@@ -1402,9 +1632,9 @@ func TestReplyPassHandsTheStreamOver(t *testing.T) {
 // events that repeat the whole text still match what the client got.
 func TestReplyPassAfterAMask(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["secret"],"hold":4,"passOn":"PASS"}}]`)
-	c, recorder := replyContext(t, "/v1/responses", types.RelayFormatOpenAIResponses)
-	info := replyInfo(types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses)
-	finish := Reply(c, types.RelayFormatOpenAIResponses, info)
+	c, recorder := replyContext(t, "/v1/responses", relaytypes.RelayFormatOpenAIResponses)
+	info := replyInfo(relaytypes.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses)
+	finish := Reply(c, relaytypes.RelayFormatOpenAIResponses, info)
 	writer := c.Writer.(*replyWriter)
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	deltas := []string{"my secret plan ", "then PASS and a tail long enough to call", " and the end"}
@@ -1467,9 +1697,9 @@ func TestReplyPassAfterAMask(t *testing.T) {
 
 func TestReplyStopsStreams(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"policy","name":"Policy","plugin":"rp-reply","enabled":true,"global":true,"config":{"stop":"forbidden"}}]`)
-	c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
-	info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
-	finish := Reply(c, types.RelayFormatOpenAI, info)
+	c, recorder := replyContext(t, "/v1/chat/completions", relaytypes.RelayFormatOpenAI)
+	info := replyInfo(relaytypes.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	finish := Reply(c, relaytypes.RelayFormatOpenAI, info)
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	write := func(text string) { _, _ = c.Writer.Write([]byte(text)) }
 	write(chatChunk("A harmless opening that is long enough to be checked. ", ""))
@@ -1492,11 +1722,74 @@ func TestReplyStopsStreams(t *testing.T) {
 	assert.Equal(t, &relaycommon.RequestPluginRejected{Code: "reply.blocked"}, info.RequestPluginRecord[0].Rejected)
 }
 
+func TestReplyStopsResponsesStreamsWithResponsesErrorEvent(t *testing.T) {
+	setupReplyPlugins(t, `[{"id":"policy","name":"Policy","plugin":"rp-reply","enabled":true,"global":true,"config":{"stop":"forbidden"}}]`)
+	c, recorder := replyContext(t, "/v1/responses", relaytypes.RelayFormatOpenAIResponses)
+	info := replyInfo(relaytypes.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses)
+	finish := Reply(c, relaytypes.RelayFormatOpenAIResponses, info)
+	c.Writer.Header().Set("Content-Type", "text/event-stream")
+	write := func(name, data string) {
+		_, _ = c.Writer.Write([]byte("event: " + name + "\ndata: " + data + "\n\n"))
+	}
+	write("response.created", `{"type":"response.created","sequence_number":7}`)
+	write("response.output_text.delta", `{"type":"response.output_text.delta","sequence_number":8,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"A harmless opening that is long enough to be checked."}`)
+	write("response.output_text.delta", `{"type":"response.output_text.delta","sequence_number":9,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"The forbidden part follows with more text so the hook checks it."}`)
+	finish()
+
+	body := recorder.Body.String()
+	assert.Contains(t, body, "event: error\ndata: ")
+	assert.NotContains(t, body, "forbidden")
+	data := sseData(body)
+	require.Len(t, data, 3)
+	assert.Equal(t, "response.created", gjson.Get(data[0], "type").Str)
+	assert.Equal(t, int64(7), gjson.Get(data[0], "sequence_number").Int())
+	assert.Equal(t, "error", gjson.Get(data[2], "type").Str)
+	assert.Equal(t, "response_rejected", gjson.Get(data[2], "code").Str)
+	assert.Equal(t, int64(9), gjson.Get(data[2], "sequence_number").Int())
+}
+
+func TestReplyResponsesFullTextEventsPreserveSequenceNumbers(t *testing.T) {
+	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["secret"]}}]`)
+	c, recorder := replyContext(t, "/v1/responses", relaytypes.RelayFormatOpenAIResponses)
+	info := replyInfo(relaytypes.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses)
+	finish := Reply(c, relaytypes.RelayFormatOpenAIResponses, info)
+	c.Writer.Header().Set("Content-Type", "text/event-stream")
+	write := func(name, data string) {
+		_, err := c.Writer.Write([]byte("event: " + name + "\ndata: " + data + "\n\n"))
+		require.NoError(t, err)
+	}
+	write("response.created", `{"type":"response.created","sequence_number":0}`)
+	write("response.output_item.done", `{"type":"response.output_item.done","sequence_number":1,"output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"a secret answer"}]}}`)
+	write("response.completed", `{"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"a secret answer"}]}]}}`)
+	finish()
+
+	data := sseData(recorder.Body.String())
+	require.Len(t, data, 3)
+	wantTypes := []string{"response.created", "response.output_item.done", "response.completed"}
+	for index, event := range data {
+		assert.Equal(t, wantTypes[index], gjson.Get(event, "type").Str)
+		assert.Equal(t, int64(index), gjson.Get(event, "sequence_number").Int())
+	}
+	assert.Equal(t, "a *** answer", gjson.Get(data[1], "item.content.0.text").Str)
+	assert.Equal(t, "a *** answer", gjson.Get(data[2], "response.output.0.content.0.text").Str)
+}
+
+func TestReplyResponsesGeneratedDeltaHasSequenceNumber(t *testing.T) {
+	writer := &replyWriter{format: relaytypes.RelayFormatOpenAIResponses}
+	output := &replyOutput{itemID: "msg_1", outputIndex: 0, contentIndex: 0}
+	first := sseData(string(writer.deltaEvent(output, "first")))
+	second := sseData(string(writer.deltaEvent(output, "second")))
+	require.Len(t, first, 1)
+	require.Len(t, second, 1)
+	assert.Equal(t, int64(0), gjson.Get(first[0], "sequence_number").Int())
+	assert.Equal(t, int64(1), gjson.Get(second[0], "sequence_number").Int())
+}
+
 func TestReplyRewritesResponsesFullTexts(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["secret"],"hold":2}}]`)
-	c, recorder := replyContext(t, "/v1/responses", types.RelayFormatOpenAIResponses)
-	info := replyInfo(types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses)
-	finish := Reply(c, types.RelayFormatOpenAIResponses, info)
+	c, recorder := replyContext(t, "/v1/responses", relaytypes.RelayFormatOpenAIResponses)
+	info := replyInfo(relaytypes.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses)
+	finish := Reply(c, relaytypes.RelayFormatOpenAIResponses, info)
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	text := "my secret plan is long enough to be checked at once"
 	part := `{"type":"output_text","text":"` + text + `","annotations":[]}`
@@ -1545,9 +1838,9 @@ func TestReplyRewritesResponsesFullTexts(t *testing.T) {
 
 func TestReplyClaudeStreamReleasesHeldTextBeforeTheBlockEnds(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["secret"],"hold":16}}]`)
-	c, recorder := replyContext(t, "/v1/messages", types.RelayFormatClaude)
-	info := replyInfo(types.RelayFormatClaude, relayconstant.RelayModeChatCompletions)
-	finish := Reply(c, types.RelayFormatClaude, info)
+	c, recorder := replyContext(t, "/v1/messages", relaytypes.RelayFormatClaude)
+	info := replyInfo(relaytypes.RelayFormatClaude, relayconstant.RelayModeChatCompletions)
+	finish := Reply(c, relaytypes.RelayFormatClaude, info)
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	for _, event := range [][2]string{
 		{"message_start", `{"type":"message_start","message":{"id":"msg_1","content":[]}}`},
@@ -1735,7 +2028,7 @@ func TestPlanScopeFollowsThePluginScope(t *testing.T) {
 	for channelType, runs := range map[int]bool{1: true, 14: false} {
 		c := newContext(`{"model":"claude"}`, "default")
 		common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude")
-		steps, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+		steps, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 		require.Nil(t, apiErr)
 		assert.Empty(t, steps, "the channel is not selected yet")
 		info := newInfo()
@@ -1778,14 +2071,14 @@ func TestStageContextCarriesUserAndToken(t *testing.T) {
 func TestReplyNonStreamFormats(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["alpha"]}}]`)
 	for _, test := range []struct {
-		format types.RelayFormat
+		format relaytypes.RelayFormat
 		path   string
 		mode   int
 		text   string
 	}{
-		{types.RelayFormatOpenAIResponses, "/v1/responses", relayconstant.RelayModeResponses, "output.0.content.0.text"},
-		{types.RelayFormatClaude, "/v1/messages", relayconstant.RelayModeChatCompletions, "content.0.text"},
-		{types.RelayFormatGemini, "/v1beta/models/gemini:generateContent", relayconstant.RelayModeGemini, "candidates.0.content.parts.0.text"},
+		{relaytypes.RelayFormatOpenAIResponses, "/v1/responses", relayconstant.RelayModeResponses, "output.0.content.0.text"},
+		{relaytypes.RelayFormatClaude, "/v1/messages", relayconstant.RelayModeChatCompletions, "content.0.text"},
+		{relaytypes.RelayFormatGemini, "/v1beta/models/gemini:generateContent", relayconstant.RelayModeGemini, "candidates.0.content.parts.0.text"},
 	} {
 		t.Run(string(test.format), func(t *testing.T) {
 			c, recorder := replyContext(t, test.path, test.format)
@@ -1801,9 +2094,9 @@ func TestReplyNonStreamFormats(t *testing.T) {
 
 func TestReplyGeminiStreamSkipsThoughts(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["alpha"]}}]`)
-	c, recorder := replyContext(t, "/v1beta/models/gemini:streamGenerateContent", types.RelayFormatGemini)
-	info := replyInfo(types.RelayFormatGemini, relayconstant.RelayModeGemini)
-	finish := Reply(c, types.RelayFormatGemini, info)
+	c, recorder := replyContext(t, "/v1beta/models/gemini:streamGenerateContent", relaytypes.RelayFormatGemini)
+	info := replyInfo(relaytypes.RelayFormatGemini, relayconstant.RelayModeGemini)
+	finish := Reply(c, relaytypes.RelayFormatGemini, info)
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	_, _ = c.Writer.Write([]byte(`data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"thinking about alpha","thought":true},{"text":"the alpha answer"}]}}]}` + "\n\n"))
 	_, _ = c.Writer.Write([]byte(`data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":" ends here"}]},"finishReason":"STOP"}]}` + "\n\n"))
@@ -1880,7 +2173,7 @@ func TestFormBodyIngress(t *testing.T) {
 
 	// The hooks read the text fields as an object; the file is left out.
 	setInstances(t, `[{"id":"show","name":"Show","plugin":"rp-form","enabled":true,"global":true,"config":{"show":true}}]`)
-	_, _, apiErr := Ingress(formContext(), types.RelayFormatOpenAIImage)
+	_, _, apiErr := Ingress(formContext(), relaytypes.RelayFormatOpenAIImage)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, `true openai_image {"model":"gpt-image-1","prompt":"call 555 now","tag":["one","two"]} (code: seen)`, apiErr.Err.Error())
 
@@ -1889,7 +2182,7 @@ func TestFormBodyIngress(t *testing.T) {
 	setInstances(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[{"type":"json.patch","ops":[
 		{"op":"replace","path":"/prompt","value":"call [phone]"},{"op":"replace","path":"/tag/1","value":"2"}]}]}}}]`)
 	c := formContext()
-	steps, record, apiErr := Ingress(c, types.RelayFormatOpenAIImage)
+	steps, record, apiErr := Ingress(c, relaytypes.RelayFormatOpenAIImage)
 	require.Nil(t, apiErr)
 	assert.Equal(t, "continue", steps[0].Action)
 	patched := storedBody(t, c)
@@ -1914,7 +2207,7 @@ func TestFormBodyIngress(t *testing.T) {
 	// A form no hook changed keeps its bytes.
 	setInstances(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true}]`)
 	c = formContext()
-	_, _, apiErr = Ingress(c, types.RelayFormatOpenAIImage)
+	_, _, apiErr = Ingress(c, relaytypes.RelayFormatOpenAIImage)
 	require.Nil(t, apiErr)
 	assert.Equal(t, raw, storedBody(t, c))
 
@@ -1928,12 +2221,22 @@ func TestFormBodyIngress(t *testing.T) {
 	} {
 		setInstances(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[{"type":"json.patch","ops":`+ops+`}]}}}]`)
 		c = formContext()
-		steps, _, apiErr = Ingress(c, types.RelayFormatOpenAIImage)
+		steps, _, apiErr = Ingress(c, relaytypes.RelayFormatOpenAIImage)
 		require.NotNil(t, apiErr, ops)
 		assert.Equal(t, types.ErrorCodeRequestPluginFailed, apiErr.GetErrorCode(), ops)
 		assert.Equal(t, errorInvalidEffect, steps[0].Error, ops)
 		assert.Equal(t, raw, storedBody(t, c), ops)
 	}
+}
+
+func TestFormFileBoundaryPrefixIsContent(t *testing.T) {
+	raw := []byte("--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nfirst\r\n--x-not-a-boundary\r\nlast\r\n--x--\r\n")
+	form, _, err := readForm("x", raw)
+	require.NoError(t, err)
+	require.Len(t, form.files, 1)
+	content, err := form.fileContent(form.files[0])
+	require.NoError(t, err)
+	assert.Equal(t, []byte("first\r\n--x-not-a-boundary\r\nlast"), content)
 }
 
 func TestTaskSubmissionStages(t *testing.T) {
@@ -1945,13 +2248,13 @@ func TestTaskSubmissionStages(t *testing.T) {
 	c := newContext(`{"model":"veo","prompt":"secret","duration":5}`, "default")
 	c.Request.URL.Path = "/v1/videos"
 
-	changed, steps, record, apiErr := SubmitIngress(c, types.RelayFormatTask, "veo")
+	changed, steps, record, apiErr := SubmitIngress(c, relaytypes.RelayFormatTask, "veo")
 	require.Nil(t, apiErr)
 	assert.True(t, changed)
 	assert.JSONEq(t, `{"model":"veo","prompt":"clean","duration":5}`, string(storedBody(t, c)))
 	info := newInfo("late")
 	info.OriginModelName = "veo"
-	info.RelayFormat = types.RelayFormatTask
+	info.RelayFormat = relaytypes.RelayFormatTask
 	info.SetRequestPluginIngress(steps, record)
 
 	// A late ingress runs on the client body before the attempt is priced,
@@ -1978,15 +2281,18 @@ func TestTaskSubmissionStages(t *testing.T) {
 	// returns its bytes.
 	setInstances(t, `[{"id":"final","name":"Final","plugin":"rp-form","enabled":true,"global":true}]`)
 	c = newContext(`{"model":"veo","prompt":"secret"}`, "default")
-	_, _, _, apiErr = SubmitIngress(c, types.RelayFormatOpenAIResponses, "veo")
+	_, _, _, apiErr = SubmitIngress(c, relaytypes.RelayFormatOpenAIResponses, "veo")
 	require.Nil(t, apiErr)
 	_, apiErr = TaskEgress(c, unbound, strings.NewReader(`{"input":"built"}`))
 	require.NotNil(t, apiErr)
 	assert.Equal(t, `task {"input":"built"} (code: seen)`, apiErr.Err.Error())
 	// A body that is not JSON is unchecked.
 	unbound.RequestPluginSteps = nil
-	reader, apiErr := TaskEgress(c, unbound, strings.NewReader("--x\r\nbinary"))
+	multipartBody := bytes.NewBufferString("--x\r\nbinary")
+	reader, apiErr := TaskEgress(c, unbound, multipartBody)
 	require.Nil(t, apiErr)
+	assert.Same(t, multipartBody, reader, "opaque multipart payloads should not be copied for an egress hook that cannot inspect them")
+	assert.Equal(t, "--x\r\nbinary", multipartBody.String())
 	sent, err := io.ReadAll(reader)
 	require.NoError(t, err)
 	assert.Equal(t, "--x\r\nbinary", string(sent))
@@ -1995,7 +2301,7 @@ func TestTaskSubmissionStages(t *testing.T) {
 	// On Midjourney the members its model derives from stay as they are.
 	setInstances(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"replace","path":"/action","value":"VARIATION"}]}]}}}]`)
 	c = newContext(`{"action":"UPSCALE","prompt":"a cat"}`, "default")
-	_, steps, _, apiErr = SubmitIngress(c, types.RelayFormatMjProxy, "mj_upscale")
+	_, steps, _, apiErr = SubmitIngress(c, relaytypes.RelayFormatMjProxy, "mj_upscale")
 	require.NotNil(t, apiErr)
 	assert.Equal(t, errorGuard, steps[0].Error)
 }
@@ -2011,7 +2317,7 @@ func TestUnavailablePlugin(t *testing.T) {
 	body := `{"model":"gpt","messages":[]}`
 
 	// An enabled plugin that did not load fails every request in scope.
-	steps, record, apiErr := Ingress(newContext(body, "default"), types.RelayFormatOpenAI)
+	steps, record, apiErr := Ingress(newContext(body, "default"), relaytypes.RelayFormatOpenAI)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, types.ErrorCodeRequestPluginFailed, apiErr.GetErrorCode())
 	assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
@@ -2022,7 +2328,7 @@ func TestUnavailablePlugin(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", strings.NewReader("raw"))
 	c.Request.Header.Set("Content-Type", "application/octet-stream")
-	_, _, apiErr = Ingress(c, types.RelayFormatOpenAIAudio)
+	_, _, apiErr = Ingress(c, relaytypes.RelayFormatOpenAIAudio)
 	require.NotNil(t, apiErr)
 
 	// One the channel binds fails that attempt, not the request's ingress.
@@ -2031,7 +2337,7 @@ func TestUnavailablePlugin(t *testing.T) {
 		{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true}
 	]`)
 	c = newContext(body, "default")
-	steps, record, apiErr = Ingress(c, types.RelayFormatOpenAI)
+	steps, record, apiErr = Ingress(c, relaytypes.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
 	assert.Equal(t, "continue", stepOf(t, steps, "rp", StageIngress).Action)
 	info := newInfo("gone")
@@ -2059,7 +2365,7 @@ func TestJSONBodyAsTheGatewayParsesIt(t *testing.T) {
 		t.Run(contentType, func(t *testing.T) {
 			c := newContext(`{"model":"gpt","messages":[{"role":"user","content":"secret"}]}`, "default")
 			c.Request.Header.Set("Content-Type", contentType)
-			steps, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+			steps, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 			require.Nil(t, apiErr)
 			assert.Equal(t, "continue", stepOf(t, steps, "rp", StageIngress).Action)
 			assert.JSONEq(t, `{"model":"gpt","messages":[{"role":"user","content":"[redacted]"}]}`, string(storedBody(t, c)))
@@ -2087,8 +2393,8 @@ func TestReplyGeminiPartsKeepTheirPlaces(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":`+test.config+`}]`)
-			c, recorder := replyContext(t, "/v1beta/models/gemini:generateContent", types.RelayFormatGemini)
-			finish := Reply(c, types.RelayFormatGemini, replyInfo(types.RelayFormatGemini, relayconstant.RelayModeGemini))
+			c, recorder := replyContext(t, "/v1beta/models/gemini:generateContent", relaytypes.RelayFormatGemini)
+			finish := Reply(c, relaytypes.RelayFormatGemini, replyInfo(relaytypes.RelayFormatGemini, relayconstant.RelayModeGemini))
 			writeAnswer(c, answer)
 			finish()
 			if test.parts == nil {
@@ -2108,7 +2414,7 @@ func TestReplyGeminiPartsKeepTheirPlaces(t *testing.T) {
 func TestAutoGroupScopesBySettledGroup(t *testing.T) {
 	setupPlugins(t, `[{"id":"vip","name":"Vip","plugin":"rp-stages","enabled":true,"groups":["vip"],"config":{"echo":"outbound"}}]`)
 	c := newContext(`{"model":"gpt","messages":[]}`, "auto")
-	steps, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	steps, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
 	assert.Empty(t, steps, "the group is settled only when the channel is selected")
 
@@ -2133,7 +2439,7 @@ func TestMasterSwitchOffKeepsRequestProcessing(t *testing.T) {
 	t.Cleanup(func() { SetUnloadedPlugins(nil) })
 
 	c := newContext(`{"model":"gpt","messages":[]}`, "default")
-	steps, _, apiErr := Ingress(c, types.RelayFormatOpenAI)
+	steps, _, apiErr := Ingress(c, relaytypes.RelayFormatOpenAI)
 	require.Nil(t, apiErr)
 	require.Len(t, steps, 1)
 	assert.Equal(t, "continue", steps[0].Action)
@@ -2142,4 +2448,171 @@ func TestMasterSwitchOffKeepsRequestProcessing(t *testing.T) {
 	stored, err := storage.Bytes()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"gpt","messages":[],"patched":true}`, string(stored))
+}
+
+func TestNativeRelayIgnoresOtherNativePluginInstances(t *testing.T) {
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption: string(previous),
+		}))
+	})
+	instances, err := common.Marshal(request_plugin_setting.Instances{{
+		ID: "client-policy-only", Name: "Client policy", Plugin: "client-policy", Enabled: true,
+		Global: true, Groups: []string{}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption: string(instances),
+	}))
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	decision, err, handled := NativeRelay(context.Request.Context(), context, jsplugin.NativeRelayContext{}, "gpt-4o", "default", nil, nil)
+	require.NoError(t, err)
+	assert.False(t, handled)
+	assert.NotNil(t, decision)
+}
+
+func TestNativeRelayWithoutConfiguredPluginsLeavesLegacyCheckToTheCaller(t *testing.T) {
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       `[]`,
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+	}))
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	decision, err, handled := NativeRelay(c.Request.Context(), c, jsplugin.NativeRelayContext{}, "gpt-4o", "default", nil, nil)
+	require.NoError(t, err)
+	assert.Nil(t, decision)
+	assert.False(t, handled)
+}
+
+func TestNativeRequestPluginHostHooksRespectInstanceScope(t *testing.T) {
+	plan := newPlanOf([]request_plugin_setting.Instance{
+		{ID: "protocol", Name: "Protocol", Plugin: "protocol-policy", Enabled: true, Global: true, Config: []byte(`{}`)},
+		{ID: "client", Name: "Client", Plugin: "client-policy", Enabled: true, Global: true, Models: []string{"claude-sonnet-4-5"}, Config: []byte(`{}`)},
+		{ID: "audit", Name: "Audit", Plugin: "prompt-audit", Enabled: true, Groups: []string{"team"}, Config: []byte(`{}`)},
+		{ID: "wordlists", Name: "Wordlists", Plugin: "prompt-wordlists", Enabled: true, Global: true, Config: []byte(`{}`)},
+		{ID: "risk", Name: "Risk", Plugin: "distribution-risk", Enabled: true, Global: true, Config: []byte(`{}`)},
+	})
+	require.NotNil(t, plan)
+	for hook, expected := range map[string][]string{
+		"candidate":                     {"protocol-policy"},
+		jsplugin.NativeHookPromptInput:  {"prompt-wordlists"},
+		jsplugin.NativeHookPromptOutput: {},
+		jsplugin.NativeHookPromptRecord: {},
+		"relay":                         {"distribution-risk"},
+	} {
+		var plugins []string
+		for _, instance := range plan.nativeScope(hook, "default", "gpt-4o", 1, nil) {
+			plugins = append(plugins, instance.Plugin)
+		}
+		if len(expected) == 0 {
+			assert.Empty(t, plugins, hook)
+		} else {
+			assert.Equal(t, expected, plugins, hook)
+		}
+	}
+	var teamAudit []string
+	for _, instance := range plan.nativeScope(jsplugin.NativeHookPromptInput, "team", "gpt-4o", 1, nil) {
+		teamAudit = append(teamAudit, instance.Plugin)
+	}
+	assert.Equal(t, []string{"prompt-wordlists", "prompt-audit"}, teamAudit)
+	var otherModel []string
+	for _, instance := range plan.nativeScope("candidate", "default", "claude-sonnet-4-5", 1, nil) {
+		otherModel = append(otherModel, instance.Plugin)
+	}
+	assert.Equal(t, []string{"protocol-policy", "client-policy"}, otherModel)
+}
+
+func TestNativeRelayRunsOnlyTheInScopeDistributionRiskPlugin(t *testing.T) {
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption: string(previous),
+		}))
+	})
+	instances, err := common.Marshal(request_plugin_setting.Instances{{
+		ID: "risk-team", Name: "Team risk", Plugin: "distribution-risk", Enabled: true,
+		Groups: []string{"team"}, Models: []string{}, Config: []byte(`{}`),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption: string(instances),
+	}))
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	teamDecision, err, teamHandled := NativeRelay(context.Request.Context(), context, jsplugin.NativeRelayContext{Host: context}, "gpt-4o", "team", nil, nil)
+	require.NoError(t, err)
+	assert.True(t, teamHandled)
+	assert.NotNil(t, teamDecision)
+	otherDecision, err, otherHandled := NativeRelay(context.Request.Context(), context, jsplugin.NativeRelayContext{Host: context}, "gpt-4o", "other", nil, nil)
+	require.NoError(t, err)
+	assert.True(t, otherHandled, "a managed risk plugin owns the legacy entry point even when the request is out of scope")
+	assert.NotNil(t, otherDecision)
+}
+
+func TestNativeRelayDoesNotRestoreMigratedPolicyAfterInstanceDeletion(t *testing.T) {
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       `[]`,
+		request_plugin_setting.LegacyMigrationOption: `["distribution-risk"]`,
+	}))
+
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	decision, err, handled := NativeRelay(context.Request.Context(), context, jsplugin.NativeRelayContext{}, "gpt-4o", "default", nil, nil)
+	require.NoError(t, err)
+	assert.True(t, handled, "the old always-on path must stay suppressed after an administrator deletes the migrated instance")
+	assert.NotNil(t, decision)
+}
+
+func TestNativePluginManagementUsesRequestSnapshot(t *testing.T) {
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       `[{"id":"client-policy","name":"Client policy","plugin":"client-policy","enabled":true,"global":true,"groups":[],"models":[],"config":{}}]`,
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+	}))
+
+	requestContext := newContext(`{"model":"gpt","messages":[]}`, "default")
+	assert.True(t, NativePluginManaged(requestContext, "client-policy"))
+
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       `[]`,
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+	}))
+	assert.True(t, NativePluginManaged(requestContext, "client-policy"), "an in-flight request keeps its captured plugin plan")
+
+	nextRequest := newContext(`{"model":"gpt","messages":[]}`, "default")
+	assert.False(t, NativePluginManaged(nextRequest, "client-policy"), "a new request sees the deleted instance")
 }

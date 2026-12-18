@@ -1,5 +1,5 @@
 {
-  "id": "chatcmpl-<uuid>",
+  "id": "resp_chatcmpl-<uuid>",
   "object": "response",
   "created_at": 0,
   "status": "completed",
@@ -9,28 +9,23 @@
   "output": [
     {
       "type": "message",
-      "id": "chatcmpl-<uuid>_msg_0",
+      "id": "msg_chatcmpl-<uuid>_0",
       "status": "completed",
       "role": "assistant",
+      "phase": "commentary",
       "content": [
         {
           "type": "output_text",
           "text": "The answer is 42.",
           "annotations": []
         }
-      ],
-      "quality": "",
-      "size": ""
+      ]
     },
     {
       "type": "function_call",
-      "id": "call_<uuid>",
+      "id": "fc_chatcmpl-<uuid>_0",
       "status": "completed",
-      "role": "",
-      "content": null,
-      "quality": "",
-      "size": "",
-      "call_id": "call_<uuid>",
+      "call_id": "gemini_synth_<uuid>",
       "name": "get_weather",
       "arguments": "{\"city\":\"Paris\"}"
     }

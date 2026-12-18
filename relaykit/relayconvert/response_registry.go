@@ -14,6 +14,8 @@ import (
 	geminichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/gemini_chat"
 	oaichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_chat"
 	oairesponses "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_responses"
+	sharedbridge "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/bridge"
+	sharedclaude "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/toolconv"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -93,6 +95,7 @@ type conversionDiagnosticKey struct {
 }
 
 type ResponseStreamState struct {
+	owner     *ConversionSession
 	From      types.RelayFormat
 	To        types.RelayFormat
 	Converter string
@@ -106,6 +109,7 @@ type ResponseStreamState struct {
 	pendingDiagnostics []types.ConversionDiagnostic
 	seenDiagnostics    map[conversionDiagnosticKey]struct{}
 	fallbackInfo       *convmeta.Values
+	finalized          bool
 }
 
 type responseStreamUsageCarrier interface {
@@ -327,6 +331,9 @@ func ConvertStreamResponseChunk(c context.Context, info convmeta.Meta, state *Re
 	if state == nil {
 		return nil, errors.New("response stream state is required")
 	}
+	if state.finalized {
+		return nil, errors.New("response stream is already finalized")
+	}
 	if info == nil {
 		if state.fallbackInfo == nil {
 			state.fallbackInfo = &convmeta.Values{}
@@ -361,6 +368,10 @@ func FinalizeStreamResponse(c context.Context, info convmeta.Meta, state *Respon
 	if state == nil {
 		return nil, errors.New("response stream state is required")
 	}
+	if state.finalized {
+		return nil, nil
+	}
+	state.finalized = true
 	if info == nil && state.fallbackInfo != nil {
 		info = state.fallbackInfo
 	}
@@ -429,6 +440,25 @@ func (s *ResponseStreamState) SetUsage(usage *dto.Usage) {
 	for _, state := range s.stepStates {
 		if carrier, ok := state.(responseStreamUsageCarrier); ok {
 			carrier.SetStreamUsage(usage)
+		}
+	}
+}
+
+// MarkIncomplete overrides the final Responses lifecycle state when an
+// upstream reports a terminal condition that cannot be represented by a
+// normal Chat finish reason.
+func (s *ResponseStreamState) MarkIncomplete(reason string) {
+	if s == nil || s.To != types.RelayFormatOpenAIResponses {
+		return
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return
+	}
+	for _, state := range s.stepStates {
+		if responsesState, ok := state.(*ChatToResponsesStreamState); ok {
+			responsesState.MarkIncomplete(reason)
+			return
 		}
 	}
 }
@@ -893,7 +923,7 @@ func usageFromClaudeResponse(resp *dto.ClaudeResponse) *dto.Usage {
 	return nil
 }
 
-func convertOAIChatResponseToOAIResponses(_ context.Context, info convmeta.Meta, response any) (any, *dto.Usage, error) {
+func convertOAIChatResponseToOAIResponses(c context.Context, info convmeta.Meta, response any) (any, *dto.Usage, error) {
 	chatResponse, err := asOAIChatResponse(response)
 	if err != nil {
 		return nil, nil, err
@@ -902,10 +932,51 @@ func convertOAIChatResponseToOAIResponses(_ context.Context, info convmeta.Meta,
 	if id == "" {
 		id = fmt.Sprintf("resp_%s", kitutil.GetUUID())
 	}
-	return oaichat.ChatCompletionsResponseToResponsesResponseWithTools(chatResponse, id, convmeta.ResponsesToolStateOf(info))
+	return chatCompletionsResponseToResponsesResponseWithBridgeState(
+		chatResponse,
+		id,
+		responseToolState(c, info),
+		sharedbridge.ResponseOutputStateFromContext(c),
+	)
 }
 
-func convertOAIResponsesResponseToOAIChat(_ context.Context, _ convmeta.Meta, response any) (any, *dto.Usage, error) {
+func responseToolState(c context.Context, info convmeta.Meta) *sharedbridge.ToolState {
+	if state := sharedbridge.ToolStateFromContext(c); state != nil {
+		return state
+	}
+	recorded := convmeta.ResponsesToolStateOf(info)
+	if recorded == nil {
+		return nil
+	}
+	state := sharedbridge.NewToolState()
+	upstreamNames := make(map[string]struct{}, len(recorded.CustomToolNames)+len(recorded.Namespaces))
+	for name := range recorded.CustomToolNames {
+		upstreamNames[name] = struct{}{}
+	}
+	for name := range recorded.Namespaces {
+		upstreamNames[name] = struct{}{}
+	}
+	for upstreamName := range upstreamNames {
+		namespace := recorded.Namespaces[upstreamName]
+		name := upstreamName
+		if namespace != "" {
+			name = strings.TrimPrefix(name, namespace+"__")
+		}
+		kind := sharedbridge.ToolKindFunction
+		if _, ok := recorded.CustomToolNames[upstreamName]; ok {
+			kind = sharedbridge.ToolKindCustom
+		}
+		state.Register(sharedbridge.ToolIdentity{
+			Kind:         kind,
+			Name:         name,
+			Namespace:    namespace,
+			UpstreamName: upstreamName,
+		})
+	}
+	return state
+}
+
+func convertOAIResponsesResponseToOAIChat(c context.Context, _ convmeta.Meta, response any) (any, *dto.Usage, error) {
 	responsesResponse, err := asOAIResponsesResponse(response)
 	if err != nil {
 		return nil, nil, err
@@ -914,7 +985,51 @@ func convertOAIResponsesResponseToOAIChat(_ context.Context, _ convmeta.Meta, re
 	if id == "" {
 		id = fmt.Sprintf("chatcmpl-%s", kitutil.GetUUID())
 	}
-	return ResponsesResponseToChatCompletionsResponse(responsesResponse, id)
+	chatResponse, usage, err := ResponsesResponseToChatCompletionsResponse(responsesResponse, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	outputState := &sharedbridge.ResponseOutputState{
+		Items: make([]sharedbridge.ResponseOutputItem, 0, len(responsesResponse.Output)),
+	}
+	toolIndex := 0
+	for _, item := range responsesResponse.Output {
+		switch strings.TrimSpace(item.Type) {
+		case "reasoning":
+			state := dto.ProviderReasoningState{Text: sharedbridge.OpenAIReasoningText(item)}
+			if state.Text != "" {
+				chatResponse.ProviderReasoningStates = append(chatResponse.ProviderReasoningStates, state)
+				outputState.Items = append(outputState.Items, sharedbridge.ResponseOutputItem{
+					Kind: sharedbridge.ResponseOutputKindReasoning,
+					Text: state.Text,
+				})
+			}
+		case "message":
+			var text strings.Builder
+			for _, part := range item.Content {
+				if part.Type == "output_text" {
+					text.WriteString(part.Text)
+				} else if part.Type == "refusal" {
+					text.WriteString(part.Refusal)
+				}
+			}
+			outputState.Items = append(outputState.Items, sharedbridge.ResponseOutputItem{
+				Kind: sharedbridge.ResponseOutputKindMessage,
+				Text: text.String(),
+			})
+		case "function_call", "custom_tool_call", "tool_search_call":
+			if item.Type != "tool_search_call" && strings.TrimSpace(item.Name) == "" {
+				continue
+			}
+			outputState.Items = append(outputState.Items, sharedbridge.ResponseOutputItem{
+				Kind:      sharedbridge.ResponseOutputKindTool,
+				ToolIndex: toolIndex,
+			})
+			toolIndex++
+		}
+	}
+	sharedbridge.SetResponseOutputState(c, outputState)
+	return chatResponse, usage, nil
 }
 
 func convertOAIResponsesResponseToClaudeMessages(_ context.Context, _ convmeta.Meta, response any) (any, *dto.Usage, error) {
@@ -931,14 +1046,14 @@ func newOAIChatToOAIResponsesStreamState(options ResponseStreamOptions) any {
 		id = fmt.Sprintf("resp_%s", kitutil.GetUUID())
 	}
 	state := NewChatToResponsesStreamState(id, strings.TrimSpace(options.Model))
-	state.EmitSequenceNumber = options.EmitSequenceNumber
+	// Preserve the gateway's existing sequenced Responses stream contract.
 	if options.Created != 0 {
 		state.Created = options.Created
 	}
 	return state
 }
 
-func convertOAIChatStreamResponseToOAIResponses(_ context.Context, info convmeta.Meta, response any, state any) ([]any, *dto.Usage, error) {
+func convertOAIChatStreamResponseToOAIResponses(c context.Context, info convmeta.Meta, response any, state any) ([]any, *dto.Usage, error) {
 	chatResponse, err := asOAIChatStreamResponse(response)
 	if err != nil {
 		return nil, nil, err
@@ -947,9 +1062,7 @@ func convertOAIChatStreamResponseToOAIResponses(_ context.Context, info convmeta
 	if !ok || streamState == nil {
 		return nil, nil, errors.New("OAI chat to OAI responses stream state is required")
 	}
-	if streamState.Tools == nil {
-		streamState.Tools = convmeta.ResponsesToolStateOf(info)
-	}
+	streamState.ToolState = responseToolState(c, info)
 	events, err := ChatCompletionsStreamChunkToResponsesEvents(chatResponse, streamState)
 	if err != nil {
 		return nil, nil, err
@@ -962,7 +1075,10 @@ func finalizeOAIChatStreamResponseToOAIResponses(_ context.Context, _ convmeta.M
 	if !ok || streamState == nil {
 		return nil, nil, errors.New("OAI chat to OAI responses stream state is required")
 	}
-	events := FinalizeChatCompletionsStreamToResponses(streamState)
+	events, err := FinalizeChatCompletionsStreamToResponsesChecked(streamState)
+	if err != nil {
+		return nil, streamState.Usage, err
+	}
 	return streamValuesFromAny(events), streamState.Usage, nil
 }
 
@@ -996,7 +1112,10 @@ func finalizeOAIResponsesStreamResponseToOAIChat(_ context.Context, _ convmeta.M
 	if !ok || streamState == nil {
 		return nil, nil, errors.New("OAI responses to OAI chat stream state is required")
 	}
-	chunks := FinalizeResponsesToChatStream(streamState)
+	chunks, err := FinalizeResponsesToChatStreamChecked(streamState)
+	if err != nil {
+		return nil, streamState.Usage, err
+	}
 	return streamValuesFromAny(chunks), streamState.Usage, nil
 }
 
@@ -1050,12 +1169,16 @@ func finalizeOAIResponsesStreamResponseToClaudeMessages(_ context.Context, info 
 	return streamValuesFromAny(responses), streamState.Usage, err
 }
 
-func convertOAIChatResponseToClaudeMessages(_ context.Context, info convmeta.Meta, response any) (any, *dto.Usage, error) {
+func convertOAIChatResponseToClaudeMessages(c context.Context, info convmeta.Meta, response any) (any, *dto.Usage, error) {
 	chatResponse, err := asOAIChatResponse(response)
 	if err != nil {
 		return nil, nil, err
 	}
-	return ResponseOpenAI2Claude(chatResponse, info), UsageFromChatUsage(&chatResponse.Usage), nil
+	return oaichat.ResponseOpenAI2ClaudeWithBridgeState(
+		chatResponse,
+		info,
+		sharedbridge.ResponseOutputStateFromContext(c),
+	), UsageFromChatUsage(&chatResponse.Usage), nil
 }
 
 func convertOAIChatStreamResponseToClaudeMessages(_ context.Context, info convmeta.Meta, response any) (any, *dto.Usage, error) {
@@ -1123,11 +1246,55 @@ func finalizeOAIChatStreamResponseToGeminiChat(_ context.Context, info convmeta.
 	return streamValuesFromAny(responses), streamState.Usage(), nil
 }
 
-func convertClaudeMessagesResponseToOAIChat(_ context.Context, _ convmeta.Meta, response any) (any, *dto.Usage, error) {
+func convertClaudeMessagesResponseToOAIChat(c context.Context, info convmeta.Meta, response any) (any, *dto.Usage, error) {
 	claudeResponse, err := asClaudeResponse(response)
 	if err != nil {
 		return nil, nil, err
 	}
+	outputState := &sharedbridge.ResponseOutputState{
+		Items: make([]sharedbridge.ResponseOutputItem, 0, len(claudeResponse.Content)),
+	}
+	toolIndex := 0
+	for _, content := range claudeResponse.Content {
+		switch content.Type {
+		case "thinking", "redacted_thinking":
+			encryptedContent := ""
+			if info != nil && info.HasChannelMeta() {
+				encoded, ok, err := sharedclaude.EncodeThinkingBlock(content, info.GetChannelID(), convmeta.OptionsOf(info).ProviderStateSecret)
+				if err != nil {
+					return nil, nil, err
+				}
+				if ok {
+					encryptedContent = encoded
+				}
+			}
+			thinking := ""
+			if content.Thinking != nil {
+				thinking = *content.Thinking
+			}
+			if thinking != "" || encryptedContent != "" {
+				outputState.Items = append(outputState.Items, sharedbridge.ResponseOutputItem{
+					Kind:             sharedbridge.ResponseOutputKindReasoning,
+					Text:             thinking,
+					EncryptedContent: encryptedContent,
+				})
+			}
+		case "text":
+			if text := content.GetText(); text != "" {
+				outputState.Items = append(outputState.Items, sharedbridge.ResponseOutputItem{
+					Kind: sharedbridge.ResponseOutputKindMessage,
+					Text: text,
+				})
+			}
+		case "tool_use":
+			outputState.Items = append(outputState.Items, sharedbridge.ResponseOutputItem{
+				Kind:      sharedbridge.ResponseOutputKindTool,
+				ToolIndex: toolIndex,
+			})
+			toolIndex++
+		}
+	}
+	sharedbridge.SetResponseOutputState(c, outputState)
 	usage := usageFromClaudeResponse(claudeResponse)
 	openAIResponse := ResponseClaude2OpenAI(claudeResponse)
 	if usage != nil {
@@ -1150,27 +1317,29 @@ func convertClaudeMessagesStreamResponseToOAIChat(_ context.Context, _ convmeta.
 }
 
 func newClaudeMessagesToOAIChatStreamState(_ ResponseStreamOptions) any {
-	return claudemessages.NewClaudeToChatStreamState()
+	return claudemessages.NewClaudeToOpenAIStreamState()
 }
 
-func convertClaudeMessagesStreamResponseChunkToOAIChat(_ context.Context, _ convmeta.Meta, response any, state any) ([]any, *dto.Usage, error) {
+func convertClaudeMessagesStreamResponseChunkToOAIChat(_ context.Context, info convmeta.Meta, response any, state any) ([]any, *dto.Usage, error) {
 	claudeResponse, err := asClaudeResponse(response)
 	if err != nil {
 		return nil, nil, err
 	}
-	streamState, ok := state.(*claudemessages.ClaudeToChatStreamState)
+	streamState, ok := state.(*claudemessages.ClaudeToOpenAIStreamState)
 	if !ok || streamState == nil {
-		return nil, nil, errors.New("Claude-to-Chat stream state is required")
+		return nil, nil, errors.New("Claude Messages to OAI chat stream state is required")
 	}
-	openAIResponse, err := streamState.ConvertChunk(claudeResponse)
+	responses, err := streamState.ConvertChunk(claudeResponse, info)
 	if err != nil {
 		return nil, nil, err
 	}
 	usage := usageFromClaudeResponse(claudeResponse)
-	if openAIResponse != nil && usage != nil {
-		openAIResponse.Usage = usage
+	if usage != nil {
+		for _, converted := range responses {
+			converted.Usage = usage
+		}
 	}
-	return streamValuesFromAny(openAIResponse), usage, nil
+	return streamValuesFromAny(responses), usage, nil
 }
 
 func convertGeminiChatResponseToOAIChat(_ context.Context, info convmeta.Meta, response any) (any, *dto.Usage, error) {
@@ -1181,7 +1350,7 @@ func convertGeminiChatResponseToOAIChat(_ context.Context, info convmeta.Meta, r
 	usage := UsageFromGeminiMetadata(geminiResponse.GetUsageMetadata(), fallbackPromptTokens(info))
 	openAIResponse := ResponseGeminiChat2OpenAI(fmt.Sprintf("chatcmpl-%s", kitutil.GetUUID()), kitutil.GetTimestamp(), geminiResponse)
 	if info != nil && info.HasChannelMeta() {
-		openAIResponse.Model = info.GetUpstreamModelName()
+		openAIResponse.Model = publicResponseModelName(info)
 	}
 	if usage != nil {
 		openAIResponse.Usage = *usage
@@ -1241,11 +1410,21 @@ func convertGeminiChatStreamResponseToOAIChat(_ context.Context, info convmeta.M
 		openAIResponse.Id = fmt.Sprintf("chatcmpl-%s", kitutil.GetUUID())
 		openAIResponse.Created = kitutil.GetTimestamp()
 		if info != nil && info.HasChannelMeta() {
-			openAIResponse.Model = info.GetUpstreamModelName()
+			openAIResponse.Model = publicResponseModelName(info)
 		}
 		openAIResponse.Usage = usage
 	}
 	return openAIResponse, usage, nil
+}
+
+func publicResponseModelName(info convmeta.Meta) string {
+	if info == nil || !info.HasChannelMeta() {
+		return ""
+	}
+	if named, ok := info.(interface{ PublicResponseModelName() string }); ok {
+		return named.PublicResponseModelName()
+	}
+	return info.GetUpstreamModelName()
 }
 
 func fallbackPromptTokens(info convmeta.Meta) int {

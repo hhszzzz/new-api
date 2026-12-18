@@ -130,6 +130,19 @@ func TestCanonicalGeminiUsageClampsNegativeCompletionFromTotalMinusPrompt(t *tes
 	assert.Equal(t, 0, usage.CompletionTokens)
 }
 
+func TestCanonicalGeminiUsageDoesNotLabelImageTokensAsText(t *testing.T) {
+	usage, ok := NewGeminiChatBillingUsage(&GeminiUsageMetadata{
+		PromptTokenCount: 100,
+		TotalTokenCount:  100,
+		PromptTokensDetails: []GeminiPromptTokensDetails{
+			{Modality: "IMAGE", TokenCount: 100},
+		},
+	}).CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 0, usage.PromptTokensDetails.TextTokens)
+	assert.Equal(t, 100, usage.PromptTokensDetails.ImageTokens)
+}
+
 func TestCanonicalOpenAIUsageMergesInputTokenDetailsFieldwise(t *testing.T) {
 	usage, ok := NewOpenAIResponsesBillingUsage(&Usage{
 		PromptTokens: 10,

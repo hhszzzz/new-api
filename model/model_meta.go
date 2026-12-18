@@ -7,8 +7,11 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -33,13 +36,17 @@ type BoundChannel struct {
 }
 
 type Model struct {
-	Id                 int            `json:"id"`
-	ModelName          string         `json:"model_name" gorm:"size:128;not null;uniqueIndex:uk_model_name_delete_at,priority:1"`
-	Description        string         `json:"description,omitempty" gorm:"type:text"`
-	Icon               string         `json:"icon,omitempty" gorm:"type:varchar(128)"`
-	Tags               string         `json:"tags,omitempty" gorm:"type:varchar(255)"`
-	VendorID           int            `json:"vendor_id,omitempty" gorm:"index"`
-	Endpoints          string         `json:"endpoints,omitempty" gorm:"type:text"`
+	Id          int    `json:"id"`
+	ModelName   string `json:"model_name" gorm:"size:128;not null;uniqueIndex:uk_model_name_delete_at,priority:1"`
+	Description string `json:"description,omitempty" gorm:"type:text"`
+	Icon        string `json:"icon,omitempty" gorm:"type:varchar(128)"`
+	Tags        string `json:"tags,omitempty" gorm:"type:varchar(255)"`
+	VendorID    int    `json:"vendor_id,omitempty" gorm:"index"`
+	Endpoints   string `json:"endpoints,omitempty" gorm:"type:text"`
+	// ContextLimit declares the model's context window in tokens. Zero leaves
+	// the window undeclared. Advertised through the models listing so clients
+	// can compact before the window fills.
+	ContextLimit       int            `json:"context_limit,omitempty"`
 	SupportedEndpoints []string       `json:"supported_endpoints,omitempty" gorm:"-"`
 	Status             int            `json:"status" gorm:"default:1"`
 	SyncOfficial       int            `json:"sync_official" gorm:"default:1"`
@@ -189,8 +196,8 @@ func GetConfiguredModelChannels() (map[string][]int, error) {
 
 // SearchModelsWithChannels augments metadata with concrete configured names.
 // Synthetic rows never persist and never affect the public pricing catalog.
-func SearchModelsWithChannels(keyword, vendor, status, syncOfficial string, offset, limit int) ([]*Model, int64, error) {
-	records, _, err := SearchModels(keyword, vendor, status, syncOfficial, 0, -1)
+func SearchModelsWithChannels(keyword, vendor, status, syncOfficial string, offset, limit int, sortOptions ...ModelSortOptions) ([]*Model, int64, error) {
+	records, _, err := SearchModels(keyword, vendor, status, syncOfficial, 0, -1, sortOptions...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -233,20 +240,107 @@ func SearchModelsWithChannels(keyword, vendor, status, syncOfficial string, offs
 	return records[offset:end], int64(total), nil
 }
 
+type ModelSortOptions struct {
+	SortBy    string
+	SortOrder string
+}
+
+var modelSortColumns = map[string]string{
+	"id":            "id",
+	"model_name":    "model_name",
+	"name_rule":     "name_rule",
+	"status":        "status",
+	"vendor_id":     "vendor_id",
+	"sync_official": "sync_official",
+	"created_time":  "created_time",
+	"updated_time":  "updated_time",
+}
+
+func NewModelSortOptions(sortBy string, sortOrder string) ModelSortOptions {
+	normalizedSortBy := strings.ToLower(strings.TrimSpace(sortBy))
+	normalizedSortOrder := strings.ToLower(strings.TrimSpace(sortOrder))
+	if _, ok := modelSortColumns[normalizedSortBy]; !ok {
+		normalizedSortBy = "id"
+		normalizedSortOrder = "desc"
+	} else if normalizedSortOrder != "asc" {
+		normalizedSortOrder = "desc"
+	}
+	return ModelSortOptions{SortBy: normalizedSortBy, SortOrder: normalizedSortOrder}
+}
+
+func (options ModelSortOptions) Apply(query *gorm.DB) *gorm.DB {
+	columnName, ok := modelSortColumns[options.SortBy]
+	if !ok {
+		columnName = "id"
+	}
+	query = query.Order(clause.OrderByColumn{
+		Column: clause.Column{Table: "models", Name: columnName},
+		Desc:   options.SortOrder != "asc",
+	})
+	if columnName != "id" {
+		query = query.Order(clause.OrderByColumn{
+			Column: clause.Column{Table: "models", Name: "id"},
+			Desc:   true,
+		})
+	}
+	return query
+}
+
+func resolveModelSortOptions(sortOptions []ModelSortOptions) ModelSortOptions {
+	if len(sortOptions) == 0 {
+		return NewModelSortOptions("", "")
+	}
+	return sortOptions[0]
+}
+
 func (mi *Model) Insert() error {
 	return metadataTransaction(func(tx *gorm.DB) error {
-		if err := validateModelVendor(tx, mi.VendorID); err != nil {
-			return err
-		}
-		now := common.GetTimestamp()
-		mi.CreatedTime, mi.UpdatedTime = now, now
-		status, syncOfficial := mi.Status, mi.SyncOfficial
-		if err := tx.Create(mi).Error; err != nil {
-			return err
-		}
-		mi.Status, mi.SyncOfficial = status, syncOfficial
-		return tx.Model(&Model{}).Where("id = ?", mi.Id).Updates(map[string]any{"status": status, "sync_official": syncOfficial}).Error
+		return mi.insertWithTx(tx)
 	})
+}
+
+func (mi *Model) insertWithTx(tx *gorm.DB) error {
+	if err := validateModelVendor(tx, mi.VendorID); err != nil {
+		return err
+	}
+	now := common.GetTimestamp()
+	mi.CreatedTime = now
+	mi.UpdatedTime = now
+
+	// 保存原始值（因为 Create 后可能被 GORM 的 default 标签覆盖为 1）
+	originalStatus := mi.Status
+	originalSyncOfficial := mi.SyncOfficial
+
+	// 先创建记录（GORM 会对零值字段应用默认值）
+	if err := tx.Create(mi).Error; err != nil {
+		return err
+	}
+
+	// 使用保存的原始值进行更新，确保零值能正确保存
+	mi.Status, mi.SyncOfficial = originalStatus, originalSyncOfficial
+	return tx.Model(&Model{}).Where("id = ?", mi.Id).Updates(map[string]interface{}{
+		"status":        originalStatus,
+		"sync_official": originalSyncOfficial,
+	}).Error
+}
+
+func (mi *Model) InsertWithPricingOptions(values map[string]string) error {
+	if err := ratio_setting.ValidatePricingOptionsByJSONString(values); err != nil {
+		return err
+	}
+	optionUpdateMu.Lock()
+	defer optionUpdateMu.Unlock()
+
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := mi.insertWithTx(tx); err != nil {
+			return err
+		}
+		return persistOptionsWithTx(tx, values)
+	})
+	if err != nil {
+		return err
+	}
+	return publishPricingOptions(values)
 }
 
 func IsModelNameDuplicated(id int, name string) (bool, error) {
@@ -259,14 +353,37 @@ func IsModelNameDuplicated(id int, name string) (bool, error) {
 }
 
 func (mi *Model) Update() error {
-	return metadataTransaction(func(tx *gorm.DB) error {
-		if err := validateModelVendor(tx, mi.VendorID); err != nil {
+	return metadataTransaction(func(tx *gorm.DB) error { return mi.updateWithTx(tx) })
+}
+
+func (mi *Model) updateWithTx(tx *gorm.DB) error {
+	if err := validateModelVendor(tx, mi.VendorID); err != nil {
+		return err
+	}
+	mi.UpdatedTime = common.GetTimestamp()
+	// 使用 Select 强制更新所有字段，包括零值
+	return tx.Model(&Model{}).Where("id = ?", mi.Id).
+		Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "context_limit", "status", "sync_official", "name_rule", "updated_time").
+		Updates(mi).Error
+}
+
+func (mi *Model) UpdateWithPricingOptions(values map[string]string) error {
+	if err := ratio_setting.ValidatePricingOptionsByJSONString(values); err != nil {
+		return err
+	}
+	optionUpdateMu.Lock()
+	defer optionUpdateMu.Unlock()
+
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := mi.updateWithTx(tx); err != nil {
 			return err
 		}
-		mi.UpdatedTime = common.GetTimestamp()
-		return tx.Model(&Model{}).Where("id = ?", mi.Id).
-			Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "status", "sync_official", "name_rule", "updated_time").Updates(mi).Error
+		return persistOptionsWithTx(tx, values)
 	})
+	if err != nil {
+		return err
+	}
+	return publishPricingOptions(values)
 }
 
 func (mi *Model) Delete() error {
@@ -315,11 +432,27 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 			names[record.ModelName] = struct{}{}
 		}
 		if removeFromChannels {
+			var groupSnapshots []Channel
+			if err := tx.Model(&Channel{}).Select("id, " + commonGroupCol).Find(&groupSnapshots).Error; err != nil {
+				return err
+			}
+			groupNames := make([]string, 0)
+			for i := range groupSnapshots {
+				groupNames = append(groupNames, groupSnapshots[i].GetGroups()...)
+			}
+			if err := lockGroupNamesWithTx(tx, groupNames); err != nil {
+				return err
+			}
 			var channels []Channel
 			// Read only routing fields. Lock channels in a consistent order, then
 			// update models and abilities in the same transaction as metadata.
-			if err := lockForUpdate(tx).Select("id", "models", "status", "group", "priority", "weight", "tag").Order("id").Find(&channels).Error; err != nil {
+			if err := lockForUpdate(tx).Select("id, models, status, priority, weight, tag, " + commonGroupCol).Order("id").Find(&channels).Error; err != nil {
 				return err
+			}
+			for i := range channels {
+				if !groupNamesCovered(groupNames, channels[i].GetGroups()) {
+					return errors.New("channel groups changed during model deletion; retry the operation")
+				}
 			}
 			for _, channel := range channels {
 				models := channel.GetModels()
@@ -483,7 +616,72 @@ func GetPreferredModelOwnerChannelTypes(modelNames []string, groups []string) (m
 	return result, nil
 }
 
-func SearchModels(keyword string, vendor string, status string, syncOfficial string, offset int, limit int) ([]*Model, int64, error) {
+// GetModelContextLimits resolves declared context windows for the given model
+// names from model metadata records, applying catalog rule precedence (exact,
+// prefix, suffix, contains). Models without a positive declaration are absent.
+func GetModelContextLimits(modelNames []string) (map[string]int, error) {
+	result := make(map[string]int)
+	modelNames = normalizeLookupValues(modelNames)
+	if len(modelNames) == 0 {
+		return result, nil
+	}
+	var records []Model
+	if err := DB.Find(&records).Error; err != nil {
+		return nil, err
+	}
+	resolved := resolveModelMetadata(records, modelNames)
+	for _, name := range modelNames {
+		if metadata, ok := resolved[name]; ok && metadata.ContextLimit > 0 {
+			result[name] = metadata.ContextLimit
+		}
+	}
+	return result, nil
+}
+
+// GetChannelContextLimitFloor returns, per model, the smallest context window
+// declared by channel-level rules among the enabled channels serving it in the
+// given groups. Models without any matching channel rule are absent.
+func GetChannelContextLimitFloor(modelNames []string, groups []string) (map[string]int, error) {
+	result := make(map[string]int)
+	modelNames = normalizeLookupValues(modelNames)
+	if len(modelNames) == 0 {
+		return result, nil
+	}
+	type row struct {
+		Model         string
+		OtherSettings string
+	}
+	var rows []row
+	query := DB.Table("abilities").
+		Select("abilities.model as model, channels.settings as other_settings").
+		Joins("JOIN channels ON abilities.channel_id = channels.id").
+		Where("abilities.model IN ? AND abilities.enabled = ? AND channels.status = ?", modelNames, true, common.ChannelStatusEnabled)
+	groups = normalizeLookupValues(groups)
+	if len(groups) > 0 {
+		query = query.Where("abilities."+commonGroupCol+" IN ?", groups)
+	}
+	if err := query.Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		settings := hostdto.ChannelOtherSettings{}
+		if r.OtherSettings != "" {
+			if err := common.Unmarshal([]byte(r.OtherSettings), &settings); err != nil {
+				continue
+			}
+		}
+		limit, ok := settings.ResolveContextLimit(r.Model)
+		if !ok {
+			continue
+		}
+		if floor, exists := result[r.Model]; !exists || limit < floor {
+			result[r.Model] = limit
+		}
+	}
+	return result, nil
+}
+
+func SearchModels(keyword string, vendor string, status string, syncOfficial string, offset int, limit int, sortOptions ...ModelSortOptions) ([]*Model, int64, error) {
 	var models []*Model
 	db := DB.Model(&Model{})
 	if keyword != "" {
@@ -507,7 +705,7 @@ func SearchModels(keyword string, vendor string, status string, syncOfficial str
 	if err := db.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	if err := db.Order("models.id DESC").Offset(offset).Limit(limit).Find(&models).Error; err != nil {
+	if err := resolveModelSortOptions(sortOptions).Apply(db).Offset(offset).Limit(limit).Find(&models).Error; err != nil {
 		return nil, 0, err
 	}
 	return models, total, nil

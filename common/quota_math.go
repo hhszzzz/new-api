@@ -161,8 +161,8 @@ func QuotaFromDecimalChecked(d decimal.Decimal) (int, *QuotaClamp) {
 	return saturateQuota(f, "QuotaFromDecimal")
 }
 
-// QuotaFromDecimalStrict converts an in-range single-request quota and rejects
-// a value that would otherwise be saturated at the int32 boundary.
+// QuotaFromDecimalStrict rounds an in-range decimal and returns a typed
+// *QuotaClamp error instead of allowing a saturated result to reach billing.
 func QuotaFromDecimalStrict(d decimal.Decimal) (int, error) {
 	return strictQuota(QuotaFromDecimalChecked(d))
 }

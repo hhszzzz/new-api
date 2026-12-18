@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -40,9 +41,11 @@ var billingSetting = BillingSetting{
 	BillingExpr:       make(map[string]string),
 	PluginBillingExpr: make(map[string]string),
 }
+var billingSettingSnapshot atomic.Pointer[BillingSetting]
 
 func init() {
 	config.GlobalConfig.Register("billing_setting", &billingSetting)
+	billingSetting.PublishConfig()
 }
 
 // ---------------------------------------------------------------------------
@@ -50,7 +53,7 @@ func init() {
 // ---------------------------------------------------------------------------
 
 func GetBillingMode(model string) string {
-	if mode, ok := billingSetting.BillingMode[model]; ok {
+	if mode, ok := billingSettingSnapshot.Load().BillingMode[model]; ok {
 		return mode
 	}
 	if _, ok := builtinBillingExpr[model]; ok {
@@ -68,7 +71,7 @@ func GetBillingMode(model string) string {
 }
 
 func GetBillingExpr(model string) (string, bool) {
-	if expr, ok := billingSetting.BillingExpr[model]; ok {
+	if expr, ok := billingSettingSnapshot.Load().BillingExpr[model]; ok {
 		return expr, true
 	}
 	if GetBillingMode(model) == BillingModeTieredExpr {
@@ -164,7 +167,7 @@ func GetBuiltinBillingExprCopy() map[string]string {
 }
 
 func GetBillingModeCopy() map[string]string {
-	modes := lo.Assign(billingSetting.BillingMode)
+	modes := lo.Assign(billingSettingSnapshot.Load().BillingMode)
 	for model := range builtinBillingExpr {
 		if _, configured := modes[model]; !configured && GetBillingMode(model) == BillingModeTieredExpr {
 			modes[model] = BillingModeTieredExpr
@@ -174,7 +177,7 @@ func GetBillingModeCopy() map[string]string {
 }
 
 func GetBillingExprCopy() map[string]string {
-	expressions := lo.Assign(billingSetting.BillingExpr)
+	expressions := lo.Assign(billingSettingSnapshot.Load().BillingExpr)
 	for model := range builtinBillingExpr {
 		if _, configured := expressions[model]; configured {
 			continue
@@ -184,6 +187,56 @@ func GetBillingExprCopy() map[string]string {
 		}
 	}
 	return expressions
+}
+
+func (setting *BillingSetting) ValidateConfig() error {
+	return setting.validateConfig(validateBillingExprWithoutPluginContext)
+}
+
+// ValidateLoadedConfig accepts task-usage expressions that were already
+// validated against their plugin schema at the administrator API boundary.
+// During startup or an option-store reload the billing setting layer has no
+// model-to-plugin context, so it can only re-check their syntax safely.
+func (setting *BillingSetting) ValidateLoadedConfig() error {
+	return setting.validateConfig(validateBillingExprWithoutPluginContext)
+}
+
+func (setting *BillingSetting) validateConfig(validateExpression func(string) error) error {
+	for model, mode := range setting.BillingMode {
+		if strings.TrimSpace(model) == "" {
+			return fmt.Errorf("billing mode contains an empty model name")
+		}
+		if mode != BillingModeRatio && mode != BillingModeTieredExpr {
+			return fmt.Errorf("invalid billing mode for %s", model)
+		}
+	}
+	for model, expression := range setting.BillingExpr {
+		if strings.TrimSpace(model) == "" {
+			return fmt.Errorf("billing expression contains an empty model name")
+		}
+		if strings.TrimSpace(expression) == "" {
+			continue
+		}
+		if err := validateExpression(expression); err != nil {
+			return fmt.Errorf("invalid billing expression for %s: %w", model, err)
+		}
+	}
+	return nil
+}
+
+func validateBillingExprWithoutPluginContext(expression string) error {
+	if len(billingexpr.UsedUsageKeys(expression)) > 0 {
+		_, err := billingexpr.CompileFromCache(expression)
+		return err
+	}
+	return smokeTestExpr(expression)
+}
+
+func (setting *BillingSetting) PublishConfig() {
+	billingSettingSnapshot.Store(&BillingSetting{
+		BillingMode: lo.Assign(setting.BillingMode),
+		BillingExpr: lo.Assign(setting.BillingExpr),
+	})
 }
 
 func GetPricingSyncData(base map[string]any) map[string]any {

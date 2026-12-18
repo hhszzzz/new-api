@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/ali"
 	"github.com/QuantumNous/new-api/relay/channel/cloudflare"
@@ -294,7 +295,7 @@ func TestCloudflareEmbeddingResponseCompatibility(t *testing.T) {
 				ChannelMeta: &relaycommon.ChannelMeta{
 					ChannelType:       constant.ChannelCloudflare,
 					UpstreamModelName: "@cf/baai/bge-large-en-v1.5",
-					ChannelSetting:    dto.ChannelSettings{ForceFormat: tt.forceFormat},
+					ChannelSetting:    hostdto.ChannelSettings{ForceFormat: tt.forceFormat},
 				},
 			}
 			info.SetEstimatePromptTokens(99)

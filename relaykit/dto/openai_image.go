@@ -181,6 +181,10 @@ func (i *ImageRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	}
 }
 
+func (i *ImageRequest) GetSensitiveText() string {
+	return i.Prompt
+}
+
 func (i *ImageRequest) IsStream(c *http.Request) bool {
 	return i.Stream != nil && *i.Stream
 }

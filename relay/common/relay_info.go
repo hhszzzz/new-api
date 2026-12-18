@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"strconv"
 	"strings"
 	"time"
@@ -14,22 +15,19 @@ import (
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
-
-type ThinkingContentInfo struct {
-	IsFirstThinkingContent  bool
-	SendLastThinkingContent bool
-	HasSentThinkingContent  bool
-}
 
 const (
 	LastMessageTypeNone     = convmeta.LastMessageTypeNone
@@ -48,8 +46,9 @@ type RerankerInfo struct {
 }
 
 type BuildInToolInfo struct {
-	ToolName  string
-	CallCount int
+	ToolName          string
+	CallCount         int
+	SearchContextSize string
 }
 
 type ResponsesUsageInfo struct {
@@ -69,8 +68,8 @@ type ChannelMeta struct {
 	ChannelCreateTime    int64
 	ParamOverride        map[string]any
 	HeadersOverride      map[string]any
-	ChannelSetting       dto.ChannelSettings
-	ChannelOtherSettings dto.ChannelOtherSettings
+	ChannelSetting       hostdto.ChannelSettings
+	ChannelOtherSettings hostdto.ChannelOtherSettings
 	UpstreamModelName    string
 	IsModelMapped        bool
 	SupportStreamOptions bool // 是否支持流式选项
@@ -81,31 +80,70 @@ type TokenCountMeta struct {
 	estimatePromptTokens int
 }
 
+// Radar auto-effort outcomes that prevented a replacement. They are surfaced in
+// the request log so a user can tell why a request kept its own tier.
+const (
+	RadarAutoEffortSkipClientDefault  = "client_default"
+	RadarAutoEffortSkipAlreadyBest    = "already_best"
+	RadarAutoEffortSkipNoCandidate    = "no_candidate"
+	RadarAutoEffortSkipStale          = "stale"
+	RadarAutoEffortSkipInvalidRequest = "invalid_request"
+)
+
+// RadarAutoEffortDecision is the per-request outcome of the user's radar-driven
+// reasoning tier override.
+type RadarAutoEffortDecision struct {
+	Applied    bool
+	SkipReason string
+	// Model is the radar model the gateway model resolved to.
+	Model     string
+	Base      string
+	From      kitreasoning.Effort
+	To        kitreasoning.Effort
+	Policy    string
+	IQ        float64
+	FetchedAt int64
+}
+
 type RelayInfo struct {
-	TokenId           int
-	TokenKey          string
-	TokenGroup        string
-	UserId            int
-	UsingGroup        string // 使用的分组，当auto跨分组重试时，会变动
-	UserGroup         string // 用户所在分组
-	TokenUnlimited    bool
-	StartTime         time.Time
-	FirstResponseTime time.Time
-	isFirstResponse   bool
+	Conversion           *relayconvert.ConversionSession
+	ConversionLossPolicy types.ConversionLossPolicy
+	TokenId              int
+	TokenKey             string
+	TokenGroup           string
+	UserId               int
+	UsingGroup           string // 使用的分组，当auto跨分组重试时，会变动
+	UserGroup            string // 用户所在分组
+	TokenUnlimited       bool
+	StartTime            time.Time
+	FirstResponseTime    time.Time
+	isFirstResponse      bool
+	// systemPromptsApplied records that the configured system prompt layers have
+	// already been folded into the outbound request, so a later conversion stage
+	// cannot prepend them a second time.
+	systemPromptsApplied bool
 	//SendLastReasoningResponse bool
 	IsStream               bool
 	IsGeminiBatchEmbedding bool
 	IsPlayground           bool
-	UsePrice               bool
 	RelayMode              int
 	OriginModelName        string
-	ResponseModel          *ResponseModel
-
-	// BillingModelName is the pricing identity for this request. It is kept
-	// separate from OriginModelName and UpstreamModelName so virtual pricing
-	// aliases never participate in channel selection or upstream routing.
-	BillingModelName string
-
+	// UserModelRouteId identifies an administrator-authored cross-channel
+	// route. RouteTargetModelName is kept separate from OriginModelName so
+	// pricing, logs, and public responses can retain the requested identity.
+	UserModelRouteId     int
+	RouteTargetModelName string
+	RouteExecutionGroup  string
+	// RouteInjectPrompt is an administrator-authored prompt that outranks both
+	// the client system prompt and the channel system prompt. It exists because
+	// a routed request runs on a different upstream model than the client asked
+	// for, and the route owner may need to state the requested identity.
+	RouteInjectPrompt string
+	// BillingModelName is an internal pricing identity. It is only set when
+	// billing intentionally uses a virtual or routed model variant while
+	// OriginModelName must remain the immutable client-requested identity.
+	BillingModelName   string
+	ResponseModel      *ResponseModel
 	RequestURLPath     string
 	RequestHeaders     map[string]string
 	ShouldIncludeUsage bool
@@ -118,21 +156,22 @@ type RelayInfo struct {
 	IsFirstRequest     bool
 	AudioUsage         bool
 	ReasoningEffort    string
-	// ReasoningConversion is the suffix-derived reasoning intent attached
-	// after model mapping. Converters read it via ReasoningState().
-	ReasoningConversion *dto.ReasoningConversionState
-	UserSetting         dto.UserSetting
-	UserEmail           string
-	UserQuota           int
-	RelayFormat         types.RelayFormat
-	SendResponseCount   int
-	// ClaudeToChatStreamState / ChatToGeminiStreamState hold per-attempt
-	// stream converters. InitChannelMeta nils them so a retry cannot resume a
-	// dirty converter (advanced tool index / finalized).
-	ClaudeToChatStreamState any
-	ChatToGeminiStreamState any
+	// RadarAutoEffort records the user's radar-driven reasoning tier override
+	// for this request. It is decided before pricing (the billing identity
+	// depends on it) and applied to the outbound request by
+	// ApplyReasoningModelSuffix. It is nil when the user has auto-effort
+	// switched off for the requested model.
+	RadarAutoEffort         *RadarAutoEffortDecision
+	UserSetting             hostdto.UserSetting
+	UserEmail               string
+	UserQuota               int
+	RelayFormat             types.RelayFormat
+	SendResponseCount       int
 	ReceivedResponseCount   int
 	FinalPreConsumedQuota   int // 最终预消耗的配额
+	ReasoningConversion     *dto.ReasoningConversionState
+	ClaudeToChatStreamState any
+	ChatToGeminiStreamState any
 	// ForcePreConsume 为 true 时禁用 BillingSession 的信任额度旁路，
 	// 强制预扣全额。用于异步任务（视频/音乐生成等），因为请求返回后任务仍在运行，
 	// 必须在提交前锁定全额。
@@ -145,13 +184,16 @@ type RelayInfo struct {
 	BillingSource string
 	// SubscriptionId is the user_subscriptions.id used when BillingSource == "subscription"
 	SubscriptionId int
-	// SubscriptionPreConsumed is the amount pre-consumed on subscription item (quota units or 1)
+	// SubscriptionPreConsumed is the amount reserved from the subscription for this request.
 	SubscriptionPreConsumed int64
 	// SubscriptionPostDelta is the post-consume delta applied to amount_used (quota units; can be negative).
 	SubscriptionPostDelta int64
-	// SubscriptionPlanId / SubscriptionPlanTitle are used for logging/UI display.
-	SubscriptionPlanId    int
+	// SubscriptionPlanTitle is the funding subscription's plan title, used as the
+	// log/UI name fallback when the subscription grants no group.
 	SubscriptionPlanTitle string
+	// SubscriptionGroup is the group granted by the funding subscription
+	// (user_subscriptions.upgrade_group); empty for generic subscriptions.
+	SubscriptionGroup string
 	// RequestId is used for idempotent pre-consume/refund
 	RequestId string
 	// SubscriptionAmountTotal / SubscriptionAmountUsedAfterPreConsume are used to compute remaining in logs.
@@ -160,10 +202,14 @@ type RelayInfo struct {
 	IsClaudeBetaQuery                     bool // /v1/messages?beta=true
 	IsChannelTest                         bool // channel test request
 	RetryIndex                            int
-	LastError                             *types.NewAPIError
+	LastError                             *hosttypes.NewAPIError
 	RuntimeHeadersOverride                map[string]any
 	UseRuntimeHeadersOverride             bool
 	ParamOverrideAudit                    []string
+	DifyTaskID                            string
+	DifyUser                              string
+	DifyWorkflowRunID                     string
+	DifyWorkflowStatus                    string
 	// RequestPluginSteps is the audit of the request plugin runs, every
 	// stage and attempt in order.
 	RequestPluginSteps []RequestPluginStep
@@ -173,11 +219,18 @@ type RelayInfo struct {
 	// RequestPluginRecord is the public record of the request plugin changes:
 	// the request's ingress, then the current attempt's stages.
 	RequestPluginRecord []RequestPluginRecord
+	// ReplyPluginStopped marks a reply policy's intentional stream stop. The
+	// released text is the completion output that was actually sent downstream
+	// and is used to settle that partial response.
+	ReplyPluginStopped      bool
+	ReplyPluginReleasedText string
 	// requestPluginIngressRecord counts the ingress entries of
 	// RequestPluginRecord, which every attempt keeps.
 	requestPluginIngressRecord int
 
 	PriceData hosttypes.PriceData
+	// ToolPriceSnapshot freezes admin-configurable tool prices for the request.
+	ToolPriceSnapshot *operation_setting.ToolPriceSnapshot
 
 	// QuotaClamp is set (non-nil) when a quota conversion saturated at the
 	// supported single-request bound (or NaN fallback) while computing this request's charge.
@@ -200,6 +253,10 @@ type RelayInfo struct {
 	// RequestConversionChain records request format conversions in order, e.g.
 	// ["openai", "openai_responses"] or ["openai", "claude"].
 	RequestConversionChain []types.RelayFormat
+	CompactionMode         string
+	// TestUsage lets management tests reuse the relay without charging a wallet
+	// or recording a second consumption log.
+	TestUsage *dto.Usage
 	// 最终请求到上游的格式。可由 adaptor 显式设置；
 	// 若为空，调用 GetFinalRequestRelayFormat 会回退到 RequestConversionChain 的最后一项或 RelayFormat。
 	FinalRequestRelayFormat types.RelayFormat
@@ -229,7 +286,14 @@ type RelayInfo struct {
 	// PerformanceOutputTokens is captured by settlement and sampled once at
 	// the request boundary, independently of billing success or failure.
 	PerformanceOutputTokens      int64
+	PerformanceCacheHitTokens    int64
+	PerformanceCacheMissTokens   int64
 	PerformanceBusinessRejection bool
+
+	// AllowDirectiveDrop records that the selected protocol plan permits dropping
+	// best-effort directives (Messages context_management) during conversion.
+	// The text executor sets it from the plan's conversion policy.
+	AllowDirectiveDrop bool
 
 	// convOptions caches the converter settings snapshot (see ConvOptions).
 	convOptions *convmeta.Options
@@ -241,13 +305,179 @@ type RelayInfo struct {
 	conversionDiagnosticKeys       map[conversionDiagnosticKey]struct{}
 	conversionDiagnosticsTruncated bool
 
-	ThinkingContentInfo
 	TokenCountMeta
 	*ClaudeConvertInfo
 	*RerankerInfo
 	*ResponsesUsageInfo
 	*ChannelMeta
 	*TaskRelayInfo
+}
+
+func (info *RelayInfo) HasModelRouting() bool {
+	if info == nil || info.ChannelMeta == nil {
+		return false
+	}
+	if info.IsModelMapped {
+		return true
+	}
+	upstreamModelName := strings.TrimSpace(info.UpstreamModelName)
+	requestedModelName := strings.TrimSpace(info.OriginModelName)
+	if upstreamModelName == "" || requestedModelName == "" {
+		return false
+	}
+	if info.RelayMode == relayconstant.RelayModeResponsesCompact {
+		requestedModelName = strings.TrimSuffix(requestedModelName, ratio_setting.CompactModelSuffix)
+	}
+	if upstreamModelName == requestedModelName {
+		return false
+	}
+
+	// Anthropic may report a version alias such as claude-opus-4.8 for a
+	// request sent as claude-opus-4-8. This is not a model-routing change.
+	for _, prefix := range []string{"claude-opus-", "claude-sonnet-", "claude-haiku-"} {
+		if !strings.HasPrefix(upstreamModelName, prefix) || !strings.HasPrefix(requestedModelName, prefix) {
+			continue
+		}
+		normalizedModelNames := [2]string{upstreamModelName, requestedModelName}
+		for i, modelName := range normalizedModelNames {
+			version := strings.TrimPrefix(modelName, prefix)
+			major, minorAndSuffix, found := strings.Cut(version, ".")
+			if !found || major == "" || minorAndSuffix == "" {
+				continue
+			}
+			minor := minorAndSuffix
+			if suffixIndex := strings.IndexByte(minor, '-'); suffixIndex >= 0 {
+				minor = minor[:suffixIndex]
+			}
+			validVersion := true
+			for _, part := range []string{major, minor} {
+				for _, char := range part {
+					if char < '0' || char > '9' {
+						validVersion = false
+						break
+					}
+				}
+			}
+			if validVersion {
+				normalizedModelNames[i] = prefix + major + "-" + minorAndSuffix
+			}
+		}
+		return normalizedModelNames[0] != normalizedModelNames[1]
+	}
+	return true
+}
+
+func (info *RelayInfo) HasUserModelRoute() bool {
+	return info != nil && info.UserModelRouteId > 0 && strings.TrimSpace(info.RouteTargetModelName) != ""
+}
+
+func (info *RelayInfo) SelectionModelName() string {
+	if info == nil {
+		return ""
+	}
+	if target := strings.TrimSpace(info.RouteTargetModelName); target != "" {
+		return target
+	}
+	return info.OriginModelName
+}
+
+func (info *RelayInfo) PublicResponseModelName() string {
+	if info == nil {
+		return ""
+	}
+	if modelName := strings.TrimSpace(info.OriginModelName); modelName != "" {
+		return modelName
+	}
+	return info.UpstreamModelName
+}
+
+// RouteSystemPrompt returns the route-injected prompt that must be placed ahead
+// of every other system prompt. It is only honored for an active route, so a
+// stale context value can never leak into an unrouted request.
+func (info *RelayInfo) RouteSystemPrompt() string {
+	if info == nil || !info.HasUserModelRoute() {
+		return ""
+	}
+	return strings.TrimSpace(info.RouteInjectPrompt)
+}
+
+// SystemPromptPrefix returns the text to place ahead of the client's own system
+// prompt, resolving the two configured layers by priority:
+//
+//	route inject prompt  (highest, always applied when a route is active)
+//	channel system prompt (only replaces/prepends when SystemPromptOverride)
+//
+// hasClientPrompt reports whether the request already carries a system prompt.
+// When it does, the channel layer stays subject to its existing opt-in flag
+// while the route layer still applies, which is what makes the route prompt
+// outrank a caller-supplied system prompt.
+//
+// Unlike LeadingSystemPrompt, this method does not consume the request-scoped
+// applied state. Realtime sessions can explicitly replace their instructions
+// more than once and need to compose the same configured prefix each time.
+func (info *RelayInfo) SystemPromptPrefix(hasClientPrompt bool) string {
+	if info == nil {
+		return ""
+	}
+	routePrompt := info.RouteSystemPrompt()
+	// ChannelSetting is reached through the embedded ChannelMeta pointer, which
+	// stays nil until InitChannelMeta runs. Adaptors may compose prompts before
+	// that, so the channel layer must degrade to empty instead of panicking.
+	channelPrompt := ""
+	channelOverride := false
+	if info.ChannelMeta != nil {
+		channelPrompt = strings.TrimSpace(info.ChannelSetting.SystemPrompt)
+		channelOverride = info.ChannelSetting.SystemPromptOverride
+	}
+	if hasClientPrompt && !channelOverride {
+		channelPrompt = ""
+	}
+	return JoinSystemPrompts(routePrompt, channelPrompt)
+}
+
+// LeadingSystemPrompt returns SystemPromptPrefix at most once per channel
+// attempt.
+//
+// The first call marks the prompts as applied and every later call returns "".
+// A single request can traverse several stages that each compose system prompts
+// (chat completions -> responses conversion, then the adaptor), and the earlier
+// stage folds its prompt into a field the later stage reads back, so without
+// this guard the same prompt would be prepended twice.
+func (info *RelayInfo) LeadingSystemPrompt(hasClientPrompt bool) string {
+	if info == nil || info.systemPromptsApplied {
+		return ""
+	}
+	leading := info.SystemPromptPrefix(hasClientPrompt)
+	if leading != "" {
+		info.systemPromptsApplied = true
+	}
+	return leading
+}
+
+// JoinSystemPrompts concatenates non-empty prompt layers in priority order.
+func JoinSystemPrompts(prompts ...string) string {
+	parts := make([]string, 0, len(prompts))
+	for _, prompt := range prompts {
+		if prompt = strings.TrimSpace(prompt); prompt != "" {
+			parts = append(parts, prompt)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (info *RelayInfo) ShouldPassThroughBody() bool {
+	if info == nil || info.HasUserModelRoute() {
+		return false
+	}
+	global := model_setting.GetGlobalSettings()
+	policy := global.EffectiveProtocolPolicy()
+	if info.ChannelMeta != nil && info.ChannelOtherSettings.ProtocolPolicy != nil && info.ChannelOtherSettings.ProtocolPolicy.RequestMode != "" {
+		return info.ChannelOtherSettings.ProtocolPolicy.RequestMode == hostdto.ProtocolRequestPassthrough
+	}
+	if global.ProtocolPolicy != nil || info.ChannelMeta != nil && info.ChannelOtherSettings.ProtocolPolicy != nil {
+		return policy.RequestMode == hostdto.ProtocolRequestPassthrough
+	}
+	return policy.RequestMode == hostdto.ProtocolRequestPassthrough || info.ChannelMeta != nil && info.ChannelSetting.PassThroughBodyEnabled
 }
 
 // UpdateImageCount replaces the billable quantity without changing the frozen
@@ -279,16 +509,70 @@ func (info *RelayInfo) RequestedImageCount() int {
 }
 
 func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
+	info.CloseConversionSession()
+	// Each retry rebuilds the outbound request from the original parsed request.
+	// Keep the duplicate-injection guard scoped to one channel attempt so route
+	// and channel prompts are applied again when the distributor retries.
+	info.systemPromptsApplied = false
+	// All response parsing and conversion state below belongs to one upstream
+	// attempt. A retry can select a different protocol, so none of it may leak
+	// into the next channel's request, billing usage, stream state, or logs.
+	info.ReasoningEffort = ""
 	info.ResponseModel = nil
-	info.FinalRequestRelayFormat = ""
 	info.RequestConversionChain = nil
 	info.InitRequestConversionChain()
-	// Per-attempt only. Do not clear StreamStatus, conversion diagnostics,
-	// LastError, or billing accumulators — those are request-scoped.
+	info.FinalRequestRelayFormat = ""
+	// Terminal and delivery state belongs to one upstream attempt. Keep only
+	// accumulated soft-error evidence for request-level diagnostics.
+	if info.StreamStatus != nil && info.StreamStatus.HasErrors() {
+		previous := info.StreamStatus.Snapshot()
+		info.StreamStatus = NewStreamStatus()
+		info.StreamStatus.errors = previous.Errors
+		info.StreamStatus.errorCount = previous.ErrorCount
+	} else {
+		info.StreamStatus = nil
+	}
 	info.SendResponseCount = 0
+	info.ReceivedResponseCount = 0
+	info.isFirstResponse = true
+	info.ShouldIncludeUsage = false
+	info.DisablePing = false
+	info.RuntimeHeadersOverride = nil
+	info.UseRuntimeHeadersOverride = false
+	info.ParamOverrideAudit = nil
+	info.DifyWorkflowRunID = ""
+	info.DifyWorkflowStatus = ""
+	info.VendorToolUsage = nil
+	info.WebSearchBillingKey = ""
+	info.WebFetchBillingKey = ""
+	info.requestInferredToolKey = ""
+	if info.Request != nil && c != nil && c.Request != nil && c.Request.URL != nil {
+		info.IsStream = info.Request.IsStream(c.Request)
+	}
+	if info.RelayFormat == types.RelayFormatClaude {
+		info.ClaudeConvertInfo = &ClaudeConvertInfo{LastMessagesType: LastMessageTypeNone}
+	} else {
+		info.ClaudeConvertInfo = nil
+	}
+	if request, ok := info.Request.(*dto.OpenAIResponsesRequest); ok && info.RelayFormat == types.RelayFormatOpenAIResponses {
+		info.ResponsesUsageInfo = newResponsesUsageInfo(request)
+	} else if info.RelayFormat == types.RelayFormatOpenAIAlphaSearch {
+		info.ResponsesUsageInfo = &ResponsesUsageInfo{
+			BuiltInTools: map[string]*BuildInToolInfo{
+				dto.BuildInToolWebSearchPreview: {
+					ToolName: dto.BuildInToolWebSearchPreview,
+				},
+			},
+		}
+	} else {
+		info.ResponsesUsageInfo = nil
+	}
+
 	info.ClaudeToChatStreamState = nil
 	info.ChatToGeminiStreamState = nil
 	info.RequestPluginHeaders = nil
+	info.ReplyPluginStopped = false
+	info.ReplyPluginReleasedText = ""
 	info.RequestPluginRecord = info.RequestPluginRecord[:min(info.requestPluginIngressRecord, len(info.RequestPluginRecord))]
 	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
 	paramOverride := common.GetContextKeyStringMap(c, constant.ContextKeyChannelParamOverride)
@@ -324,12 +608,12 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 		channelMeta.ApiVersion = c.GetString("region")
 	}
 
-	channelSetting, ok := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	channelSetting, ok := common.GetContextKeyType[hostdto.ChannelSettings](c, constant.ContextKeyChannelSetting)
 	if ok {
 		channelMeta.ChannelSetting = channelSetting
 	}
 
-	channelOtherSettings, ok := common.GetContextKeyType[dto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
+	channelOtherSettings, ok := common.GetContextKeyType[hostdto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
 	if ok {
 		channelMeta.ChannelOtherSettings = channelOtherSettings
 	}
@@ -348,19 +632,14 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	}
 
 	info.ChannelMeta = channelMeta
+	if routeTarget := common.GetContextKeyString(c, constant.ContextKeyUserModelRouteTarget); routeTarget != "" {
+		channelMeta.UpstreamModelName = routeTarget
+	}
 
 	// Channel identity feeds the converter options snapshot (e.g.
 	// OpenRouterDialect); drop the cache so a cross-channel retry rebuilds it.
 	info.convOptions = nil
-	// The adaptor Init of this attempt sets the vendor billing hooks again.
-	info.VendorToolUsage = nil
-	info.WebSearchBillingKey = ""
-	info.WebFetchBillingKey = ""
-	if info.requestInferredToolKey != "" && info.ResponsesUsageInfo != nil {
-		delete(info.ResponsesUsageInfo.BuiltInTools, info.requestInferredToolKey)
-	}
-	info.requestInferredToolKey = ""
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || channelMeta.ChannelSetting.PassThroughBodyEnabled {
+	if info.ShouldPassThroughBody() {
 		info.ReasoningEffort = ""
 		info.ReasoningConversion = nil
 	} else {
@@ -417,6 +696,10 @@ func (info *RelayInfo) ToString() string {
 	// Reasoning
 	if info.ReasoningEffort != "" {
 		fmt.Fprintf(b, "ReasoningEffort: %q, ", info.ReasoningEffort)
+	}
+	if info.RadarAutoEffort != nil && info.RadarAutoEffort.Applied {
+		fmt.Fprintf(b, "RadarAutoEffort: %q->%q (policy %s), ",
+			info.RadarAutoEffort.From, info.RadarAutoEffort.To, info.RadarAutoEffort.Policy)
 	}
 
 	// Price data (non-sensitive)
@@ -529,20 +812,35 @@ func GenRelayInfoResponses(c *gin.Context, request *dto.OpenAIResponsesRequest) 
 	info := genBaseRelayInfo(c, request)
 	info.RelayMode = relayconstant.RelayModeResponses
 	info.RelayFormat = types.RelayFormatOpenAIResponses
+	info.ResponsesUsageInfo = newResponsesUsageInfo(request)
+	return info
+}
 
-	info.ResponsesUsageInfo = &ResponsesUsageInfo{
+func newResponsesUsageInfo(request *dto.OpenAIResponsesRequest) *ResponsesUsageInfo {
+	usageInfo := &ResponsesUsageInfo{
 		BuiltInTools: make(map[string]*BuildInToolInfo),
+	}
+	if request == nil {
+		return usageInfo
 	}
 	if len(request.Tools) > 0 {
 		for _, tool := range request.GetToolsMap() {
 			toolType := common.Interface2String(tool["type"])
-			info.ResponsesUsageInfo.BuiltInTools[toolType] = &BuildInToolInfo{
+			usageInfo.BuiltInTools[toolType] = &BuildInToolInfo{
 				ToolName:  toolType,
 				CallCount: 0,
 			}
+			switch toolType {
+			case dto.BuildInToolWebSearchPreview:
+				searchContextSize := common.Interface2String(tool["search_context_size"])
+				if searchContextSize == "" {
+					searchContextSize = "medium"
+				}
+				usageInfo.BuiltInTools[toolType].SearchContextSize = searchContextSize
+			}
 		}
 	}
-	return info
+	return usageInfo
 }
 
 func GenRelayInfoGemini(c *gin.Context, request dto.Request) *RelayInfo {
@@ -645,7 +943,11 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 		UserQuota:  common.GetContextKeyInt(c, constant.ContextKeyUserQuota),
 		UserEmail:  common.GetContextKeyString(c, constant.ContextKeyUserEmail),
 
-		OriginModelName: originModelName,
+		OriginModelName:      originModelName,
+		UserModelRouteId:     common.GetContextKeyInt(c, constant.ContextKeyUserModelRouteId),
+		RouteTargetModelName: common.GetContextKeyString(c, constant.ContextKeyUserModelRouteTarget),
+		RouteExecutionGroup:  common.GetContextKeyString(c, constant.ContextKeyUserModelRouteGroup),
+		RouteInjectPrompt:    common.GetContextKeyString(c, constant.ContextKeyUserModelRoutePrompt),
 
 		TokenId:        common.GetContextKeyInt(c, constant.ContextKeyTokenId),
 		TokenKey:       common.GetContextKeyString(c, constant.ContextKeyTokenKey),
@@ -660,10 +962,6 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 
 		StartTime:         startTime,
 		FirstResponseTime: startTime.Add(-time.Second),
-		ThinkingContentInfo: ThinkingContentInfo{
-			IsFirstThinkingContent:  true,
-			SendLastThinkingContent: false,
-		},
 		TokenCountMeta: TokenCountMeta{
 			//promptTokens: common.GetContextKeyInt(c, constant.ContextKeyPromptTokens),
 			estimatePromptTokens: common.GetContextKeyInt(c, constant.ContextKeyEstimatedTokens),
@@ -680,7 +978,7 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 		info.RequestURLPath = "/v1" + info.RequestURLPath
 	}
 
-	userSetting, ok := common.GetContextKeyType[dto.UserSetting](c, constant.ContextKeyUserSetting)
+	userSetting, ok := common.GetContextKeyType[hostdto.UserSetting](c, constant.ContextKeyUserSetting)
 	if ok {
 		info.UserSetting = userSetting
 	}
@@ -815,6 +1113,14 @@ func (info *RelayInfo) GetFinalRequestRelayFormat() types.RelayFormat {
 		return info.RequestConversionChain[n-1]
 	}
 	return info.RelayFormat
+}
+
+func (info *RelayInfo) IsMessagesCountTokensRequest() bool {
+	if info == nil {
+		return false
+	}
+	requestPath := strings.Split(strings.TrimSpace(info.RequestURLPath), "?")[0]
+	return requestPath == "/v1/messages/count_tokens"
 }
 
 func GenRelayInfoResponsesCompaction(c *gin.Context, request *dto.OpenAIResponsesCompactionRequest) *RelayInfo {
@@ -987,6 +1293,9 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 	geminiSettings := model_setting.GetGeminiSettings()
 	channelType := info.GetChannelType()
 	options := &convmeta.Options{
+		ProviderStateSecret:              common.CryptoSecret,
+		IncludeReasoningEncryptedContent: info != nil && info.GetChannelType() == constant.ChannelTypeCodex,
+		PreserveChatReasoningContent:     info.shouldPreserveChatReasoningContent(),
 		Claude: convmeta.ClaudeOptions{
 			ThinkingAdapterEnabled:                claudeSettings.ThinkingAdapterEnabled,
 			ThinkingAdapterBudgetTokensPercentage: claudeSettings.ThinkingAdapterBudgetTokensPercentage,
@@ -1009,9 +1318,16 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 		PreserveEffortTail:     model_setting.ShouldPreserveEffortTail,
 	}
 	if info != nil {
-		if info.ChannelMeta != nil {
-			options.ToolLossPolicy = types.ConversionLossPolicy(info.ChannelOtherSettings.ToolLossPolicy)
+		options.ToolLossPolicy = types.ConversionLossPolicySafe
+		if info.ConversionLossPolicy != "" {
+			options.ToolLossPolicy = info.ConversionLossPolicy
+		} else if info.ChannelMeta != nil && info.ChannelOtherSettings.ToolLossPolicy == "strict" {
+			options.ToolLossPolicy = types.ConversionLossPolicyStrict
 		}
+		// Directive dropping follows the selected protocol plan (see
+		// SetAllowDirectiveDrop), not the raw channel capability: the plan is
+		// where the lossy opt-in is reconciled with the effective policy.
+		options.AllowDirectiveDrop = info.AllowDirectiveDrop
 		info.convOptions = options
 	}
 	return options
@@ -1019,6 +1335,56 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 
 func (info *RelayInfo) IsFirstResponsePending() bool {
 	return info != nil && info.isFirstResponse
+}
+
+// SetAllowDirectiveDrop enables or disables directive dropping and invalidates
+// the cached converter options so late plan decisions take effect. Callers run
+// after the protocol plan is selected, which may happen after helpers already
+// built the cached snapshot.
+func (info *RelayInfo) SetAllowDirectiveDrop(allowed bool) {
+	if info == nil || info.AllowDirectiveDrop == allowed {
+		return
+	}
+	info.AllowDirectiveDrop = allowed
+	info.convOptions = nil
+}
+
+// SetConversionLossPolicy records the plan-derived request-phase tool-loss
+// policy and invalidates the cached converter options for the same reason as
+// SetAllowDirectiveDrop: preprocessing helpers may already have built that
+// snapshot before the protocol plan was selected.
+func (info *RelayInfo) SetConversionLossPolicy(policy types.ConversionLossPolicy) {
+	if info == nil || info.ConversionLossPolicy == policy {
+		return
+	}
+	info.ConversionLossPolicy = policy
+	info.convOptions = nil
+}
+
+func (info *RelayInfo) shouldPreserveChatReasoningContent() bool {
+	if info == nil {
+		return false
+	}
+	// CC Switch also checks the provider name. Channel type is the equivalent
+	// authoritative provider signal available in new-api's relay context.
+	switch info.GetChannelType() {
+	case constant.ChannelTypeMoonshot, constant.ChannelTypeDeepSeek:
+		return true
+	}
+	baseURL := ""
+	if info.ChannelMeta != nil {
+		baseURL = info.ChannelBaseUrl
+	}
+	identifier := strings.ToLower(strings.Join([]string{
+		info.GetUpstreamModelName(),
+		baseURL,
+	}, " "))
+	for _, hint := range []string{"moonshot", "kimi", "deepseek", "mimo", "xiaomimimo"} {
+		if strings.Contains(identifier, hint) {
+			return true
+		}
+	}
+	return false
 }
 
 func (info *RelayInfo) SetFirstResponseTime() {
@@ -1043,6 +1409,10 @@ type OriginTaskRef struct {
 type TaskRelayInfo struct {
 	Action       string
 	OriginTaskID string
+	// OriginRouteSnapshotVersion is non-zero when a continuation loaded a
+	// persisted routing snapshot. It prevents the current policy from being
+	// applied to a task submitted under an earlier policy.
+	OriginRouteSnapshotVersion int
 	// PublicTaskID 是提交时预生成的 task_xxxx 格式公开 ID，
 	// 供 DoResponse 在返回给客户端时使用（避免暴露上游真实 ID）。
 	PublicTaskID string
@@ -1213,7 +1583,7 @@ func SetJSONMember(doc *ojson.Doc, parent, key string, value any) error {
 // store: 数据存储授权字段，涉及用户隐私（仅 OpenAI、Responses API 支持，默认允许透传，禁用后可能导致 Codex 无法使用）
 // safety_identifier: 安全标识符，用于向 OpenAI 报告违规用户（仅 OpenAI 支持，涉及用户隐私）
 // stream_options.include_obfuscation: 响应流混淆控制字段（仅 OpenAI Responses API 支持）
-func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings, channelPassThroughEnabled bool) ([]byte, error) {
+func RemoveDisabledFields(jsonData []byte, channelOtherSettings hostdto.ChannelOtherSettings, channelPassThroughEnabled bool) ([]byte, error) {
 	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || channelPassThroughEnabled {
 		return jsonData, nil
 	}
@@ -1274,7 +1644,7 @@ func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOther
 	return doc.Bytes(), nil
 }
 
-func hasRemovableDisabledField(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings) bool {
+func hasRemovableDisabledField(jsonData []byte, channelOtherSettings hostdto.ChannelOtherSettings) bool {
 	values := ojson.GetManyBytes(
 		jsonData,
 		"service_tier",

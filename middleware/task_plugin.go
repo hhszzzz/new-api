@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -27,7 +28,6 @@ import (
 	taskjsplugin "github.com/QuantumNous/new-api/relay/channel/task/jsplugin"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
@@ -581,6 +581,12 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 		channel, _, selectErr := service.SelectChannelForRequest(c, request.Model, &service.RetryParam{
 			Ctx: c, ModelName: request.Model, TokenGroup: group,
 			RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0),
+			ClientGroupFilter: func(candidateGroup string) bool {
+				return RequestPluginGroupAllowsClient(c, candidateGroup, request.Model, "")
+			},
+			ClientChannelFilter: func(candidateGroup string, channel *model.Channel) bool {
+				return RequestPluginChannelAllowsClient(c, channel, candidateGroup, request.Model, "")
+			},
 		})
 		c.Set(contextKeyTaskPluginEndpointSelection, taskPluginEndpointSelection{
 			Generation: generation, Channel: channel, Model: request.Model,
@@ -997,7 +1003,7 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 					pinned.Plugin.Meta.Key,
 					intentErr.Code),
 			)
-			abortWithOpenAiMessage(c, intentErr.StatusCode, intentErr.Message, types.ErrorCode(intentErr.Code))
+			abortWithOpenAiMessage(c, intentErr.StatusCode, intentErr.Message, hosttypes.ErrorCode(intentErr.Code))
 			return
 		}
 		logger.LogDebug(

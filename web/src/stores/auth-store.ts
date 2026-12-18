@@ -21,10 +21,17 @@ import { create } from 'zustand'
 import type { LoginChallenge } from '@/features/auth/secure-verification/types'
 import type { AdminCapabilities } from '@/lib/admin-permissions'
 
+export type ResourceModuleAccess = {
+  enabled: boolean
+  capabilities?: Record<string, boolean>
+}
+
 export type UserPermissions = {
   sidebar_settings?: boolean
   sidebar_modules?: Record<string, unknown>
   admin_permissions?: AdminCapabilities
+  account_pool?: boolean
+  resources?: Record<string, ResourceModuleAccess>
 }
 
 export interface AuthUser {
@@ -36,6 +43,7 @@ export interface AuthUser {
   role: number
   status?: number
   group?: string
+  groups?: string[]
   quota?: number
   used_quota?: number
   request_count?: number

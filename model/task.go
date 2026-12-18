@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type TaskStatus string
@@ -124,6 +126,12 @@ type TaskPrivateData struct {
 	TokenId        int                 `json:"token_id,omitempty"`        // 令牌 ID，用于令牌额度退款
 	NodeName       string              `json:"node_name,omitempty"`       // 发起任务的节点名，轮询结算阶段据此归属日志而非最后查询节点
 	BillingContext *TaskBillingContext `json:"billing_context,omitempty"` // 计费参数快照（用于轮询阶段重新计算）
+	// ModelRouteSnapshotVersion distinguishes newly submitted tasks from legacy
+	// rows. This prevents a later policy edit from changing an existing task.
+	ModelRouteSnapshotVersion int    `json:"model_route_snapshot_version,omitempty"`
+	UserModelRouteId          int    `json:"user_model_route_id,omitempty"`
+	RouteTargetModelName      string `json:"route_target_model_name,omitempty"`
+	RouteExecutionGroup       string `json:"route_execution_group,omitempty"`
 	// ResponsesBackground records that the openai_responses create request
 	// asked for background:true. Every task is durable and survives client
 	// disconnect regardless; this only echoes the protocol-level request
@@ -150,12 +158,13 @@ type TaskPrivateData struct {
 // user, channel and token are on the task.
 type TaskRequestPlugins struct {
 	// Instances are the ids of the report instances that matched.
-	Instances   []string `json:"instances"`
-	Format      string   `json:"format"`
-	ChannelType int      `json:"channel_type,omitempty"`
-	Attempt     int      `json:"attempt,omitempty"`
-	Username    string   `json:"username,omitempty"`
-	TokenName   string   `json:"token_name,omitempty"`
+	Instances   []string                  `json:"instances"`
+	Targets     []TaskRequestPluginTarget `json:"targets,omitempty"`
+	Format      string                    `json:"format"`
+	ChannelType int                       `json:"channel_type,omitempty"`
+	Attempt     int                       `json:"attempt,omitempty"`
+	Username    string                    `json:"username,omitempty"`
+	TokenName   string                    `json:"token_name,omitempty"`
 	// StartedAt is when the submission started, in Unix milliseconds.
 	StartedAt int64 `json:"started_at"`
 	// Request is the client body as a report shows it, inline media
@@ -164,6 +173,17 @@ type TaskRequestPlugins struct {
 	Media   []jsplugin.TransformMedia `json:"media,omitempty"`
 	// Record is the submission's public record.
 	Record []commonRelay.RequestPluginRecord `json:"record,omitempty"`
+}
+
+// TaskRequestPluginTarget snapshots the non-secret identity needed to avoid
+// sending a pending task's request to a report instance whose plugin or
+// destination config changed after submission.
+type TaskRequestPluginTarget struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Plugin            string `json:"plugin"`
+	Version           string `json:"version"`
+	ConfigFingerprint string `json:"config_fingerprint"`
 }
 
 type TaskExecutionSnapshot struct {
@@ -190,13 +210,14 @@ type TaskPluginAuthorSnapshot struct {
 
 // TaskBillingContext 记录任务提交时的计费参数，以便轮询阶段可以重新计算额度。
 type TaskBillingContext struct {
-	ModelPrice      float64                      `json:"model_price,omitempty"`       // 模型单价
-	GroupRatio      float64                      `json:"group_ratio,omitempty"`       // 分组倍率
-	ModelRatio      float64                      `json:"model_ratio,omitempty"`       // 模型倍率
-	OtherRatios     map[string]float64           `json:"other_ratios,omitempty"`      // 附加倍率（时长、分辨率等）
-	OriginModelName string                       `json:"origin_model_name,omitempty"` // 模型名称，必须为OriginModelName
-	PerCallBilling  bool                         `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
-	TieredSnapshot  *billingexpr.BillingSnapshot `json:"tiered_snapshot,omitempty"`
+	ModelPrice         float64                      `json:"model_price,omitempty"` // 模型单价
+	GroupRatio         float64                      `json:"group_ratio,omitempty"` // 分组倍率
+	GroupRatioSnapshot bool                         `json:"group_ratio_snapshot,omitempty"`
+	ModelRatio         float64                      `json:"model_ratio,omitempty"`       // 模型倍率
+	OtherRatios        map[string]float64           `json:"other_ratios,omitempty"`      // 附加倍率（时长、分辨率等）
+	OriginModelName    string                       `json:"origin_model_name,omitempty"` // 模型名称，必须为OriginModelName
+	PerCallBilling     bool                         `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
+	TieredSnapshot     *billingexpr.BillingSnapshot `json:"tiered_snapshot,omitempty"`
 }
 
 // ResultRetrievable reports whether retrieval surfaces (native query routes,
@@ -276,8 +297,10 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 	if p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" &&
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
+		p.ModelRouteSnapshotVersion == 0 && p.UserModelRouteId == 0 &&
+		p.RouteTargetModelName == "" && p.RouteExecutionGroup == "" &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		!p.ResultDiscarded && p.RequestPlugins == nil {
+		!p.ResultDiscarded && p.CredentialAccount == "" && p.RequestPlugins == nil {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -299,18 +322,72 @@ type SyncTaskQueryParams struct {
 	StartTimestamp int64
 	EndTimestamp   int64
 	UserIDs        []int
+	SortBy         string
+	SortOrder      string
+}
+
+type TaskSortOptions struct {
+	SortBy    string
+	SortOrder string
+}
+
+var taskSortColumns = map[string]string{
+	"id":          "id",
+	"submit_time": "submit_time",
+	"channel_id":  "channel_id",
+	"user":        "user_id",
+	"task_id":     "task_id",
+	"status":      "status",
+	"progress":    "progress",
+}
+
+func NewTaskSortOptions(sortBy string, sortOrder string) TaskSortOptions {
+	normalizedSortBy := strings.ToLower(strings.TrimSpace(sortBy))
+	normalizedSortOrder := strings.ToLower(strings.TrimSpace(sortOrder))
+	if _, ok := taskSortColumns[normalizedSortBy]; !ok {
+		normalizedSortBy = "id"
+		normalizedSortOrder = "desc"
+	} else if normalizedSortOrder != "asc" {
+		normalizedSortOrder = "desc"
+	}
+	return TaskSortOptions{SortBy: normalizedSortBy, SortOrder: normalizedSortOrder}
+}
+
+func (options TaskSortOptions) Apply(query *gorm.DB) *gorm.DB {
+	columnName, ok := taskSortColumns[options.SortBy]
+	if !ok {
+		columnName = "id"
+	}
+	query = query.Order(clause.OrderByColumn{
+		Column: clause.Column{Name: columnName},
+		Desc:   options.SortOrder != "asc",
+	})
+	if columnName != "id" {
+		query = query.Order(clause.OrderByColumn{
+			Column: clause.Column{Name: "id"},
+			Desc:   true,
+		})
+	}
+	return query
 }
 
 func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) *Task {
 	properties := Properties{}
 	privateData := TaskPrivateData{}
-	if relayInfo != nil && relayInfo.ChannelMeta != nil {
-		// A New API channel may rotate between several gateway tokens, so the
-		// task keeps the key that submitted it and polls with the same identity.
-		if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeGemini ||
-			relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeVertexAi ||
-			relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeNewAPI {
-			privateData.Key = relayInfo.ChannelMeta.ApiKey
+	if relayInfo != nil {
+		// Version the snapshot even when no route matched. A zero version is
+		// reserved for legacy tasks whose original policy cannot be recovered.
+		privateData.ModelRouteSnapshotVersion = 1
+		privateData.UserModelRouteId = relayInfo.UserModelRouteId
+		privateData.RouteTargetModelName = relayInfo.RouteTargetModelName
+		privateData.RouteExecutionGroup = relayInfo.RouteExecutionGroup
+		if relayInfo.ChannelMeta != nil {
+			// Keep the submitting gateway token when a New API channel rotates keys.
+			if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeGemini ||
+				relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeVertexAi ||
+				relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeNewAPI {
+				privateData.Key = relayInfo.ChannelMeta.ApiKey
+			}
 		}
 		if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeTaskPlugin {
 			if credential, ok := jsplugin.ParseCredential(relayInfo.ChannelMeta.ApiKey); ok {
@@ -378,7 +455,7 @@ func TaskGetAllUserTask(userId int, startIdx int, num int, queryParams SyncTaskQ
 	// 获取数据
 	// Task lists never render the persisted upstream snapshot; the dashboard
 	// loads media through the artifacts endpoint instead.
-	err = query.Omit("channel_id", "data").Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
+	err = NewTaskSortOptions(queryParams.SortBy, queryParams.SortOrder).Apply(query.Omit("channel_id", "data")).Limit(num).Offset(startIdx).Find(&tasks).Error
 	if err != nil {
 		return nil
 	}
@@ -423,7 +500,7 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 	}
 
 	// 获取数据
-	err = query.Omit("data").Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
+	err = NewTaskSortOptions(queryParams.SortBy, queryParams.SortOrder).Apply(query.Omit("data")).Limit(num).Offset(startIdx).Find(&tasks).Error
 	if err != nil {
 		return nil
 	}
@@ -538,6 +615,17 @@ func GetByTaskIdsForPlatforms(userID int, platforms []constant.TaskPlatform, tas
 	return tasks, nil
 }
 
+func GetByTaskIds(userId int, taskIds []any) ([]*Task, error) {
+	if len(taskIds) == 0 {
+		return nil, nil
+	}
+	var tasks []*Task
+	if err := DB.Where("user_id = ? and task_id in (?)", userId, taskIds).Find(&tasks).Error; err != nil {
+		return nil, err
+	}
+	return tasks, nil
+}
+
 // GetTaskForProtocolObservation reloads one public task through the ownership
 // boundary used by long-lived plugin protocol observers. A missing task,
 // foreign user, and wrong plugin platform are deliberately indistinguishable.
@@ -627,13 +715,43 @@ func (t *Task) UpdateQuota() error {
 //
 // Uses Model().Select("*").Updates() instead of Save() because GORM's Save
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
-// zero rows, which silently bypasses the CAS guard.
+// zero rows, which silently bypasses the CAS guard. The locked read also keeps
+// a group-ratio snapshot written during an in-flight group change from being
+// overwritten by a poller holding a stale Task value.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
-	if result.Error != nil {
-		return false, result.Error
-	}
-	return result.RowsAffected > 0, nil
+	updated := false
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var current Task
+		if err := lockForUpdate(tx).
+			Select("id", "status", "private_data").
+			Where("id = ?", t.ID).
+			First(&current).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if current.Status != fromStatus {
+			return nil
+		}
+		if billing := current.PrivateData.BillingContext; billing != nil && billing.GroupRatioSnapshot {
+			if t.PrivateData.BillingContext == nil {
+				t.PrivateData.BillingContext = &TaskBillingContext{}
+			}
+			t.PrivateData.BillingContext.GroupRatio = billing.GroupRatio
+			t.PrivateData.BillingContext.GroupRatioSnapshot = true
+		}
+		result := tx.Model(t).
+			Where("id = ? AND status = ?", t.ID, fromStatus).
+			Select("*").
+			Updates(t)
+		if result.Error != nil {
+			return result.Error
+		}
+		updated = result.RowsAffected > 0
+		return nil
+	})
+	return updated, err
 }
 
 // TaskBulkUpdateByID performs an unconditional bulk UPDATE by primary key IDs.

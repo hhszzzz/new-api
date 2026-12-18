@@ -2,6 +2,7 @@ package operation_setting
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -39,6 +40,23 @@ func init() {
 
 func GetModelSquareSetting() *ModelSquareSetting {
 	return &modelSquareSetting
+}
+
+func (s ModelSquareSetting) ValidateConfig() error {
+	if err := ValidateModelSquareOption("model_square_setting.sort_mode", s.SortMode); err != nil {
+		return err
+	}
+	if err := ValidateModelSquareOption("model_square_setting.sort_metric", s.SortMetric); err != nil {
+		return err
+	}
+	if err := ValidateModelSquareOption("model_square_setting.sort_days", strconv.Itoa(s.SortDays)); err != nil {
+		return err
+	}
+	encoded, err := common.Marshal(s.SortModels)
+	if err != nil {
+		return err
+	}
+	return ValidateModelSquareOption("model_square_setting.sort_models", string(encoded))
 }
 
 // ValidateModelSquareOption rejects model square order values the square cannot use.

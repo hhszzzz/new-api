@@ -17,12 +17,12 @@ var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "
 
 // The built-in request processing plugins and the stage hooks each exports.
 var requestPluginHooks = map[string][]string{
-	"auto-reasoning":     {"request"},
+	"auto-reasoning": {"request"},
 	"content-moderation": {"ingress", "reply"},
-	"image-compress":     {"outbound"},
-	"param-override":     {"outbound"},
-	"request-filter":     {"ingress", "egress", "reply"},
-	"request-redact":     {"ingress", "egress", "reply"},
+	"image-compress": {"outbound"},
+	"param-override": {"outbound"},
+	"request-filter": {"ingress", "egress", "reply"},
+	"request-redact": {"ingress", "egress", "reply"},
 }
 
 func TestBuiltInVendorPluginsDeclareNativeRoutesAndLegacyChannelTypes(t *testing.T) {
@@ -234,6 +234,16 @@ func TestBuiltInRequestPluginsExportTheirStageHooks(t *testing.T) {
 			assert.Equal(t, "image/svg+xml", mediaType)
 			assert.NotEmpty(t, data)
 		})
+	}
+}
+
+func TestBuiltInNativeRequestPolicyPluginsAreRegistered(t *testing.T) {
+	for _, key := range []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk"} {
+		plugin, found := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(key)
+		require.True(t, found, key)
+		require.True(t, plugin.IsNative(), key)
+		require.True(t, plugin.Meta.HasTransformPart(), key)
+		assert.Empty(t, plugin.Meta.Relay, key)
 	}
 }
 

@@ -109,7 +109,109 @@ func TestPendingUserAuthFenceRejectsStaleCacheWrite(t *testing.T) {
 	assert.False(t, server.Exists(getUserCacheKey(userID)))
 }
 
-func TestUserAuthCacheUpdateRejectsVersionMismatch(t *testing.T) {
+func TestUserCacheRoundTripsModelBlocklist(t *testing.T) {
+	useUserCacheMiniRedis(t)
+	const userID = 4203
+
+	require.NoError(t, writeUserCache(&UserBase{
+		Id:                    userID,
+		Group:                 "default",
+		Groups:                []string{"default"},
+		Username:              "blocked-model-cache",
+		AuthVersion:           1,
+		PolicyVersion:         2,
+		ModelBlocklistEnabled: true,
+		ModelBlocklist:        []string{"gpt-5.5"},
+	}, true))
+
+	cached, err := cacheGetUserBase(userID)
+	require.NoError(t, err)
+	assert.True(t, cached.ModelBlocklistEnabled)
+	assert.Equal(t, []string{"gpt-5.5"}, cached.ModelBlocklist)
+}
+
+func TestUserCacheSchemaNineRoundTripsNullableRateLimits(t *testing.T) {
+	useUserCacheMiniRedis(t)
+	const userID = 4204
+
+	require.Equal(t, 9, userCacheSchemaVersion)
+	require.NoError(t, writeUserCache(&UserBase{
+		Id:                userID,
+		Group:             "default",
+		Groups:            []string{"default"},
+		Username:          "rate-limit-cache",
+		AuthVersion:       1,
+		PolicyVersion:     3,
+		RpmLimit:          common.GetPointer(60),
+		ConcurrencyLimit:  common.GetPointer(2),
+		StreamTpsLimit:    common.GetPointer(12),
+		FirstTokenDelayMs: common.GetPointer(1500),
+	}, true))
+
+	cached, err := cacheGetUserBase(userID)
+	require.NoError(t, err)
+	assert.Equal(t, userCacheSchemaVersion, cached.CacheSchema)
+	require.NotNil(t, cached.RpmLimit)
+	assert.Equal(t, 60, *cached.RpmLimit)
+	require.NotNil(t, cached.ConcurrencyLimit)
+	assert.Equal(t, 2, *cached.ConcurrencyLimit)
+	require.NotNil(t, cached.StreamTpsLimit)
+	assert.Equal(t, 12, *cached.StreamTpsLimit)
+	require.NotNil(t, cached.FirstTokenDelayMs)
+	assert.Equal(t, 1500, *cached.FirstTokenDelayMs)
+
+	require.NoError(t, writeUserCache(&UserBase{
+		Id: userID + 1, Group: "default", Groups: []string{"default"}, Username: "unlimited-cache",
+		AuthVersion: 1, PolicyVersion: 1,
+	}, true))
+	unlimited, err := cacheGetUserBase(userID + 1)
+	require.NoError(t, err)
+	assert.Nil(t, unlimited.RpmLimit)
+	assert.Nil(t, unlimited.ConcurrencyLimit)
+	assert.Nil(t, unlimited.StreamTpsLimit)
+	assert.Nil(t, unlimited.FirstTokenDelayMs)
+}
+
+func TestUserRateBonusCacheExpiresAtNearestGrantExpiry(t *testing.T) {
+	server := useUserCacheMiniRedis(t)
+	require.NoError(t, DB.AutoMigrate(&Redemption{}))
+	require.NoError(t, DB.Session(&gorm.Session{AllowGlobalUpdate: true}).Unscoped().Delete(&Redemption{}).Error)
+	t.Cleanup(func() {
+		require.NoError(t, DB.Session(&gorm.Session{AllowGlobalUpdate: true}).Unscoped().Delete(&Redemption{}).Error)
+	})
+
+	now := time.Now().Truncate(time.Second)
+	server.SetTime(now)
+	user := User{
+		Username: "rate-bonus-cache-expiry", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, PolicyVersion: 1,
+		RpmLimit: common.GetPointer(60), ConcurrencyLimit: common.GetPointer(2),
+	}
+	require.NoError(t, DB.Create(&user).Error)
+	grant := Redemption{
+		Key: "00000000000000000000000000000051", Type: RedemptionTypeRateLimit,
+		Status: common.RedemptionCodeStatusUsed, UsedUserId: user.Id, RPMDelta: 10,
+		ConcurrencyDelta: 1, RedeemedTime: now.Unix(), ValiditySeconds: 20,
+	}
+	require.NoError(t, DB.Create(&grant).Error)
+	require.NoError(t, populateUserCache(user))
+
+	cached, err := cacheGetUserBase(user.Id)
+	require.NoError(t, err)
+	require.NotNil(t, cached.RpmLimit)
+	assert.Equal(t, 70, *cached.RpmLimit)
+	require.NotNil(t, cached.ConcurrencyLimit)
+	assert.Equal(t, 3, *cached.ConcurrencyLimit)
+	ttl, err := common.RDB.TTL(t.Context(), getUserCacheKey(user.Id)).Result()
+	require.NoError(t, err)
+	assert.LessOrEqual(t, ttl, 20*time.Second)
+	assert.Greater(t, ttl, time.Duration(0))
+
+	server.FastForward(21 * time.Second)
+	assert.False(t, server.Exists(getUserCacheKey(user.Id)))
+}
+
+func TestUserAuthFieldUpdateRejectsVersionMismatch(t *testing.T) {
 	useUserCacheMiniRedis(t)
 	const userID = 4202
 	require.NoError(t, writeUserCache(&UserBase{

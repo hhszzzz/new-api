@@ -251,7 +251,7 @@ function seedanceUsageSchema(profile) {
     tokens: {
       type: "number",
       unit: "token",
-      description: { en: "Billing token unit price", zh: "计费 Token 单价" },
+      description: { en: "Video output token unit price", zh: "视频输出 Token 单价" },
     },
     // Output video resolution; Seedance token unit price varies by resolution tier.
     resolution: {

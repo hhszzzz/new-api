@@ -27,6 +27,7 @@ import type {
   SidebarBadges,
 } from '@/components/layout/types'
 import { useModelPricingIssueBadge } from '@/features/system-settings/models/pricing-issues'
+import { hasPermission } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -39,45 +40,53 @@ const ROOT_VIEW_KEY = '__root'
 /**
  * Resolve the active sidebar view for the current location.
  *
- * - Returns the matching nested {@link SidebarView} (with its nav
- *   groups) when the URL belongs to a registered drill-in workspace.
- * - Otherwise returns the root navigation, narrowed by:
- *     · admin-only group visibility (role-based);
- *     · `useSidebarConfig` (admin × user `sidebar_modules` overlay).
- *
- * Nested views are intentionally NOT passed through `useSidebarConfig`
- * — those filters target known dashboard URLs only, and gating is
- * already enforced at the route level (`beforeLoad` redirects).
+ * Returns the active workspace or root navigation after applying the same
+ * sidebar module settings. Route guards remain responsible for access control.
  */
 export function useSidebarView(): ResolvedSidebarView {
   const { t } = useTranslation()
   const pathname = useLocation({ select: (l) => l.pathname })
-  const userRole = useAuthStore((s) => s.auth.user?.role)
+  const user = useAuthStore((s) => s.auth.user)
   const modelPricingBadge = useModelPricingIssueBadge()
   const badges: SidebarBadges = { modelPricing: modelPricingBadge }
   const rootSidebarData = useSidebarData(badges)
-  const configFilteredRoot = useSidebarConfig(rootSidebarData.navGroups)
+  const view = resolveSidebarView(pathname)
+  const activeNavGroups = view
+    ? view.getNavGroups(t, badges)
+    : rootSidebarData.navGroups
+  const configFilteredNavGroups = useSidebarConfig(activeNavGroups)
 
   const rootNavGroups = useMemo<NavGroup[]>(() => {
-    const role = userRole ?? ROLE.GUEST
+    const role = user?.role ?? ROLE.GUEST
     const isAdmin = role >= ROLE.ADMIN
-    return configFilteredRoot
+    return configFilteredNavGroups
       .filter((group) => (group.id === 'admin' ? isAdmin : true))
       .map((group) => {
-        const items = group.items.filter(
-          (item) => item.requiredRole === undefined || role >= item.requiredRole
-        )
+        const items = group.items.filter((item) => {
+          if (item.requiredRole !== undefined && role < item.requiredRole) {
+            return false
+          }
+          if (
+            item.requiredPermission &&
+            !hasPermission(
+              user,
+              item.requiredPermission.resource,
+              item.requiredPermission.action
+            )
+          ) {
+            return false
+          }
+          return true
+        })
         return items.length === group.items.length ? group : { ...group, items }
       })
-  }, [configFilteredRoot, userRole])
-
-  const view = resolveSidebarView(pathname)
+  }, [configFilteredNavGroups, user])
 
   if (view) {
     return {
       key: view.id,
       view,
-      navGroups: view.getNavGroups(t, badges),
+      navGroups: configFilteredNavGroups,
     }
   }
 

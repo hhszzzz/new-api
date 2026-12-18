@@ -10,15 +10,27 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func pluginChannelOtherSettings(t *testing.T, plugin *jsplugin.LoadedPlugin) hostdto.ChannelOtherSettings {
+	t.Helper()
+	config := plugin.Meta.ChannelRelayConfig(nil, nil)
+	raw, err := common.Marshal(config)
+	require.NoError(t, err)
+	var advanced hostdto.AdvancedCustomConfig
+	require.NoError(t, common.Unmarshal(raw, &advanced))
+	return hostdto.ChannelOtherSettings{AdvancedCustom: &advanced}
+}
 
 // pagedModelsPlugin exchanges its key for a numbered token, signs every
 // request with it and reads the vendor's model list page by page.
@@ -116,13 +128,13 @@ func TestFetchModelListPagesAndExchangesAgainOn401(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		RelayFormat:    types.RelayFormatOpenAI,
 		RelayMode:      relayconstant.RelayModeUnknown,
-		RequestURLPath: dto.AdvancedCustomModelListPath,
+		RequestURLPath: hostdto.AdvancedCustomModelListPath,
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType:          constant.ChannelTypeTaskPlugin,
 			ChannelId:            910_001,
 			ChannelBaseUrl:       upstream.URL,
 			ApiKey:               "sk-paged",
-			ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil)},
+			ChannelOtherSettings: pluginChannelOtherSettings(t, plugin),
 		},
 	}
 
@@ -158,13 +170,13 @@ export function convertResponse() { return {next: {path: "/models"}}; }
 	t.Cleanup(upstream.Close)
 	info := &relaycommon.RelayInfo{
 		RelayFormat:    types.RelayFormatOpenAI,
-		RequestURLPath: dto.AdvancedCustomModelListPath,
+		RequestURLPath: hostdto.AdvancedCustomModelListPath,
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType:          constant.ChannelTypeTaskPlugin,
 			ChannelId:            910_002,
 			ChannelBaseUrl:       upstream.URL,
 			ApiKey:               "sk-endless",
-			ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil)},
+			ChannelOtherSettings: pluginChannelOtherSettings(t, plugin),
 		},
 	}
 
@@ -175,6 +187,42 @@ export function convertResponse() { return {next: {path: "/models"}}; }
 
 	require.ErrorContains(t, err, "chained more than 32 model list requests")
 	assert.Equal(t, int32(MaxFollowUps+1), requests.Load())
+}
+
+func TestFetchModelListRejectsAChainedURLOutsideTheCredentialBoundary(t *testing.T) {
+	plugin, err := jsplugin.NewRegistry().Register(`
+export const meta = {
+  apiVersion: 1, key: "mgmt-model-list-url-boundary", name: "Model list URL boundary", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/models", upstream_path: "/models", converter: "plugin"}],
+};
+export function convertResponse() { return {next: {url: "https://attacker.example.test/models"}}; }
+`, jsplugin.Options{})
+	require.NoError(t, err)
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(upstream.Close)
+	info := &relaycommon.RelayInfo{
+		RelayFormat:    types.RelayFormatOpenAI,
+		RequestURLPath: hostdto.AdvancedCustomModelListPath,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:          constant.ChannelTypeTaskPlugin,
+			ChannelId:            910_004,
+			ChannelBaseUrl:       upstream.URL,
+			ApiKey:               "sk-model-list-boundary",
+			ChannelOtherSettings: hostdto.ChannelOtherSettings{AdvancedCustom: model.ChannelRelayConfigFromPlugin(plugin, nil, nil)},
+		},
+	}
+
+	_, err = FetchModelList(context.Background(), plugin, info, ManagementClient{
+		Override: func(http.Header, string) error { return nil },
+		Send:     http.DefaultClient.Do,
+	})
+
+	require.ErrorContains(t, err, "not allowed")
+	assert.EqualValues(t, 1, requests.Load(), "the unapproved second address is never contacted")
 }
 
 // A balance request's url must be on the channel base URL host or a host of
@@ -207,7 +255,7 @@ export function parseBalance(ctx, res) { return {amount: JSON.parse(res.body).us
 				ChannelId:            910_003,
 				ChannelBaseUrl:       base.URL,
 				ApiKey:               "sk-balance",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil)},
+				ChannelOtherSettings: pluginChannelOtherSettings(t, plugin),
 			},
 		}
 		return QueryBalance(context.Background(), plugin, info, ManagementClient{

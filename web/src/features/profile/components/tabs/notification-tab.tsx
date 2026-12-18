@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Bell, Loader2, Mail, Server, Webhook } from 'lucide-react'
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -76,8 +76,28 @@ export function NotificationTab({
   const role = profile?.role ?? 0
   const isAdmin = role >= ROLE.ADMIN
   const [loading, setLoading] = useState(false)
-  const [settings, setSettings] = useState(() => normalizeUserSettings())
-  const [thresholdInput, setThresholdInput] = useState('')
+  const [settings, setSettings] = useState(() =>
+    normalizeUserSettings(profile?.setting)
+  )
+  const [thresholdInput, setThresholdInput] = useState(() => {
+    const threshold = normalizeUserSettings(
+      profile?.setting
+    ).quota_warning_threshold
+    return threshold ? String(quotaUnitsToDollars(threshold)) : ''
+  })
+  const [syncedProfile, setSyncedProfile] = useState(profile)
+  if (profile !== syncedProfile) {
+    setSyncedProfile(profile)
+    if (profile?.setting) {
+      const nextSettings = normalizeUserSettings(profile.setting)
+      setSettings(nextSettings)
+      setThresholdInput(
+        nextSettings.quota_warning_threshold
+          ? String(quotaUnitsToDollars(nextSettings.quota_warning_threshold))
+          : ''
+      )
+    }
+  }
 
   // Update form field helper
   const updateField = useCallback(
@@ -89,19 +109,6 @@ export function NotificationTab({
     },
     []
   )
-
-  useEffect(() => {
-    if (profile?.setting) {
-      const next = normalizeUserSettings(profile.setting)
-      setSettings(next)
-      // 0 means the site default and shows as an empty input.
-      setThresholdInput(
-        next.quota_warning_threshold
-          ? String(quotaUnitsToDollars(next.quota_warning_threshold))
-          : ''
-      )
-    }
-  }, [profile])
 
   const handleSave = async () => {
     try {
@@ -132,12 +139,6 @@ export function NotificationTab({
 
   return (
     <div className='space-y-4 sm:space-y-6'>
-      {!quotaRemindEnabled && !isAdmin && (
-        <p className='text-muted-foreground text-sm'>
-          {t('No notifications are available to you right now')}
-        </p>
-      )}
-
       {(quotaRemindEnabled || isAdmin) && (
         <>
           {/* Notification Type */}
@@ -404,6 +405,11 @@ export function NotificationTab({
           </div>
         </>
       )}
+      {!quotaRemindEnabled && !isAdmin && (
+        <p className='text-muted-foreground text-sm'>
+          {t('No notifications are available to you right now')}
+        </p>
+      )}
 
       {/* Divider */}
       <div className='border-t' />
@@ -436,6 +442,20 @@ export function NotificationTab({
             }
           />
         </div>
+
+        <SettingsControlGroup>
+          <SettingsSwitchField
+            controlId='hideFromRankings'
+            label={t('Hide me from the user leaderboard')}
+            description={t(
+              'When enabled, your account and usage will not appear in the user leaderboard.'
+            )}
+            checked={settings.hide_from_rankings ?? false}
+            onCheckedChange={(checked) =>
+              updateField('hide_from_rankings', checked)
+            }
+          />
+        </SettingsControlGroup>
       </div>
 
       {/* Save Button */}

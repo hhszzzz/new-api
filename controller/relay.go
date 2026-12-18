@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"log"
 	"net/http"
@@ -24,16 +25,18 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/protocolstate"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
 
-func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
-	var err *types.NewAPIError
+func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIError {
+	var err *hosttypes.NewAPIError
 	switch info.RelayMode {
 	case relayconstant.RelayModeImagesGenerations, relayconstant.RelayModeImagesEdits:
 		err = relay.ImageHelper(c, info)
@@ -59,8 +62,8 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 	return err
 }
 
-func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
-	var err *types.NewAPIError
+func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIError {
+	var err *hosttypes.NewAPIError
 	if strings.Contains(c.Request.URL.Path, "embed") {
 		err = relay.GeminiEmbeddingHandler(c, info)
 	} else {
@@ -76,21 +79,21 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 
 	var (
-		newAPIError *types.NewAPIError
+		newAPIError *hosttypes.NewAPIError
+		relayInfo   *relaycommon.RelayInfo
 		ws          *websocket.Conn
+		err         error
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
-		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
 		if err != nil {
-			helper.WssError(c, ws, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry()).ToOpenAIError())
+			helper.WssError(c, ws, hosttypes.NewError(err, hosttypes.ErrorCodeGetChannelFailed, hosttypes.ErrOptionWithSkipRetry()).ToOpenAIError())
 			return
 		}
 		defer ws.Close()
 	}
 
-	var relayInfo *relaycommon.RelayInfo
 	var ingressRecord []relaycommon.RequestPluginRecord
 	// Registered first so that it runs last: the request plugins' report
 	// hooks receive the request once the client has the whole response and
@@ -102,30 +105,26 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	defer func() {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
-			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
-			upstreamURLs := common.UpstreamAddresses(c)
-			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
-				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-				helper.StreamErrorData(c, relayFormat, newAPIError)
+			if newAPIError.GetErrorCode() == hosttypes.ErrorCodeClientDisconnected {
+				logger.LogInfo(c, "relay client disconnected before stream completion")
 				return
 			}
-			if relayFormat != types.RelayFormatOpenAIRealtime {
-				c.Header("Content-Type", "application/json; charset=utf-8")
+			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
+			publicMessage := newAPIError.Error()
+			privacyInfo := relayInfo
+			if privacyInfo == nil {
+				if routeTarget := common.GetContextKeyString(c, constant.ContextKeyUserModelRouteTarget); routeTarget != "" {
+					privacyInfo = &relaycommon.RelayInfo{
+						UserModelRouteId:     common.GetContextKeyInt(c, constant.ContextKeyUserModelRouteId),
+						OriginModelName:      common.GetContextKeyString(c, constant.ContextKeyOriginalModel),
+						RouteTargetModelName: routeTarget,
+						ChannelMeta:          &relaycommon.ChannelMeta{UpstreamModelName: routeTarget},
+					}
+				}
 			}
-			switch relayFormat {
-			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ToOpenAIError(upstreamURLs...))
-			case types.RelayFormatClaude:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"type":  "error",
-					"error": newAPIError.ToClaudeError(upstreamURLs...),
-				})
-			default:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(upstreamURLs...),
-				})
-			}
+			publicMessage = relaycommon.RedactUserModelRouteText(publicMessage, privacyInfo)
+			newAPIError.SetMessage(common.MessageWithRequestId(publicMessage, requestId))
+			writeRelayErrorResponse(c, relayFormat, newAPIError, privacyInfo, ws)
 		}
 	}()
 
@@ -133,9 +132,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	// before it is parsed. A Realtime session runs its instances on its
 	// events instead.
 	var ingressSteps []relaycommon.RequestPluginStep
+	requestChanged := false
 	if relayFormat == types.RelayFormatOpenAIRealtime {
 		requestplugin.StartRealtime(c)
-	} else if ingressSteps, ingressRecord, newAPIError = requestplugin.Ingress(c, relayFormat); newAPIError != nil {
+	} else if requestChanged, ingressSteps, ingressRecord, newAPIError = requestplugin.IngressWithChange(c, relayFormat); newAPIError != nil {
 		// The request reached no channel; its error log shows what the
 		// plugins did.
 		ingress := &relaycommon.RelayInfo{}
@@ -144,29 +144,110 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
-	request, err := helper.GetAndValidateRequest(c, relayFormat)
+	request, requestCached := common.GetContextKeyType[relaydto.Request](c, constant.ContextKeyValidatedRelayRequest)
+	if !requestCached || requestChanged {
+		request, err = helper.GetAndValidateRequest(c, relayFormat)
+	}
 	if err != nil {
 		// Map "request body too large" to 413 so clients can handle it correctly
 		if common.IsRequestBodyTooLargeError(err) || errors.Is(err, common.ErrRequestBodyTooLarge) {
-			newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
+			newAPIError = hosttypes.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayRequestBodyTooLarge)), hosttypes.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, hosttypes.ErrOptionWithSkipRetry())
 		} else {
-			newAPIError = types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
+			newAPIError = hosttypes.NewError(err, hosttypes.ErrorCodeInvalidRequest, hosttypes.ErrOptionWithStatusCode(http.StatusBadRequest), hosttypes.ErrOptionWithSkipRetry())
 		}
 		return
 	}
+	sessionID := distributionRiskSessionID(c, request)
+	c.Request.Header.Del("X-Session-ID")
 
 	relayInfo, err = relaycommon.GenRelayInfo(c, relayFormat, request, ws)
 	if err != nil {
-		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
+		newAPIError = hosttypes.NewError(err, hosttypes.ErrorCodeGenRelayInfoFailed)
 		return
 	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
+	if requestChanged {
+		if auditErr := middleware.ReinspectRelayPromptAfterRequestProcessing(c, relayFormat, relayInfo.OriginModelName, request); auditErr != nil {
+			newAPIError = auditErr
+			service.RecordRelayErrorLog(c, relayInfo.ChannelId, auditErr, relayInfo)
+			return
+		}
+	}
+	if relayFormat == types.RelayFormatGemini {
+		relay.ConfigureGeminiBillingModel(relayInfo)
+	}
+	var nativeChannel *pluginruntime.TransformChannel
+	if relayInfo.ChannelMeta != nil {
+		nativeChannel = &pluginruntime.TransformChannel{ID: relayInfo.ChannelMeta.ChannelId, Type: relayInfo.ChannelMeta.ChannelType}
+	}
+	channelPlugins := []string(nil)
+	if relayInfo.ChannelMeta != nil {
+		channelPlugins = relayInfo.ChannelSetting.RequestPlugins
+	} else if channelSetting, ok := common.GetContextKeyType[taskdto.ChannelSettings](c, constant.ContextKeyChannelSetting); ok {
+		channelPlugins = channelSetting.RequestPlugins
+	}
+	riskDecision, riskErr, riskHandled := requestplugin.NativeRelay(c.Request.Context(), c, pluginruntime.NativeRelayContext{
+		Host: c, UserID: relayInfo.UserId, TokenID: relayInfo.TokenId, IP: c.ClientIP(),
+		UserAgent: c.Request.UserAgent(), SessionID: sessionID,
+	}, relayInfo.OriginModelName, relayInfo.UsingGroup, nativeChannel, channelPlugins)
+	if !riskHandled {
+		riskDecision, riskErr = service.CheckDistributionRisk(c, relayInfo.UserId, relayInfo.TokenId, c.ClientIP(), c.Request.UserAgent(), sessionID)
+	}
+	if riskErr != nil {
+		common.SysLog(common.LogText("distribution risk check failed: %s", riskErr.Error()))
+	}
+	if riskDecision != nil && riskDecision.Release != nil {
+		defer riskDecision.Release()
+	}
+	if riskDecision != nil && riskDecision.Blocked {
+		newAPIError = hosttypes.NewErrorWithStatusCode(
+			errors.New(i18n.T(c, i18n.MsgRateLimitRPMExceeded)),
+			hosttypes.ErrorCodeRateLimitExceeded,
+			http.StatusTooManyRequests,
+			hosttypes.ErrOptionWithSkipRetry(),
+		)
+		return
+	}
+	// The radar-driven tier override must be decided before ModelPriceHelper
+	// fixes the pricing identity and pre-consumes quota below.
+	helper.ResolveRadarAutoEffort(c, relayInfo)
+
+	if shouldApplyUserRateLimits(c, relayInfo) && !common.GetContextKeyBool(c, constant.ContextKeyUserRateLimitApplied) {
+		policy := service.UserRateLimitPolicyFromContext(c)
+		waitOptions := service.UserConcurrencyWaitOptions{}
+		if policy.HasConcurrencyLimit() && relayInfo.IsStream {
+			helper.EnsureStreamWriteMutex(c)
+			if relayFormat == types.RelayFormatOpenAIRealtime {
+				waitOptions.Heartbeat = func() error {
+					if ws == nil {
+						return errors.New("websocket connection is nil")
+					}
+					return ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second))
+				}
+			} else if common.GetContextKeyBool(c, constant.ContextKeyPromptAuditChecked) {
+				waitOptions.Heartbeat = func() error {
+					helper.SetEventStreamHeaders(c)
+					return helper.PingData(c)
+				}
+			}
+		}
+		guard, apiErr := service.BeginUserRequestRateLimit(c, policy, relayInfo.OriginModelName, waitOptions)
+		if apiErr != nil {
+			newAPIError = apiErr
+			return
+		}
+		defer guard.Release()
+		if relayInfo.IsStream && guard.Pacer != nil {
+			service.InstallUserStreamPacer(c, guard.Pacer)
+			defer service.InstallUserStreamPacer(c, nil)
+		}
+	}
 
 	defer func() {
 		recovered := recover()
 		resultErr := newAPIError
 		if recovered != nil {
-			resultErr = types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
+			resultErr = hosttypes.NewError(fmt.Errorf("relay panic: %v", recovered), hosttypes.ErrorCodeBadResponse)
 		}
 		if relayFormat != types.RelayFormatOpenAIRealtime {
 			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
@@ -189,72 +270,128 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = relay.RefundFailedRequestBilling(c, relayInfo, newAPIError)
 	}()
 
-	retryParam := &service.RetryParam{
-		Ctx:         c,
-		TokenGroup:  relayInfo.TokenGroup,
-		ModelName:   relayInfo.OriginModelName,
-		RequestPath: common.NormalizeRelayPath(c.Request.URL.Path),
-		Retry:       common.GetPointer(0),
-	}
+	retryParam := buildRelayRetryParam(c, relayInfo)
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
+	channelAdmissionOptions := service.ChannelRateLimitOptions{}
+	if relayInfo.IsStream {
+		if relayFormat == types.RelayFormatOpenAIRealtime {
+			channelAdmissionOptions.Heartbeat = func() error {
+				if ws == nil {
+					return errors.New("websocket connection is nil")
+				}
+				return ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second))
+			}
+		} else {
+			helper.EnsureStreamWriteMutex(c)
+			channelAdmissionOptions.Heartbeat = func() error {
+				helper.SetEventStreamHeaders(c)
+				return helper.PingData(c)
+			}
+		}
+	}
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
 		relayInfo.PerformanceOutputTokens = 0
 		relayInfo.RetryIndex = retryParam.GetRetry()
-		channel, channelErr := getChannel(c, relayInfo, retryParam)
+		protocolstate.ResetAttempt(c)
+		var (
+			channel          *model.Channel
+			channelRateGuard *service.ChannelRateLimitGuard
+			channelErr       *hosttypes.NewAPIError
+		)
+		if relayInfo.IsChannelTest {
+			channel, channelErr = getChannel(c, relayInfo, retryParam)
+		} else {
+			channel, channelRateGuard, channelErr = getChannelAttempt(c, relayInfo, retryParam, channelAdmissionOptions)
+		}
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
 			break
 		}
-		service.AppendUsedChannel(c, channel.Id)
-		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
-			newAPIError = billingErr
-			break
-		}
-
-		bodyStorage, bodyErr := common.GetBodyStorage(c)
-		if bodyErr != nil {
-			// Ensure consistent 413 for oversized bodies even when error occurs later (e.g., retry path)
-			if common.IsRequestBodyTooLargeError(bodyErr) || errors.Is(bodyErr, common.ErrRequestBodyTooLarge) {
-				newAPIError = types.NewErrorWithStatusCode(bodyErr, types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
-			} else {
-				newAPIError = types.NewErrorWithStatusCode(bodyErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		forwarded := false
+		func() {
+			if channelRateGuard != nil {
+				defer channelRateGuard.Release()
 			}
+			service.AppendUsedChannel(c, channel.Id)
+			if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
+				newAPIError = billingErr
+				return
+			}
+			// 上下文上限拦截（Messages / Chat / Responses 入口）：普通超限请求以
+			// 各协议原生的超限错误拒绝（Claude Code、Codex 据此触发本地压缩），
+			// 压缩请求本身放行；不重试其他渠道。
+			if contextLimitErr := enforceContextLimit(relayFormat, request, relayInfo, channel); contextLimitErr != nil {
+				newAPIError = contextLimitErr
+				return
+			}
+
+			bodyStorage, bodyErr := common.GetBodyStorage(c)
+			if bodyErr != nil {
+				// Ensure consistent 413 for oversized bodies even when error occurs later (e.g., retry path)
+				if common.IsRequestBodyTooLargeError(bodyErr) || errors.Is(bodyErr, common.ErrRequestBodyTooLarge) {
+					newAPIError = hosttypes.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayRequestBodyTooLarge)), hosttypes.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, hosttypes.ErrOptionWithSkipRetry())
+				} else {
+					newAPIError = hosttypes.NewErrorWithStatusCode(bodyErr, hosttypes.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
+				}
+				return
+			}
+			c.Request.Body = io.NopCloser(bodyStorage)
+			finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
+			forwarded = true
+
+			switch relayFormat {
+			case types.RelayFormatOpenAIRealtime:
+				newAPIError = relay.WssHelper(c, relayInfo)
+			case types.RelayFormatClaude:
+				newAPIError = relay.ClaudeHelper(c, relayInfo)
+			case types.RelayFormatGemini:
+				newAPIError = geminiRelayHandler(c, relayInfo)
+			default:
+				newAPIError = relayHandler(c, relayInfo)
+			}
+			finishReply()
+		}()
+		if !forwarded {
 			break
 		}
-		c.Request.Body = io.NopCloser(bodyStorage)
-
-		// The request plugins' reply checks read the answer this attempt
-		// writes; without a reply instance nothing changes.
-		finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
-		switch relayFormat {
-		case types.RelayFormatOpenAIRealtime:
-			newAPIError = relay.WssHelper(c, relayInfo)
-		case types.RelayFormatClaude:
-			newAPIError = relay.ClaudeHelper(c, relayInfo)
-		case types.RelayFormatGemini:
-			newAPIError = geminiRelayHandler(c, relayInfo)
-		default:
-			newAPIError = relayHandler(c, relayInfo)
-		}
-		finishReply()
 
 		if newAPIError == nil {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
+			middleware.CommitAutoProtocolAffinity(c)
+			if commitErr := protocolstate.Commit(c); commitErr != nil {
+				logger.LogError(c, "failed to persist protocol bridge state: "+commitErr.Error())
+			}
 			return
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
+		replayFallback := protocolstate.EnableReplayFallback(c, newAPIError)
+		if replayFallback {
+			retryParam.SetRetry(0)
+			retryParam.ResetRetryNextTry()
+			continue
+		}
+		if middleware.AdvanceAutoProtocolAttempt(c, newAPIError) {
+			retryParam.ResetRetryNextTry()
+			continue
+		}
+
+		if newAPIError.GetErrorCode() != hosttypes.ErrorCodeClientDisconnected {
+			processChannelError(c, *hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
+		}
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		if c.Writer.Written() {
+			decision = service.PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
-		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
 		if decision.Action != "retry" {
 			break
@@ -266,6 +403,161 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		retryLogStr := common.LogText("retry: %s", strings.Trim(strings.Join(strings.Fields(fmt.Sprint(useChannel)), "->"), "[]"))
 		logger.LogInfo(c, retryLogStr)
 	}
+}
+
+func distributionRiskSessionID(c *gin.Context, request relaydto.Request) string {
+	for _, header := range []string{"x-deepseek-harness-session-id", "session_id", "x-session-id"} {
+		if value := strings.TrimSpace(c.GetHeader(header)); value != "" {
+			return value
+		}
+	}
+	claudeRequest, ok := request.(*relaydto.ClaudeRequest)
+	if !ok || len(claudeRequest.Metadata) == 0 {
+		return ""
+	}
+	var metadata struct {
+		UserID string `json:"user_id"`
+	}
+	if err := common.Unmarshal(claudeRequest.Metadata, &metadata); err != nil || strings.TrimSpace(metadata.UserID) == "" {
+		return ""
+	}
+	var identity struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := common.Unmarshal([]byte(metadata.UserID), &identity); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(identity.SessionID)
+}
+
+func shouldApplyUserRateLimits(c *gin.Context, relayInfo *relaycommon.RelayInfo) bool {
+	if c == nil || relayInfo == nil || relayInfo.IsPlayground || relayInfo.IsChannelTest {
+		return false
+	}
+	switch relayInfo.RelayMode {
+	case relayconstant.RelayModeChatCompletions,
+		relayconstant.RelayModeCompletions,
+		relayconstant.RelayModeResponses,
+		relayconstant.RelayModeResponsesCompact,
+		relayconstant.RelayModeRealtime:
+		return true
+	case relayconstant.RelayModeGemini:
+		path := strings.ToLower(c.Request.URL.Path)
+		return strings.HasSuffix(path, ":generatecontent") || strings.HasSuffix(path, ":streamgeneratecontent")
+	default:
+		return relayInfo.RelayFormat == types.RelayFormatClaude && strings.HasSuffix(c.Request.URL.Path, "/messages")
+	}
+}
+
+func writeRelayErrorResponse(c *gin.Context, relayFormat types.RelayFormat, apiError *hosttypes.NewAPIError, privacyInfo *relaycommon.RelayInfo, ws *websocket.Conn) {
+	if apiError == nil {
+		return
+	}
+	streamResponse := c.Writer.Written() || privacyInfo != nil && privacyInfo.IsStream &&
+		!common.GetContextKeyBool(c, constant.ContextKeyStreamErrorBeforeOutput)
+	switch relayFormat {
+	case types.RelayFormatOpenAIRealtime:
+		publicError := relaycommon.SanitizeUserModelRouteOpenAIError(apiError.ToOpenAIError(), privacyInfo)
+		publicError.Message = common.MaskSensitiveInfo(publicError.Message, common.UpstreamAddresses(c)...)
+		helper.WssError(c, ws, publicError)
+	case types.RelayFormatClaude:
+		publicError := relaycommon.SanitizeUserModelRouteClaudeError(apiError.ToClaudeError(), privacyInfo)
+		publicError.Message = common.MaskSensitiveInfo(publicError.Message, common.UpstreamAddresses(c)...)
+		// 上下文上限拦截模拟真实 Anthropic API 的流前校验：即便请求带 stream 也以
+		// HTTP 400 JSON 返回（客户端在流开始前识别 prompt-too-long 并触发本地压缩）；
+		// SSE 事件通道对这类错误的识别不可靠。
+		if apiError.GetErrorCode() != hosttypes.ErrorCodeContextLimitExceeded && streamResponse {
+			markRelayStreamFailure(c, apiError, privacyInfo, publicError.Type)
+			helper.SetEventStreamHeaders(c)
+			if err := helper.ClaudeData(c, relaydto.ClaudeResponse{Type: "error", Error: publicError}); err != nil {
+				logger.LogError(c, "failed to write Messages stream error: "+err.Error())
+			}
+			return
+		}
+		clearUncommittedStreamHeaders(c)
+		c.JSON(apiError.StatusCode, gin.H{
+			"type":  "error",
+			"error": publicError,
+		})
+	case types.RelayFormatOpenAIResponses:
+		publicError := relaycommon.SanitizeUserModelRouteOpenAIError(apiError.ToOpenAIError(), privacyInfo)
+		publicError.Message = common.MaskSensitiveInfo(publicError.Message, common.UpstreamAddresses(c)...)
+		// 超限拦截按上游的流内失败事件（response.failed）下发：Codex 只有在流内
+		// 事件里才能识别 error.code=context_length_exceeded 并把本轮判定为上下文
+		// 超限（下一次请求前自动压缩）；裸 error 事件与预流式 400 都不被识别。
+		if apiError.GetErrorCode() == hosttypes.ErrorCodeContextLimitExceeded && privacyInfo != nil && privacyInfo.IsStream {
+			markRelayStreamFailure(c, apiError, privacyInfo, publicError.Type)
+			helper.SetEventStreamHeaders(c)
+			if err := helper.ResponsesFailedData(c, "resp_"+c.GetString(common.RequestIdKey), publicError); err != nil {
+				logger.LogError(c, "failed to write Responses context-limit event: "+err.Error())
+			}
+			return
+		}
+		if streamResponse {
+			markRelayStreamFailure(c, apiError, privacyInfo, publicError.Type)
+			helper.SetEventStreamHeaders(c)
+			if err := helper.ResponsesErrorData(c, publicError); err != nil {
+				logger.LogError(c, "failed to write Responses stream error: "+err.Error())
+			}
+			return
+		}
+		clearUncommittedStreamHeaders(c)
+		c.JSON(apiError.StatusCode, gin.H{"error": publicError})
+	default:
+		publicError := relaycommon.SanitizeUserModelRouteOpenAIError(apiError.ToOpenAIError(), privacyInfo)
+		publicError.Message = common.MaskSensitiveInfo(publicError.Message, common.UpstreamAddresses(c)...)
+		// 超限拦截模拟真实 OpenAI API 的流前校验：即便请求带 stream 也以 HTTP 400
+		// JSON 返回（客户端在流开始前识别 context_length_exceeded）。
+		if apiError.GetErrorCode() == hosttypes.ErrorCodeContextLimitExceeded {
+			clearUncommittedStreamHeaders(c)
+			c.JSON(apiError.StatusCode, gin.H{"error": publicError})
+			return
+		}
+		if streamResponse {
+			streamAlreadyStarted := c.Writer.Written()
+			markRelayStreamFailure(c, apiError, privacyInfo, publicError.Type)
+			helper.SetEventStreamHeaders(c)
+			if err := helper.ObjectData(c, gin.H{"error": publicError}); err != nil {
+				logger.LogError(c, "failed to write Chat Completions stream error: "+err.Error())
+			} else if streamAlreadyStarted {
+				if err := helper.Done(c); err != nil {
+					logger.LogError(c, "failed to terminate Chat Completions error stream: "+err.Error())
+				}
+			}
+			return
+		}
+		clearUncommittedStreamHeaders(c)
+		c.JSON(apiError.StatusCode, gin.H{"error": publicError})
+	}
+}
+
+func clearUncommittedStreamHeaders(c *gin.Context) {
+	if c == nil || c.Writer == nil || c.Writer.Written() {
+		return
+	}
+	for _, header := range []string{"Content-Type", "Cache-Control", "Connection", "Transfer-Encoding", "X-Accel-Buffering"} {
+		c.Writer.Header().Del(header)
+	}
+}
+
+func markRelayStreamFailure(c *gin.Context, apiError *hosttypes.NewAPIError, privacyInfo *relaycommon.RelayInfo, errorType string) {
+	if c == nil || apiError == nil {
+		return
+	}
+	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+	if status == nil {
+		if privacyInfo != nil {
+			status = privacyInfo.StreamStatus
+		}
+		if status == nil {
+			status = relaycommon.NewStreamStatus()
+		}
+	}
+	if privacyInfo != nil {
+		privacyInfo.StreamStatus = status
+	}
+	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
+	status.MarkFailed(string(apiError.GetErrorCode()), errorType, apiError.StatusCode)
 }
 
 // CountClaudeTokens implements Anthropic's token-counting utility endpoint.
@@ -301,47 +593,138 @@ func CountClaudeTokens(c *gin.Context) {
 }
 
 var upgrader = websocket.Upgrader{
-	Subprotocols: []string{"realtime", "responses"}, // WS 握手支持的协议，如果有使用 Sec-WebSocket-Protocol，则必须在此声明对应的 Protocol
+	Subprotocols: []string{"realtime", "responses"},
 	CheckOrigin: func(r *http.Request) bool {
 		return true // 允许跨域
 	},
 }
 
-func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
+func getChannelAttempt(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam, admissionOptions ...service.ChannelRateLimitOptions) (*model.Channel, *service.ChannelRateLimitGuard, *hosttypes.NewAPIError) {
+	if retryParam == nil {
+		return nil, nil, hosttypes.NewError(errors.New("invalid channel selection parameters"), hosttypes.ErrorCodeGetChannelFailed, hosttypes.ErrOptionWithSkipRetry())
+	}
+	options := service.ChannelRateLimitOptions{}
+	if len(admissionOptions) > 0 {
+		options = admissionOptions[0]
+	}
+	rejected := false
+	var preferred *model.Channel
+	defer retryParam.ClearChannelExclusions()
+	for {
+		channel, apiErr := getChannel(c, info, retryParam)
+		if apiErr != nil {
+			if rejected {
+				if preferred == nil {
+					return nil, nil, service.NewChannelRateLimitError(c)
+				}
+				service.RequestPolicy(c).BeginAttempt(preferred, info.UsingGroup)
+				if setupErr := middleware.SetupContextForSelectedChannel(c, preferred, info.OriginModelName, true); setupErr != nil {
+					return nil, nil, setupErr
+				}
+				waitOptions := options
+				if waitOptions.RefreshChannel == nil {
+					waitOptions.RefreshChannel = func() (*model.Channel, error) {
+						return model.CacheGetChannel(preferred.Id)
+					}
+				}
+				guard, allowed := service.AcquireChannelRateLimit(c, preferred, waitOptions)
+				if allowed {
+					return preferred, guard, nil
+				}
+				if c.Request.Context().Err() != nil {
+					return nil, nil, hosttypes.NewError(c.Request.Context().Err(), hosttypes.ErrorCodeClientDisconnected, hosttypes.ErrOptionWithSkipRetry())
+				}
+				return nil, nil, service.NewChannelRateLimitError(c)
+			}
+			return nil, nil, apiErr
+		}
+		guard, allowed := service.TryAcquireChannelRateLimit(c, channel)
+		if allowed {
+			return channel, guard, nil
+		}
+		if c.Request.Context().Err() != nil {
+			return nil, nil, hosttypes.NewError(c.Request.Context().Err(), hosttypes.ErrorCodeClientDisconnected, hosttypes.ErrOptionWithSkipRetry())
+		}
+		if preferred == nil && service.ChannelRateLimitWasConcurrencyBlocked(c, channel.Id) {
+			preferred = channel
+		}
+		rejected = true
+		retryParam.ExcludeChannel(channel.Id)
+	}
+}
+
+func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *hosttypes.NewAPIError) {
 	if info.ChannelMeta == nil {
-		autoBan := c.GetBool("auto_ban")
-		autoBanInt := 1
-		if !autoBan {
-			autoBanInt = 0
+		channelID := c.GetInt("channel_id")
+		if !retryParam.IsChannelExcluded(channelID) {
+			channel, err := model.CacheGetChannel(channelID)
+			if err != nil {
+				return nil, hosttypes.NewError(fmt.Errorf("failed to reload channel %d: %w", channelID, err), hosttypes.ErrorCodeGetChannelFailed, hosttypes.ErrOptionWithSkipRetry())
+			}
+			service.RequestPolicy(c).BeginAttempt(channel, info.UsingGroup)
+			return channel, nil
 		}
-		channel := &model.Channel{
-			Id:      c.GetInt("channel_id"),
-			Type:    c.GetInt("channel_type"),
-			Name:    c.GetString("channel_name"),
-			AutoBan: &autoBanInt,
+	}
+	if channelID, retrySameChannel := middleware.PendingAutoProtocolRetryChannelID(c); retrySameChannel && !retryParam.IsChannelExcluded(channelID) {
+		channel, err := model.CacheGetChannel(channelID)
+		if err != nil {
+			return nil, hosttypes.NewError(fmt.Errorf("failed to reload channel %d for automatic protocol retry: %w", channelID, err), hosttypes.ErrorCodeGetChannelFailed, hosttypes.ErrOptionWithSkipRetry())
 		}
-		service.RequestPolicy(c).BeginAttempt(channel, info.UsingGroup)
+		if channel == nil || channel.Status != common.ChannelStatusEnabled || !channel.IsSchedulableAt(time.Now()) {
+			return nil, hosttypes.NewError(errors.New(i18n.T(c, i18n.MsgRelayChannelUnavailableForProtocolRetry, map[string]any{"Id": channelID})), hosttypes.ErrorCodeGetChannelFailed, hosttypes.ErrOptionWithSkipRetry())
+		}
+		if setupErr := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName, true); setupErr != nil {
+			return nil, setupErr
+		}
 		return channel, nil
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
 	if err != nil {
-		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		if errors.Is(err, model.ErrNoCompatibleChannel) {
+			message := i18n.T(c, i18n.MsgRelayNoCompatibleChannel)
+			if reason, ok := common.GetContextKeyType[string](c, constant.ContextKeyProtocolIncompatibleReason); ok && reason != "" {
+				message = i18n.T(c, i18n.MsgRelayNoCompatibleChannelReason, map[string]any{"Reason": reason})
+			}
+			return nil, hosttypes.NewErrorWithStatusCode(errors.New(message), hosttypes.ErrorCodeInvalidRequest, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
+		}
+		if errors.Is(err, model.ErrNoChannelSupportsRequestPath) {
+			message := i18n.T(c, i18n.MsgRelayNoChannelSupportsRequestPath, map[string]any{"Group": selectGroup, "Model": info.OriginModelName})
+			return nil, hosttypes.NewErrorWithStatusCode(errors.New(message), hosttypes.ErrorCodeInvalidRequest, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
+		}
+		if common.GetContextKeyInt(c, constant.ContextKeyUserModelRouteId) > 0 {
+			return nil, hosttypes.NewError(errors.New(i18n.T(c, i18n.MsgRelayUserModelRouteNoAvailable)), hosttypes.ErrorCodeGetChannelFailed, hosttypes.ErrOptionWithSkipRetry())
+		}
+		return nil, hosttypes.NewError(errors.New(i18n.T(c, i18n.MsgRelayGetChannelFailed, map[string]any{"Model": info.OriginModelName, "Group": selectGroup, "Error": err.Error()})), hosttypes.ErrorCodeGetChannelFailed, hosttypes.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {
-		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryNoAvailableChannel, map[string]any{"Group": selectGroup, "Model": info.OriginModelName})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		if common.GetContextKeyInt(c, constant.ContextKeyUserModelRouteId) > 0 {
+			return nil, hosttypes.NewError(errors.New(i18n.T(c, i18n.MsgRelayUserModelRouteNoAvailable)), hosttypes.ErrorCodeGetChannelFailed, hosttypes.ErrOptionWithSkipRetry())
+		}
+		return nil, hosttypes.NewError(errors.New(i18n.T(c, i18n.MsgRelayNoAvailableChannel, map[string]any{"Model": info.OriginModelName, "Group": selectGroup})), hosttypes.ErrorCodeGetChannelFailed, hosttypes.ErrOptionWithSkipRetry())
+	}
+
+	if routeGroup := common.GetContextKeyString(c, constant.ContextKeyUserModelRouteGroup); routeGroup != "" {
+		info.RouteExecutionGroup = routeGroup
 	}
 
 	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
 
 	service.RequestPolicy(c).BeginAttempt(channel, selectGroup)
-	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName)
+	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName, true)
 	if newAPIError != nil {
 		return nil, newAPIError
 	}
 	return channel, nil
 }
 
-func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
+func shouldRetry(c *gin.Context, openaiErr *hosttypes.NewAPIError, retryTimes int) bool {
+	if c != nil && c.Writer != nil && c.Writer.Written() {
+		return false
+	}
+	return service.ShouldRetryRelayError(c, openaiErr, retryTimes)
+}
+
+func processChannelError(c *gin.Context, channelError hosttypes.ChannelError, err *hosttypes.NewAPIError, relayInfo *relaycommon.RelayInfo) {
 	service.ProcessChannelError(c, channelError, err, relayInfo)
 }
 
@@ -349,11 +732,11 @@ func RelayMidjourney(c *gin.Context) {
 	policy := service.RequestPolicy(c)
 	defer func() {
 		if policy.Attempts > 0 && !policy.Successful {
-			service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("Midjourney submission failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway, types.ErrOptionWithSkipRetry()))
+			service.RecordRequestPolicyTermination(c, hosttypes.NewErrorWithStatusCode(errors.New("Midjourney submission failed"), hosttypes.ErrorCodeBadResponseStatusCode, http.StatusBadGateway, hosttypes.ErrOptionWithSkipRetry()))
 		}
 	}()
 	var relayInfo *relaycommon.RelayInfo
-	var reportErr *types.NewAPIError
+	var reportErr *hosttypes.NewAPIError
 	// Registered first so that it runs last: the request plugins' report
 	// hooks receive a submission once the client has the response.
 	defer func() {
@@ -363,13 +746,42 @@ func RelayMidjourney(c *gin.Context) {
 
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"description": fmt.Sprintf("failed to generate relay info: %s", common.PublicError(err)),
+			"description": i18n.T(c, i18n.MsgRelayGenInfoFailed),
 			"type":        "upstream_error",
 			"code":        4,
 		})
 		return
 	}
-
+	applyChannelRateLimit := true
+	switch relayInfo.RelayMode {
+	case relayconstant.RelayModeMidjourneyNotify,
+		relayconstant.RelayModeMidjourneyTaskFetch,
+		relayconstant.RelayModeMidjourneyTaskFetchByCondition,
+		relayconstant.RelayModeMidjourneyTaskImageSeed:
+		applyChannelRateLimit = false
+	}
+	if applyChannelRateLimit {
+		retryParam := buildRelayRetryParam(c, relayInfo)
+		channel, guard, apiErr := getChannelAttempt(c, relayInfo, retryParam)
+		if apiErr != nil {
+			statusCode := apiErr.StatusCode
+			if statusCode == 0 {
+				statusCode = http.StatusServiceUnavailable
+			}
+			message := apiErr.Error()
+			if statusCode == http.StatusTooManyRequests {
+				message = "rate_limit_exceeded"
+				c.JSON(statusCode, gin.H{"description": message, "type": "rate_limit_exceeded", "code": 30})
+				return
+			}
+			c.JSON(statusCode, gin.H{"description": message, "type": "upstream_error", "code": 4})
+			return
+		}
+		if guard != nil {
+			defer guard.Release()
+		}
+		service.AppendUsedChannel(c, channel.Id)
+	}
 	var mjErr *taskdto.MidjourneyResponse
 	switch relayInfo.RelayMode {
 	case relayconstant.RelayModeMidjourneyNotify:
@@ -403,10 +815,10 @@ func RelayMidjourney(c *gin.Context) {
 		policy.Successful = false
 		statusCode := http.StatusBadRequest
 		if mjErr.Code == 30 {
-			mjErr.Result = i18n.T(c, i18n.MsgRelayGroupSaturated)
+			mjErr.Result = i18n.T(c, i18n.MsgChannelUpstreamSaturated)
 			statusCode = http.StatusTooManyRequests
 		}
-		reportErr = types.NewErrorWithStatusCode(fmt.Errorf("%s %s", mjErr.Description, mjErr.Result), types.ErrorCodeBadResponseStatusCode, statusCode)
+		reportErr = hosttypes.NewErrorWithStatusCode(fmt.Errorf("%s %s", mjErr.Description, mjErr.Result), hosttypes.ErrorCodeBadResponseStatusCode, statusCode)
 		c.JSON(statusCode, gin.H{
 			"description": common.PublicErrorText(fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result)),
 			"type":        "upstream_error",
@@ -422,7 +834,7 @@ func RelayMidjourney(c *gin.Context) {
 // ingress, then the late ingress of its channel. A Midjourney submission
 // has one attempt, so the late record stays with the request's. A stop is
 // written to the error log.
-func midjourneyRequestPlugins(c *gin.Context, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+func midjourneyRequestPlugins(c *gin.Context, relayInfo *relaycommon.RelayInfo) *hosttypes.NewAPIError {
 	_, steps, record, apiErr := requestplugin.SubmitIngress(c, types.RelayFormatMjProxy, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
 	relayInfo.SetRequestPluginIngress(steps, record)
 	channelID := 0
@@ -431,6 +843,9 @@ func midjourneyRequestPlugins(c *gin.Context, relayInfo *relaycommon.RelayInfo) 
 		channelID = relayInfo.ChannelId
 		_, apiErr = requestplugin.TaskAttempt(c, relayInfo)
 		relayInfo.SetRequestPluginIngress(relayInfo.RequestPluginSteps, relayInfo.RequestPluginRecord)
+		if apiErr == nil {
+			apiErr = service.ReinspectTaskPromptAfterRequestProcessing(c, string(types.RelayFormatMjProxy), common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+		}
 	}
 	if apiErr != nil {
 		service.RecordRelayErrorLog(c, channelID, apiErr, relayInfo)
@@ -440,7 +855,7 @@ func midjourneyRequestPlugins(c *gin.Context, relayInfo *relaycommon.RelayInfo) 
 
 func RelayNotImplemented(c *gin.Context) {
 	err := types.OpenAIError{
-		Message: "API not implemented",
+		Message: i18n.T(c, i18n.MsgRelayNotImplemented),
 		Type:    "new_api_error",
 		Param:   "",
 		Code:    "api_not_implemented",
@@ -457,7 +872,7 @@ func RelayNotFound(c *gin.Context) {
 	c.Header("Pragma", "no-cache")
 	c.Header("Expires", "0")
 	err := types.OpenAIError{
-		Message: fmt.Sprintf("Invalid URL (%s %s)", c.Request.Method, c.Request.URL.Path),
+		Message: i18n.T(c, i18n.MsgRelayInvalidUrl, map[string]any{"Method": c.Request.Method, "Path": c.Request.URL.Path}),
 		Type:    "invalid_request_error",
 		Param:   "",
 		Code:    "",
@@ -480,7 +895,7 @@ func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
 	if !ok || pinned.Plugin == nil || pinned.Generation == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": gin.H{
-				"message": "Task protocol request failed",
+				"message": i18n.T(c, i18n.MsgRelayTaskProtocolError),
 				"type":    "new_api_error",
 				"code":    "task_protocol_error",
 			},
@@ -548,8 +963,36 @@ func RelayTask(c *gin.Context) {
 		return
 	}
 
-	var outcome *taskSubmissionOutcome
-	outcome, taskErr = executeTaskSubmission(c, relayInfo)
+	// Origin-task submissions (notably video remix) are resolved after the
+	// distributor has run. Apply the same account route policy here before a
+	// locked origin channel can be used.
+	if relayInfo.OriginRouteSnapshotVersion == 0 {
+		route, routeErr := middleware.ApplyUserModelRoute(c, relayInfo.OriginModelName, relayInfo.UsingGroup)
+		if routeErr != nil {
+			respondTaskError(c, service.TaskErrorWrapperLocal(routeErr, "user_model_route_unavailable", http.StatusServiceUnavailable))
+			return
+		}
+		if route != nil {
+			relayInfo.UserModelRouteId = route.Id
+			relayInfo.RouteTargetModelName = strings.TrimSpace(route.TargetModel)
+			relayInfo.RouteExecutionGroup = strings.TrimSpace(route.ExecutionGroup)
+		}
+	}
+	if lockedCh, ok := relayInfo.LockedChannel.(*model.Channel); ok && lockedCh != nil {
+		if err := middleware.ValidateSelectedRouteChannel(c, lockedCh, c.Request.URL.Path); err != nil {
+			respondTaskError(c, service.TaskErrorWrapperLocal(err, "task_channel_outside_user_route", http.StatusForbidden))
+			return
+		}
+		if routeGroup := common.GetContextKeyString(c, constant.ContextKeyUserModelRouteGroup); routeGroup != "" {
+			relayInfo.RouteExecutionGroup = routeGroup
+		}
+		if setupErr := middleware.SetupContextForSelectedChannel(c, lockedCh, relayInfo.OriginModelName, true); setupErr != nil {
+			respondTaskError(c, service.TaskErrorWrapperLocal(setupErr.Err, "setup_locked_channel_failed", http.StatusInternalServerError))
+			return
+		}
+	}
+
+	outcome, taskErr := executeTaskSubmission(c, relayInfo)
 	if taskErr != nil {
 		respondTaskSubmissionError(c, taskErr)
 		return
@@ -559,7 +1002,7 @@ func RelayTask(c *gin.Context) {
 
 // taskReportError is the error a task submission's client received, as the
 // request plugins' report record shows it; nil when it succeeded.
-func taskReportError(taskErr *taskdto.TaskError) *types.NewAPIError {
+func taskReportError(taskErr *taskdto.TaskError) *hosttypes.NewAPIError {
 	if taskErr == nil {
 		return nil
 	}
@@ -567,7 +1010,7 @@ func taskReportError(taskErr *taskdto.TaskError) *types.NewAPIError {
 	if err == nil {
 		err = errors.New(taskErr.Message)
 	}
-	return types.NewErrorWithStatusCode(err, types.ErrorCode(taskErr.Code), taskErr.StatusCode)
+	return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCode(taskErr.Code), taskErr.StatusCode)
 }
 
 // executeTaskSubmission owns the retry, billing, and persistence lifecycle.
@@ -636,15 +1079,15 @@ func executeTaskSubmissionWith(
 			diagnostics.failed(stage, "request_decode", taskErr, false)
 			return nil, taskErr
 		}
+		if auditErr := service.ReinspectTaskPromptAfterRequestProcessing(c, string(format), ingressModel); auditErr != nil {
+			service.RecordRelayErrorLog(c, relayInfo.ChannelId, auditErr, relayInfo)
+			taskErr = requestplugin.TaskError(auditErr)
+			diagnostics.failed(stage, "prompt_audit", taskErr, false)
+			return nil, taskErr
+		}
 	}
 
-	retryParam := &service.RetryParam{
-		Ctx:         c,
-		TokenGroup:  relayInfo.TokenGroup,
-		ModelName:   relayInfo.OriginModelName,
-		RequestPath: common.NormalizeRelayPath(c.Request.URL.Path),
-		Retry:       common.GetPointer(0),
-	}
+	retryParam := buildRelayRetryParam(c, relayInfo)
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
@@ -657,23 +1100,46 @@ func executeTaskSubmissionWith(
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 			break
 		}
-		var channel *model.Channel
+		var (
+			channel          *model.Channel
+			channelRateGuard *service.ChannelRateLimitGuard
+		)
 
 		if lockedCh, ok := relayInfo.LockedChannel.(*model.Channel); ok && lockedCh != nil {
 			channel = lockedCh
 			policy.BeginAttempt(channel, relayInfo.UsingGroup)
 			if retryParam.GetRetry() > 0 {
-				if setupErr := middleware.SetupContextForSelectedChannel(c, channel, relayInfo.OriginModelName); setupErr != nil {
+				if setupErr := middleware.SetupContextForSelectedChannel(c, channel, relayInfo.OriginModelName, true); setupErr != nil {
 					taskErr = service.TaskErrorWrapperLocal(setupErr.Err, "setup_locked_channel_failed", http.StatusInternalServerError)
 					break
 				}
 			}
+			var allowed bool
+			channelRateGuard, allowed = service.AcquireChannelRateLimit(c, channel, service.ChannelRateLimitOptions{
+				WaitTimeout: 5 * time.Second,
+				RefreshChannel: func() (*model.Channel, error) {
+					return model.CacheGetChannel(channel.Id)
+				},
+			})
+			if !allowed {
+				rateLimitError := service.NewChannelRateLimitError(c)
+				taskErr = service.TaskErrorWrapperLocal(rateLimitError.Err, "rate_limit_exceeded", http.StatusTooManyRequests)
+				break
+			}
 		} else {
-			var channelErr *types.NewAPIError
-			channel, channelErr = getChannel(c, relayInfo, retryParam)
+			var channelErr *hosttypes.NewAPIError
+			channel, channelRateGuard, channelErr = getChannelAttempt(c, relayInfo, retryParam, service.ChannelRateLimitOptions{WaitTimeout: 5 * time.Second})
 			if channelErr != nil {
 				logger.LogError(c, channelErr.Error())
-				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", channelErr.StatusCode)
+				statusCode := channelErr.StatusCode
+				if statusCode == 0 {
+					statusCode = http.StatusInternalServerError
+				}
+				errorCode := "get_channel_failed"
+				if statusCode == http.StatusTooManyRequests {
+					errorCode = "rate_limit_exceeded"
+				}
+				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, errorCode, statusCode)
 				break
 			}
 		}
@@ -682,9 +1148,12 @@ func executeTaskSubmissionWith(
 		service.AppendUsedChannel(c, channel.Id)
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
+			if channelRateGuard != nil {
+				channelRateGuard.Release()
+			}
 			stage = "read_body"
 			if common.IsRequestBodyTooLargeError(bodyErr) || errors.Is(bodyErr, common.ErrRequestBodyTooLarge) {
-				taskErr = service.TaskErrorWrapperLocal(bodyErr, "read_request_body_failed", http.StatusRequestEntityTooLarge)
+				taskErr = service.TaskErrorWrapperLocal(errors.New(i18n.T(c, i18n.MsgRelayRequestBodyTooLarge)), "read_request_body_failed", http.StatusRequestEntityTooLarge)
 			} else {
 				taskErr = service.TaskErrorWrapperLocal(bodyErr, "read_request_body_failed", http.StatusBadRequest)
 			}
@@ -693,7 +1162,12 @@ func executeTaskSubmissionWith(
 		c.Request.Body = io.NopCloser(bodyStorage)
 
 		stage = "submit"
-		result, taskErr = submit(c, relayInfo)
+		func() {
+			if channelRateGuard != nil {
+				defer channelRateGuard.Release()
+			}
+			result, taskErr = submit(c, relayInfo)
+		}()
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -710,7 +1184,7 @@ func executeTaskSubmissionWith(
 		service.RecordPolicyFailure(c, channel.Id, taskAPIError, decision)
 		if !taskErr.LocalError {
 			processChannelError(c,
-				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
+				*hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
 				taskAPIError,
 				relayInfo)
@@ -738,7 +1212,7 @@ func executeTaskSubmissionWith(
 		return nil, taskErr
 	}
 	if result == nil {
-		taskErr = service.TaskErrorWrapperLocal(errors.New("task submission returned no result"), "task_submit_failed", http.StatusInternalServerError)
+		taskErr = service.TaskErrorWrapperLocal(errors.New(i18n.T(c, i18n.MsgRelayTaskSubmitNoResult)), "task_submit_failed", http.StatusInternalServerError)
 		diagnostics.failed("submit", "missing_result", taskErr, false)
 		return nil, taskErr
 	}
@@ -758,7 +1232,7 @@ func executeTaskSubmissionWith(
 		if reserveErr := relayInfo.Billing.Reserve(result.Quota); reserveErr != nil {
 			common.SysError(common.LogText("reserve adjusted task billing error: %s", reserveErr.Error()))
 			if !c.Writer.Written() {
-				taskErr = service.TaskErrorWrapperLocal(errors.New("insufficient quota for adjusted task cost"), string(types.ErrorCodeInsufficientUserQuota), http.StatusForbidden)
+				taskErr = service.TaskErrorWrapperLocal(errors.New(i18n.T(c, i18n.MsgQuotaInsufficient)), string(hosttypes.ErrorCodeInsufficientUserQuota), http.StatusForbidden)
 				diagnostics.failed("reserve", "insufficient_quota", taskErr, false)
 				return nil, taskErr
 			}
@@ -780,13 +1254,14 @@ func executeTaskSubmissionWith(
 	task.PrivateData.TokenId = relayInfo.TokenId
 	task.PrivateData.NodeName = common.NodeName
 	task.PrivateData.BillingContext = &model.TaskBillingContext{
-		ModelPrice:      relayInfo.PriceData.ModelPrice,
-		GroupRatio:      relayInfo.PriceData.GroupRatioInfo.GroupRatio,
-		ModelRatio:      relayInfo.PriceData.ModelRatio,
-		OtherRatios:     relayInfo.PriceData.OtherRatios(),
-		OriginModelName: relayInfo.OriginModelName,
-		PerCallBilling:  common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
-		TieredSnapshot:  relayInfo.TieredBillingSnapshot,
+		ModelPrice:         relayInfo.PriceData.ModelPrice,
+		GroupRatio:         relayInfo.PriceData.GroupRatioInfo.GroupRatio,
+		GroupRatioSnapshot: true,
+		ModelRatio:         relayInfo.PriceData.ModelRatio,
+		OtherRatios:        relayInfo.PriceData.OtherRatios(),
+		OriginModelName:    relayInfo.OriginModelName,
+		PerCallBilling:     common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
+		TieredSnapshot:     relayInfo.TieredBillingSnapshot,
 	}
 	task.Quota = result.Quota
 	task.Data = result.TaskData
@@ -826,8 +1301,8 @@ func executeTaskSubmissionWith(
 	}
 	diagnostics.insertStart(task)
 	if insertErr := task.InsertWithContext(c.Request.Context(), insertOmits...); insertErr != nil {
-		common.SysError(common.LogText("insert task error: %s", insertErr.Error()))
-		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to persist task"), "task_insert_failed", http.StatusInternalServerError)
+		common.SysError("insert task error: " + insertErr.Error())
+		taskErr = service.TaskErrorWrapperLocal(errors.New(i18n.T(c, i18n.MsgRelayTaskPersistFailed)), "task_insert_failed", http.StatusInternalServerError)
 		diagnostics.failed("insert", "database_error", taskErr, false)
 		// The client of a relayed event stream already holds the vendor's
 		// work, so it is settled and logged without a task row.
@@ -851,8 +1326,8 @@ func executeTaskSubmissionWith(
 	diagnostics.settleStart(task, result.Quota)
 
 	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
-		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
-		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
+		common.SysError("settle task billing error: " + settleErr.Error())
+		taskErr = service.TaskErrorWrapperLocal(errors.New(i18n.T(c, i18n.MsgRelayTaskBillingSettleFailed)), "task_billing_settlement_failed", http.StatusInternalServerError)
 		diagnostics.failed("settle", "billing_error", taskErr, true)
 		return nil, taskErr
 	}
@@ -943,24 +1418,62 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 	respondTaskError(c, taskErr)
 }
 
+func buildRelayRetryParam(c *gin.Context, info *relaycommon.RelayInfo) *service.RetryParam {
+	modelName := info.OriginModelName
+	if routedModel := common.GetContextKeyString(c, constant.ContextKeyUserModelRouteTarget); routedModel != "" {
+		modelName = routedModel
+	}
+	group := info.TokenGroup
+	executionGroups, _ := common.GetContextKeyType[[]string](c, constant.ContextKeyUserModelRouteGroups)
+	if len(executionGroups) > 1 {
+		group = "auto"
+	} else if routedGroup := common.GetContextKeyString(c, constant.ContextKeyUserModelRouteGroup); routedGroup != "" {
+		group = routedGroup
+	}
+	channelIds, _ := common.GetContextKeyType[[]int](c, constant.ContextKeyUserModelRouteChannel)
+	return &service.RetryParam{
+		Ctx:                 c,
+		TokenGroup:          group,
+		ModelName:           modelName,
+		RequestPath:         c.Request.URL.Path,
+		AllowedChannelIds:   channelIds,
+		AllowedGroups:       executionGroups,
+		CandidateFilter:     middleware.BuildChannelCandidateFilter(c, modelName, group),
+		CandidateClassifier: middleware.BuildChannelCandidateClassifier(c, modelName, group),
+		ClientGroupFilter: func(candidateGroup string) bool {
+			return middleware.RequestPluginGroupAllowsClient(c, candidateGroup, modelName, "")
+		},
+		ClientChannelFilter: func(candidateGroup string, channel *model.Channel) bool {
+			return middleware.RequestPluginChannelAllowsClient(c, channel, candidateGroup, modelName, "")
+		},
+		Retry: common.GetPointer(0),
+	}
+}
+
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
 func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 	public := *taskErr
 	public.Message = common.PublicErrorText(taskErr.Message)
 	if taskErr.StatusCode == http.StatusTooManyRequests {
-		public.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
+		if taskErr.Code == "rate_limit_exceeded" {
+			if !taskErr.LocalError {
+				public.Message = "rate_limit_exceeded"
+			}
+		} else {
+			public.Message = i18n.T(c, i18n.MsgChannelUpstreamSaturated)
+		}
 	}
 	c.JSON(public.StatusCode, &public)
 }
 
 // taskSubmissionAPIError adapts a task error for the shared relay error paths.
 // TaskError.Error is nil for many local rejections, so fall back to the message.
-func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
+func taskSubmissionAPIError(taskErr *taskdto.TaskError) *hosttypes.NewAPIError {
 	err := taskErr.Error
 	if err == nil {
 		err = errors.New(taskErr.Message)
 	}
-	return types.NewOpenAIError(err, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
+	return hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
 }
 
 // decideTaskRetry is the single retry decision for task submissions. The
@@ -975,6 +1488,8 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason = "task_accepted"
 	case requestplugin.Stopped(taskErr):
 		stop.Reason, stop.Source = "local_rejection", "plugin"
+	case taskErr.LocalError && taskErr.Code == string(hosttypes.ErrorCodePromptAuditUnavailable):
+		stop.Reason = "local_rejection"
 	case service.ShouldSkipRetryAfterChannelAffinityFailure(c):
 		stop.Reason, stop.Source = "strict_session", "session_rule"
 		if source := service.RequestPolicy(c).SessionModeSource; source != "" {

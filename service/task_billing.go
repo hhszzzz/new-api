@@ -61,10 +61,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	if info.PriceData.GroupRatioInfo.HasSpecialRatio {
 		other.SetPublic("user_group_ratio", info.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
-	if info.IsModelMapped {
-		other.SetPublic("is_model_mapped", true)
-		other.SetPublic("upstream_model_name", info.UpstreamModelName)
-	}
+	AppendModelRoutingAdminInfo(other, info.HasModelRouting(), info.UpstreamModelName)
 	if snap := info.TieredBillingSnapshot; snap != nil {
 		other.SetPublic("billing_mode", "tiered_expr")
 		other.SetPublic("expr_b64", base64.StdEncoding.EncodeToString([]byte(snap.ExprString)))
@@ -181,8 +178,7 @@ func taskBillingOther(task *model.Task) *model.LogOther {
 	}
 	props := task.Properties
 	if props.UpstreamModelName != "" && props.UpstreamModelName != props.OriginModelName {
-		other.SetPublic("is_model_mapped", true)
-		other.SetPublic("upstream_model_name", props.UpstreamModelName)
+		AppendModelRoutingAdminInfo(other, true, props.UpstreamModelName)
 	}
 	appendTaskLogInfo(task, other)
 	return other
@@ -389,35 +385,40 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		return false
 	}
 
-	modelName := taskModelName(task)
-
-	// 获取模型价格和倍率
-	modelRatio, hasRatioSetting, _ := ratio_setting.GetModelRatio(modelName)
-	// 只有配置了倍率(非固定价格)时才按 token 重新计费
-	if !hasRatioSetting || modelRatio <= 0 {
+	billingContext := task.PrivateData.BillingContext
+	if billingContext != nil && billingContext.PerCallBilling {
 		return false
 	}
+	var modelRatio float64
+	var finalGroupRatio float64
+	if billingContext != nil && billingContext.ModelRatio > 0 && (billingContext.GroupRatioSnapshot || billingContext.GroupRatio > 0) {
+		modelRatio = billingContext.ModelRatio
+		finalGroupRatio = billingContext.GroupRatio
+	} else {
+		modelRatioSetting, hasRatioSetting, _ := ratio_setting.GetModelRatio(taskModelName(task))
+		if !hasRatioSetting {
+			return false
+		}
+		modelRatio = modelRatioSetting
+		executionGroup := task.Group
+		userGroup := ""
+		if user, err := model.GetUserById(task.UserId, false); err == nil {
+			userGroup = user.Group
+			if executionGroup == "" {
+				executionGroup = userGroup
+			}
+		}
+		if executionGroup == "" {
+			return false
+		}
 
-	// 获取用户和组的倍率信息
-	group := task.Group
-	if group == "" {
-		user, err := model.GetUserById(task.UserId, false)
-		if err == nil {
-			group = user.Group
+		finalGroupRatio = ratio_setting.GetGroupRatio(executionGroup)
+		if specialRatio, ok := ratio_setting.GetGroupGroupRatio(userGroup, executionGroup); ok {
+			finalGroupRatio = specialRatio
 		}
 	}
-	if group == "" {
+	if modelRatio <= 0 {
 		return false
-	}
-
-	groupRatio := ratio_setting.GetGroupRatio(group)
-	userGroupRatio, hasUserGroupRatio := ratio_setting.GetGroupGroupRatio(group, group)
-
-	var finalGroupRatio float64
-	if hasUserGroupRatio {
-		finalGroupRatio = userGroupRatio
-	} else {
-		finalGroupRatio = groupRatio
 	}
 
 	// 计算 OtherRatios 乘积（视频折扣、时长等）

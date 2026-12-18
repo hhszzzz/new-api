@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -29,18 +30,18 @@ func ConfirmPaymentCompliance(c *gin.Context) {
 	if c.GetBool("use_access_token") {
 		c.JSON(http.StatusForbidden, gin.H{
 			"success": false,
-			"message": "This operation requires dashboard session authentication. API access token is not allowed.",
+			"message": common.TranslateMessage(c, i18n.MsgPaymentSessionAuthRequired),
 		})
 		return
 	}
 
 	var req PaymentComplianceRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
-		common.ApiErrorT(c, "Invalid parameters")
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 	if !req.Confirmed {
-		common.ApiErrorT(c, "Please confirm the compliance statement")
+		common.ApiErrorI18n(c, i18n.MsgPaymentComplianceConfirmRequired)
 		return
 	}
 

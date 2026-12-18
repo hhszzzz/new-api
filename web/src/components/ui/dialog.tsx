@@ -63,6 +63,7 @@ function DialogContent({
   ...props
 }: DialogPrimitive.Popup.Props & {
   showCloseButton?: boolean
+  ref?: React.Ref<HTMLDivElement>
 }) {
   return (
     <DialogPortal>

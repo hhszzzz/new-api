@@ -16,20 +16,27 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
 import type { Row, PaginationState } from '@tanstack/react-table'
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
   DataTablePagination,
   DataTableRow,
   DataTableView,
+  DataTableViewOptions,
+  getInitialTablePageSize,
   useDataTable,
 } from '@/components/data-table'
+import { getPerfMetricsSummary } from '@/features/performance-metrics/api'
 
 import { DEFAULT_PRICING_PAGE_SIZE, DEFAULT_TOKEN_UNIT } from '../constants'
 import type { PricingModel, TokenUnit } from '../types'
+import type { ModelPerfBadgeData } from './model-perf-badge'
 import { usePricingColumns } from './pricing-columns'
+
+const PRICING_TABLE_STATE_STORAGE_KEY = 'pricing:user'
 
 export interface PricingTableProps {
   models: PricingModel[]
@@ -40,6 +47,7 @@ export interface PricingTableProps {
   showRechargePrice?: boolean
   selectedGroup?: string
   onModelClick?: (modelName: string) => void
+  onOpenPerformance?: (modelName: string) => void
 }
 
 export function PricingTable(props: PricingTableProps) {
@@ -55,28 +63,55 @@ export function PricingTable(props: PricingTableProps) {
     onModelClick,
   } = props
 
-  const [pagination, setPagination] = useState<PaginationState>({
+  const [pagination, setPagination] = useState<PaginationState>(() => ({
     pageIndex: 0,
-    pageSize: DEFAULT_PRICING_PAGE_SIZE,
-  })
+    pageSize: getInitialTablePageSize(
+      PRICING_TABLE_STATE_STORAGE_KEY,
+      DEFAULT_PRICING_PAGE_SIZE
+    ),
+  }))
 
+  const perfQuery = useQuery({
+    queryKey: ['perf-metrics-summary', 24],
+    queryFn: () => getPerfMetricsSummary(24),
+    staleTime: 60 * 1000,
+    retry: false,
+  })
+  const perfByModel = useMemo(() => {
+    const map = new Map<string, ModelPerfBadgeData>()
+    for (const model of perfQuery.data?.data?.models ?? []) {
+      map.set(model.model_name, {
+        ...model,
+        window_start: perfQuery.data?.data.window_start,
+        window_end: perfQuery.data?.data.window_end,
+      })
+    }
+    return map
+  }, [perfQuery.data])
   const columns = usePricingColumns({
     tokenUnit,
     priceRate,
     usdExchangeRate,
     showRechargePrice,
     selectedGroup,
+    onModelClick,
+    perfByModel,
+    onOpenPerformance: props.onOpenPerformance,
   })
 
   const { table } = useDataTable({
     data: models,
     columns,
+    tableStateStorageKey: PRICING_TABLE_STATE_STORAGE_KEY,
     pageCount: Math.ceil(models.length / pagination.pageSize),
     pagination,
+    initialPagination: {
+      pageIndex: 0,
+      pageSize: DEFAULT_PRICING_PAGE_SIZE,
+    },
     onPaginationChange: setPagination,
     manualPagination: false,
     withFilteredRowModel: false,
-    withSortedRowModel: false,
     withFacetedRowModel: false,
   })
 
@@ -89,6 +124,9 @@ export function PricingTable(props: PricingTableProps) {
 
   return (
     <div className='space-y-4'>
+      <div className='flex justify-end'>
+        <DataTableViewOptions table={table} />
+      </div>
       <DataTableView
         table={table}
         isLoading={isLoading}

@@ -3,26 +3,27 @@ package controller
 import (
 	"bytes"
 	"errors"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func newAdvancedCustomModelListChannel(baseURL string, key string, upstreamPath string, auth *dto.AdvancedCustomRouteAuth) *model.Channel {
-	config := &dto.AdvancedCustomConfig{
-		Routes: []dto.AdvancedCustomRoute{
+func newAdvancedCustomModelListChannel(baseURL string, key string, upstreamPath string, auth *hostdto.AdvancedCustomRouteAuth) *model.Channel {
+	config := &hostdto.AdvancedCustomConfig{
+		Routes: []hostdto.AdvancedCustomRoute{
 			{
-				IncomingPath: dto.AdvancedCustomModelListPath,
+				IncomingPath: hostdto.AdvancedCustomModelListPath,
 				UpstreamPath: upstreamPath,
 				Converter:    "none",
 				Auth:         auth,
@@ -34,7 +35,7 @@ func newAdvancedCustomModelListChannel(baseURL string, key string, upstreamPath 
 		Key:     key,
 		BaseURL: &baseURL,
 	}
-	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: config})
+	channel.SetOtherSettings(hostdto.ChannelOtherSettings{AdvancedCustom: config})
 	return channel
 }
 
@@ -84,8 +85,8 @@ func TestFetchAdvancedCustomModelsAppliesHeaderOverrideAfterRouteAuth(t *testing
 	}))
 	defer server.Close()
 
-	channel := newAdvancedCustomModelListChannel(server.URL, "secret-key", "/provider/models", &dto.AdvancedCustomRouteAuth{
-		Type:  dto.AdvancedCustomAuthTypeHeader,
+	channel := newAdvancedCustomModelListChannel(server.URL, "secret-key", "/provider/models", &hostdto.AdvancedCustomRouteAuth{
+		Type:  hostdto.AdvancedCustomAuthTypeHeader,
 		Name:  "X-Route-Key",
 		Value: "route-{api_key}",
 	})
@@ -151,8 +152,8 @@ func TestFetchAdvancedCustomModelsRedactsQueryKeyFromTransportErrors(t *testing.
 	baseURL := server.URL
 	server.Close()
 
-	channel := newAdvancedCustomModelListChannel(baseURL, secret, "/v1/models", &dto.AdvancedCustomRouteAuth{
-		Type:  dto.AdvancedCustomAuthTypeQuery,
+	channel := newAdvancedCustomModelListChannel(baseURL, secret, "/v1/models", &hostdto.AdvancedCustomRouteAuth{
+		Type:  hostdto.AdvancedCustomAuthTypeQuery,
 		Name:  "custom-token",
 		Value: "prefix-{api_key}",
 	})
@@ -205,8 +206,8 @@ func TestFetchModelsAdvancedCustomCreatePreview(t *testing.T) {
 	}))
 	defer server.Close()
 
-	config := dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
-		IncomingPath: dto.AdvancedCustomModelListPath,
+	config := hostdto.AdvancedCustomConfig{Routes: []hostdto.AdvancedCustomRoute{{
+		IncomingPath: hostdto.AdvancedCustomModelListPath,
 		UpstreamPath: "/preview/models",
 		Converter:    "none",
 	}}}
@@ -263,7 +264,7 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	}
 	savedHeaderOverride := `{"X-Saved":"must-not-be-sent"}`
 	savedChannel.HeaderOverride = &savedHeaderOverride
-	savedChannel.SetSetting(dto.ChannelSettings{Proxy: "http://127.0.0.1:1"})
+	savedChannel.SetSetting(hostdto.ChannelSettings{Proxy: "http://127.0.0.1:1"})
 	require.NoError(t, db.Create(savedChannel).Error)
 
 	preserved, err := buildAdvancedCustomModelPreviewChannel(fetchModelsRequest{ChannelID: savedChannel.Id})
@@ -272,8 +273,8 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	require.Equal(t, savedHeaderOverride, *preserved.HeaderOverride)
 	require.Equal(t, "http://127.0.0.1:1", preserved.GetSetting().Proxy)
 
-	previewConfig := dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
-		IncomingPath: dto.AdvancedCustomModelListPath,
+	previewConfig := hostdto.AdvancedCustomConfig{Routes: []hostdto.AdvancedCustomRoute{{
+		IncomingPath: hostdto.AdvancedCustomModelListPath,
 		UpstreamPath: "/edited/models",
 		Converter:    "none",
 	}}}
@@ -359,6 +360,70 @@ func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {
 	require.Empty(t, persistedSettings.UpstreamModelUpdateLastDetectedModels)
 	require.Empty(t, persistedSettings.UpstreamModelUpdateLastRemovedModels)
 	require.Equal(t, "gpt-4.1,o3", reloaded.Models)
+}
+
+func TestScheduledUpstreamModelDetectionSkipsUnavailableChannelsButManualDetectionDoesNot(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	requestCount := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount++
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4.1"}]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	channel := newAdvancedCustomModelListChannel(server.URL, "secret-key", "/v1/models", nil)
+	channel.Name = "scheduled model detection"
+	channel.Status = common.ChannelStatusEnabled
+	channel.Models = "gpt-4.1"
+	channel.Group = "default"
+	startsAt := time.Now().Add(time.Hour).Unix()
+	channel.Schedule = model.ChannelSchedule{StartsAt: &startsAt}
+	settings := channel.GetOtherSettings()
+	settings.UpstreamModelUpdateCheckEnabled = true
+	channel.SetOtherSettings(settings)
+	require.NoError(t, db.Create(channel).Error)
+
+	scheduledSummary := runChannelUpstreamModelUpdateTaskOnce(t.Context(), false, true, nil)
+	assert.Zero(t, scheduledSummary.CheckedChannels)
+	assert.Zero(t, requestCount)
+
+	manualSummary := runChannelUpstreamModelUpdateTaskOnce(t.Context(), true, false, nil)
+	assert.Equal(t, 1, manualSummary.CheckedChannels)
+	assert.Equal(t, 1, requestCount)
+}
+
+func TestScheduledUpstreamModelDetectionIncludesDisabledChannels(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	requestCount := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount++
+		_, _ = w.Write([]byte(`{"data":[{"id":"new-model"}]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	channel := newAdvancedCustomModelListChannel(server.URL, "secret-key", "/v1/models", nil)
+	channel.Name = "disabled scheduled model detection"
+	channel.Status = common.ChannelStatusManuallyDisabled
+	channel.Models = "old-model"
+	settings := channel.GetOtherSettings()
+	settings.UpstreamModelUpdateCheckEnabled = true
+	channel.SetOtherSettings(settings)
+	require.NoError(t, db.Create(channel).Error)
+
+	summary := runChannelUpstreamModelUpdateTaskOnce(t.Context(), false, true, nil)
+
+	assert.Equal(t, 1, summary.CheckedChannels)
+	assert.Equal(t, 1, summary.ChangedChannels)
+	assert.Equal(t, 1, summary.DetectedAddModels)
+	assert.Equal(t, 1, summary.DetectedRemoveModels)
+	assert.Equal(t, 1, requestCount)
+
+	reloaded, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, reloaded.Status)
+	persistedSettings := reloaded.GetOtherSettings()
+	assert.Equal(t, []string{"new-model"}, persistedSettings.UpstreamModelUpdateLastDetectedModels)
+	assert.Equal(t, []string{"old-model"}, persistedSettings.UpstreamModelUpdateLastRemovedModels)
 }
 
 func TestFetchModelsUsesSharedChannelFetchBehavior(t *testing.T) {
@@ -480,7 +545,7 @@ func TestApplySelectedModelChanges(t *testing.T) {
 }
 
 func TestCollectPendingApplyUpstreamModelChanges(t *testing.T) {
-	settings := dto.ChannelOtherSettings{
+	settings := hostdto.ChannelOtherSettings{
 		UpstreamModelUpdateLastDetectedModels: []string{" gpt-4o ", "gpt-4o", "gpt-4.1"},
 		UpstreamModelUpdateLastRemovedModels:  []string{" old-model ", "", "old-model"},
 	}
@@ -609,5 +674,5 @@ func TestDetectAllChannelUpstreamModelUpdatesRejectsExistingActiveTask(t *testin
 
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
-	require.Contains(t, recorder.Body.String(), "A model update task is already running or queued")
+	require.Contains(t, recorder.Body.String(), "A model update task is already running or queued, so this manual run cannot start")
 }

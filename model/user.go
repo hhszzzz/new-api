@@ -4,12 +4,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
-	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting/group_rate_limit_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
@@ -77,27 +79,44 @@ func resolveUserSortOptions(sortOptions []UserSortOptions) UserSortOptions {
 // User if you add sensitive fields, don't forget to clean them in setupLogin function.
 // Otherwise, the sensitive information will be saved on local storage in plain text!
 type User struct {
-	Id                   int                        `json:"id"`
-	Username             string                     `json:"username" gorm:"unique;index" validate:"max=20"`
-	Password             string                     `json:"password" gorm:"not null;" validate:"min=8,max=128"`
-	HasPassword          bool                       `json:"-" gorm:"-:all"`
-	OriginalPassword     string                     `json:"original_password" gorm:"-:all"` // this field is only for Password change verification, don't save it to database!
-	DisplayName          string                     `json:"display_name" gorm:"index" validate:"max=20"`
-	Role                 int                        `json:"role" gorm:"type:int;default:1"`   // admin, common
-	Status               int                        `json:"status" gorm:"type:int;default:1"` // enabled, disabled
-	Email                string                     `json:"email" gorm:"index" validate:"max=50"`
-	GitHubId             string                     `json:"github_id" gorm:"column:github_id;index"`
-	DiscordId            string                     `json:"discord_id" gorm:"column:discord_id;index"`
-	OidcId               string                     `json:"oidc_id" gorm:"column:oidc_id;index"`
-	WeChatId             string                     `json:"wechat_id" gorm:"column:wechat_id;index"`
-	TelegramId           string                     `json:"telegram_id" gorm:"column:telegram_id;index"`
-	VerificationCode     string                     `json:"verification_code" gorm:"-:all"`                         // this field is only for Email verification, don't save it to database!
-	AccessToken          *string                    `json:"-" gorm:"type:char(32);column:access_token;uniqueIndex"` // Deprecated: 旧版面板访问令牌，仅在升级后的过渡期内使用；删除 users.access_token 列时一并移除。
-	AccessTokenCreatedAt *int64                     `json:"-" gorm:"type:bigint;column:access_token_created_at"`    // Deprecated: 旧版面板访问令牌，仅在升级后的过渡期内使用；删除 users.access_token 列时一并移除。
-	Quota                int                        `json:"quota" gorm:"type:int;default:0"`
-	UsedQuota            int                        `json:"used_quota" gorm:"type:int;default:0;column:used_quota"` // used quota
-	RequestCount         int                        `json:"request_count" gorm:"type:int;default:0;"`               // request number
-	Group                string                     `json:"group" gorm:"type:varchar(64);default:'default'"`
+	Id                    int     `json:"id"`
+	Username              string  `json:"username" gorm:"unique;index" validate:"max=20"`
+	Password              string  `json:"password" gorm:"not null;" validate:"min=8,max=128"`
+	OriginalPassword      string  `json:"original_password" gorm:"-:all"` // this field is only for Password change verification, don't save it to database!
+	DisplayName           string  `json:"display_name" gorm:"index" validate:"max=20"`
+	Role                  int     `json:"role" gorm:"type:int;default:1"`   // admin, common
+	Status                int     `json:"status" gorm:"type:int;default:1"` // enabled, disabled
+	Email                 string  `json:"email" gorm:"index" validate:"max=50"`
+	GitHubId              string  `json:"github_id" gorm:"column:github_id;index"`
+	DiscordId             string  `json:"discord_id" gorm:"column:discord_id;index"`
+	OidcId                string  `json:"oidc_id" gorm:"column:oidc_id;index"`
+	WeChatId              string  `json:"wechat_id" gorm:"column:wechat_id;index"`
+	TelegramId            string  `json:"telegram_id" gorm:"column:telegram_id;index"`
+	VerificationCode      string  `json:"verification_code" gorm:"-:all"`                         // this field is only for Email verification, don't save it to database!
+	AccessToken           *string `json:"-" gorm:"type:varchar(32);column:access_token;uniqueIndex"` // this token is for system management
+	Quota                 int     `json:"quota" gorm:"type:int;default:0"`
+	UsedQuota             int     `json:"used_quota" gorm:"type:int;default:0;column:used_quota"` // used quota
+	RequestCount          int     `json:"request_count" gorm:"type:int;default:0;"`               // request number
+	Group                 string  `json:"group" gorm:"type:varchar(64);default:'default'"`
+	TopupGroup            string  `json:"topup_group" gorm:"type:varchar(64);default:''"`
+	ModelLimitsEnabled    bool    `json:"model_limits_enabled"`
+	ModelBlocklistEnabled bool    `json:"model_blocklist_enabled"`
+	// Check-in policy overrides; nil means "follow the global check-in setting".
+	CheckinEnabled  *bool `json:"checkin_enabled" gorm:"column:checkin_enabled"`
+	CheckinMinQuota *int  `json:"checkin_min_quota" gorm:"column:checkin_min_quota"`
+	CheckinMaxQuota *int  `json:"checkin_max_quota" gorm:"column:checkin_max_quota"`
+	// QuotaCap bounds the balance reachable through gift credits (check-in,
+	// redemption codes, invite transfers); nil means unlimited. Paid top-ups
+	// are not subject to the cap.
+	QuotaCap             *int                       `json:"quota_cap" gorm:"column:quota_cap"`
+	RpmLimit             *int                       `json:"-" gorm:"column:rpm_limit"`
+	ConcurrencyLimit     *int                       `json:"-" gorm:"column:concurrency_limit"`
+	StreamTpsLimit       *int                       `json:"-" gorm:"column:stream_tps_limit"`
+	FirstTokenDelayMs    *int                       `json:"-" gorm:"column:first_token_delay_ms"`
+	PolicyVersion        int64                      `json:"-" gorm:"type:bigint;not null;default:1;column:policy_version"`
+	Groups               []string                   `json:"groups" gorm:"-:all"`
+	ModelLimits          []string                   `json:"model_limits" gorm:"-:all"`
+	ModelBlocklist       []string                   `json:"model_blocklist" gorm:"-:all"`
 	AffCode              string                     `json:"aff_code" gorm:"type:varchar(32);column:aff_code;uniqueIndex"`
 	AffCount             int                        `json:"aff_count" gorm:"type:int;default:0;column:aff_count"`
 	AffQuota             int                        `json:"aff_quota" gorm:"type:int;default:0;column:aff_quota"`           // 邀请剩余额度
@@ -112,25 +131,70 @@ type User struct {
 	LastLoginAt          int64                      `json:"last_login_at" gorm:"default:0;column:last_login_at"`
 	AuthVersion          int64                      `json:"-" gorm:"type:bigint;not null;default:1;column:auth_version"`
 	AdminPermissions     map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
+	HasPassword          bool                       `json:"-" gorm:"-:all"`
+	AccessTokenCreatedAt *int64                     `json:"-" gorm:"type:bigint;column:access_token_created_at"`
 }
 
 func (user *User) ToBaseUser() *UserBase {
+	groups := user.Groups
+	if groups == nil {
+		groups = []string{}
+	}
+	modelLimits := user.ModelLimits
+	if modelLimits == nil {
+		modelLimits = []string{}
+	}
+	modelBlocklist := user.ModelBlocklist
+	if modelBlocklist == nil {
+		modelBlocklist = []string{}
+	}
 	cache := &UserBase{
-		Id:          user.Id,
-		Group:       user.Group,
-		Quota:       user.Quota,
-		Status:      user.Status,
-		Role:        user.Role,
-		Username:    user.Username,
-		Setting:     user.Setting,
-		Email:       user.Email,
-		AuthVersion: user.AuthVersion,
-		CacheSchema: userCacheSchemaVersion,
+		Id:                    user.Id,
+		Group:                 user.Group,
+		Groups:                groups,
+		TopupGroup:            user.TopupGroup,
+		ModelLimitsEnabled:    user.ModelLimitsEnabled,
+		ModelLimits:           modelLimits,
+		ModelBlocklistEnabled: user.ModelBlocklistEnabled,
+		ModelBlocklist:        modelBlocklist,
+		RpmLimit:              user.RpmLimit,
+		ConcurrencyLimit:      user.ConcurrencyLimit,
+		StreamTpsLimit:        user.StreamTpsLimit,
+		FirstTokenDelayMs:     user.FirstTokenDelayMs,
+		PolicyVersion:         user.PolicyVersion,
+		Quota:                 user.Quota,
+		Status:                user.Status,
+		Role:                  user.Role,
+		Username:              user.Username,
+		Setting:               user.Setting,
+		Email:                 user.Email,
+		AuthVersion:           user.AuthVersion,
+		CacheSchema:           userCacheSchemaVersion,
 	}
 	return cache
 }
 
-// Deprecated: 旧版面板访问令牌，仅在升级后的过渡期内使用；删除 users.access_token 列时一并移除。
+// giftQuotaHeadroom reports how much gift-type credit (check-in, redemption,
+// invite transfer) still fits under the user's quota cap. capped=false means
+// the user has no cap configured.
+func giftQuotaHeadroom(db *gorm.DB, userId int) (headroom int, capped bool, err error) {
+	var row struct {
+		Quota    int
+		QuotaCap *int
+	}
+	if err := db.Model(&User{}).Select("quota", "quota_cap").Where("id = ?", userId).Take(&row).Error; err != nil {
+		return 0, false, err
+	}
+	if row.QuotaCap == nil {
+		return 0, false, nil
+	}
+	headroom = *row.QuotaCap - row.Quota
+	if headroom < 0 {
+		headroom = 0
+	}
+	return headroom, true, nil
+}
+
 func (user *User) GetAccessToken() string {
 	if user.AccessToken == nil {
 		return ""
@@ -162,8 +226,8 @@ func RevokeUserAccessToken(id int) (string, error) {
 	return tokenRef, err
 }
 
-func (user *User) GetSetting() dto.UserSetting {
-	setting := dto.UserSetting{}
+func (user *User) GetSetting() hostdto.UserSetting {
+	setting := hostdto.UserSetting{}
 	if user.Setting != "" {
 		err := common.Unmarshal([]byte(user.Setting), &setting)
 		if err != nil {
@@ -173,7 +237,7 @@ func (user *User) GetSetting() dto.UserSetting {
 	return setting
 }
 
-func (user *User) SetSetting(setting dto.UserSetting) {
+func (user *User) SetSetting(setting hostdto.UserSetting) {
 	settingBytes, err := common.Marshal(setting)
 	if err != nil {
 		common.SysLog(common.LogText("failed to marshal setting: %s", err.Error()))
@@ -182,7 +246,7 @@ func (user *User) SetSetting(setting dto.UserSetting) {
 	user.Setting = string(settingBytes)
 }
 
-func UpdateUserSetting(userId int, setting dto.UserSetting) error {
+func UpdateUserSetting(userId int, setting hostdto.UserSetting) error {
 	if userId == 0 {
 		return common.NewMessage("ID is empty!")
 	}
@@ -431,6 +495,9 @@ func GetAllUsers(pageInfo *common.PageInfo, sortOptions ...UserSortOptions) (use
 	if err = tx.Commit().Error; err != nil {
 		return nil, 0, err
 	}
+	if err = HydrateUsersPolicy(users); err != nil {
+		return nil, 0, err
+	}
 
 	return users, total, nil
 }
@@ -468,7 +535,28 @@ func SearchUsers(keyword string, group string, role *int, status *int, startIdx 
 
 	query = query.Where("("+likeCondition+")", likeArgs...)
 	if group != "" {
-		query = query.Where(commonGroupCol+" = ?", group)
+		// Memberships are authoritative once the policy table has been
+		// migrated. Keep the legacy column fallback for rolling upgrades and
+		// isolated fixtures that still only have users.group.
+		if tx.Migrator().HasTable(&UserGroupMembership{}) {
+			membershipQuery := tx.Model(&UserGroupMembership{}).
+				Select("user_id").
+				Where("group_name = ?", group)
+			allMembershipQuery := tx.Model(&UserGroupMembership{}).
+				Select("user_id")
+			// During a rolling upgrade, users whose membership rows have not
+			// been backfilled still authorize through users.group. Include that
+			// legacy fallback without allowing a mismatching legacy group to
+			// bypass an existing membership set.
+			query = query.Where(
+				"id IN (?) OR (id NOT IN (?) AND "+commonGroupCol+" = ?)",
+				membershipQuery,
+				allMembershipQuery,
+				group,
+			)
+		} else {
+			query = query.Where(commonGroupCol+" = ?", group)
+		}
 	}
 	if role != nil {
 		query = query.Where("role = ?", *role)
@@ -500,6 +588,9 @@ func SearchUsers(keyword string, group string, role *int, status *int, startIdx 
 	if err = tx.Commit().Error; err != nil {
 		return nil, 0, err
 	}
+	if err = HydrateUsersPolicy(users); err != nil {
+		return nil, 0, err
+	}
 
 	return users, total, nil
 }
@@ -515,7 +606,13 @@ func GetUserById(id int, selectAll bool) (*User, error) {
 	} else {
 		err = DB.Omit("password", "access_token").First(&user, "id = ?", id).Error
 	}
-	return &user, err
+	if err != nil {
+		return &user, err
+	}
+	if err = HydrateUserPolicy(&user); err != nil {
+		return &user, err
+	}
+	return &user, nil
 }
 
 // GetSelfUserById reads dashboard profile data and password existence in one
@@ -536,8 +633,16 @@ func GetSelfUserById(id int) (*User, error) {
 		"stripe_customer", "auth_version",
 		"CASE WHEN password <> '' THEN 1 ELSE 0 END AS has_password",
 	}).First(&profile, "id = ?", id).Error
+	if err != nil {
+		return nil, err
+	}
 	profile.User.HasPassword = profile.HasPassword
-	return &profile.User, err
+	// Groups, ModelLimits and ModelBlocklist are not columns; hydrate them so
+	// callers building self data (permissions, groups) see the full policy.
+	if err := HydrateUserPolicy(&profile.User); err != nil {
+		return nil, err
+	}
+	return &profile.User, nil
 }
 
 func GetUserIdByAffCode(affCode string) (int, error) {
@@ -586,8 +691,9 @@ func inviteUser(inviterId int) error {
 
 func (user *User) TransferAffQuotaToQuota(quota int) error {
 	// 检查quota是否小于最小额度
-	if float64(quota) < common.QuotaPerUnit {
-		return common.NewMessage("Minimum transfer quota is {{min}}!", map[string]any{"min": logger.FormatQuota(common.QuotaFromFloat(common.QuotaPerUnit))})
+	quotaPerUnit := common.GetQuotaPerUnit()
+	if float64(quota) < quotaPerUnit {
+		return i18n.NewError(i18n.MsgUserTransferQuotaMinimum, map[string]any{"Min": logger.LogQuota(common.QuotaFromFloat(quotaPerUnit))})
 	}
 
 	// 开始数据库事务
@@ -605,7 +711,10 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 
 	// 再次检查用户的AffQuota是否足够
 	if user.AffQuota < quota {
-		return common.NewMessage("Invitation quota is insufficient!")
+		return i18n.NewError(i18n.MsgUserInviteQuotaInsufficient, nil)
+	}
+	if user.QuotaCap != nil && user.Quota+quota > *user.QuotaCap {
+		return i18n.NewError(i18n.MsgUserTransferExceedsQuotaCap, nil)
 	}
 
 	// 更新用户额度
@@ -627,8 +736,36 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 
 func (user *User) prepareForInsert(tx *gorm.DB) error {
 	user.Email = NormalizeEmail(user.Email)
+	user.Group = strings.TrimSpace(user.Group)
+	if user.Group == "" || user.Group == "auto" {
+		group, err := initialUserGroupWithTx(tx)
+		if err != nil {
+			return err
+		}
+		user.Group = group
+	}
+	if err := lockGroupNamesWithTx(tx, []string{user.Group}); err != nil {
+		return err
+	}
+	groupExists, groupErr := groupExistsWithTx(tx, user.Group)
+	if groupErr != nil {
+		return groupErr
+	}
+	if !groupExists {
+		return ErrGroupNotFound
+	}
 	if err := ensureEmailAvailableWithTx(tx, user.Email, 0); err != nil {
 		return err
+	}
+	if user.Role == common.RoleCommonUser {
+		if defaults := group_rate_limit_setting.GetSettingSnapshot(); defaults != nil {
+			if user.RpmLimit == nil && defaults.DefaultNewUserRPMLimit > 0 {
+				user.RpmLimit = common.GetPointer(defaults.DefaultNewUserRPMLimit)
+			}
+			if user.ConcurrencyLimit == nil && defaults.DefaultNewUserConcurrencyLimit > 0 {
+				user.ConcurrencyLimit = common.GetPointer(defaults.DefaultNewUserConcurrencyLimit)
+			}
+		}
 	}
 	if user.Password == "" {
 		return nil
@@ -687,12 +824,15 @@ func (user *User) Insert(inviterId int) error {
 
 			// 初始化用户设置，包括默认的边栏配置
 			if user.Setting == "" {
-				defaultSetting := dto.UserSetting{}
+				defaultSetting := hostdto.UserSetting{}
 				// 这里暂时不设置SidebarModules，因为需要在用户创建后根据角色设置
 				user.SetSetting(defaultSetting)
 			}
 
-			return tx.Create(user).Error
+			if err := tx.Create(user).Error; err != nil {
+				return err
+			}
+			return initializeUserPolicyWithTx(tx, user)
 		})
 	}); err != nil {
 		return err
@@ -751,11 +891,14 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 
 		// 初始化用户设置
 		if user.Setting == "" {
-			defaultSetting := dto.UserSetting{}
+			defaultSetting := hostdto.UserSetting{}
 			user.SetSetting(defaultSetting)
 		}
 
-		return tx.Create(user).Error
+		if err := tx.Create(user).Error; err != nil {
+			return err
+		}
+		return initializeUserPolicyWithTx(tx, user)
 	})
 }
 
@@ -1043,6 +1186,22 @@ func deleteUserAuthenticationData(tx *gorm.DB, userId int) error {
 	if err := releaseAllExternalIdentitiesWithTx(tx, userId); err != nil {
 		return err
 	}
+	var routeIds []int
+	if err := tx.Model(&UserModelRoute{}).Where("user_id = ?", userId).Pluck("id", &routeIds).Error; err != nil {
+		if !policyTableMissing(err) {
+			return err
+		}
+		routeIds = nil
+	}
+	if len(routeIds) > 0 {
+		for _, routeData := range []any{&UserModelRouteGroup{}, &UserModelRouteExecutionGroup{}, &UserModelRouteChannel{}, &UserModelRouteAggregate{}} {
+			if err := tx.Unscoped().Where("route_id IN ?", routeIds).Delete(routeData).Error; err != nil {
+				if !policyTableMissing(err) {
+					return err
+				}
+			}
+		}
+	}
 	for _, authenticationData := range []any{
 		&TwoFABackupCode{},
 		&TwoFA{},
@@ -1052,6 +1211,11 @@ func deleteUserAuthenticationData(tx *gorm.DB, userId int) error {
 		&Token{},
 	} {
 		if err := tx.Unscoped().Where("user_id = ?", userId).Delete(authenticationData).Error; err != nil {
+			return err
+		}
+	}
+	for _, policyData := range []any{&UserGroupMembership{}, &UserModelPermission{}, &UserModelBlock{}, &UserModelRoute{}} {
+		if err := tx.Unscoped().Where("user_id = ?", userId).Delete(policyData).Error; err != nil && !policyTableMissing(err) {
 			return err
 		}
 	}
@@ -1319,8 +1483,32 @@ func GetUserGroup(id int, fromDB bool) (group string, err error) {
 	return group, nil
 }
 
+func GetUserTopupGroup(id int, fromDB bool) (string, error) {
+	if id <= 0 {
+		return "", errors.New("invalid user id")
+	}
+	if !fromDB && common.RedisEnabled {
+		user, err := GetUserCache(id)
+		if err == nil && strings.TrimSpace(user.TopupGroup) != "" {
+			return user.TopupGroup, nil
+		}
+	}
+	var user User
+	if err := DB.Where("id = ?", id).First(&user).Error; err != nil {
+		return "", err
+	}
+	if topupGroup := strings.TrimSpace(user.TopupGroup); topupGroup != "" {
+		return topupGroup, nil
+	}
+	group := strings.TrimSpace(user.Group)
+	if group == "auto" {
+		return "", nil
+	}
+	return group, nil
+}
+
 // GetUserSetting gets setting from Redis first, falls back to DB if needed
-func GetUserSetting(id int, fromDB bool) (settingMap dto.UserSetting, err error) {
+func GetUserSetting(id int, fromDB bool) (settingMap hostdto.UserSetting, err error) {
 	var setting string
 	defer func() {
 		// Update Redis cache asynchronously on successful DB read

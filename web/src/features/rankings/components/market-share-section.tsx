@@ -24,15 +24,22 @@ import { useTranslation } from 'react-i18next'
 import { useChartTheme } from '@/lib/use-chart-theme'
 import { VCHART_OPTION } from '@/lib/vchart'
 
-import { formatShare, formatTokens } from '../lib/format'
+import {
+  formatShare,
+  formatTokens,
+  formatUSD,
+  formatUsageColumns,
+  formatChartLabel,
+} from '../lib/format'
 import type { RankingPeriod, VendorRanking, VendorShareSeries } from '../types'
 import { VendorLink } from './entity-links'
 
 const PERIOD_DESCRIPTIONS: Record<RankingPeriod, string> = {
-  today: 'Token share by model author across the last 24 hours',
+  today: 'Token share by model author for today',
   week: 'Token share by model author across the past few weeks',
   month: 'Token share by model author across the past month',
   year: 'Token share by model author across the past year',
+  custom: 'Token share by model author across the selected date range',
 }
 
 /** Stable colour palette for vendors, used in both the share chart and the
@@ -89,10 +96,17 @@ function buildVendorColourMap(names: string[]): Record<string, string> {
 
 const MAX_VENDORS_IN_LIST = 12
 
+type RankingTooltipLine = {
+  key: string
+  value: string | number
+  datum?: Record<string, unknown>
+}
+
 type MarketShareSectionProps = {
   history: VendorShareSeries
   rows: VendorRanking[]
   period: RankingPeriod
+  bucket: 'hour' | 'day' | 'week'
 }
 
 /**
@@ -121,19 +135,24 @@ export function MarketShareSection(props: MarketShareSectionProps) {
     const order = new Map(
       props.history.vendors.map((v, idx) => [v.name, idx] as const)
     )
-    return [...props.history.points].sort((a, b) => {
-      const tsCmp = a.ts.localeCompare(b.ts)
-      if (tsCmp !== 0) return tsCmp
-      return (order.get(a.vendor) ?? 999) - (order.get(b.vendor) ?? 999)
-    })
-  }, [props.history])
+    return [...props.history.points]
+      .map((point) => ({
+        ...point,
+        localLabel: formatChartLabel(point.ts, props.bucket),
+      }))
+      .sort((a, b) => {
+        const tsCmp = a.ts.localeCompare(b.ts)
+        if (tsCmp !== 0) return tsCmp
+        return (order.get(a.vendor) ?? 999) - (order.get(b.vendor) ?? 999)
+      })
+  }, [props.history, props.bucket])
 
   const spec = useMemo(() => {
     if (orderedPoints.length === 0) return null
     return {
       type: 'bar' as const,
       data: [{ id: 'vendor-share', values: orderedPoints }],
-      xField: 'label',
+      xField: 'localLabel',
       yField: 'share',
       seriesField: 'vendor',
       stack: true,
@@ -172,14 +191,14 @@ export function MarketShareSection(props: MarketShareSectionProps) {
               key: (datum: Record<string, unknown>) =>
                 String(datum?.vendor ?? ''),
               value: (datum: Record<string, unknown>) =>
-                `${(Number(datum?.share) * 100).toFixed(1)}% · ${formatTokens(Number(datum?.tokens) || 0)}`,
+                `${(Number(datum?.share) * 100).toFixed(1)}% · ${formatTokens(Number(datum?.tokens) || 0)} · ${formatUSD(Number(datum?.usd) || 0)}`,
             },
           ],
         },
         dimension: {
           title: {
             value: (datum: Record<string, unknown>) =>
-              String(datum?.label ?? ''),
+              String(datum?.localLabel ?? ''),
           },
           content: [
             {
@@ -189,16 +208,28 @@ export function MarketShareSection(props: MarketShareSectionProps) {
                 Number(datum?.share) || 0,
             },
           ],
-          updateContent: (
-            array: Array<{ key: string; value: string | number }>
-          ) => {
-            return array
-              .filter((item) => Number(item.value) > 0.001)
-              .sort((a, b) => Number(b.value) - Number(a.value))
-              .map((item) => ({
-                key: item.key,
-                value: `${(Number(item.value) * 100).toFixed(1)}%`,
+          updateContent: (array: RankingTooltipLine[]) => {
+            const ranked = [...array].sort((left, right) => {
+              const shareDifference =
+                Number(right.datum?.share ?? right.value) -
+                Number(left.datum?.share ?? left.value)
+              if (shareDifference !== 0) return shareDifference
+              return (
+                Number(right.datum?.usd ?? 0) - Number(left.datum?.usd ?? 0)
+              )
+            })
+            const columns = formatUsageColumns(
+              ranked.map((item) => ({
+                share: Number(item.datum?.share ?? item.value) || 0,
+                tokens: Number(item.datum?.tokens) || 0,
+                usd: Number(item.datum?.usd) || 0,
               }))
+            )
+
+            return ranked.map((item, index) => ({
+              key: item.key,
+              value: columns[index],
+            }))
           },
         },
       },
@@ -300,7 +331,7 @@ function VendorList(props: {
               {formatTokens(vendor.total_tokens)}
             </div>
             <div className='text-muted-foreground/80 font-mono text-[11px] tabular-nums'>
-              {formatShare(vendor.share)}
+              {formatUSD(vendor.total_usd)} · {formatShare(vendor.share)}
             </div>
           </div>
         </li>

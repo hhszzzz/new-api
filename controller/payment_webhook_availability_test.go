@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -23,17 +25,43 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func setPaymentComplianceForTest(t *testing.T, confirmed bool) {
+	t.Helper()
+	current := operation_setting.GetPaymentSetting()
+	t.Cleanup(func() {
+		handled, err := config.GlobalConfig.Update("payment_setting", map[string]string{
+			"compliance_confirmed":     fmt.Sprint(current.ComplianceConfirmed),
+			"compliance_terms_version": current.ComplianceTermsVersion,
+		})
+		require.NoError(t, err)
+		require.True(t, handled)
+	})
+	termsVersion := ""
+	if confirmed {
+		termsVersion = operation_setting.CurrentComplianceTermsVersion
+	}
+	handled, err := config.GlobalConfig.Update("payment_setting", map[string]string{
+		"compliance_confirmed":     fmt.Sprint(confirmed),
+		"compliance_terms_version": termsVersion,
+	})
+	require.NoError(t, err)
+	require.True(t, handled)
+}
+
 func confirmPaymentComplianceForTest(t *testing.T) {
 	t.Helper()
-	paymentSetting := operation_setting.GetPaymentSetting()
-	originalConfirmed := paymentSetting.ComplianceConfirmed
-	originalTermsVersion := paymentSetting.ComplianceTermsVersion
-	t.Cleanup(func() {
-		paymentSetting.ComplianceConfirmed = originalConfirmed
-		paymentSetting.ComplianceTermsVersion = originalTermsVersion
+	setPaymentComplianceForTest(t, true)
+}
+
+func setEpayPaymentSettingsForTest(t *testing.T, signType, merchantPrivateKey, platformPublicKey string) {
+	t.Helper()
+	handled, err := config.GlobalConfig.Update("payment_setting", map[string]string{
+		"epay_sign_type":            signType,
+		"epay_merchant_private_key": merchantPrivateKey,
+		"epay_platform_public_key":  platformPublicKey,
 	})
-	paymentSetting.ComplianceConfirmed = true
-	paymentSetting.ComplianceTermsVersion = operation_setting.CurrentComplianceTermsVersion
+	require.NoError(t, err)
+	require.True(t, handled)
 }
 
 func TestStripeWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
@@ -166,38 +194,34 @@ func TestEpayWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
 	originalSignType := paymentSetting.EpaySignType
 	originalMerchantPrivateKey := paymentSetting.EpayMerchantPrivateKey
 	originalPlatformPublicKey := paymentSetting.EpayPlatformPublicKey
-	originalPayMethods := operation_setting.PayMethods
+	originalPayMethods := operation_setting.PayMethods2JsonString()
 	t.Cleanup(func() {
 		operation_setting.PayAddress = originalPayAddress
 		operation_setting.EpayId = originalEpayID
 		operation_setting.EpayKey = originalEpayKey
-		paymentSetting.EpaySignType = originalSignType
-		paymentSetting.EpayMerchantPrivateKey = originalMerchantPrivateKey
-		paymentSetting.EpayPlatformPublicKey = originalPlatformPublicKey
-		operation_setting.PayMethods = originalPayMethods
+		require.NoError(t, operation_setting.UpdatePayMethodsByJsonString(originalPayMethods))
+		setEpayPaymentSettingsForTest(t, originalSignType, originalMerchantPrivateKey, originalPlatformPublicKey)
 	})
 
 	operation_setting.PayAddress = "https://pay.example.com"
 	operation_setting.EpayId = "epay_id"
 	operation_setting.EpayKey = ""
-	paymentSetting.EpaySignType = operation_setting.EpaySignTypeMD5
-	operation_setting.PayMethods = []map[string]string{{"type": "alipay"}}
+	require.NoError(t, operation_setting.UpdatePayMethodsByJsonString(`[{"type":"alipay"}]`))
+	setEpayPaymentSettingsForTest(t, operation_setting.EpaySignTypeMD5, originalMerchantPrivateKey, originalPlatformPublicKey)
 	require.False(t, isEpayWebhookEnabled())
 
 	operation_setting.EpayKey = "epay_key"
 	require.True(t, isEpayWebhookEnabled())
 
-	operation_setting.PayMethods = nil
+	require.NoError(t, operation_setting.UpdatePayMethodsByJsonString(`[]`))
 	require.False(t, isEpayWebhookEnabled())
 
 	// RSA needs both keys, and the MD5 key no longer counts.
-	operation_setting.PayMethods = []map[string]string{{"type": "alipay"}}
-	paymentSetting.EpaySignType = operation_setting.EpaySignTypeRSA
-	paymentSetting.EpayMerchantPrivateKey = "merchant_private_key"
-	paymentSetting.EpayPlatformPublicKey = ""
+	require.NoError(t, operation_setting.UpdatePayMethodsByJsonString(`[{"type":"alipay"}]`))
+	setEpayPaymentSettingsForTest(t, operation_setting.EpaySignTypeRSA, "merchant_private_key", "")
 	require.False(t, isEpayWebhookEnabled())
 
-	paymentSetting.EpayPlatformPublicKey = "platform_public_key"
+	setEpayPaymentSettingsForTest(t, operation_setting.EpaySignTypeRSA, "merchant_private_key", "platform_public_key")
 	operation_setting.EpayKey = ""
 	require.True(t, isEpayWebhookEnabled())
 }
@@ -222,23 +246,23 @@ func setupEpayCallbackTest(t *testing.T) {
 	originalSignType := paymentSetting.EpaySignType
 	originalMerchantPrivateKey := paymentSetting.EpayMerchantPrivateKey
 	originalPlatformPublicKey := paymentSetting.EpayPlatformPublicKey
-	originalPayMethods := operation_setting.PayMethods
+	originalPayMethods := operation_setting.PayMethods2JsonString()
 	originalServerAddress := system_setting.ServerAddress
 	originalDB := model.DB
 	t.Cleanup(func() {
 		operation_setting.PayAddress = originalPayAddress
 		operation_setting.EpayId = originalEpayID
 		operation_setting.EpayKey = originalEpayKey
-		paymentSetting.EpaySignType = originalSignType
-		paymentSetting.EpayMerchantPrivateKey = originalMerchantPrivateKey
-		paymentSetting.EpayPlatformPublicKey = originalPlatformPublicKey
-		operation_setting.PayMethods = originalPayMethods
+		require.NoError(t, operation_setting.UpdatePayMethodsByJsonString(originalPayMethods))
+		setEpayPaymentSettingsForTest(t, originalSignType, originalMerchantPrivateKey, originalPlatformPublicKey)
 		system_setting.ServerAddress = originalServerAddress
 		model.DB = originalDB
 	})
 	operation_setting.PayAddress = "https://pay.example.com"
 	operation_setting.EpayId = "epay_id"
-	operation_setting.PayMethods = []map[string]string{{"type": "alipay"}}
+	operation_setting.EpayKey = "test-key"
+	require.NoError(t, operation_setting.UpdatePayMethodsByJsonString(`[{"type":"alipay"}]`))
+	setEpayPaymentSettingsForTest(t, operation_setting.EpaySignTypeMD5, "", "")
 	system_setting.ServerAddress = "https://dashboard.example.com"
 	model.DB = nil
 }
@@ -322,8 +346,7 @@ func newEpayRSAKeyPairForTest(t *testing.T) (string, string) {
 
 func TestEpayCallbacksVerifyBeforeSettlement(t *testing.T) {
 	setupEpayCallbackTest(t)
-	paymentSetting := operation_setting.GetPaymentSetting()
-	paymentSetting.EpaySignType = operation_setting.EpaySignTypeMD5
+	setEpayPaymentSettingsForTest(t, operation_setting.EpaySignTypeMD5, "", "")
 	operation_setting.EpayKey = "test-key"
 	require.True(t, isEpayWebhookEnabled())
 
@@ -362,14 +385,11 @@ func TestEpayCallbacksVerifyBeforeSettlement(t *testing.T) {
 
 func TestEpayRSAModeSignsOrdersAndVerifiesCallbacks(t *testing.T) {
 	setupEpayCallbackTest(t)
-	paymentSetting := operation_setting.GetPaymentSetting()
 	merchantPrivateKey, merchantPublicKey := newEpayRSAKeyPairForTest(t)
 	platformPrivateKey, platformPublicKey := newEpayRSAKeyPairForTest(t)
-	paymentSetting.EpaySignType = operation_setting.EpaySignTypeRSA
+	setEpayPaymentSettingsForTest(t, operation_setting.EpaySignTypeRSA, merchantPrivateKey, platformPublicKey)
 	// A leftover MD5 key must not be accepted once RSA is selected.
 	operation_setting.EpayKey = "test-key"
-	paymentSetting.EpayMerchantPrivateKey = merchantPrivateKey
-	paymentSetting.EpayPlatformPublicKey = platformPublicKey
 	require.True(t, isEpayWebhookEnabled())
 
 	client := GetEpayClient()
@@ -435,9 +455,7 @@ func TestUpdateOptionValidatesEpaySignSettings(t *testing.T) {
 	originalPlatformPublicKey := paymentSetting.EpayPlatformPublicKey
 	t.Cleanup(func() {
 		common.OptionMap = originalOptionMap
-		paymentSetting.EpaySignType = originalSignType
-		paymentSetting.EpayMerchantPrivateKey = originalMerchantPrivateKey
-		paymentSetting.EpayPlatformPublicKey = originalPlatformPublicKey
+		setEpayPaymentSettingsForTest(t, originalSignType, originalMerchantPrivateKey, originalPlatformPublicKey)
 	})
 	// A site upgraded from an MD5-only release has no saved RSA settings.
 	common.OptionMap = map[string]string{
@@ -445,9 +463,7 @@ func TestUpdateOptionValidatesEpaySignSettings(t *testing.T) {
 		operation_setting.EpayMerchantPrivateKeyOptionKey: "",
 		operation_setting.EpayPlatformPublicKeyOptionKey:  "",
 	}
-	paymentSetting.EpaySignType = operation_setting.EpaySignTypeMD5
-	paymentSetting.EpayMerchantPrivateKey = ""
-	paymentSetting.EpayPlatformPublicKey = ""
+	setEpayPaymentSettingsForTest(t, operation_setting.EpaySignTypeMD5, "", "")
 	signTypeKey := operation_setting.EpaySignTypeOptionKey
 	privateKeyKey := operation_setting.EpayMerchantPrivateKeyOptionKey
 	publicKeyKey := operation_setting.EpayPlatformPublicKeyOptionKey
@@ -483,9 +499,10 @@ func TestUpdateOptionValidatesEpaySignSettings(t *testing.T) {
 		require.Error(t, err, step.name)
 		assert.Equal(t, step.wantError, err.Error(), step.name)
 	}
-	assert.Equal(t, operation_setting.EpaySignTypeMD5, paymentSetting.EpaySignType)
-	assert.Equal(t, merchantPrivateKey, paymentSetting.EpayMerchantPrivateKey)
-	assert.Equal(t, platformPublicKey, paymentSetting.EpayPlatformPublicKey)
+	updatedPaymentSetting := operation_setting.GetPaymentSetting()
+	assert.Equal(t, operation_setting.EpaySignTypeMD5, updatedPaymentSetting.EpaySignType)
+	assert.Equal(t, merchantPrivateKey, updatedPaymentSetting.EpayMerchantPrivateKey)
+	assert.Equal(t, platformPublicKey, updatedPaymentSetting.EpayPlatformPublicKey)
 
 	// The private key is never sent back to the settings page; the public key may be.
 	recorder := httptest.NewRecorder()

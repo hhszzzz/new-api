@@ -16,6 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { STATUS_PRIORITY } from '@/features/performance-metrics/lib/model-status'
+import type { ModelStatusModel } from '@/features/performance-metrics/status-types'
+
 import {
   SORT_OPTIONS,
   MODEL_ORDER_SORTS,
@@ -95,18 +98,19 @@ export function getModelQuotaType(
   if (model.billing_mode === 'tiered_expr' && model.billing_expr) {
     const compiled = compileBillingExpression(model.billing_expr)
     if (compiled.status === 'ready') {
-      if (!compiled.functions.has('fixed')) return QUOTA_TYPES.TOKEN
-
-      // Only models whose pricing leaves are all fixed count as per-request.
-      let hasTokenPricing = false
+      let fixedTiers = 0
+      let tokenTiers = 0
       visitExpression(compiled.ast, (node) => {
         if (node.kind !== 'call' || node.name !== 'tier') return
         const price = node.args[1]
-        if (price.kind !== 'call' || price.name !== 'fixed') {
-          hasTokenPricing = true
-        }
+        if (price.kind === 'call' && price.name === 'fixed') fixedTiers++
+        else tokenTiers++
       })
-      return hasTokenPricing ? QUOTA_TYPES.TOKEN : QUOTA_TYPES.REQUEST
+      if (fixedTiers > 0 && tokenTiers === 0) return QUOTA_TYPES.REQUEST
+      if (fixedTiers === 0 && tokenTiers > 1) return QUOTA_TYPES.DYNAMIC
+      if (tokenTiers > 0) return QUOTA_TYPES.TOKEN
+      if (!compiled.functions.has('fixed')) return QUOTA_TYPES.TOKEN
+      return QUOTA_TYPES.REQUEST
     }
   }
 
@@ -119,7 +123,9 @@ export function getModelQuotaType(
 }
 
 /**
- * Filter models by quota type
+ * Filter models by quota type. Every model lands in exactly one bucket: the
+ * bucket names are the billing badges, so a filtered list never disagrees
+ * with the badge shown on each row.
  */
 export function filterByQuotaType(
   models: PricingModel[],
@@ -142,11 +148,38 @@ export function filterByEndpointType(
   )
 }
 
-type SortPriceKind = 'input' | 'output' | 'request'
+export function filterModelsByStatus(
+  models: PricingModel[],
+  statuses: ReadonlyMap<string, ModelStatusModel> | undefined,
+  health: string,
+  sortBy: string
+): PricingModel[] {
+  if (!statuses) return models
+  const filtered =
+    health === FILTER_ALL
+      ? models
+      : models.filter(
+          (model) => statuses.get(model.model_name)?.status === health
+        )
+  if (sortBy !== SORT_OPTIONS.STATUS) return filtered
+  return [...filtered].sort((left, right) => {
+    const leftStatus = statuses.get(left.model_name)?.status
+    const rightStatus = statuses.get(right.model_name)?.status
+    return (
+      (leftStatus ? STATUS_PRIORITY[leftStatus] : 4) -
+        (rightStatus ? STATUS_PRIORITY[rightStatus] : 4) ||
+      left.model_name.localeCompare(right.model_name)
+    )
+  })
+}
+
+type SortPriceKind = 'input' | 'output' | 'request' | 'price'
 
 const PRICE_SORTS: Partial<
   Record<SortOption, { kind: SortPriceKind; dir: 1 | -1 }>
 > = {
+  [SORT_OPTIONS.PRICE_LOW]: { kind: 'price', dir: 1 },
+  [SORT_OPTIONS.PRICE_HIGH]: { kind: 'price', dir: -1 },
   [SORT_OPTIONS.INPUT_PRICE_LOW]: { kind: 'input', dir: 1 },
   [SORT_OPTIONS.INPUT_PRICE_HIGH]: { kind: 'input', dir: -1 },
   [SORT_OPTIONS.OUTPUT_PRICE_LOW]: { kind: 'output', dir: 1 },
@@ -155,16 +188,28 @@ const PRICE_SORTS: Partial<
   [SORT_OPTIONS.REQUEST_PRICE_HIGH]: { kind: 'request', dir: -1 },
 }
 
-/**
- * Base USD price shown on the model card: input/output per 1M tokens, request
- * per call (task models use their first usage example). Undefined when the
- * model has no price of that kind.
- */
+/** Sort by the card's example total for generic price ordering. */
 function getSortPrice(
   listedModel: PricingModel,
   kind: SortPriceKind
 ): number | undefined {
   const model = withBasePricing(listedModel)
+  if (kind === 'price') {
+    const example = getCardExamplePrice(model, { tokenUnit: 'M' })
+    if (example) return example.total
+    const summary = getDynamicPricingSummary(model, { tokenUnit: 'M' })
+    if (summary) {
+      return summary.entries.find(
+        (entry) =>
+          entry.field === 'inputPrice' ||
+          entry.field === 'fixedPrice' ||
+          entry.field === 'modelPrice'
+      )?.value
+    }
+    return isTokenBasedModel(model)
+      ? calculateTokenPrice(model, 'input', 1)
+      : model.model_price
+  }
   if (kind === 'request') {
     const example = getCardExamplePrice(model, { tokenUnit: 'M' })
     if (example) return example.total

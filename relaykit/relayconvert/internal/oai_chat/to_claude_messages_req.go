@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
 	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
 	sharedclaude "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/toolconv"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -18,66 +19,14 @@ import (
 
 func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, textRequest dto.GeneralOpenAIRequest) (*dto.ClaudeRequest, error) {
 	opts := convmeta.OptionsOf(info)
-	claudeTools := make([]any, 0, len(textRequest.Tools))
-
-	for _, tool := range textRequest.Tools {
-		if kitutil.GetJsonType(tool.Function.Parameters) != "object" && tool.Type != "function" {
-			continue
-		}
-		inputSchema, _, _ := sharedclaude.FunctionParametersToInputSchema(tool.Function.Parameters)
-		claudeTools = append(claudeTools, &dto.Tool{
-			Name:        tool.Function.Name,
-			Description: tool.Function.Description,
-			InputSchema: inputSchema,
-		})
-	}
-
-	if textRequest.WebSearchOptions != nil {
-		webSearchTool := dto.ClaudeWebSearchTool{
-			Type: "web_search_20250305",
-			Name: "web_search",
-		}
-
-		if textRequest.WebSearchOptions.UserLocation != nil {
-			anthropicUserLocation := &dto.ClaudeWebSearchUserLocation{
-				Type: "approximate",
-			}
-
-			var userLocationMap map[string]any
-			if err := kitutil.Unmarshal(textRequest.WebSearchOptions.UserLocation, &userLocationMap); err == nil {
-				if approximateData, ok := userLocationMap["approximate"].(map[string]any); ok {
-					if timezone, ok := approximateData["timezone"].(string); ok && timezone != "" {
-						anthropicUserLocation.Timezone = timezone
-					}
-					if country, ok := approximateData["country"].(string); ok && country != "" {
-						anthropicUserLocation.Country = country
-					}
-					if region, ok := approximateData["region"].(string); ok && region != "" {
-						anthropicUserLocation.Region = region
-					}
-					if city, ok := approximateData["city"].(string); ok && city != "" {
-						anthropicUserLocation.City = city
-					}
-				}
-			}
-
-			webSearchTool.UserLocation = anthropicUserLocation
-		}
-
-		claudeTools = append(claudeTools, &webSearchTool)
-	}
-
 	claudeRequest := dto.ClaudeRequest{
 		Model:         textRequest.Model,
 		StopSequences: nil,
 		Temperature:   textRequest.Temperature,
 	}
-	if len(claudeTools) > 0 {
-		claudeRequest.Tools = claudeTools
-	}
-	if textRequest.MaxCompletionTokens != nil && *textRequest.MaxCompletionTokens > 0 {
+	if textRequest.MaxCompletionTokens != nil {
 		claudeRequest.MaxTokens = kitutil.GetPointer(*textRequest.MaxCompletionTokens)
-	} else if textRequest.MaxTokens != nil && *textRequest.MaxTokens > 0 {
+	} else if textRequest.MaxTokens != nil {
 		claudeRequest.MaxTokens = kitutil.GetPointer(*textRequest.MaxTokens)
 	}
 	if textRequest.TopP != nil {
@@ -90,13 +39,6 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 		claudeRequest.Stream = kitutil.GetPointer(true)
 	}
 
-	if textRequest.ToolChoice != nil || textRequest.ParallelTooCalls != nil {
-		claudeToolChoice := sharedclaude.MapOpenAIToolChoice(textRequest.ToolChoice, textRequest.ParallelTooCalls)
-		if claudeToolChoice != nil {
-			claudeRequest.ToolChoice = claudeToolChoice
-		}
-	}
-
 	sourceReasoning, diagnostics, err := reasoning.FromOpenAIChat(&textRequest)
 	if err != nil {
 		return nil, reasoning.AsClientError(err)
@@ -105,6 +47,23 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 	if err := sharedclaude.ApplyReasoning(c, &claudeRequest, info, sourceReasoning, true); err != nil {
 		return nil, reasoning.AsClientError(err)
 	}
+	if err := sharedclaude.ApplyOutputFormat(&claudeRequest, textRequest.ResponseFormat); err != nil {
+		return nil, err
+	}
+	if len(textRequest.ServiceTier) > 0 {
+		var tier string
+		if err := kitutil.Unmarshal(textRequest.ServiceTier, &tier); err != nil {
+			return nil, err
+		}
+		switch tier {
+		case "auto":
+			claudeRequest.ServiceTier = "auto"
+		case "default":
+			claudeRequest.ServiceTier = "standard_only"
+		default:
+			return nil, fmt.Errorf("service_tier %q has no Messages mapping", tier)
+		}
+	}
 	if claudeRequest.MaxTokens == nil {
 		if defaultMaxTokens, configured := opts.Claude.DefaultMaxTokensFor(claudeRequest.Model); configured {
 			value := uint(defaultMaxTokens)
@@ -112,14 +71,65 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 		}
 	}
 
-	claudeRequest.StopSequences = parseClaudeStopSequences(textRequest.Stop)
+	if textRequest.Stop != nil {
+		switch stop := textRequest.Stop.(type) {
+		case string:
+			claudeRequest.StopSequences = []string{stop}
+		case []string:
+			claudeRequest.StopSequences = append([]string(nil), stop...)
+		case []any:
+			stopSequences := make([]string, 0)
+			for _, item := range stop {
+				value, ok := item.(string)
+				if !ok {
+					return nil, fmt.Errorf("stop sequences must be strings")
+				}
+				stopSequences = append(stopSequences, value)
+			}
+			claudeRequest.StopSequences = stopSequences
+		}
+	}
+
+	normalizedMessages := append([]dto.Message(nil), textRequest.Messages...)
+	pendingLegacyCallID := ""
+	for index := range normalizedMessages {
+		role := strings.TrimSpace(normalizedMessages[index].Role)
+		if role == "" {
+			role = "user"
+			normalizedMessages[index].Role = role
+		}
+		switch role {
+		case "assistant":
+			if normalizedMessages[index].FunctionCall != nil {
+				toolCalls := normalizedMessages[index].ParseToolCalls()
+				if len(toolCalls) > 0 {
+					pendingLegacyCallID = toolCalls[0].ID
+				}
+			}
+		case "function":
+			normalizedMessages[index].Role = "tool"
+			if strings.TrimSpace(normalizedMessages[index].ToolCallId) == "" {
+				normalizedMessages[index].ToolCallId = pendingLegacyCallID
+			}
+			pendingLegacyCallID = ""
+		case "tool":
+			pendingLegacyCallID = ""
+		default:
+			pendingLegacyCallID = ""
+		}
+	}
 
 	formatMessages := make([]dto.Message, 0)
 	lastMessage := dto.Message{
 		Role: "tool",
 	}
 	lastMessageHasPlaceholder := false
-	for _, message := range textRequest.Messages {
+	for _, message := range normalizedMessages {
+		if message.Role == "assistant" && message.GetReasoningContent() != "" &&
+			(message.Content == nil || (message.IsStringContent() && message.StringContent() == "")) &&
+			len(message.ParseToolCalls()) == 0 {
+			continue
+		}
 		switch message.Role {
 		case "":
 			message.Role = "user"
@@ -129,11 +139,11 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 			if message.ToolCallId != "" {
 				message.Role = "tool"
 			} else {
-				message.Role = "user"
+				return nil, fmt.Errorf("tool message is missing tool_call_id and cannot be matched to a tool use")
 			}
 		case "tool":
 			if message.ToolCallId == "" {
-				message.Role = "user"
+				return nil, fmt.Errorf("tool message is missing tool_call_id and cannot be matched to a tool use")
 			}
 		case "system", "user", "assistant":
 		default:
@@ -146,11 +156,15 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 		if message.Role == "tool" {
 			fmtMessage.ToolCallId = message.ToolCallId
 		}
-		if message.Role == "assistant" && message.ToolCalls != nil {
-			fmtMessage.ToolCalls = message.ToolCalls
+		if message.Role == "assistant" {
+			if toolCalls := message.ParseToolCalls(); len(toolCalls) > 0 {
+				fmtMessage.SetToolCalls(toolCalls)
+			}
 		}
+		mergedMessages := false
 		if lastMessage.Role == message.Role && lastMessage.Role != "tool" {
-			if lastMessage.IsStringContent() && message.IsStringContent() {
+			if (lastMessage.Content == nil || lastMessage.IsStringContent()) && (message.Content == nil || message.IsStringContent()) {
+				mergedMessages = true
 				previousToolCalls := lastMessage.ParseToolCalls()
 				currentToolCalls := fmtMessage.ParseToolCalls()
 				if len(previousToolCalls) > 0 || len(currentToolCalls) > 0 {
@@ -174,7 +188,7 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 			}
 		}
 		hasPlaceholder := fmtMessage.Content == nil || (fmtMessage.IsStringContent() && fmtMessage.StringContent() == "")
-		if hasPlaceholder {
+		if hasPlaceholder && (len(fmtMessage.ParseToolCalls()) == 0 || mergedMessages) {
 			fmtMessage.SetStringContent("...")
 		}
 		formatMessages = append(formatMessages, fmtMessage)
@@ -228,6 +242,9 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 			Role: message.Role,
 		}
 		if message.Role == "tool" {
+			if strings.TrimSpace(message.ToolCallId) == "" {
+				return nil, fmt.Errorf("tool message is missing tool_call_id and cannot be matched to a tool use")
+			}
 			if len(claudeMessages) > 0 && claudeMessages[len(claudeMessages)-1].Role == "user" {
 				lastClaudeMessage := claudeMessages[len(claudeMessages)-1]
 				if content, ok := lastClaudeMessage.Content.(string); ok {
@@ -255,7 +272,7 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 					Content:   message.Content,
 				},
 			}
-		} else if message.IsStringContent() && message.ToolCalls == nil {
+		} else if message.IsStringContent() && len(message.ParseToolCalls()) == 0 {
 			text := message.StringContent()
 			if text == "" {
 				text = "..."
@@ -275,7 +292,7 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 				default:
 					source := mediaMessage.ToFileSource()
 					if source == nil {
-						continue
+						return nil, fmt.Errorf("content type %q is missing supported media data", mediaMessage.Type)
 					}
 					// Claude content blocks carry images, PDF documents, and text
 					// documents; audio and video have no Claude block.
@@ -302,12 +319,12 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 				}
 			}
 
-			if message.ToolCalls != nil {
-				for _, toolCall := range message.ParseToolCalls() {
+			if toolCalls := message.ParseToolCalls(); len(toolCalls) > 0 {
+				for _, toolCall := range toolCalls {
 					inputObj := make(map[string]any)
 					if args := toolCall.Function.Arguments; args != "" {
 						if err := kitutil.Unmarshal([]byte(args), &inputObj); err != nil {
-							kitutil.LogInfo("tool call function arguments is not a map[string]any: " + fmt.Sprintf("%v", toolCall.Function.Arguments))
+							return nil, fmt.Errorf("tool call %q arguments must be a JSON object", toolCall.ID)
 						}
 					}
 					claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{
@@ -341,24 +358,8 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 	if claudeRequest.MaxTokens == nil {
 		return nil, sharedclaude.ErrMissingMaxTokens
 	}
-	return &claudeRequest, nil
-}
-
-func parseClaudeStopSequences(stop any) []string {
-	switch stop := stop.(type) {
-	case string:
-		return []string{stop}
-	case []string:
-		return stop
-	case []any:
-		sequences := make([]string, 0, len(stop))
-		for _, item := range stop {
-			if sequence, ok := item.(string); ok {
-				sequences = append(sequences, sequence)
-			}
-		}
-		return sequences
-	default:
-		return nil
+	if err := toolconv.RenderRequestTools(c, types.RelayFormatOpenAI, types.RelayFormatClaude, &textRequest, &claudeRequest, opts); err != nil {
+		return nil, err
 	}
+	return &claudeRequest, nil
 }

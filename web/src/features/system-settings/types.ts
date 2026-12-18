@@ -34,6 +34,52 @@ export type UpdateOptionRequest = {
   value: string | boolean | number
 }
 
+export type UpdateModelPricingOptionsRequest = {
+  options: UpdateOptionRequest[]
+}
+
+export type GroupRateLimitValues = {
+  rpm_limit?: number | null
+  concurrency_limit?: number | null
+  stream_tps_limit?: number | null
+  first_token_delay_ms?: number | null
+}
+
+export type GroupRateLimitPolicy = {
+  member_limits?: GroupRateLimitValues | null
+  shared_pool?: GroupRateLimitValues | null
+}
+
+export type UpdateGroupRateLimitOptionsRequest = {
+  member_enabled: boolean
+  shared_pool_enabled: boolean
+  model_request_rate_limit_group: Record<string, [number, number]>
+  policies: Record<string, GroupRateLimitPolicy>
+  registration_code_required?: boolean
+  default_new_user_rpm?: number
+  default_new_user_concurrency?: number
+}
+
+export type UpdateClientPolicyOptionsRequest = {
+  enabled?: boolean
+  rules: Array<{
+    name: string
+    matches: Array<{
+      source: 'path' | 'user_agent' | 'header'
+      header?: string
+      mode: 'exact' | 'prefix'
+      value: string
+    }>
+  }>
+  group_policies: Record<
+    string,
+    {
+      mode: 'unrestricted' | 'allow' | 'deny'
+      clients: string[]
+    }
+  >
+}
+
 export type UpdateOptionResponse = {
   success: boolean
   message: string
@@ -74,6 +120,28 @@ export type ConfirmPaymentComplianceResponse = {
     confirmed_at: number
     confirmed_by: number
   }
+}
+
+export type ModelRadarManagement = {
+  settings: import('@/features/model-radar/types').ModelRadarSettings
+  sync: {
+    enabled: boolean
+    interval_minutes: number
+    stale_after_minutes: number
+  }
+  snapshot: {
+    fetched_at: number
+    source_updated_at: number
+    stale: boolean
+    model_count: number
+    configuration_count: number
+    models: Array<{
+      model: string
+      configuration_count: number
+      efforts: string[]
+    }>
+  } | null
+  current_task: SystemTask | null
 }
 
 export type SystemTaskStatus = 'pending' | 'running' | 'succeeded' | 'failed'
@@ -140,6 +208,48 @@ export type SystemTaskFilters = {
   offset?: number
 }
 
+export type SystemUpdateTriggerState = {
+  status: 'idle' | 'triggering' | 'requested' | 'failed'
+  target_version?: string
+  error?: string
+  started_at?: number
+}
+
+export type SystemUpdateInfo = {
+  current_version: string
+  current_revision?: string
+  latest_version: string
+  latest_revision: string
+  update_available: boolean
+  update_enabled: boolean
+  image: string
+  title?: string
+  published_at?: string
+  workflow_url?: string
+  trigger: SystemUpdateTriggerState
+}
+
+export type SystemUpdateResponse = {
+  success: boolean
+  message: string
+  data?: SystemUpdateInfo
+}
+
+export type SystemUpdateTriggerStateResponse = {
+  success: boolean
+  message: string
+  data?: SystemUpdateTriggerState
+}
+
+export type SystemUpdateStartResponse = {
+  success: boolean
+  message: string
+  data?: {
+    started: boolean
+    update: SystemUpdateInfo
+  }
+}
+
 export type SiteSettings = {
   Notice: string
   SystemName: string
@@ -153,7 +263,13 @@ export type SiteSettings = {
   'legal.user_agreement': string
   'legal.privacy_policy': string
   HeaderNavModules: string
+  ModelRadarSettings: string
   SidebarModulesAdmin: string
+  'site_closure.web_closed': boolean
+  'site_closure.api_paused': boolean
+  'site_closure.title': string
+  'site_closure.message': string
+  'site_closure.expected_recovery_at': number
 }
 
 export type AuthSettings = {
@@ -218,6 +334,8 @@ export type ContentSettings = {
   DataExportDefaultTime: string
   DataExportInterval: number
   Chats: string
+  GroupRatio: string
+  UserUsableGroups: string
   DrawingEnabled: boolean
   MjNotifyEnabled: boolean
   MjAccountFilterEnabled: boolean
@@ -227,9 +345,8 @@ export type ContentSettings = {
 }
 
 export type ModelSettings = {
-  'global.pass_through_request_enabled': boolean
   'global.thinking_model_blacklist': string
-  'global.chat_completions_to_responses_policy': string
+  'global.protocol_policy': string
   'general_setting.ping_interval_enabled': boolean
   'general_setting.ping_interval_seconds': number
   'gemini.safety_settings': string
@@ -398,6 +515,9 @@ export type OperationsSettings = {
   'perf_metrics_setting.flush_interval': number
   'perf_metrics_setting.bucket_time': 'hour' | 'minute' | '5min'
   'perf_metrics_setting.retention_days': number
+  'log_diagnostic_setting.record_ip': boolean
+  'log_diagnostic_setting.record_headers': boolean
+  'log_diagnostic_setting.extra_headers': string[]
 }
 
 export type SecuritySettings = {
@@ -406,6 +526,18 @@ export type SecuritySettings = {
   ModelRequestRateLimitSuccessCount: number
   ModelRequestRateLimitDurationMinutes: number
   ModelRequestRateLimitGroup: string
+  'group_rate_limit_setting.member_enabled': boolean
+  'group_rate_limit_setting.shared_pool_enabled': boolean
+  'group_rate_limit_setting.policies': string
+  'group_rate_limit_setting.registration_code_required': boolean
+  'group_rate_limit_setting.default_new_user_rpm': number
+  'group_rate_limit_setting.default_new_user_concurrency': number
+  'client_policy_setting.enabled': boolean
+  'client_policy_setting.rules': string
+  'client_policy_setting.group_policies': string
+  CheckSensitiveEnabled: boolean
+  CheckSensitiveOnPromptEnabled: boolean
+  SensitiveWords: string
   'fetch_setting.enable_ssrf_protection': boolean
   'fetch_setting.allow_private_ip': boolean
   'fetch_setting.domain_filter_mode': boolean

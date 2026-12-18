@@ -25,12 +25,13 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { FieldGroup } from '@/components/ui/field'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
+import { parseProtocolPolicy } from '@/features/protocols/policy'
 import { SettingsSwitchField } from '@/features/system-settings/components/settings-form-layout'
 import { ChannelHealthSource } from '@/features/system-settings/request-policies/related-policy-link'
 import { cn } from '@/lib/utils'
 
 import { CHANNEL_TYPE_TASK_PLUGIN, MODEL_FETCHABLE_TYPES } from '../constants'
-import type { ChannelFormValues } from '../lib/channel-form'
+import type { ChannelFormInput, ChannelFormValues } from '../lib/channel-form'
 import {
   getHeaderPassthroughState,
   setHeaderPassthrough,
@@ -53,7 +54,7 @@ type ChannelQuickOptionsProps = {
   layout?: 'stacked' | 'inline'
   className?: string
   /** Required when rendered outside the form provider, e.g. in the drawer header. */
-  form?: UseFormReturn<ChannelFormValues>
+  form?: UseFormReturn<ChannelFormInput, unknown, ChannelFormValues>
   /**
    * Asks the user to acknowledge the consequences before a passthrough option
    * is switched on. Resolves `false` when they decline; switching off never asks.
@@ -77,7 +78,11 @@ const WARNING_SWITCH_CLASS = 'data-checked:bg-warning'
 export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
   const { t } = useTranslation()
   const id = useId()
-  const formContext = useFormContext<ChannelFormValues>()
+  const formContext = useFormContext<
+    ChannelFormInput,
+    unknown,
+    ChannelFormValues
+  >()
   const form = props.form ?? formContext
   const [
     passthrough,
@@ -86,6 +91,7 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
     modelCheck,
     websocket,
     noChargeEmptyFailure,
+    policyJSON,
   ] = useWatch({
     control: form.control,
     name: [
@@ -95,10 +101,35 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       'upstream_model_update_check_enabled',
       'responses_websocket_enabled',
       'no_charge_empty_failure',
+      'protocol_policy_json',
     ],
   })
   const [noChargeConfirmOpen, setNoChargeConfirmOpen] = useState(false)
   const sensitiveDisabled = props.sensitiveLocked || props.disabled
+  const policy =
+    policyJSON === undefined ? undefined : parseProtocolPolicy(policyJSON)
+  const applyBodyPassthrough = (value: boolean) => {
+    if (policyJSON === undefined) {
+      form.setValue('pass_through_body_enabled', value, {
+        shouldDirty: true,
+        shouldValidate: true,
+      })
+    } else {
+      const current = parseProtocolPolicy(
+        form.getValues('protocol_policy_json') ?? ''
+      )
+      if (current) {
+        form.setValue(
+          'protocol_policy_json',
+          JSON.stringify({
+            ...current,
+            request_mode: value ? 'passthrough' : 'structured',
+          }),
+          { shouldDirty: true, shouldValidate: true }
+        )
+      }
+    }
+  }
   const setOption = (
     name:
       | 'pass_through_body_enabled'
@@ -125,17 +156,20 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       description: t(
         'Preserve upstream-specific fields when API formats match; bypasses model redirect, parameter override and format conversion'
       ),
-      checked: passthrough === true,
+      checked:
+        policy === undefined
+          ? passthrough === true
+          : policy?.request_mode === 'passthrough',
       onCheckedChange: (value) => {
         if (!value) {
-          setOption('pass_through_body_enabled', false)
+          applyBodyPassthrough(false)
           return
         }
         void props.confirmEnablePassthrough('body').then((confirmed) => {
-          if (confirmed) setOption('pass_through_body_enabled', true)
+          if (confirmed) applyBodyPassthrough(true)
         })
       },
-      disabled: sensitiveDisabled,
+      disabled: sensitiveDisabled || policy === null,
     })
     options.push({
       key: 'passthrough-headers',

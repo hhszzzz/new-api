@@ -21,11 +21,20 @@ export function buildQueryParams(
 ): URLSearchParams {
   const queryParams = new URLSearchParams()
 
-  Object.entries(params).forEach(([key, value]) => {
+  for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== null && value !== '') {
       queryParams.append(key, String(value))
     }
-  })
+  }
 
   return queryParams
+}
+
+export function isSameUsageLogsQueryScope(
+  previousQueryKey: readonly unknown[] | undefined,
+  currentScope: readonly unknown[]
+): boolean {
+  return currentScope.every((value, index) =>
+    Object.is(previousQueryKey?.[index], value)
+  )
 }

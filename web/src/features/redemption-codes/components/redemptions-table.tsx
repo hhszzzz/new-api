@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
+import type { OnChangeFn, SortingState } from '@tanstack/react-table'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -26,7 +27,10 @@ import {
   DISABLED_ROW_MOBILE,
   DataTablePage,
   useDataTable,
+  useDebouncedColumnFilter,
+  usePersistedTableSorting,
 } from '@/components/data-table'
+import { Input } from '@/components/ui/input'
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { createServerError } from '@/lib/server-error-message'
@@ -35,16 +39,28 @@ import { getRedemptions, searchRedemptions } from '../api'
 import {
   ERROR_MESSAGES,
   REDEMPTION_STATUS,
+  REDEMPTION_TYPES,
   getRedemptionStatusOptions,
 } from '../constants'
 import { isRedemptionExpired } from '../lib'
-import type { Redemption } from '../types'
+import type { Redemption, RedemptionSortBy } from '../types'
 import { DataTableBulkActions } from './data-table-bulk-actions'
 import { useRedemptionsColumns } from './redemptions-columns'
 import { RedemptionsMobileList } from './redemptions-mobile-list'
 import { useRedemptions } from './redemptions-provider'
 
 const route = getRouteApi('/_authenticated/redemption-codes/')
+const REDEMPTIONS_TABLE_STATE_STORAGE_KEY = 'redemption-codes:admin'
+
+const REDEMPTION_SORTABLE_COLUMNS = new Set<RedemptionSortBy>([
+  'id',
+  'name',
+  'status',
+  'quota',
+  'created_time',
+  'expired_time',
+  'used_user_id',
+])
 
 function isDisabledRedemptionRow(redemption: Redemption) {
   return (
@@ -58,6 +74,11 @@ export function RedemptionsTable() {
   const columns = useRedemptionsColumns()
   const { refreshTrigger } = useRedemptions()
   const isMobile = useMediaQuery('(max-width: 640px)')
+  const defaultPageSize = isMobile ? 10 : 20
+  const [sorting, setSorting] = usePersistedTableSorting(
+    REDEMPTIONS_TABLE_STATE_STORAGE_KEY,
+    REDEMPTION_SORTABLE_COLUMNS
+  )
 
   const {
     globalFilter,
@@ -70,15 +91,57 @@ export function RedemptionsTable() {
   } = useTableUrlState({
     search: route.useSearch(),
     navigate: route.useNavigate(),
-    pagination: { defaultPage: 1, defaultPageSize: isMobile ? 10 : 20 },
+    pagination: {
+      defaultPage: 1,
+      defaultPageSize,
+      pageSizeStorageKey: 'redemption-codes:admin:page-size',
+    },
     globalFilter: { enabled: true, key: 'filter' },
-    columnFilters: [{ columnId: 'status', searchKey: 'status', type: 'array' }],
+    columnFilters: [
+      { columnId: 'status', searchKey: 'status', type: 'array' },
+      { columnId: 'type', searchKey: 'type', type: 'array' },
+      { columnId: '_batchSearch', searchKey: 'batch_id', type: 'string' },
+    ],
   })
   const statusFilter =
     (columnFilters.find((filter) => filter.id === 'status')?.value as
       | string[]
       | undefined) ?? []
   const statusFilterValue = statusFilter[0] ?? ''
+  const typeFilter =
+    (columnFilters.find((filter) => filter.id === 'type')?.value as
+      | string[]
+      | undefined) ?? []
+  const typeFilterValue = typeFilter[0] ?? ''
+  const {
+    value: batchIdFilter,
+    inputValue: batchIdInput,
+    setInputValue: setBatchIdInput,
+  } = useDebouncedColumnFilter({
+    columnFilters,
+    columnId: '_batchSearch',
+    onColumnFiltersChange,
+  })
+  const sortParams = useMemo(() => {
+    const activeSort = sorting[0]
+    if (
+      !activeSort ||
+      !REDEMPTION_SORTABLE_COLUMNS.has(activeSort.id as RedemptionSortBy)
+    ) {
+      return {}
+    }
+    return {
+      sort_by: activeSort.id as RedemptionSortBy,
+      sort_order: activeSort.desc ? 'desc' : 'asc',
+    } as const
+  }, [sorting])
+
+  const handleSortingChange: OnChangeFn<SortingState> = (updater) => {
+    setSorting(updater)
+    if (pagination.pageIndex > 0) {
+      onPaginationChange({ ...pagination, pageIndex: 0 })
+    }
+  }
 
   // Fetch data with React Query
   const { data, isLoading, isFetching } = useQuery({
@@ -88,22 +151,35 @@ export function RedemptionsTable() {
       pagination.pageSize,
       globalFilter,
       statusFilterValue,
+      typeFilterValue,
+      batchIdFilter,
+      sortParams,
       refreshTrigger,
     ],
     queryFn: async () => {
       const hasFilter = globalFilter?.trim()
       const hasStatusFilter = statusFilterValue !== ''
+      const hasTypeFilter = typeFilterValue !== ''
+      const batchIdValue = Number(batchIdFilter)
+      const batchId =
+        Number.isSafeInteger(batchIdValue) && batchIdValue > 0
+          ? batchIdValue
+          : undefined
+      const hasBatchFilter = batchId !== undefined
       const params = {
         p: pagination.pageIndex + 1,
         page_size: pagination.pageSize,
+        ...sortParams,
       }
 
       const result =
-        hasFilter || hasStatusFilter
+        hasFilter || hasStatusFilter || hasTypeFilter || hasBatchFilter
           ? await searchRedemptions({
               ...params,
               keyword: globalFilter,
               status: statusFilterValue,
+              type: typeFilterValue as (typeof REDEMPTION_TYPES)[number]['value'],
+              batch_id: batchId,
             })
           : await getRedemptions(params)
 
@@ -111,7 +187,7 @@ export function RedemptionsTable() {
         throw createServerError(
           result,
           t(
-            hasFilter || hasStatusFilter
+            hasFilter || hasStatusFilter || hasTypeFilter || hasBatchFilter
               ? ERROR_MESSAGES.SEARCH_FAILED
               : ERROR_MESSAGES.LOAD_FAILED
           )
@@ -131,11 +207,14 @@ export function RedemptionsTable() {
   const { table } = useDataTable({
     data: redemptions,
     columns,
+    tableStateStorageKey: REDEMPTIONS_TABLE_STATE_STORAGE_KEY,
     enableRowSelection: true,
     getRowId: (row) => String(row.id),
     columnFilters,
     globalFilter,
     pagination,
+    sorting,
+    initialPagination: { pageIndex: 0, pageSize: defaultPageSize },
     globalFilterFn: (row, _columnId, filterValue) => {
       const name = String(row.getValue('name')).toLowerCase()
       const id = String(row.getValue('id'))
@@ -146,7 +225,9 @@ export function RedemptionsTable() {
     onPaginationChange,
     onGlobalFilterChange,
     onColumnFiltersChange,
+    onSortingChange: handleSortingChange,
     manualPagination: true,
+    manualSorting: true,
     manualFiltering: true,
     totalCount: data?.total || 0,
     ensurePageInRange,
@@ -154,6 +235,14 @@ export function RedemptionsTable() {
 
   const redemptionStatusOptions = useMemo(
     () => getRedemptionStatusOptions(t),
+    [t]
+  )
+  const redemptionTypeOptions = useMemo(
+    () =>
+      REDEMPTION_TYPES.map((option) => ({
+        label: t(option.labelKey),
+        value: option.value,
+      })),
     [t]
   )
 
@@ -172,11 +261,28 @@ export function RedemptionsTable() {
       toolbarProps={{
         searchPlaceholder: t('Filter by name or ID...'),
         searchDebounceMs: 500,
+        additionalSearch: (
+          <Input
+            type='number'
+            min={1}
+            placeholder={t('Batch ID')}
+            aria-label={t('Batch ID')}
+            value={batchIdInput}
+            onChange={(event) => setBatchIdInput(event.target.value)}
+            className='w-full sm:w-32'
+          />
+        ),
         filters: [
           {
             columnId: 'status',
             title: t('Status'),
             options: redemptionStatusOptions,
+            singleSelect: true,
+          },
+          {
+            columnId: 'type',
+            title: t('Code type'),
+            options: redemptionTypeOptions,
             singleSelect: true,
           },
         ],

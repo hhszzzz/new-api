@@ -10,11 +10,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -39,7 +40,7 @@ func TestQuotaReminderFiresOncePerDrop(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		siteEnabled bool
-		setting     dto.UserSetting
+		setting     hostdto.UserSetting
 		start       int64
 		changes     []int64
 		want        []bool
@@ -54,7 +55,7 @@ func TestQuotaReminderFiresOncePerDrop(t *testing.T) {
 		{
 			name:        "switched on with its own threshold",
 			siteEnabled: true,
-			setting:     dto.UserSetting{QuotaWarningEnabled: &on, QuotaWarningThreshold: 5000},
+			setting:     hostdto.UserSetting{QuotaWarningEnabled: &on, QuotaWarningThreshold: 5000},
 			start:       6000,
 			changes:     []int64{-500, -600, -2000},
 			want:        []bool{false, true, false},
@@ -69,14 +70,14 @@ func TestQuotaReminderFiresOncePerDrop(t *testing.T) {
 		{
 			name:        "user switched off",
 			siteEnabled: true,
-			setting:     dto.UserSetting{QuotaWarningEnabled: &off},
+			setting:     hostdto.UserSetting{QuotaWarningEnabled: &off},
 			start:       1500,
 			changes:     []int64{-600},
 			want:        []bool{false},
 		},
 		{
 			name:    "site switched off",
-			setting: dto.UserSetting{QuotaWarningEnabled: &on},
+			setting: hostdto.UserSetting{QuotaWarningEnabled: &on},
 			start:   1500,
 			changes: []int64{-600},
 			want:    []bool{false},
@@ -156,8 +157,8 @@ func TestChannelNoticesFollowEachAdministratorsSwitch(t *testing.T) {
 		{"disabled-admin-turned-on", common.RoleAdminUser, common.UserStatusDisabled, &on, ""},
 		{"user-with-switch-stored-on", common.RoleCommonUser, common.UserStatusEnabled, &on, ""},
 	} {
-		setting, err := common.Marshal(dto.UserSetting{
-			NotifyType:           dto.NotifyTypeWebhook,
+		setting, err := common.Marshal(hostdto.UserSetting{
+			NotifyType:           hostdto.NotifyTypeWebhook,
 			WebhookUrl:           server.URL + "/" + user.name,
 			ChannelNotifyEnabled: user.receives,
 			Language:             user.language,
@@ -168,9 +169,9 @@ func TestChannelNoticesFollowEachAdministratorsSwitch(t *testing.T) {
 	channel := &model.Channel{Name: "notice-review", Key: "fixture-key", Type: 1, Status: common.ChannelStatusEnabled, Group: "default", Models: "test-model"}
 	require.NoError(t, channel.Insert())
 
-	DisableChannel(types.ChannelError{ChannelId: channel.Id, ChannelName: channel.Name, AutoBan: true}, "upstream failed")
+	DisableChannel(*hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, false, "", true), "upstream failed")
 	EnableChannel(channel.Id, "", channel.Name)
-	NotifyChannelWatchers(dto.NotifyTypeChannelTest, func(lang string) (string, string) {
+	NotifyChannelWatchers(relaydto.NotifyTypeChannelTest, func(lang string) (string, string) {
 		return i18n.Translate(lang, i18n.MsgChannelTestCompletedSubject), i18n.Translate(lang, i18n.MsgChannelTestCompletedContent)
 	})
 

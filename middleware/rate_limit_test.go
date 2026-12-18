@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// go test -count reuses package globals, so each outage check needs a distinct
+// key in the process-wide in-memory fallback limiter.
+var redisFailurePolicyTestRun atomic.Uint64
 
 func useRateLimitMiniRedis(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
 	t.Helper()
@@ -113,7 +118,7 @@ func TestRedisEmailVerificationRateLimiterPreservesResponseAndTTL(t *testing.T) 
 	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/verify", remoteAddr).Code)
 	response := performRateLimitRequest(router, "/verify", remoteAddr)
 	assert.Equal(t, http.StatusTooManyRequests, response.Code)
-	assert.JSONEq(t, `{"success":false,"message":"Please wait 30 seconds before requesting another verification code.","message_key":"Please wait {{seconds}} seconds before requesting another verification code.","message_params":{"seconds":30}}`, response.Body.String())
+	assert.JSONEq(t, `{"success":false,"message":"Too many requests. Please wait 30 seconds and try again"}`, response.Body.String())
 
 	key := redisIPRateLimitKey(EmailVerificationRateLimitMark, "192.0.2.30")
 	assert.True(t, redisServer.Exists(key))
@@ -204,6 +209,7 @@ func TestRedisFailurePolicies(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	_, redisClient := useRateLimitMiniRedis(t)
 	require.NoError(t, redisClient.Close())
+	emailRemoteAddr := "[2001:db8::" + strconv.FormatUint(redisFailurePolicyTestRun.Add(1), 16) + "]:12345"
 
 	router := gin.New()
 	require.NoError(t, router.SetTrustedProxies(nil))
@@ -226,7 +232,7 @@ func TestRedisFailurePolicies(t *testing.T) {
 	userResponse := performRateLimitRequest(router, "/user", "192.0.2.61:12345")
 	assert.Equal(t, http.StatusInternalServerError, userResponse.Code)
 	assert.Empty(t, userResponse.Body.String())
-	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/email", "192.0.2.62:12345").Code)
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/email", emailRemoteAddr).Code)
 }
 
 func TestRedisRateLimiterRequestContextErrors(t *testing.T) {

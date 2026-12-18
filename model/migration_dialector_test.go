@@ -3,6 +3,7 @@ package model
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -217,4 +218,88 @@ func TestMigrationSchemaStability(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFullSchemaMigrationIsStableOnSecondStartup(t *testing.T) {
+	tests := []struct {
+		name string
+		env  string
+	}{
+		{name: "sqlite"},
+		{name: "mysql", env: "NEWAPI_FULL_MIGRATION_MYSQL_DSN"},
+		{name: "postgres", env: "NEWAPI_FULL_MIGRATION_POSTGRES_DSN"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dsn := "local-full-schema-migration-test"
+			if test.env != "" {
+				dsn = strings.TrimSpace(os.Getenv(test.env))
+				if dsn == "" {
+					t.Skip(test.env + " must point to a disposable empty database")
+				}
+			} else {
+				previousPath := common.SQLitePath
+				common.SQLitePath = filepath.Join(t.TempDir(), "full-migration.db")
+				t.Cleanup(func() { common.SQLitePath = previousPath })
+			}
+
+			t.Setenv("FULL_SCHEMA_MIGRATION_TEST_DSN", dsn)
+			db, dbType, err := chooseDB("FULL_SCHEMA_MIGRATION_TEST_DSN", false)
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+
+			previousDB, previousLogDB := DB, LOG_DB
+			previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			previousMaster := common.IsMasterNode
+			recorder := &migrationSQLRecorder{}
+			DB = db.Session(&gorm.Session{Logger: recorder})
+			LOG_DB = DB
+			common.SetDatabaseTypes(dbType, dbType)
+			common.IsMasterNode = true
+			initCol()
+			t.Cleanup(func() {
+				DB, LOG_DB = previousDB, previousLogDB
+				common.SetDatabaseTypes(previousMainType, previousLogType)
+				common.IsMasterNode = previousMaster
+				initCol()
+				assert.NoError(t, sqlDB.Close())
+			})
+
+			tables, err := DB.Migrator().GetTables()
+			require.NoError(t, err)
+			require.Empty(t, tables, "the database must be empty before the full migration check")
+			require.NoError(t, migrateDB())
+			firstRun, err := migrationSchemaSnapshot(DB)
+			require.NoError(t, err)
+			require.NotEmpty(t, firstRun)
+			recorder.reset()
+			require.NoError(t, migrateDB())
+			secondRun, err := migrationSchemaSnapshot(DB)
+			require.NoError(t, err)
+			assert.Equal(t, firstRun, secondRun)
+			assert.Empty(t, recorder.schemaMutations(), "the second startup must not alter schema")
+		})
+	}
+}
+
+func migrationSchemaSnapshot(db *gorm.DB) (map[string][]string, error) {
+	tables, err := db.Migrator().GetTables()
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(tables)
+	snapshot := make(map[string][]string, len(tables))
+	for _, table := range tables {
+		columns, err := db.Migrator().ColumnTypes(table)
+		if err != nil {
+			return nil, err
+		}
+		for _, column := range columns {
+			snapshot[table] = append(snapshot[table], column.Name())
+		}
+		slices.Sort(snapshot[table])
+	}
+	return snapshot, nil
 }

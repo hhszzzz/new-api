@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -13,16 +14,16 @@ import (
 func parseFlowQuotaTimeRange(c *gin.Context) (int64, int64, bool) {
 	startTimestamp, err := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	if err != nil || startTimestamp <= 0 {
-		common.ApiErrorMsg(c, "invalid start_timestamp")
+		common.ApiErrorI18n(c, i18n.MsgUsageInvalidStartTimestamp)
 		return 0, 0, false
 	}
 	endTimestamp, err := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	if err != nil || endTimestamp <= 0 {
-		common.ApiErrorMsg(c, "invalid end_timestamp")
+		common.ApiErrorI18n(c, i18n.MsgUsageInvalidEndTimestamp)
 		return 0, 0, false
 	}
 	if endTimestamp < startTimestamp {
-		common.ApiErrorMsg(c, "invalid time range")
+		common.ApiErrorI18n(c, i18n.MsgUsageInvalidTimeRange)
 		return 0, 0, false
 	}
 	return startTimestamp, endTimestamp, true
@@ -64,12 +65,20 @@ func GetUserQuotaDates(c *gin.Context) {
 	userId := c.GetInt("id")
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	startTimestamp, err := limitLogTimeRange(startTimestamp, endTimestamp)
-	if err != nil {
-		common.ApiError(c, err)
-		return
+	if c.GetInt("role") < common.RoleAdminUser {
+		limitedStart, err := limitLogTimeRange(startTimestamp, endTimestamp)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		startTimestamp = limitedStart
 	}
-	dates, err := model.GetQuotaDataByUserId(userId, startTimestamp, endTimestamp)
+	dates, err := model.GetQuotaDataByUserId(
+		userId,
+		startTimestamp,
+		endTimestamp,
+		c.GetInt("role") >= common.RoleAdminUser,
+	)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -88,7 +97,7 @@ func GetAllFlowQuotaDates(c *gin.Context) {
 		return
 	}
 	username := c.Query("username")
-	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, username, 0, c.GetInt("role"))
+	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, username, 0, c.GetInt("role"), true)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -107,11 +116,22 @@ func GetUserFlowQuotaDates(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if _, err := limitLogTimeRange(startTimestamp, endTimestamp); err != nil {
-		common.ApiError(c, err)
-		return
+	if c.GetInt("role") < common.RoleAdminUser {
+		limitedStart, err := limitLogTimeRange(startTimestamp, endTimestamp)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		startTimestamp = limitedStart
 	}
-	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, "", userId, common.RoleCommonUser)
+	dates, err := model.GetFlowQuotaData(
+		startTimestamp,
+		endTimestamp,
+		"",
+		userId,
+		common.RoleCommonUser,
+		c.GetInt("role") >= common.RoleAdminUser,
+	)
 	if err != nil {
 		common.ApiError(c, err)
 		return

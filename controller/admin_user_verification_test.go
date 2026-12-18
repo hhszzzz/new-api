@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -208,6 +209,28 @@ func TestAdminUserRoutineEditsDoNotRequireProof(t *testing.T) {
 	var count int64
 	require.NoError(t, model.DB.Model(&model.User{}).Where("username = ?", "new-member").Count(&count).Error)
 	assert.EqualValues(t, 1, count)
+}
+
+func TestCreateUserUsesExplicitPrimaryGroupBeforeLegacyGroup(t *testing.T) {
+	_, identity, _ := setupAdminUserTest(t)
+	previousRatios := ratio_setting.GroupRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousRatios)) })
+	require.NoError(t, model.DB.AutoMigrate(&model.Group{}))
+	require.NoError(t, model.DB.Create(&model.Group{Name: "vip", Description: "VIP", Ratio: 2}).Error)
+
+	body := `{"username":"group-choice","password":"member-password-1","role":1,"group":"retired","groups":["vip"],"primary_group":"vip"}`
+	response := adminUserRequest(http.MethodPost, "/api/user/", body, "", identity, common.RoleAdminUser, nil, CreateUser)
+	var result securityEnrollmentResponse
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, result.Message)
+	var user model.User
+	require.NoError(t, model.DB.Where("username = ?", "group-choice").First(&user).Error)
+	assert.Equal(t, "vip", user.Group)
+	assert.Equal(t, "vip", user.TopupGroup)
+	var groups []string
+	require.NoError(t, model.DB.Model(&model.UserGroupMembership{}).Where("user_id = ?", user.Id).Pluck("group_name", &groups).Error)
+	assert.Equal(t, []string{"vip"}, groups)
 }
 
 func TestCreateUserRejectsNonStandardRole(t *testing.T) {

@@ -26,6 +26,7 @@ import {
 } from '@/features/model-pricing/currency'
 import {
   BILLING_PRICING_VARS,
+  localizedTierLabel,
   parseTiersFromExpr,
   splitBillingExprAndRequestRules,
 } from '@/features/pricing/lib/billing-expr'
@@ -229,7 +230,7 @@ export function describeSyncPrice(
         `${currency.label} / ${t('1M token')}`,
         ...parsed.tiers.flatMap((tier) => [
           ...(parsed.tiers.length > 1
-            ? [tier.condition || tier.label || t('Default')]
+            ? [tier.condition || localizedTierLabel(tier.label, t)]
             : []),
           ...tier.lines.map((line) => `${line.label}: ${line.value}`),
         ]),

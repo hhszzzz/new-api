@@ -45,6 +45,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/xunfei"
 	"github.com/QuantumNous/new-api/relay/channel/zhipu"
 	"github.com/QuantumNous/new-api/relay/channel/zhipu_4v"
+	"github.com/QuantumNous/new-api/service/channelcompat"
 	"github.com/gin-gonic/gin"
 )
 
@@ -128,6 +129,25 @@ func GetAdaptor(apiType int) channel.Adaptor {
 		return &providerplugin.Adaptor{}
 	}
 	return nil
+}
+
+func GetAdaptorForProtocol(apiType int, protocol channelcompat.Protocol) channel.Adaptor {
+	switch apiType {
+	case constant.APITypeOpenAI,
+		constant.APITypeOpenRouter,
+		constant.APITypeXinference,
+		constant.APITypeAnthropic,
+		constant.APITypeGemini:
+		switch protocol {
+		case channelcompat.ProtocolChat, channelcompat.ProtocolResponses:
+			return &openai.Adaptor{}
+		case channelcompat.ProtocolMessages:
+			return &claude.Adaptor{}
+		case channelcompat.ProtocolGemini:
+			return &gemini.Adaptor{}
+		}
+	}
+	return GetAdaptor(apiType)
 }
 
 func GetTaskPlatform(c *gin.Context) constant.TaskPlatform {

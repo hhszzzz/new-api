@@ -15,7 +15,8 @@ import (
 	"github.com/QuantumNous/new-api/relay/constant"
 	relayhelper "github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -141,10 +142,10 @@ func TestConvertImageRequestRejectsUnclaimedModelWithoutRetry(t *testing.T) {
 	for _, name := range []string{"wanx-style-repaint-v1", "custom-image-model"} {
 		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: name}}
 		_, err := (&Adaptor{}).ConvertImageRequest(nil, info, dto.ImageRequest{Model: name, Prompt: "a cat"})
-		var apiErr *types.NewAPIError
+		var apiErr *hosttypes.NewAPIError
 		require.ErrorAs(t, err, &apiErr, name)
 		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode, name)
-		assert.True(t, types.IsSkipRetryError(apiErr), name)
+		assert.True(t, hosttypes.IsSkipRetryError(apiErr), name)
 		assert.Contains(t, apiErr.Error(), name)
 	}
 }
@@ -263,11 +264,12 @@ func TestConvertClaudeRequestWebSearch(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			info := &relaycommon.RelayInfo{
-				RelayFormat:     types.RelayFormatClaude,
+				RelayFormat:     relaytypes.RelayFormatClaude,
 				OriginModelName: tt.model,
 				ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: tt.model},
 			}
 			adaptor := &Adaptor{}
+			info.SetConversionLossPolicy(relaytypes.ConversionLossPolicyAllow)
 			adaptor.Init(info)
 			var request dto.ClaudeRequest
 			require.NoError(t, common.UnmarshalJsonStr(`{"model":"`+tt.model+`","max_tokens":64,`+tt.body+`}`, &request))
@@ -320,7 +322,7 @@ func TestAliResponsesWebSearchUsage(t *testing.T) {
 	} {
 		info := &relaycommon.RelayInfo{
 			RelayMode:   constant.RelayModeResponses,
-			RelayFormat: types.RelayFormatOpenAIResponses,
+			RelayFormat: relaytypes.RelayFormatOpenAIResponses,
 			ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://dashscope.invalid"},
 		}
 		adaptor := &Adaptor{}
@@ -389,7 +391,7 @@ func TestEmbeddingRequestByModel(t *testing.T) {
 	for _, tt := range tests {
 		info := &relaycommon.RelayInfo{
 			RelayMode:   constant.RelayModeEmbeddings,
-			RelayFormat: types.RelayFormatEmbedding,
+			RelayFormat: relaytypes.RelayFormatEmbedding,
 			ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: base, UpstreamModelName: tt.model},
 		}
 		url, err := (&Adaptor{}).GetRequestURL(info)
@@ -464,7 +466,7 @@ func TestMultimodalEmbeddingResponse(t *testing.T) {
 			c, _ := gin.CreateTestContext(w)
 			info := &relaycommon.RelayInfo{
 				RelayMode:   constant.RelayModeEmbeddings,
-				RelayFormat: types.RelayFormatEmbedding,
+				RelayFormat: relaytypes.RelayFormatEmbedding,
 				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: tt.model},
 			}
 			info.SetEstimatePromptTokens(tt.estimate)

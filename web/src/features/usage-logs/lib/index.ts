@@ -23,13 +23,15 @@ For commercial licensing, please contact support@quantumnous.com
 // Format utilities (usage-logs specific)
 export {
   parseLogOther,
+  uncachedInputTokens,
   getTimeColor,
-  formatModelName,
   formatDuration,
   getParamOverrideActionLabel,
   parseAuditLine,
   isViolationFeeLog,
 } from './format'
+
+export { formatModelName, getModelRouteInfo } from './model-route'
 
 // Response model diagnostics
 export { isResponseModelMismatch } from './response-model'
@@ -44,11 +46,12 @@ export {
   getLogTypeConfig,
   isPerCallBilling,
   getDefaultTimeRange,
-  buildQueryParams,
   buildBaseParams,
   buildApiParams,
   fetchLogsByCategory,
 } from './utils'
+
+export { buildQueryParams } from './query-params'
 
 // Status mapper utilities
 export { createStatusMapper } from './status'

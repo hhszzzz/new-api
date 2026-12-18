@@ -2,6 +2,7 @@ package relay
 
 import (
 	"errors"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"net/http"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -10,19 +11,25 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func newConvertRequestFailedError(c *gin.Context, info *relaycommon.RelayInfo, err error) *types.NewAPIError {
+func newConvertRequestFailedError(c *gin.Context, info *relaycommon.RelayInfo, err error) *hosttypes.NewAPIError {
+	// Request-stage hooks return host errors, while conversion currently
+	// returns relaykit errors. Preserve policy decisions from either layer.
+	var hostErr *hosttypes.NewAPIError
+	if errors.As(err, &hostErr) && (hostErr.GetErrorCode() == hosttypes.ErrorCodeRequestRejected || hostErr.GetErrorCode() == hosttypes.ErrorCodeRequestPluginFailed) {
+		return hostErr
+	}
 	// A request plugin's rejection or failure keeps its own status and code.
 	var pluginErr *types.NewAPIError
 	if errors.As(err, &pluginErr) && (pluginErr.GetErrorCode() == types.ErrorCodeRequestRejected || pluginErr.GetErrorCode() == types.ErrorCodeRequestPluginFailed) {
-		return pluginErr
+		return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCode(pluginErr.GetErrorCode()), pluginErr.StatusCode, hosttypes.ErrOptionWithSkipRetry())
 	}
 	var loss *types.ConversionLossError
 	if errors.As(err, &loss) {
 		info.RecordConversionDiagnostics(c, loss.Diagnostics)
-		return types.NewErrorWithStatusCode(err, types.ErrorCodeConvertRequestFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeConvertRequestFailed, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
 	}
 	if kitreasoning.IsClientError(err) {
-		return types.NewErrorWithStatusCode(err, types.ErrorCodeConvertRequestFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeConvertRequestFailed, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
 	}
-	return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+	return hosttypes.NewError(err, hosttypes.ErrorCodeConvertRequestFailed, hosttypes.ErrOptionWithSkipRetry())
 }

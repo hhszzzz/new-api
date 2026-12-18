@@ -147,6 +147,9 @@ export function ThemeCustomizationProvider(props: {
     )
   }, [radius])
 
+  // Scale is dropped when it equals the shipped default (`default` maps to
+  // Tailwind's stock scale, which no rule targets), matching how preset,
+  // radius, and content layout opt out. Only `sm`/`lg`/`xl` need a selector.
   useEffect(() => {
     applyAttribute(
       'data-theme-scale',

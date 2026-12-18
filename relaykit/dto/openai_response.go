@@ -36,6 +36,7 @@ type OpenAITextResponseChoice struct {
 	Index        int `json:"index"`
 	Message      `json:"message"`
 	FinishReason string `json:"finish_reason"`
+	Logprobs     *any   `json:"logprobs,omitempty"`
 }
 
 type OpenAITextResponse struct {
@@ -46,6 +47,13 @@ type OpenAITextResponse struct {
 	Choices []OpenAITextResponseChoice `json:"choices"`
 	Error   any                        `json:"error,omitempty"`
 	Usage   `json:"usage"`
+	// ProviderReasoningStates carries visible Responses reasoning text between
+	// relaykit conversion steps and is never serialized as Chat Completions JSON.
+	ProviderReasoningStates []ProviderReasoningState `json:"-"`
+}
+
+type ProviderReasoningState struct {
+	Text string
 }
 
 // GetOpenAIError 从动态错误类型中提取OpenAIError结构
@@ -87,15 +95,15 @@ type ChatCompletionsStreamResponseChoice struct {
 }
 
 type ChatCompletionsStreamResponseChoiceDelta struct {
-	Content          *string            `json:"content,omitempty"`
-	ReasoningContent *string            `json:"reasoning_content,omitempty"`
-	Reasoning        *string            `json:"reasoning,omitempty"`
-	Role             string             `json:"role,omitempty"`
-	ToolCalls        []ToolCallResponse `json:"tool_calls,omitempty"`
-	// Annotations is an OpenAI-compatible streaming extension supported by
-	// providers such as OpenRouter. Relaykit uses it to preserve streaming URL
-	// citations, including Claude round-trip metadata.
-	Annotations json.RawMessage `json:"annotations,omitempty"`
+	Content          *string             `json:"content,omitempty"`
+	ReasoningContent *string             `json:"reasoning_content,omitempty"`
+	Reasoning        json.RawMessage     `json:"reasoning,omitempty"`
+	ReasoningDetails json.RawMessage     `json:"reasoning_details,omitempty"`
+	Refusal          *string             `json:"refusal,omitempty"`
+	Role             string              `json:"role,omitempty"`
+	ToolCalls        []ToolCallResponse  `json:"tool_calls,omitempty"`
+	FunctionCall     *LegacyFunctionCall `json:"function_call,omitempty"`
+	Annotations      json.RawMessage     `json:"annotations,omitempty"`
 }
 
 func (c *ChatCompletionsStreamResponseChoiceDelta) SetContentString(s string) {
@@ -110,18 +118,33 @@ func (c *ChatCompletionsStreamResponseChoiceDelta) GetContentString() string {
 }
 
 func (c *ChatCompletionsStreamResponseChoiceDelta) GetReasoningContent() string {
-	if c.ReasoningContent == nil && c.Reasoning == nil {
-		return ""
-	}
-	if c.ReasoningContent != nil {
-		return *c.ReasoningContent
-	}
-	return *c.Reasoning
+	return extractChatReasoningText(c.ReasoningContent, c.Reasoning, c.ReasoningDetails)
 }
 
 func (c *ChatCompletionsStreamResponseChoiceDelta) SetReasoningContent(s string) {
 	c.ReasoningContent = &s
 	//c.Reasoning = &s
+}
+
+func (c *ChatCompletionsStreamResponseChoiceDelta) GetRefusalContent() string {
+	if c == nil || c.Refusal == nil {
+		return ""
+	}
+	return *c.Refusal
+}
+
+func (c *ChatCompletionsStreamResponseChoiceDelta) ParseToolCalls() []ToolCallResponse {
+	if c == nil {
+		return nil
+	}
+	if len(c.ToolCalls) > 0 {
+		return c.ToolCalls
+	}
+	if c.FunctionCall == nil {
+		return nil
+	}
+	index := 0
+	return []ToolCallResponse{c.FunctionCall.ToolCallResponse(&index)}
 }
 
 type ToolCallResponse struct {
@@ -180,6 +203,12 @@ type ChatCompletionsStreamResponse struct {
 	SystemFingerprint *string                               `json:"system_fingerprint"`
 	Choices           []ChatCompletionsStreamResponseChoice `json:"choices"`
 	Usage             *Usage                                `json:"usage"`
+	// ReasoningEncryptedContent carries internal provider-bound state between
+	// relaykit conversion steps and is never serialized as Chat Completions JSON.
+	ReasoningEncryptedContent string `json:"-"`
+	// ProviderReasoningItem carries an upstream Responses reasoning item to the
+	// next conversion step without exposing its encrypted_content on Chat JSON.
+	ProviderReasoningItem *ResponsesOutput `json:"-"`
 }
 
 func (c *ChatCompletionsStreamResponse) IsFinished() bool {
@@ -193,12 +222,16 @@ func (c *ChatCompletionsStreamResponse) IsToolCall() bool {
 	if len(c.Choices) == 0 {
 		return false
 	}
-	return len(c.Choices[0].Delta.ToolCalls) > 0
+	return len(c.Choices[0].Delta.ParseToolCalls()) > 0
 }
 
 func (c *ChatCompletionsStreamResponse) GetFirstToolCall() *ToolCallResponse {
-	if c.IsToolCall() {
-		return &c.Choices[0].Delta.ToolCalls[0]
+	if len(c.Choices) == 0 {
+		return nil
+	}
+	toolCalls := c.Choices[0].Delta.ParseToolCalls()
+	if len(toolCalls) > 0 {
+		return &toolCalls[0]
 	}
 	return nil
 }
@@ -216,6 +249,7 @@ func (c *ChatCompletionsStreamResponse) ClearToolCalls() {
 				c.Choices[choiceIdx].Delta.ToolCalls[callIdx].Custom.Name = ""
 			}
 		}
+		c.Choices[choiceIdx].Delta.FunctionCall = nil
 	}
 }
 
@@ -223,13 +257,15 @@ func (c *ChatCompletionsStreamResponse) Copy() *ChatCompletionsStreamResponse {
 	choices := make([]ChatCompletionsStreamResponseChoice, len(c.Choices))
 	copy(choices, c.Choices)
 	return &ChatCompletionsStreamResponse{
-		Id:                c.Id,
-		Object:            c.Object,
-		Created:           c.Created,
-		Model:             c.Model,
-		SystemFingerprint: c.SystemFingerprint,
-		Choices:           choices,
-		Usage:             c.Usage,
+		Id:                        c.Id,
+		Object:                    c.Object,
+		Created:                   c.Created,
+		Model:                     c.Model,
+		SystemFingerprint:         c.SystemFingerprint,
+		Choices:                   choices,
+		Usage:                     c.Usage,
+		ReasoningEncryptedContent: c.ReasoningEncryptedContent,
+		ProviderReasoningItem:     c.ProviderReasoningItem,
 	}
 }
 
@@ -426,20 +462,24 @@ type IncompleteDetails struct {
 
 type ResponsesOutput struct {
 	Type                string                          `json:"type"`
-	ID                  string                          `json:"id"`
-	Status              string                          `json:"status"`
-	Role                string                          `json:"role"`
-	Content             []ResponsesOutputContent        `json:"content"`
+	ID                  string                          `json:"id,omitempty"`
+	Status              string                          `json:"status,omitempty"`
+	Role                string                          `json:"role,omitempty"`
+	Phase               string                          `json:"phase,omitempty"`
+	Content             []ResponsesOutputContent        `json:"content,omitempty"`
 	Summary             []ResponsesReasoningSummaryPart `json:"summary,omitempty"`
-	Quality             string                          `json:"quality"`
-	Size                string                          `json:"size"`
+	Quality             string                          `json:"quality,omitempty"`
+	Size                string                          `json:"size,omitempty"`
 	Result              string                          `json:"result,omitempty"`
 	CallId              string                          `json:"call_id,omitempty"`
 	Name                string                          `json:"name,omitempty"`
 	Namespace           string                          `json:"namespace,omitempty"`
+	Execution           string                          `json:"execution,omitempty"`
 	Arguments           json.RawMessage                 `json:"arguments,omitempty"`
 	Input               json.RawMessage                 `json:"input,omitempty"`
 	Action              json.RawMessage                 `json:"action,omitempty"`
+	CreatedBy           string                          `json:"created_by,omitempty"`
+	EncryptedContent    string                          `json:"encrypted_content,omitempty"`
 	Queries             json.RawMessage                 `json:"queries,omitempty"`
 	Results             json.RawMessage                 `json:"results,omitempty"`
 	Sources             json.RawMessage                 `json:"sources,omitempty"`
@@ -613,9 +653,37 @@ func ResponsesArgumentsString(arguments json.RawMessage) string {
 }
 
 type ResponsesOutputContent struct {
-	Type        string `json:"type"`
-	Text        string `json:"text"`
-	Annotations []any  `json:"annotations"`
+	Type        string         `json:"type"`
+	Text        string         `json:"text"`
+	Refusal     string         `json:"refusal,omitempty"`
+	Annotations []any          `json:"annotations"`
+	Logprobs    []TokenLogprob `json:"logprobs,omitempty"`
+}
+
+type TokenLogprob struct {
+	Token       string         `json:"token"`
+	Logprob     float64        `json:"logprob"`
+	Bytes       []int          `json:"bytes"`
+	TopLogprobs []TokenLogprob `json:"top_logprobs,omitempty"`
+}
+
+type ChatLogprobs struct {
+	Content []TokenLogprob `json:"content"`
+	Refusal []TokenLogprob `json:"refusal,omitempty"`
+}
+
+func (c ResponsesOutputContent) MarshalJSON() ([]byte, error) {
+	if c.Type == "refusal" {
+		return kitutil.Marshal(struct {
+			Type    string `json:"type"`
+			Refusal string `json:"refusal"`
+		}{
+			Type:    c.Type,
+			Refusal: c.Refusal,
+		})
+	}
+	type responseOutputContentAlias ResponsesOutputContent
+	return kitutil.Marshal(responseOutputContentAlias(c))
 }
 
 type ResponsesReasoningSummaryPart struct {
@@ -647,12 +715,9 @@ const (
 type ResponsesStreamResponse struct {
 	Type            string                   `json:"type"`
 	Response        *OpenAIResponsesResponse `json:"response,omitempty"`
-	Code            string                   `json:"code,omitempty"`
-	Message         string                   `json:"message,omitempty"`
-	Param           string                   `json:"param,omitempty"`
 	Delta           string                   `json:"delta,omitempty"`
+	Logprobs        []TokenLogprob           `json:"logprobs,omitempty"`
 	Arguments       *string                  `json:"arguments,omitempty"`
-	Input           *string                  `json:"input,omitempty"`
 	Name            string                   `json:"name,omitempty"`
 	Text            *string                  `json:"text,omitempty"`
 	Item            *ResponsesOutput         `json:"item,omitempty"`
@@ -660,15 +725,83 @@ type ResponsesStreamResponse struct {
 	Annotation      json.RawMessage          `json:"annotation,omitempty"`
 	AnnotationIndex *int                     `json:"annotation_index,omitempty"`
 	Obfuscation     string                   `json:"obfuscation,omitempty"`
+	Refusal         string                   `json:"refusal,omitempty"`
+	Input           string                   `json:"input,omitempty"`
 	// - response.function_call_arguments.delta
 	// - response.function_call_arguments.done
-	// - response.custom_tool_call_input.delta
-	// - response.custom_tool_call_input.done
-	OutputIndex  *int                           `json:"output_index,omitempty"`
-	ContentIndex *int                           `json:"content_index,omitempty"`
-	SummaryIndex *int                           `json:"summary_index,omitempty"`
-	ItemID       string                         `json:"item_id,omitempty"`
-	Part         *ResponsesReasoningSummaryPart `json:"part,omitempty"`
+	OutputIndex  *int   `json:"output_index,omitempty"`
+	ContentIndex *int   `json:"content_index,omitempty"`
+	SummaryIndex *int   `json:"summary_index,omitempty"`
+	ItemID       string `json:"item_id,omitempty"`
+	Part         any    `json:"part,omitempty"`
+	Code         any    `json:"code,omitempty"`
+	Message      string `json:"message,omitempty"`
+	Param        any    `json:"param,omitempty"`
+}
+
+type ResponsesErrorEvent struct {
+	Type           string `json:"type"`
+	Code           any    `json:"code"`
+	Message        string `json:"message"`
+	Param          any    `json:"param"`
+	SequenceNumber int    `json:"sequence_number"`
+}
+
+// ResponsesFailedEvent 是 Responses 流内的失败事件（response.failed）。
+// 客户端（如 Codex）从 response.error.code 识别失败类型并触发恢复路径。
+type ResponsesFailedEvent struct {
+	Type           string                   `json:"type"`
+	SequenceNumber int                      `json:"sequence_number"`
+	Response       *ResponsesFailedResponse `json:"response"`
+}
+
+type ResponsesFailedResponse struct {
+	ID     string            `json:"id"`
+	Object string            `json:"object"`
+	Status string            `json:"status"`
+	Error  types.OpenAIError `json:"error"`
+}
+
+func (r *ResponsesStreamResponse) GetOpenAIError() *types.OpenAIError {
+	if r == nil {
+		return nil
+	}
+
+	switch r.Type {
+	case "error":
+		return responsesStreamError(r.Code, r.Message, r.Param)
+	case "response.error", "response.failed":
+		if r.Response != nil {
+			if openAIError := r.Response.GetOpenAIError(); openAIError != nil &&
+				(openAIError.Type != "" || openAIError.Message != "" || openAIError.Code != nil) {
+				return openAIError
+			}
+		}
+		if r.Code != nil || r.Message != "" || r.Param != nil {
+			return responsesStreamError(r.Code, r.Message, r.Param)
+		}
+	}
+	return nil
+}
+
+func responsesStreamError(code any, message string, param any) *types.OpenAIError {
+	errorType := "server_error"
+	if value := fmt.Sprintf("%v", code); code != nil && value != "" {
+		errorType = value
+	}
+	if code == nil {
+		code = errorType
+	}
+	if message == "" {
+		message = "upstream Responses stream error"
+	}
+	parameter, _ := param.(string)
+	return &types.OpenAIError{
+		Type:    errorType,
+		Code:    code,
+		Message: message,
+		Param:   parameter,
+	}
 }
 
 // GetOpenAIError 从动态错误类型中提取OpenAIError结构
@@ -691,8 +824,8 @@ func GetOpenAIError(errorField any) *types.OpenAIError {
 		if errMsg, ok := err["message"].(string); ok {
 			openaiErr.Message = errMsg
 		}
-		if errParam, ok := err["param"].(string); ok {
-			openaiErr.Param = errParam
+		if errParam, ok := err["param"]; ok {
+			openaiErr.Param, _ = errParam.(string)
 		}
 		if errCode, ok := err["code"]; ok {
 			openaiErr.Code = errCode

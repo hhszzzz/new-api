@@ -15,9 +15,9 @@ import (
 // with array-form metadata look like a broken routing configuration.
 func TestModelPricingConversionAcceptsDeclaredEndpointArray(t *testing.T) {
 	db := modelManagementDB(t, "sqlite", "")
-	previousQuota := common.QuotaPerUnit
-	common.QuotaPerUnit = 500000
-	t.Cleanup(func() { common.QuotaPerUnit = previousQuota })
+	previousQuota := common.GetQuotaPerUnit()
+	require.NoError(t, common.SetQuotaPerUnit(500000))
+	t.Cleanup(func() { require.NoError(t, common.SetQuotaPerUnit(previousQuota)) })
 
 	for _, tc := range []struct {
 		name        string

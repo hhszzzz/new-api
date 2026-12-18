@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ type QuotaData struct {
 	UserID              int    `json:"user_id" gorm:"index"`
 	Username            string `json:"username" gorm:"index:idx_qdt_model_user_name,priority:2;size:64;default:''"`
 	ModelName           string `json:"model_name" gorm:"index:idx_qdt_model_user_name,priority:1;size:64;default:''"`
+	ModelScope          int    `json:"-" gorm:"-"`
 	CreatedAt           int64  `json:"created_at" gorm:"bigint;index:idx_qdt_created_at,priority:2"`
 	UseGroup            string `json:"use_group" gorm:"index;size:64;default:''"`
 	TokenID             int    `json:"token_id" gorm:"index;default:0"`
@@ -27,10 +29,91 @@ type QuotaData struct {
 	CacheCreationTokens int64  `json:"cache_creation_tokens" gorm:"default:0"`
 }
 
+// ScopedQuotaData stores quota aggregates written after model provenance was
+// introduced. Keeping these rows in a separate table prevents an older
+// process, whose aggregation key does not include model_scope, from merging
+// routed-model data into a requested-model row during a rolling upgrade.
+type ScopedQuotaData struct {
+	Id                  int
+	UserID              int    `gorm:"index"`
+	Username            string `gorm:"index:idx_qds_model_user_name,priority:2;size:64;default:''"`
+	ModelName           string `gorm:"index:idx_qds_model_user_name,priority:1;size:64;default:''"`
+	ModelScope          int    `gorm:"not null;default:0"`
+	CreatedAt           int64  `gorm:"bigint;index:idx_qds_created_at,priority:2"`
+	UseGroup            string `gorm:"index;size:64;default:''"`
+	TokenID             int    `gorm:"index;default:0"`
+	ChannelID           int    `gorm:"index;default:0"`
+	NodeName            string `gorm:"index;size:64;default:''"`
+	TokenUsed           int    `gorm:"default:0"`
+	Count               int    `gorm:"default:0"`
+	Quota               int    `gorm:"default:0"`
+	CacheReadTokens     int64  `gorm:"default:0"`
+	CacheCreationTokens int64  `gorm:"default:0"`
+}
+
+func (ScopedQuotaData) TableName() string {
+	return "quota_data_scoped"
+}
+
+func scopedQuotaData(quotaData *QuotaData) *ScopedQuotaData {
+	return &ScopedQuotaData{
+		UserID:              quotaData.UserID,
+		Username:            quotaData.Username,
+		ModelName:           quotaData.ModelName,
+		ModelScope:          quotaData.ModelScope,
+		CreatedAt:           quotaData.CreatedAt,
+		UseGroup:            quotaData.UseGroup,
+		TokenID:             quotaData.TokenID,
+		ChannelID:           quotaData.ChannelID,
+		NodeName:            quotaData.NodeName,
+		TokenUsed:           quotaData.TokenUsed,
+		Count:               quotaData.Count,
+		Quota:               quotaData.Quota,
+		CacheReadTokens:     quotaData.CacheReadTokens,
+		CacheCreationTokens: quotaData.CacheCreationTokens,
+	}
+}
+
+func quotaDataRows(rows []*ScopedQuotaData) []*QuotaData {
+	result := make([]*QuotaData, 0, len(rows))
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		result = append(result, &QuotaData{
+			Id:                  row.Id,
+			UserID:              row.UserID,
+			Username:            row.Username,
+			ModelName:           row.ModelName,
+			ModelScope:          row.ModelScope,
+			CreatedAt:           row.CreatedAt,
+			UseGroup:            row.UseGroup,
+			TokenID:             row.TokenID,
+			ChannelID:           row.ChannelID,
+			NodeName:            row.NodeName,
+			TokenUsed:           row.TokenUsed,
+			Count:               row.Count,
+			Quota:               row.Quota,
+			CacheReadTokens:     row.CacheReadTokens,
+			CacheCreationTokens: row.CacheCreationTokens,
+		})
+	}
+	return result
+}
+
+const (
+	QuotaModelScopeLegacy = iota
+	QuotaModelScopeRequested
+	QuotaModelScopeAdminOnly
+)
+
 type QuotaDataLogParams struct {
-	UserID              int
-	Username            string
-	ModelName           string
+	UserID    int
+	Username  string
+	ModelName string
+	// ModelScope must be explicitly set when ModelName is known to be the
+	// client-facing requested model. Zero fails closed as legacy/unknown.
+	ModelScope          int
 	Quota               int
 	CreatedAt           int64
 	TokenUsed           int
@@ -45,8 +128,10 @@ type QuotaDataLogParams struct {
 func UpdateQuotaData() {
 	for {
 		if common.DataExportEnabled {
-			common.SysLog(common.LogText("updating dashboard data..."))
-			SaveQuotaDataCache()
+			common.SysLog("正在更新数据看板数据...")
+			if err := SaveQuotaDataCache(); err != nil {
+				common.SysError(fmt.Sprintf("保存数据看板数据失败: %v", err))
+			}
 		}
 		time.Sleep(time.Duration(common.DataExportInterval) * time.Minute)
 	}
@@ -54,12 +139,14 @@ func UpdateQuotaData() {
 
 var CacheQuotaData = make(map[string]*QuotaData)
 var CacheQuotaDataLock = sync.Mutex{}
+var quotaDataFlushLock sync.Mutex
 
 func logQuotaDataCache(quotaData *QuotaData) {
-	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
+	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%d\x00%s\x00%d\x00%d\x00%s",
 		quotaData.UserID,
 		quotaData.Username,
 		quotaData.ModelName,
+		quotaData.ModelScope,
 		quotaData.CreatedAt,
 		quotaData.UseGroup,
 		quotaData.TokenID,
@@ -88,6 +175,7 @@ func LogQuotaData(params QuotaDataLogParams) {
 		UserID:              params.UserID,
 		Username:            params.Username,
 		ModelName:           params.ModelName,
+		ModelScope:          params.ModelScope,
 		CreatedAt:           createdAt,
 		UseGroup:            params.UseGroup,
 		TokenID:             params.TokenID,
@@ -96,8 +184,8 @@ func LogQuotaData(params QuotaDataLogParams) {
 		Count:               1,
 		Quota:               params.Quota,
 		TokenUsed:           params.TokenUsed,
-		CacheReadTokens:     max(0, params.CacheReadTokens),
-		CacheCreationTokens: max(0, params.CacheCreationTokens),
+		CacheReadTokens:     params.CacheReadTokens,
+		CacheCreationTokens: params.CacheCreationTokens,
 	}
 
 	CacheQuotaDataLock.Lock()
@@ -105,89 +193,160 @@ func LogQuotaData(params QuotaDataLogParams) {
 	logQuotaDataCache(quotaData)
 }
 
-func SaveQuotaDataCache() {
+func SaveQuotaDataCache() error {
+	quotaDataFlushLock.Lock()
+	defer quotaDataFlushLock.Unlock()
+
 	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	size := len(CacheQuotaData)
-	// 如果缓存中有数据，就保存到数据库中
-	// 1. 先查询数据库中是否有数据
-	// 2. 如果有数据，就更新数据
-	// 3. 如果没有数据，就插入数据
-	for _, quotaData := range CacheQuotaData {
-		quotaDataDB := &QuotaData{}
-		DB.Table("quota_data").
-			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB)
-		if quotaDataDB.Id > 0 {
-			//quotaDataDB.Count += quotaData.Count
-			//quotaDataDB.Quota += quotaData.Quota
-			//DB.Table("quota_data").Save(quotaDataDB)
-			increaseQuotaData(quotaData)
-		} else {
-			DB.Table("quota_data").Create(quotaData)
-		}
-	}
+	batch := CacheQuotaData
 	CacheQuotaData = make(map[string]*QuotaData)
-	common.SysLog(common.LogText("saved dashboard data, %d records", size))
+	CacheQuotaDataLock.Unlock()
+
+	if len(batch) == 0 {
+		return nil
+	}
+
+	var flushErrors []error
+	saved := 0
+	for key, quotaData := range batch {
+		if err := persistQuotaData(scopedQuotaData(quotaData)); err != nil {
+			CacheQuotaDataLock.Lock()
+			logQuotaDataCache(quotaData)
+			CacheQuotaDataLock.Unlock()
+			flushErrors = append(flushErrors, fmt.Errorf("quota data %q: %w", key, err))
+			continue
+		}
+		saved++
+	}
+	if len(flushErrors) > 0 {
+		return fmt.Errorf("已保存%d/%d条，%d条已重新入队: %w", saved, len(batch), len(flushErrors), errors.Join(flushErrors...))
+	}
+	common.SysLog(fmt.Sprintf("保存数据看板数据成功，共保存%d条数据", saved))
+	return nil
 }
 
-func increaseQuotaData(quotaData *QuotaData) {
-	err := DB.Table("quota_data").
-		Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
+func persistQuotaData(quotaData *ScopedQuotaData) error {
+	var existing ScopedQuotaData
+	result := DB.Model(&ScopedQuotaData{}).
+		Where("user_id = ? and username = ? and model_name = ? and model_scope = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
+			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.ModelScope, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
+		First(&existing)
+	if errors.Is(result.Error, gorm.ErrRecordNotFound) {
+		return DB.Create(quotaData).Error
+	}
+	if result.Error != nil {
+		return result.Error
+	}
+
+	result = DB.Model(&ScopedQuotaData{}).
+		Where("id = ?", existing.Id).
 		Updates(map[string]any{
 			"count":                 gorm.Expr("count + ?", quotaData.Count),
 			"quota":                 gorm.Expr("quota + ?", quotaData.Quota),
 			"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
 			"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
 			"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
-		}).Error
-	if err != nil {
-		common.SysLog(common.LogText("increaseQuotaData error: %s", err))
+		})
+	if result.Error != nil {
+		return result.Error
 	}
+	if result.RowsAffected != 1 {
+		return fmt.Errorf("expected to update one row, updated %d", result.RowsAffected)
+	}
+	return nil
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
-	var quotaDatas []*QuotaData
-	// 从quota_data表中查询数据
+	var legacyRows []*ScopedQuotaData
 	err = DB.Table("quota_data").
 		Select("user_id, username, model_name, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
 		Where("username = ? and created_at >= ? and created_at <= ?", username, startTime, endTime).
 		Group("user_id, username, model_name, created_at").
-		Find(&quotaDatas).Error
-	return quotaDatas, err
+		Find(&legacyRows).Error
+	if err != nil {
+		return nil, err
+	}
+	var scopedRows []*ScopedQuotaData
+	err = DB.Model(&ScopedQuotaData{}).
+		Select("user_id, username, model_name, model_scope, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
+		Where("username = ? and created_at >= ? and created_at <= ?", username, startTime, endTime).
+		Group("user_id, username, model_name, model_scope, created_at").
+		Find(&scopedRows).Error
+	if err != nil {
+		return nil, err
+	}
+	rows := append(quotaDataRows(legacyRows), quotaDataRows(scopedRows)...)
+	return sanitizeSelfQuotaData(rows, true), nil
 }
 
-func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
-	var quotaDatas []*QuotaData
-	// 从quota_data表中查询数据
+func GetQuotaDataByUserId(userId int, startTime int64, endTime int64, canViewPrivate bool) (quotaData []*QuotaData, err error) {
+	var legacyRows []*ScopedQuotaData
 	err = DB.Table("quota_data").
 		Select("user_id, username, model_name, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
 		Where("user_id = ? and created_at >= ? and created_at <= ?", userId, startTime, endTime).
 		Group("user_id, username, model_name, created_at").
-		Find(&quotaDatas).Error
-	return quotaDatas, err
+		Find(&legacyRows).Error
+	if err != nil {
+		return nil, err
+	}
+	var scopedRows []*ScopedQuotaData
+	err = DB.Model(&ScopedQuotaData{}).
+		Select("user_id, username, model_name, model_scope, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
+		Where("user_id = ? and created_at >= ? and created_at <= ?", userId, startTime, endTime).
+		Group("user_id, username, model_name, model_scope, created_at").
+		Find(&scopedRows).Error
+	if err != nil {
+		return nil, err
+	}
+	rows := append(quotaDataRows(legacyRows), quotaDataRows(scopedRows)...)
+	return sanitizeSelfQuotaData(rows, canViewPrivate), nil
 }
 
 func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
-	var quotaDatas []*QuotaData
+	var legacyRows []*ScopedQuotaData
 	err = DB.Table("quota_data").
 		Select("username, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
 		Where("created_at >= ? and created_at <= ?", startTime, endTime).
 		Group("username, created_at").
-		Find(&quotaDatas).Error
-	return quotaDatas, err
+		Find(&legacyRows).Error
+	if err != nil {
+		return nil, err
+	}
+	var scopedRows []*ScopedQuotaData
+	err = DB.Model(&ScopedQuotaData{}).
+		Select("username, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
+		Where("created_at >= ? and created_at <= ?", startTime, endTime).
+		Group("username, created_at").
+		Find(&scopedRows).Error
+	if err != nil {
+		return nil, err
+	}
+	rows := append(quotaDataRows(legacyRows), quotaDataRows(scopedRows)...)
+	return sanitizeSelfQuotaData(rows, true), nil
 }
 
 func GetAllQuotaDates(startTime int64, endTime int64, username string) (quotaData []*QuotaData, err error) {
 	if username != "" {
 		return GetQuotaDataByUsername(username, startTime, endTime)
 	}
-	var quotaDatas []*QuotaData
-	// 从quota_data表中查询数据
-	// only select model_name, sum(count) as count, sum(quota) as quota, model_name, created_at from quota_data group by model_name, created_at;
-	//err = DB.Table("quota_data").Where("created_at >= ? and created_at <= ?", startTime, endTime).Find(&quotaDatas).Error
-	err = DB.Table("quota_data").Select("model_name, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens, created_at").Where("created_at >= ? and created_at <= ?", startTime, endTime).Group("model_name, created_at").Find(&quotaDatas).Error
-	return quotaDatas, err
+	var legacyRows []*ScopedQuotaData
+	err = DB.Table("quota_data").
+		Select("model_name, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
+		Where("created_at >= ? and created_at <= ?", startTime, endTime).
+		Group("model_name, created_at").
+		Find(&legacyRows).Error
+	if err != nil {
+		return nil, err
+	}
+	var scopedRows []*ScopedQuotaData
+	err = DB.Model(&ScopedQuotaData{}).
+		Select("model_name, model_scope, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
+		Where("created_at >= ? and created_at <= ?", startTime, endTime).
+		Group("model_name, model_scope, created_at").
+		Find(&scopedRows).Error
+	if err != nil {
+		return nil, err
+	}
+	rows := append(quotaDataRows(legacyRows), quotaDataRows(scopedRows)...)
+	return sanitizeSelfQuotaData(rows, true), nil
 }

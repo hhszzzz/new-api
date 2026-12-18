@@ -24,13 +24,17 @@ import { describe, expect, it, vi } from 'vitest'
 import { RiskAcknowledgementDialog } from '@/components/risk-acknowledgement-dialog'
 
 const requiredTextParts = [
-  { type: 'input', text: '我已阅读并理解上述合规提醒' },
-  { type: 'static', text: '，' },
-  { type: 'input', text: '确认相关法律风险' },
-  { type: 'static', text: '，并' },
-  { type: 'input', text: '确认承担因部署' },
-  { type: 'static', text: '、' },
-  { type: 'input', text: '运营和收费行为产生的法律责任' },
+  { id: 'read-compliance', type: 'input', text: '我已阅读并理解上述合规提醒' },
+  { id: 'comma-after-compliance', type: 'static', text: '，' },
+  { id: 'accept-risks', type: 'input', text: '确认相关法律风险' },
+  { id: 'and-confirm', type: 'static', text: '，并' },
+  { id: 'accept-deployment', type: 'input', text: '确认承担因部署' },
+  { id: 'list-separator', type: 'static', text: '、' },
+  {
+    id: 'accept-operation',
+    type: 'input',
+    text: '运营和收费行为产生的法律责任',
+  },
 ] satisfies ComponentProps<
   typeof RiskAcknowledgementDialog
 >['requiredTextParts']

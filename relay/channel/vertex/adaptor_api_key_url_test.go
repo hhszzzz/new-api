@@ -3,8 +3,8 @@ package vertex
 import (
 	"testing"
 
+	hostdto "github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -45,8 +45,8 @@ func TestGetRequestURLWithAPIKey(t *testing.T) {
 					ApiVersion:        tt.region,
 					ApiKey:            "test-key",
 					UpstreamModelName: "gemini-4-argon",
-					ChannelOtherSettings: dto.ChannelOtherSettings{
-						VertexKeyType:   dto.VertexKeyTypeAPIKey,
+					ChannelOtherSettings: hostdto.ChannelOtherSettings{
+						VertexKeyType:   hostdto.VertexKeyTypeAPIKey,
 						VertexProjectID: tt.projectID,
 					},
 				},

@@ -9,6 +9,7 @@ import (
 	geminichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/gemini_chat"
 	oaichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_chat"
 	oairesponses "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_responses"
+	sharedbridge "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/bridge"
 )
 
 type ClaudeResponseInfo = claudemessages.ClaudeResponseInfo
@@ -41,6 +42,10 @@ func ResponseOpenAI2Claude(openAIResponse *dto.OpenAITextResponse, info convmeta
 
 func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamResponse, info convmeta.Meta) []*dto.ClaudeResponse {
 	return oaichat.StreamResponseOpenAI2Claude(openAIResponse, info)
+}
+
+func ClaudeUsageFromOpenAIUsage(usage *dto.Usage) *dto.ClaudeUsage {
+	return oaichat.ClaudeUsageFromOpenAIUsage(usage)
 }
 
 func StopReasonClaudeToOpenAI(reason string) string {
@@ -149,6 +154,14 @@ func ChatCompletionsResponseToResponsesResponse(resp *dto.OpenAITextResponse, id
 	return oaichat.ChatCompletionsResponseToResponsesResponse(resp, id)
 }
 
+func chatCompletionsResponseToResponsesResponseWithToolState(resp *dto.OpenAITextResponse, id string, state *sharedbridge.ToolState) (*dto.OpenAIResponsesResponse, *dto.Usage, error) {
+	return oaichat.ChatCompletionsResponseToResponsesResponseWithToolState(resp, id, state)
+}
+
+func chatCompletionsResponseToResponsesResponseWithBridgeState(resp *dto.OpenAITextResponse, id string, toolState *sharedbridge.ToolState, outputState *sharedbridge.ResponseOutputState) (*dto.OpenAIResponsesResponse, *dto.Usage, error) {
+	return oaichat.ChatCompletionsResponseToResponsesResponseWithBridgeState(resp, id, toolState, outputState)
+}
+
 func ResponsesStatusFromChatFinishReason(finishReason string) (string, *dto.IncompleteDetails) {
 	return oaichat.ResponsesStatusFromChatFinishReason(finishReason)
 }
@@ -167,6 +180,10 @@ func ChatCompletionsStreamChunkToResponsesEvents(chunk *dto.ChatCompletionsStrea
 
 func FinalizeChatCompletionsStreamToResponses(state *ChatToResponsesStreamState) []ChatToResponsesStreamEvent {
 	return oaichat.FinalizeChatCompletionsStreamToResponses(state)
+}
+
+func FinalizeChatCompletionsStreamToResponsesChecked(state *ChatToResponsesStreamState) ([]ChatToResponsesStreamEvent, error) {
+	return oaichat.FinalizeChatCompletionsStreamToResponsesChecked(state)
 }
 
 func ResponsesFinishReasonFromStatus(resp *dto.OpenAIResponsesResponse) (string, bool) {
@@ -203,6 +220,10 @@ func ResponsesStreamEventToChatChunks(event *dto.ResponsesStreamResponse, state 
 
 func FinalizeResponsesToChatStream(state *ResponsesToChatStreamState) []dto.ChatCompletionsStreamResponse {
 	return oairesponses.FinalizeResponsesToChatStream(state)
+}
+
+func FinalizeResponsesToChatStreamChecked(state *ResponsesToChatStreamState) ([]dto.ChatCompletionsStreamResponse, error) {
+	return oairesponses.FinalizeResponsesToChatStreamChecked(state)
 }
 
 func NewResponsesBufferedAccumulator() *ResponsesBufferedAccumulator {

@@ -68,7 +68,7 @@ func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
 	require.NotNil(t, info.TieredBillingSnapshot)
 	require.Equal(t, "stream", info.TieredBillingSnapshot.EstimatedTier)
 	require.Equal(t, billing_setting.BillingModeTieredExpr, info.TieredBillingSnapshot.BillingMode)
-	require.Equal(t, common.QuotaPerUnit, info.TieredBillingSnapshot.QuotaPerUnit)
+	require.Equal(t, common.GetQuotaPerUnit(), info.TieredBillingSnapshot.QuotaPerUnit)
 }
 
 func TestFixedPricePreConsumeAndRealtimeRejection(t *testing.T) {
@@ -167,7 +167,9 @@ func TestModelPriceHelperTieredInputPreConsumeMultiplier(t *testing.T) {
 				},
 			}
 
-			operation_setting.GetQuotaSetting().PreConsumeMultiplier = tc.multiplier
+			quotaSetting := operation_setting.GetQuotaSetting()
+			quotaSetting.PreConsumeMultiplier = tc.multiplier
+			quotaSetting.PublishConfig()
 			priceData, err := ModelPriceHelper(ctx, info, tc.prompt, &types.TokenCountMeta{MaxTokens: tc.maxTokens})
 			require.NoError(t, err)
 			assert.Equal(t, tc.expected, priceData.QuotaToPreConsume)
@@ -234,7 +236,7 @@ func TestModelPriceHelperRequestBillingRatiosOnlyApplyToFixedPrice(t *testing.T)
 	modelPrices, err := common.Marshal(map[string]float64{
 		"fixed-image-price":      0.04,
 		"fractional-image-price": 0.0000012,
-		"overflow-image-price":   float64(common.MaxQuota) / common.QuotaPerUnit / 2,
+		"overflow-image-price":   float64(common.MaxQuota) / common.GetQuotaPerUnit() / 2,
 	})
 	require.NoError(t, err)
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(string(modelPrices)))
@@ -774,7 +776,9 @@ func TestInputPreConsumeMultiplierLegacyAndRequestPrices(t *testing.T) {
 		{"image-input-policy", 2.5, 100, 375},
 	} {
 		t.Run(tc.model+"/"+fmt.Sprint(tc.multiplier, "/", tc.prompt), func(t *testing.T) {
-			operation_setting.GetQuotaSetting().PreConsumeMultiplier = tc.multiplier
+			quotaSetting := operation_setting.GetQuotaSetting()
+			quotaSetting.PreConsumeMultiplier = tc.multiplier
+			quotaSetting.PublishConfig()
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			info := &relaycommon.RelayInfo{OriginModelName: tc.model, UserGroup: "default", UsingGroup: "default", BillingRequestInput: &billingexpr.RequestInput{}}
@@ -784,12 +788,54 @@ func TestInputPreConsumeMultiplierLegacyAndRequestPrices(t *testing.T) {
 			if tc.model == "image-input-policy" {
 				reservation := &priceTestReservation{held: price.QuotaToPreConsume}
 				info.Billing = reservation
-				operation_setting.GetQuotaSetting().PreConsumeMultiplier = 10
+				quotaSetting.PreConsumeMultiplier = 10
+				quotaSetting.PublishConfig()
 				require.Nil(t, service.PrepareImageBillingForRequest(ctx, info, 2))
 				assert.Equal(t, 750, reservation.held, "retry must reuse the original fractional multiplier")
 			}
 		})
 	}
+}
+
+func TestImageFixedPriceUsesFrozenQuotaPerUnit(t *testing.T) {
+	previousConfig := config.GlobalConfig.ExportAllConfigs()
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	previousQuotaPerUnit := common.GetQuotaPerUnit()
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(previousConfig))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices))
+		require.NoError(t, common.SetQuotaPerUnit(previousQuotaPerUnit))
+	})
+
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"frozen-image-price":0.01}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"group_ratio_setting.group_ratio": `{"default":1}`,
+	}))
+	require.NoError(t, common.SetQuotaPerUnit(100))
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "frozen-image-price",
+		UserGroup:       "default",
+		UsingGroup:      "default",
+		Request:         &dto.ImageRequest{N: common.GetPointer(uint(1))},
+	}
+
+	priceData, err := ModelPriceHelper(ctx, info, 0, &types.TokenCountMeta{})
+	require.NoError(t, err)
+	require.True(t, priceData.UsePrice)
+	require.Equal(t, 100.0, priceData.QuotaPerUnit)
+	require.Equal(t, 1, priceData.QuotaToPreConsume)
+	require.Equal(t, 1.0, info.ImageQuotaBeforeGroup)
+
+	// A live settings update between estimate and image-count revaluation must
+	// not change this request's price-per-unit snapshot.
+	require.NoError(t, common.SetQuotaPerUnit(10_000))
+	reservation := &priceTestReservation{held: priceData.QuotaToPreConsume}
+	info.Billing = reservation
+	require.Nil(t, service.PrepareImageBillingForRequest(ctx, info, 2))
+	assert.Equal(t, 2, reservation.held)
 }
 
 // priceTestReservation observes the reservation requested before image submission.

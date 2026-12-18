@@ -178,6 +178,33 @@ test('without task plugins the page opens on the first kind that has plugins', a
   expect(screen.getByText('Relay')).toBeInTheDocument()
 })
 
+test('disabling plugin tasks lists custom provider overrides but skips request-only plugins', async () => {
+  const replacement = {
+    ...installed('shadowed', 'Shadowed provider', { provider: true }),
+    source: 'override_over_factory' as const,
+    channel_count: 4,
+    in_flight_count: 2,
+  }
+  const requestOnly = installed('redact-only', 'Redact only', {
+    task: false,
+    transform: true,
+  })
+  const { user } = await renderPluginsPage('/task-plugins', [
+    replacement,
+    requestOnly,
+  ])
+
+  await user.click(screen.getByRole('switch', { name: 'Enable plugins' }))
+
+  const confirmation = await screen.findByRole('alertdialog', {
+    name: 'Turn off plugin tasks and channels?',
+  })
+  expect(confirmation).toHaveTextContent(
+    'Shadowed provider (shadowed): 4 channels, 2 in-flight tasks'
+  )
+  expect(confirmation).not.toHaveTextContent('Redact only')
+})
+
 test('marketplace items are split by the same kinds', async () => {
   const { router, user } = await renderPluginsPage('/task-plugins')
 

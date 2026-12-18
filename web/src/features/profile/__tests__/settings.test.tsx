@@ -342,4 +342,37 @@ describe('notifications a user receives', () => {
     await save(onUpdate)
     expect(sentBody(put)).toMatchObject({ channel_notify_enabled: true })
   })
+
+  it('a user opting out of the leaderboard saves the privacy switch', async () => {
+    const put = mockSave(ROLE.USER, { notify_type: 'email' })
+    const onUpdate = renderNotificationTab(ROLE.USER, { notify_type: 'email' })
+    const privacySwitch = screen.getByRole('switch', {
+      name: 'Hide me from the user leaderboard',
+    })
+    expect(privacySwitch).not.toBeChecked()
+    fireEvent.click(privacySwitch)
+    await save(onUpdate)
+    expect(sentBody(put)).toMatchObject({ hide_from_rankings: true })
+  })
+
+  it('saving other settings keeps an existing leaderboard privacy choice', async () => {
+    const setting = { notify_type: 'email', hide_from_rankings: true }
+    const put = mockSave(ROLE.USER, setting)
+    const onUpdate = renderNotificationTab(ROLE.USER, setting)
+    await save(onUpdate)
+    expect(sentBody(put)).toMatchObject({ hide_from_rankings: true })
+  })
+
+  it('a user can opt back into the user leaderboard', async () => {
+    const setting = { notify_type: 'email', hide_from_rankings: true }
+    const put = mockSave(ROLE.USER, setting)
+    const onUpdate = renderNotificationTab(ROLE.USER, setting)
+    fireEvent.click(
+      screen.getByRole('switch', {
+        name: 'Hide me from the user leaderboard',
+      })
+    )
+    await save(onUpdate)
+    expect(sentBody(put)).toMatchObject({ hide_from_rankings: false })
+  })
 })

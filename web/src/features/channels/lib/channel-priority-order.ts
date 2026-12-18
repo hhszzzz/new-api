@@ -17,12 +17,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { Channel } from '../types'
+import { isChannelAggregateRow } from './channel-utils'
 
 export type PriorityPosition = 'before' | 'after' | 'same'
 export type PriorityDrop = {
   id: number
   target_id: number
   position: PriorityPosition
+  aggregate_id?: number
+  target_aggregate_id?: number
 }
 export type PriorityChange = {
   id: number
@@ -38,6 +41,32 @@ export type PriorityMove = Partial<PriorityDrop> & {
   revision: string
   preview?: boolean
   restore?: PriorityChange[]
+}
+
+export function createPriorityDrop(
+  channels: Channel[],
+  id: number,
+  targetId: number,
+  position: PriorityPosition
+): PriorityDrop {
+  const drop: PriorityDrop = { id, target_id: targetId, position }
+  const moving = channels.find((channel) => channel.id === id)
+  const target = channels.find((channel) => channel.id === targetId)
+  if (
+    moving &&
+    isChannelAggregateRow(moving) &&
+    typeof moving.aggregate_id === 'number'
+  ) {
+    drop.aggregate_id = moving.aggregate_id
+  }
+  if (
+    target &&
+    isChannelAggregateRow(target) &&
+    typeof target.aggregate_id === 'number'
+  ) {
+    drop.target_aggregate_id = target.aggregate_id
+  }
+  return drop
 }
 
 /** Positions are canonical (descending priority), independent of the view. */
@@ -75,10 +104,23 @@ export function applyPriorityPreview(
     order.items.map((item) => [item.id, item.priority])
   )
   return channels
-    .map((channel) => ({
-      ...channel,
-      priority: priorities.get(channel.id) ?? 0,
-    }))
+    .map((channel) => {
+      if (isChannelAggregateRow(channel)) {
+        const childPriorities = (channel.children ?? []).map(
+          (child) => priorities.get(child.id) ?? child.priority ?? 0
+        )
+        const firstPriority = childPriorities[0] ?? 0
+        return {
+          ...channel,
+          priority: childPriorities.every(
+            (priority) => priority === firstPriority
+          )
+            ? firstPriority
+            : null,
+        }
+      }
+      return { ...channel, priority: priorities.get(channel.id) ?? 0 }
+    })
     .sort(
       (a, b) =>
         ((a.priority ?? 0) - (b.priority ?? 0)) * (desc ? -1 : 1) || b.id - a.id

@@ -17,6 +17,10 @@ func ClaudeMessagesRequestToOpenAIChat(claudeRequest dto.ClaudeRequest, info con
 	return convertCompatRequest[dto.GeneralOpenAIRequest](context.Background(), info, types.RelayFormatOpenAI, &claudeRequest)
 }
 
+func ClaudeMessagesRequestToOpenAIChatWithContext(c context.Context, claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
+	return convertCompatRequest[dto.GeneralOpenAIRequest](c, info, types.RelayFormatOpenAI, &claudeRequest)
+}
+
 func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, textRequest dto.GeneralOpenAIRequest) (*dto.ClaudeRequest, error) {
 	return convertCompatRequest[dto.ClaudeRequest](c, info, types.RelayFormatClaude, &textRequest)
 }
@@ -55,6 +59,10 @@ func ApplyClaudeThinkingModel(claudeRequest *dto.ClaudeRequest, info convmeta.Me
 		recorder.RecordConversionDiagnostics(ctx, collector.Diagnostics())
 	}
 	return err
+}
+
+func RecordGeminiReasoningEffort(geminiRequest *dto.GeminiChatRequest, info convmeta.Meta) {
+	sharedgemini.RecordReasoningEffort(geminiRequest, info)
 }
 
 func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*dto.OpenAIResponsesRequest, error) {

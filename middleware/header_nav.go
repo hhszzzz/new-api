@@ -1,11 +1,11 @@
 package middleware
 
 import (
-	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/gin-gonic/gin"
 )
 
@@ -13,6 +13,11 @@ type headerNavAccess struct {
 	Enabled     bool
 	RequireAuth bool
 }
+
+const (
+	HeaderNavModuleModelStatus = "modelStatus"
+	HeaderNavModuleModelRadar  = "modelRadar"
+)
 
 func getHeaderNavAccess(module string) headerNavAccess {
 	fallback := headerNavAccess{
@@ -33,7 +38,20 @@ func getHeaderNavAccess(module string) headerNavAccess {
 		return fallback
 	}
 
+	if module == HeaderNavModuleModelStatus {
+		pricingAccess := parseHeaderNavAccess(parsed["pricing"], fallback)
+		return parseHeaderNavAccess(parsed[module], pricingAccess)
+	}
+	if module == HeaderNavModuleModelRadar {
+		modelStatusAccess := getModelStatusHeaderNavAccess(parsed, fallback)
+		return parseHeaderNavAccess(parsed[module], modelStatusAccess)
+	}
 	return parseHeaderNavAccess(parsed[module], fallback)
+}
+
+func getModelStatusHeaderNavAccess(parsed map[string]any, fallback headerNavAccess) headerNavAccess {
+	pricingAccess := parseHeaderNavAccess(parsed["pricing"], fallback)
+	return parseHeaderNavAccess(parsed[HeaderNavModuleModelStatus], pricingAccess)
 }
 
 func parseHeaderNavAccess(raw any, fallback headerNavAccess) headerNavAccess {
@@ -112,7 +130,7 @@ func HeaderNavModuleAuth(module string) gin.HandlerFunc {
 			}
 			c.JSON(http.StatusForbidden, gin.H{
 				"success": false,
-				"message": fmt.Sprintf("%s is disabled", module),
+				"message": i18n.T(c, i18n.MsgFeatureDisabled),
 			})
 			c.Abort()
 			return

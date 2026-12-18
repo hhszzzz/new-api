@@ -184,6 +184,17 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 	return db, common.DatabaseTypeSQLite, err
 }
 
+// OpenConfigurationDatabase opens the primary database without migrations,
+// option loading, setup writes, or background workers. Migration preflight and
+// rollback must remain usable even when application startup is blocked.
+func OpenConfigurationDatabase() (*gorm.DB, error) {
+	if path := os.Getenv("SQLITE_PATH"); path != "" {
+		common.SQLitePath = path
+	}
+	db, _, err := chooseDB("SQL_DSN", false)
+	return db, err
+}
+
 func InitDB() (err error) {
 	db, dbType, err := chooseDB("SQL_DSN", false)
 	if err == nil {
@@ -341,9 +352,20 @@ func migrateDB() error {
 	}
 
 	err := DB.AutoMigrate(
+		&Group{},
+		&GroupNameHistory{},
+		&ChannelAggregate{},
 		&Channel{},
 		&Token{},
 		&User{},
+		&UserGroupMembership{},
+		&UserModelPermission{},
+		&UserModelBlock{},
+		&UserModelRoute{},
+		&UserModelRouteGroup{},
+		&UserModelRouteExecutionGroup{},
+		&UserModelRouteChannel{},
+		&UserModelRouteAggregate{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},
@@ -351,11 +373,13 @@ func migrateDB() error {
 		&Option{},
 		&LoginEncryptionKey{},
 		&Redemption{},
+		&RedemptionBatch{},
 		&Ability{},
 		&Log{},
 		&Midjourney{},
 		&TopUp{},
 		&QuotaData{},
+		&ScopedQuotaData{},
 		&Task{},
 		&TaskPlugin{},
 		&Model{},
@@ -371,14 +395,35 @@ func migrateDB() error {
 		&CustomOAuthProvider{},
 		&UserOAuthBinding{},
 		&PerfMetric{},
+		&PerfMetricInstance{},
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
+		&PromptAudit{},
+		&PromptAuditContent{},
+		&PromptAuditImportedContent{},
+		&PromptAuditArchive{},
+		&PromptAuditArchiveImport{},
+		&PromptAuditImportedRecord{},
+		&PromptAuditStorageState{},
+		&DistributionRiskEvent{},
+		&DistributionRiskHold{},
+		&PromptWordlist{},
+		&ModelRadarSnapshot{},
+		&ModelLabCase{},
+		&ModelLabRun{},
+		&ModelLabResult{},
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := MigratePromptAuditStorage(DB); err != nil {
+		return err
+	}
+	if err := MigrateRedemptionCodeMetadata(); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
@@ -387,7 +432,13 @@ func migrateDB() error {
 	if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
 		return fmt.Errorf("initialize legacy access token deadline: %w", err)
 	}
+	if err := InitializeUserPolicies(); err != nil {
+		return err
+	}
 	if err := InitializeExternalIdentityClaims(); err != nil {
+		return err
+	}
+	if err := MigratePromptAuditDefaults(); err != nil {
 		return err
 	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
@@ -523,6 +574,7 @@ func ensureSubscriptionPlanTableSQLite() error {
 ` + "`custom_seconds`" + ` bigint NOT NULL DEFAULT 0,
 ` + "`enabled`" + ` numeric DEFAULT 1,
 ` + "`sort_order`" + ` integer DEFAULT 0,
+` + "`purchasable`" + ` numeric DEFAULT 1,
 ` + "`allow_balance_pay`" + ` numeric DEFAULT 1,
 ` + "`allow_wallet_overflow`" + ` numeric DEFAULT 1,
 ` + "`stripe_price_id`" + ` varchar(128) DEFAULT '',
@@ -534,6 +586,8 @@ func ensureSubscriptionPlanTableSQLite() error {
 ` + "`total_amount`" + ` bigint NOT NULL DEFAULT 0,
 ` + "`quota_reset_period`" + ` varchar(16) DEFAULT 'never',
 ` + "`quota_reset_custom_seconds`" + ` bigint DEFAULT 0,
+` + "`quota_5h_amount`" + ` bigint NOT NULL DEFAULT 0,
+` + "`quota_weekly_amount`" + ` bigint NOT NULL DEFAULT 0,
 ` + "`created_at`" + ` bigint,
 ` + "`updated_at`" + ` bigint,
 PRIMARY KEY (` + "`id`" + `)
@@ -560,6 +614,7 @@ PRIMARY KEY (` + "`id`" + `)
 		{Name: "custom_seconds", DDL: "`custom_seconds` bigint NOT NULL DEFAULT 0"},
 		{Name: "enabled", DDL: "`enabled` numeric DEFAULT 1"},
 		{Name: "sort_order", DDL: "`sort_order` integer DEFAULT 0"},
+		{Name: "purchasable", DDL: "`purchasable` numeric DEFAULT 1"},
 		{Name: "allow_balance_pay", DDL: "`allow_balance_pay` numeric DEFAULT 1"},
 		{Name: "allow_wallet_overflow", DDL: "`allow_wallet_overflow` numeric DEFAULT 1"},
 		{Name: "stripe_price_id", DDL: "`stripe_price_id` varchar(128) DEFAULT ''"},
@@ -571,6 +626,8 @@ PRIMARY KEY (` + "`id`" + `)
 		{Name: "total_amount", DDL: "`total_amount` bigint NOT NULL DEFAULT 0"},
 		{Name: "quota_reset_period", DDL: "`quota_reset_period` varchar(16) DEFAULT 'never'"},
 		{Name: "quota_reset_custom_seconds", DDL: "`quota_reset_custom_seconds` bigint DEFAULT 0"},
+		{Name: "quota_5h_amount", DDL: "`quota_5h_amount` bigint NOT NULL DEFAULT 0"},
+		{Name: "quota_weekly_amount", DDL: "`quota_weekly_amount` bigint NOT NULL DEFAULT 0"},
 		{Name: "created_at", DDL: "`created_at` bigint"},
 		{Name: "updated_at", DDL: "`updated_at` bigint"},
 	}

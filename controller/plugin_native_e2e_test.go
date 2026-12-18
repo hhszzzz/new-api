@@ -21,7 +21,6 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -197,7 +196,7 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 	require.False(t, submitContext.IsAborted(), submitRecorder.Body.String())
 	require.Equal(t, "kling-v3", submitContext.GetString("resolved_task_model"))
 	require.Equal(t, "text_to_video", submitContext.GetString("task_action"))
-	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "kling-v3"))
+	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "kling-v3", true))
 
 	billing := &nativeRouteBilling{userID: 7}
 	relayInfo := &relaycommon.RelayInfo{
@@ -400,7 +399,7 @@ func TestDoubaoRelayedImageStreamSettlement(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyUserQuota, 1_000_000)
 			middleware.PrepareTaskPluginRoute()(c)
 			require.False(t, c.IsAborted(), recorder.Body.String())
-			require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channel, seedream))
+			require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channel, seedream, true))
 			billing := &nativeRouteBilling{userID: 7}
 			if tc.prompt == "reserve_fails" {
 				billing.reserveErr = errors.New("token quota is not enough")
@@ -495,7 +494,7 @@ export function egress(ctx, req) {
 		t.Cleanup(func() { _ = pluginruntime.DefaultRegistry.Unregister(plugin.Meta.Key) })
 	}
 	channel := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "rp-video", Key: "sk-test", BaseURL: &upstream.URL, Status: common.ChannelStatusEnabled, Models: "rp-video-1", Group: "default"}
-	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "rp-video"})
+	channel.SetSetting(taskdto.ChannelSettings{TaskPluginKey: "rp-video"})
 	require.NoError(t, database.Create(&channel).Error)
 
 	submit := func(instances, taskID string) (*httptest.ResponseRecorder, *reservingBilling, *taskdto.TaskError) {
@@ -513,7 +512,7 @@ export function egress(ctx, req) {
 		common.SetContextKey(c, constant.ContextKeyUserQuota, 1_000_000)
 		middleware.PrepareTaskPluginSubmit()(c)
 		require.False(t, c.IsAborted(), recorder.Body.String())
-		require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channel, "rp-video-1"))
+		require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channel, "rp-video-1", false))
 		billing := &reservingBilling{nativeRouteBilling{userID: 7}}
 		relayInfo := &relaycommon.RelayInfo{
 			UserId: 7, UserGroup: "default", UsingGroup: "default", UserQuota: 1_000_000, TokenGroup: "default",
@@ -564,7 +563,7 @@ export function egress(ctx, req) {
 	require.NoError(t, database.Where("task_id = ?", "task_rp_redacted").First(&task).Error)
 	assert.JSONEq(t, `{"prompt":"mail [email] a cat"}`, string(task.Data))
 	consumeLog := lastLog(model.LogTypeConsume)
-	assert.JSONEq(t, `[{"plugin":"rp-task","name":{"en":"Task"},"stage":"ingress","changes":[{"op":"replace","path":"prompt","value":"mail [email] a cat"}]}]`, gjson.Get(consumeLog.Other, "request_plugins").Raw)
+	assert.JSONEq(t, `[{"plugin":"rp-task","name":{"en":"Task"},"stage":"ingress","changes":[{"op":"replace","path":"prompt","type":"string","length":18}]}]`, gjson.Get(consumeLog.Other, "request_plugins").Raw)
 	assert.Equal(t, "redact", gjson.Get(consumeLog.Other, "admin_info.request_plugins.0.instance").Str)
 	assert.NotContains(t, consumeLog.Other, "a@b.c")
 	charged := 1_000_000 - quota()
@@ -643,7 +642,7 @@ export function ingress(ctx, req) {
 	common.SetContextKey(c, constant.ContextKeyUserQuota, 1_000_000)
 	middleware.PrepareTaskPluginRoute()(c)
 	require.False(t, c.IsAborted(), recorder.Body.String())
-	require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channel, "kling-v3"))
+	require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channel, "kling-v3", false))
 	relayInfo := &relaycommon.RelayInfo{
 		UserId: 7, UserGroup: "default", UsingGroup: "default", UserQuota: 1_000_000, TokenGroup: "default",
 		OriginModelName: "kling-v3", Billing: &nativeRouteBilling{userID: 7},

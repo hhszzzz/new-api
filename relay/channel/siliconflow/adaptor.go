@@ -3,6 +3,7 @@ package siliconflow
 import (
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
 
@@ -12,8 +13,6 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
-
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
@@ -58,6 +57,17 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 			sfRequest.BatchSize = lo.FromPtr(request.N)
 		}
 	}
+	if sfRequest.BatchSize > 1 {
+		return nil, hosttypes.NewErrorWithStatusCode(
+			errors.New("siliconflow image generation supports one image per request"),
+			hosttypes.ErrorCodeInvalidRequest,
+			http.StatusBadRequest,
+			hosttypes.ErrOptionWithSkipRetry(),
+		)
+	}
+	// SiliconFlow removed batch_size from /v1/images/generations. Keep the
+	// input for compatibility checks above, but do not send the field upstream.
+	sfRequest.BatchSize = 0
 
 	return sfRequest, nil
 }
@@ -67,9 +77,21 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 func (a *Adaptor) OutboundImageCount(body []byte) (*uint, error) {
 	var request struct {
 		BatchSize *uint `json:"batch_size"`
+		N         *uint `json:"n"`
 	}
 	err := common.Unmarshal(body, &request)
-	return request.BatchSize, err
+	if err != nil {
+		return nil, err
+	}
+	for _, count := range []*uint{request.BatchSize, request.N} {
+		if count != nil && *count > 1 {
+			return nil, errors.New("siliconflow image generation supports one image per request")
+		}
+		if count != nil {
+			return count, nil
+		}
+	}
+	return common.GetPointer(uint(1)), nil
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
@@ -107,7 +129,7 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	return nil, errors.New("not implemented")
 }
 
-func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
+func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*channel.TransportResult, error) {
 	adaptor := openai.Adaptor{}
 	return adaptor.DoRequest(c, info, requestBody)
 }
@@ -120,7 +142,7 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 	return request, nil
 }
 
-func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
+func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage dto.UsageResult, err *hosttypes.NewAPIError) {
 	switch info.RelayMode {
 	case constant.RelayModeRerank:
 		usage, err = siliconflowRerankHandler(c, info, resp)

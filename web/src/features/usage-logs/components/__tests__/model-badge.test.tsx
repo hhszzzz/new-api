@@ -324,6 +324,7 @@ it('opens the mismatch evidence with the keyboard and shows all three models', a
   render(
     <ModelBadge
       modelName='requested-model'
+      actualModel='mapped-model'
       responseModel={{
         requested_model: 'requested-model',
         upstream_model: 'mapped-model',
@@ -331,13 +332,15 @@ it('opens the mismatch evidence with the keyboard and shows all three models', a
       }}
     />
   )
-  expect(screen.getByText(`Response model: ${returned}`)).toBeVisible()
+  expect(screen.queryByText(`Response model: ${returned}`)).toBeNull()
   await user.tab()
-  expect(
-    screen.getByRole('button', {
-      name: `Model: requested-model, Response model: ${returned}`,
-    })
-  ).toHaveFocus()
+  const trigger = screen.getByRole('button', {
+    name: `Model: requested-model, Response model: ${returned}`,
+  })
+  expect(trigger).toHaveFocus()
+  const warning = trigger.querySelector('[data-response-model-warning]')
+  expect(warning).toHaveAttribute('title', `Response model: ${returned}`)
+  expect(warning?.previousElementSibling?.tagName).toBe('svg')
   await user.keyboard('{Enter}')
   expect(await screen.findByText(returned)).toBeVisible()
   expect(screen.getByText('mapped-model')).toBeVisible()
@@ -345,36 +348,84 @@ it('opens the mismatch evidence with the keyboard and shows all three models', a
   expect(screen.getByText('Upstream Model')).toBeVisible()
   expect(screen.getByText('Response Model')).toBeVisible()
   expect(
-    screen.getByText(/this warning alone does not prove model substitution/)
-  ).toBeVisible()
+    screen.queryByText(/this warning alone does not prove model substitution/)
+  ).not.toBeInTheDocument()
+  const popover = screen
+    .getByText('Request Model')
+    .closest('[data-slot="popover-content"]')
+  expect(popover).toHaveClass('w-max', 'max-w-[calc(100vw-2rem)]')
+  expect(popover).not.toHaveClass('min-w-72')
+  expect(popover).not.toHaveClass('w-96')
 })
 
-it.each([false, true])(
-  'copies the model without opening details when there is no mapping or difference (response observed: %s)',
-  async (observed) => {
-    const user = userEvent.setup()
-    const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
-    render(
-      <ModelBadge
-        modelName='requested-model'
-        responseModel={
-          observed
-            ? {
-                requested_model: 'requested-model',
-                upstream_model: 'requested-model',
-                returned_model: 'requested-model',
-              }
-            : undefined
-        }
-      />
-    )
-    expect(screen.queryByRole('button')).not.toBeInTheDocument()
-    await user.click(screen.getByText('requested-model'))
-    expect(copy).toHaveBeenCalledWith('requested-model')
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-    expect(screen.queryByText('Response Model')).not.toBeInTheDocument()
+it('keeps long request, upstream and response models aligned without hard character breaks', async () => {
+  const user = userEvent.setup()
+  const requested = 'deepseek-v4.1-flash'
+  const upstream = 'deepseek/deepseek-v4.1-flash'
+  render(
+    <ModelBadge
+      modelName={requested}
+      actualModel={upstream}
+      responseModel={{
+        requested_model: requested,
+        upstream_model: upstream,
+        returned_model: upstream,
+      }}
+    />
+  )
+
+  await user.click(screen.getByRole('button', { name: `Model: ${requested}` }))
+
+  const grid = screen
+    .getByText('Request Model')
+    .closest('[data-slot="response-model-grid"]')
+  expect(grid).toHaveClass(
+    'grid-cols-[max-content_minmax(0,1fr)]',
+    'sm:grid-cols-[max-content_max-content]',
+    'gap-x-3'
+  )
+  for (const label of ['Request Model', 'Upstream Model', 'Response Model']) {
+    expect(screen.getByText(label)).toHaveClass('whitespace-nowrap')
   }
-)
+  for (const value of screen.getAllByText(upstream)) {
+    expect(value).toHaveClass(
+      'max-w-80',
+      'break-words',
+      '[overflow-wrap:anywhere]'
+    )
+    expect(value).not.toHaveClass('break-all')
+  }
+})
+
+it('copies the model without opening details when no response model was observed', async () => {
+  const user = userEvent.setup()
+  const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+  render(<ModelBadge modelName='requested-model' />)
+  expect(screen.queryByRole('button')).not.toBeInTheDocument()
+  await user.click(screen.getByText('requested-model'))
+  expect(copy).toHaveBeenCalledWith('requested-model')
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  expect(screen.queryByText('Response Model')).not.toBeInTheDocument()
+})
+
+it('keeps an unchanged observed response model available in the popover', async () => {
+  const user = userEvent.setup()
+  render(
+    <ModelBadge
+      modelName='requested-model'
+      responseModel={{
+        requested_model: 'requested-model',
+        upstream_model: 'requested-model',
+        returned_model: 'requested-model',
+      }}
+    />
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Model: requested-model' })
+  )
+  expect(await screen.findByText('Response Model')).toBeVisible()
+  expect(screen.queryByText(/^Response model:/)).not.toBeInTheDocument()
+})
 
 it('keeps mapped model details available when the response matches the upstream model', async () => {
   const user = userEvent.setup()
@@ -400,8 +451,6 @@ it.each([
   'REQUESTED-MODEL',
   'mapped-model-2026-09-17',
   'MAPPED-MODEL',
-  'deepseek/requested-model',
-  'accounts/vendor/models/MAPPED-MODEL',
 ])(
   'keeps the compatible response %s in the popover without a list annotation',
   async (returned) => {
@@ -428,5 +477,33 @@ it.each([
     expect(
       screen.queryByText(/this warning alone does not prove model substitution/)
     ).not.toBeInTheDocument()
+  }
+)
+
+// A different provider path is a different model even when the base name
+// matches: the same base name can be served by a quantized or otherwise
+// distinct deployment behind another namespace.
+it.each(['deepseek/requested-model', 'accounts/vendor/models/MAPPED-MODEL'])(
+  'annotates the response %s behind another provider path as a mismatch',
+  async (returned) => {
+    const user = userEvent.setup()
+    render(
+      <ModelBadge
+        modelName='requested-model'
+        responseModel={{
+          requested_model: 'requested-model',
+          upstream_model: 'mapped-model',
+          returned_model: returned,
+        }}
+      />
+    )
+    const trigger = screen.getByRole('button', {
+      name: `Model: requested-model, Response model: ${returned}`,
+    })
+    const warning = trigger.querySelector('[data-response-model-warning]')
+    expect(warning).toHaveAttribute('title', `Response model: ${returned}`)
+    await user.click(trigger)
+    expect(await screen.findByText(returned)).toBeVisible()
+    expect(screen.getByText(`Response model: ${returned}`)).toBeVisible()
   }
 )

@@ -19,33 +19,34 @@ For commercial licensing, please contact support@quantumnous.com
 import type { ColumnDef } from '@tanstack/react-table'
 import { useTranslation } from 'react-i18next'
 
-import {
-  BadgeCell,
-  BadgeListCell,
-  DataTableColumnHeader,
-} from '@/components/data-table'
-import { GroupBadge } from '@/components/group-badge'
+import { BadgeCell, DataTableColumnHeader } from '@/components/data-table'
 import { StatusBadge } from '@/components/status-badge'
+import { Button } from '@/components/ui/button'
 import { getLobeIcon } from '@/lib/lobe-icon'
+import { resolveProviderIconKey } from '@/lib/provider-icon'
 
-import { parseTags } from '../lib/filters'
 import type { PricingModel } from '../types'
 import { CachedPriceCell } from './cached-price-cell'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
+import { ModelPerfBadge, type ModelPerfBadgeData } from './model-perf-badge'
 import { ModelPriceCell, type ModelPriceCellOptions } from './model-price-cell'
 
 // ----------------------------------------------------------------------------
 // Pricing Table Columns
 // ----------------------------------------------------------------------------
 
-export type PricingColumnsOptions = ModelPriceCellOptions
+export type PricingColumnsOptions = ModelPriceCellOptions & {
+  onModelClick?: (modelName: string) => void
+  perfByModel?: ReadonlyMap<string, ModelPerfBadgeData>
+  onOpenPerformance?: (modelName: string) => void
+}
 
 export function usePricingColumns(
   options: PricingColumnsOptions = {}
 ): ColumnDef<PricingModel>[] {
   const { t } = useTranslation()
 
-  return [
+  const columns: ColumnDef<PricingModel>[] = [
     // Model column
     {
       accessorKey: 'model_name',
@@ -55,13 +56,19 @@ export function usePricingColumns(
       ),
       cell: ({ row }) => {
         const model = row.original
-        const modelIconKey = model.icon || model.vendor_icon
+        const modelIconKey = resolveProviderIconKey(
+          model.vendor_icon,
+          model.icon
+        )
         const modelIcon = modelIconKey ? getLobeIcon(modelIconKey, 14) : null
 
         return (
-          <div className='flex max-w-full min-w-0 items-center gap-2'>
+          <div className='flex max-w-[240px] min-w-0 items-center gap-2'>
             {modelIcon}
-            <span className='truncate font-mono text-sm font-medium'>
+            <span
+              title={model.model_name}
+              className='truncate font-mono text-sm font-medium'
+            >
               {model.model_name}
             </span>
           </div>
@@ -71,6 +78,25 @@ export function usePricingColumns(
     },
 
     // Type column
+    {
+      id: 'health',
+      meta: { label: t('Status') },
+      header: t('Status'),
+      minSize: 310,
+      size: 340,
+      enableSorting: false,
+      cell: ({ row }) => (
+        <ModelPerfBadge
+          className='min-w-[295px]'
+          perf={options.perfByModel?.get(row.original.model_name)}
+          onOpenPerformance={
+            options.onOpenPerformance
+              ? () => options.onOpenPerformance?.(row.original.model_name)
+              : undefined
+          }
+        />
+      ),
+    },
     {
       accessorKey: 'quota_type',
       header: t('Type'),
@@ -131,74 +157,31 @@ export function usePricingColumns(
         )
       },
       size: 130,
-      enableSorting: false,
-    },
-
-    // Tags column
-    {
-      accessorKey: 'tags',
-      header: t('Tags'),
-      cell: ({ row }) => {
-        const tags = parseTags(row.original.tags)
-        return (
-          <BadgeListCell
-            items={tags.map((tag) => (
-              <StatusBadge
-                key={tag}
-                label={tag}
-                autoColor={tag}
-                size='sm'
-                copyable={false}
-              />
-            ))}
-          />
-        )
-      },
-      size: 140,
-      enableSorting: false,
-    },
-
-    // Endpoints column
-    {
-      accessorKey: 'supported_endpoint_types',
-      header: t('Endpoints'),
-      cell: ({ row }) => {
-        const endpoints = row.original.supported_endpoint_types || []
-        return (
-          <BadgeListCell
-            items={endpoints.map((ep) => (
-              <StatusBadge
-                key={ep}
-                label={ep}
-                autoColor={ep}
-                size='sm'
-                copyable={false}
-              />
-            ))}
-          />
-        )
-      },
-      size: 130,
-      enableSorting: false,
-    },
-
-    // Enable Groups column
-    {
-      accessorKey: 'enable_groups',
-      header: t('Groups'),
-      cell: ({ row }) => {
-        const groups = row.original.enable_groups || []
-        return (
-          <BadgeListCell
-            items={groups.map((group) => (
-              <GroupBadge key={group} group={group} size='sm' />
-            ))}
-            tooltipClassName='max-w-[280px] p-2'
-          />
-        )
-      },
-      size: 130,
-      enableSorting: false,
     },
   ]
+
+  if (options.onModelClick) {
+    columns.push({
+      id: 'actions',
+      header: t('Actions'),
+      cell: ({ row }) => (
+        <Button
+          type='button'
+          variant='ghost'
+          size='sm'
+          aria-label={`${t('View details')}: ${row.original.model_name}`}
+          onClick={(event) => {
+            event.stopPropagation()
+            options.onModelClick?.(row.original.model_name)
+          }}
+        >
+          {t('Details')}
+        </Button>
+      ),
+      size: 90,
+      enableSorting: false,
+    })
+  }
+
+  return columns
 }

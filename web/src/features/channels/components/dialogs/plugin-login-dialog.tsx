@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { AlertCircle } from 'lucide-react'
-import type { ReactNode } from 'react'
+import { useCallback, useRef, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -30,8 +30,13 @@ import {
 } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
+import {
+  SecureVerificationDialog,
+  useSecureVerification,
+} from '@/features/auth/secure-verification'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
+import { localizedPluginName } from '@/features/task-plugins/lib/plugin-name'
 import { resolveLocalizedText } from '@/lib/localized-text'
 import { getServerErrorMessage } from '@/lib/server-error-message'
 
@@ -60,18 +65,27 @@ type PluginLoginDialogProps = {
 
 export function PluginLoginDialog(props: PluginLoginDialogProps) {
   const { t, i18n } = useTranslation()
+  const verification = useSecureVerification()
+  const contentRef = useRef<HTMLDivElement>(null)
+  const onOpenChange = props.onOpenChange
+  const closeDialog = useCallback(() => onOpenChange(false), [onOpenChange])
   const login = usePluginLogin({
     channelId: props.channelId,
     keyIndex: props.keyIndex,
     add: props.add,
     onDone: props.onDone,
+    onCancel: closeDialog,
+    requestVerification: verification.requestVerification,
   })
   const ended = login.state.ended
   // A login the server ended keeps only its error and Start again on screen.
   const step = ended ? null : login.state.step
   const busy = login.state.status === 'busy'
   const failed = login.state.status === 'failed'
-  const name = props.plugin.name || props.plugin.key
+  const name = localizedPluginName(
+    { ...props.plugin, name: props.plugin.name || props.plugin.key },
+    i18n.language
+  )
 
   let body: ReactNode = null
   if (step?.type === 'redirect') {
@@ -180,6 +194,7 @@ export function PluginLoginDialog(props: PluginLoginDialogProps) {
 
   return (
     <Dialog
+      contentRef={contentRef}
       open={props.open}
       onOpenChange={props.onOpenChange}
       title={
@@ -198,6 +213,10 @@ export function PluginLoginDialog(props: PluginLoginDialogProps) {
     >
       {body}
       {problem}
+      <SecureVerificationDialog
+        {...verification.dialogProps}
+        finalFocus={contentRef}
+      />
     </Dialog>
   )
 }

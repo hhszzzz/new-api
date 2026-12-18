@@ -13,9 +13,9 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
-	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -97,7 +97,7 @@ func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
 	t.Cleanup(server.Close)
 	httpClient, system_setting.WorkerUrl = server.Client(), ""
 	fetch.EnableSSRFProtection = false
-	settings, err := common.Marshal(kitdto.UserSetting{NotifyType: kitdto.NotifyTypeWebhook, WebhookUrl: server.URL})
+	settings, err := common.Marshal(dto.UserSetting{NotifyType: dto.NotifyTypeWebhook, WebhookUrl: server.URL})
 	require.NoError(t, err)
 	root := &model.User{Username: "notification-test-root", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Setting: string(settings)}
 	require.NoError(t, database.Create(root).Error)
@@ -185,9 +185,9 @@ func TestUpstreamAddressesMaskOnlyConfiguredAddresses(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channelType)
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, tc.baseURL)
 			common.SetContextKey(c, constant.ContextKeyUpstreamRequestOrigin, tc.origin)
-			apiErr := types.NewErrorWithStatusCode(errors.New(tc.message), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
+			apiErr := types.NewErrorWithStatusCode(errors.New(tc.message), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway, types.ErrOptionWithUpstreamURLs(common.UpstreamAddresses(c)...))
 
-			assert.Equal(t, tc.want, apiErr.ToOpenAIError(common.UpstreamAddresses(c)...).Message)
+			assert.Equal(t, tc.want, apiErr.ToOpenAIError().Message)
 		})
 	}
 }
@@ -279,10 +279,18 @@ func TestRequestPolicyEventsReachLogAdminInfo(t *testing.T) {
 	assert.NotContains(t, other.Snapshot()["admin_info"], "request_policy", "requests without decisions do not carry an empty record")
 }
 
-// Automatic disabling only reacts to failures that say something about the
-// channel. Errors new-api raised itself before or without an upstream answer
-// never disable it, even when their text matches a disable keyword, while
-// upstream credential failures and channel errors still do.
+func TestAppendRelayLogAdminInfoWithoutChannelMetadata(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	other := model.NewLogOther()
+
+	require.NotPanics(t, func() {
+		AppendRelayLogAdminInfo(c, &relaycommon.RelayInfo{}, other)
+	})
+	adminInfo, ok := other.Snapshot()["admin_info"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, true, adminInfo["model_routing_checked"])
+}
+
 func TestShouldDisableChannelIgnoresLocalErrors(t *testing.T) {
 	previousAutoDisable := common.AutomaticDisableChannelEnabled
 	common.AutomaticDisableChannelEnabled = true

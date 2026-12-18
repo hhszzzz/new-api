@@ -3,6 +3,7 @@ package middleware
 import (
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"net"
 	"net/http"
 	"strconv"
@@ -14,7 +15,6 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -110,12 +110,22 @@ func TryUserAuth() func(c *gin.Context) {
 			writeDashboardAuthError(c, err)
 			return
 		}
+		if credentialKind != dashboardCredentialUnmatched {
+			if user.Status != common.UserStatusEnabled {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"success": false, "code": "AUTH_USER_DISABLED", "message": common.TranslateMessage(c, i18n.MsgAuthUserBanned)})
+				return
+			}
+			if !validUserInfo(user.Username, user.Role) {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"success": false, "code": "AUTH_USER_INVALID", "message": common.TranslateMessage(c, i18n.MsgAuthUserInfoInvalid)})
+				return
+			}
+		}
 		// Optional authentication never elevates a token beyond its grant: a
 		// token the route would reject leaves the request anonymous.
 		var lookup *accessTokenLookup
 		if credentialKind == dashboardCredentialPAT {
 			lookup = requestAccessTokenLookup(c)
-			if user.Status != common.UserStatusEnabled || !enforceAccessTokenRoute(c, lookup, false) {
+			if !enforceAccessTokenRoute(c, lookup, false) {
 				credentialKind = dashboardCredentialUnmatched
 			}
 		}
@@ -523,6 +533,14 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			c.Abort()
 			return
 		}
+		if token.Group != "" && !service.GroupInUserUsableGroupsForGroups(userCache.Groups, token.Group) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"message": i18n.T(c, i18n.MsgAuthTokenNoValidGroup),
+			})
+			c.Abort()
+			return
+		}
 
 		c.Set("id", token.UserId)
 		c.Set("token_id", token.Id)
@@ -533,7 +551,6 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 
 func TokenAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		// 先检测是否为ws
 		applyWebSocketSubprotocolAuthorization(c.Request.Header)
 		// 检查path包含/v1/messages 或 /v1/models
 		if strings.Contains(c.Request.URL.Path, "/v1/messages") || strings.Contains(c.Request.URL.Path, "/v1/models") {
@@ -584,8 +601,8 @@ func TokenAuth() func(c *gin.Context) {
 		}
 		if err != nil {
 			if errors.Is(err, model.ErrDatabase) {
-				common.SysLog(common.LogText("TokenAuth ValidateUserToken database error: %s", err.Error()))
-				abortWithOpenAiMessage(c, http.StatusInternalServerError,
+				common.SysLog("TokenAuth ValidateUserToken database error: " + err.Error())
+				abortWithProtocolMessage(c, http.StatusInternalServerError,
 					common.TranslateMessage(c, i18n.MsgDatabaseError))
 			} else {
 				abortTokenAuthMessage(c, http.StatusUnauthorized,
@@ -600,11 +617,11 @@ func TokenAuth() func(c *gin.Context) {
 			logger.LogDebug(c, "Token has IP restrictions, checking client IP %s", clientIp)
 			ip := net.ParseIP(clientIp)
 			if ip == nil {
-				abortTokenAuthMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthClientIPUnresolved))
+				abortTokenAuthMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthClientIPUnparseable))
 				return
 			}
 			if common.IsIpInCIDRList(ip, allowIps) == false {
-				abortTokenAuthMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenIPNotAllowed), types.ErrorCodeAccessDenied)
+				abortTokenAuthMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthIPNotAllowed), hosttypes.ErrorCodeAccessDenied)
 				return
 			}
 			logger.LogDebug(c, "Client IP %s passed the token IP restrictions check", clientIp)
@@ -617,8 +634,8 @@ func TokenAuth() func(c *gin.Context) {
 			return
 		}
 		if err != nil {
-			common.SysLog(common.LogText("TokenAuth GetUserCache error for user %d: %v", token.UserId, err))
-			abortWithOpenAiMessage(c, http.StatusInternalServerError,
+			common.SysLog(fmt.Sprintf("TokenAuth GetUserCache error for user %d: %v", token.UserId, err))
+			abortWithProtocolMessage(c, http.StatusInternalServerError,
 				common.TranslateMessage(c, i18n.MsgDatabaseError))
 			return
 		}
@@ -630,24 +647,27 @@ func TokenAuth() func(c *gin.Context) {
 
 		userCache.WriteContext(c)
 
-		userGroup := userCache.Group
-		tokenGroup := token.Group
-		if tokenGroup != "" {
-			// check common.UserUsableGroups[userGroup]
-			if _, ok := service.GetUserUsableGroups(userGroup)[tokenGroup]; !ok {
-				abortTokenAuthMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupForbidden, map[string]any{"Group": tokenGroup}))
+		tokenGroup := strings.TrimSpace(token.Group)
+		if tokenGroup == "" {
+			tokenGroup = userCache.Group
+		}
+		if !service.GroupInUserUsableGroupsForGroups(userCache.Groups, tokenGroup) {
+			abortTokenAuthMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthGroupAccessDenied, map[string]any{"Group": tokenGroup}))
+			return
+		}
+		if tokenGroup != "auto" && !ratio_setting.ContainsGroupRatio(tokenGroup) {
+			abortTokenAuthMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthGroupDeprecated, map[string]any{"Group": tokenGroup}))
+			return
+		}
+		if tokenGroup == "auto" {
+			autoGroups, err := requestTokenAutoGroups(token, userCache.Groups)
+			if err != nil || len(autoGroups) == 0 || len(service.FilterUserTokenAutoGroupsForGroups(userCache.Groups, autoGroups)) == 0 {
+				abortTokenAuthMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenNoValidGroup))
 				return
 			}
-			// check group in common.GroupRatio
-			if !ratio_setting.ContainsGroupRatio(tokenGroup) {
-				if tokenGroup != "auto" {
-					abortTokenAuthMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupDeprecated, map[string]any{"Group": tokenGroup}))
-					return
-				}
-			}
-			userGroup = tokenGroup
+			common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, autoGroups)
 		}
-		common.SetContextKey(c, constant.ContextKeyUsingGroup, userGroup)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, tokenGroup)
 
 		err = SetupContextForToken(c, token, parts...)
 		if err != nil {
@@ -701,13 +721,13 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 	}
 	common.SetContextKey(c, constant.ContextKeyTokenGroup, token.Group)
 	common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, token.CrossGroupRetry)
-	if token.AutoGroups != "" {
-		autoGroups, err := token.GetAutoGroups()
+	if token.Group == "auto" || token.AutoGroups != "" {
+		autoGroups, err := requestTokenAutoGroups(token, common.GetContextKeyStringSlice(c, constant.ContextKeyUserGroups))
 		if err != nil {
 			common.SysError(common.LogText("failed to parse auto groups for token %d: %v", token.Id, err))
 			autoGroups = []string{}
 			common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, autoGroups)
-		} else if len(autoGroups) > 0 {
+		} else {
 			common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, autoGroups)
 		}
 	}
@@ -726,9 +746,25 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 			})
 		} else {
 			c.Header("specific_channel_version", "701e3ae1dc3f7975556d354e0675168d004891c8")
-			abortTokenAuthMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthChannelSelectForbidden))
-			return errors.New("regular users cannot specify a channel")
+			message := i18n.T(c, i18n.MsgAuthSpecificChannelDenied)
+			abortTokenAuthMessage(c, http.StatusForbidden, message)
+			return errors.New(message)
 		}
 	}
 	return nil
+}
+
+// requestTokenAutoGroups preserves the inherited group list for tokens created
+// before per-token Auto group snapshots were introduced. New tokens always
+// store a snapshot; an explicit empty array remains an empty, fail-closed
+// configuration.
+func requestTokenAutoGroups(token *model.Token, userGroups []string) ([]string, error) {
+	autoGroups, err := token.GetAutoGroups()
+	if err != nil {
+		return nil, err
+	}
+	if token.Group == "auto" && token.AutoGroups == "" {
+		return service.GetUserAutoGroups(userGroups), nil
+	}
+	return autoGroups, nil
 }

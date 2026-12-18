@@ -100,6 +100,7 @@ export function ApiInfoItemComponent(props: ApiInfoItemProps) {
             disabled={status.testing}
             className='size-7 p-0'
             title={t('Test Latency')}
+            aria-label={t('Test Latency')}
           >
             <Zap
               className={cn('size-3.5', status.testing && 'animate-pulse')}
@@ -112,6 +113,7 @@ export function ApiInfoItemComponent(props: ApiInfoItemProps) {
             onClick={() => openExternalSpeedTest(item.url)}
             className='hidden size-7 p-0 sm:inline-flex'
             title={t('External Speed Test')}
+            aria-label={t('External Speed Test')}
           >
             <Gauge className='size-3.5' />
           </Button>
@@ -131,6 +133,7 @@ export function ApiInfoItemComponent(props: ApiInfoItemProps) {
             size='sm'
             className='hidden size-7 p-0 sm:inline-flex'
             title={t('Open in New Tab')}
+            aria-label={t('Open in New Tab')}
             render={<a href={item.url} target='_blank' rel='noreferrer' />}
           >
             <ExternalLink className='size-3.5' />

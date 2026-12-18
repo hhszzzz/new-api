@@ -229,26 +229,68 @@ describe('pluginLoginReducer', () => {
 describe('readPluginLoginMessage', () => {
   const done = { type: 'done', credential: { index: 1 } }
 
-  test('accepts a step for the same channel', () => {
+  test('accepts a step for the same channel and flow', () => {
     assert.deepEqual(
-      readPluginLoginMessage({ channel_id: 7, step: done }, 7),
+      readPluginLoginMessage(
+        { channel_id: 7, state: 'flow-1', step: done },
+        7,
+        'flow-1'
+      ),
       done
     )
   })
 
   test('ignores other channels and malformed messages', () => {
-    assert.equal(readPluginLoginMessage({ channel_id: 8, step: done }, 7), null)
     assert.equal(
-      readPluginLoginMessage({ channel_id: '7', step: done }, 7),
+      readPluginLoginMessage(
+        { channel_id: 8, state: 'flow-1', step: done },
+        7,
+        'flow-1'
+      ),
       null
     )
     assert.equal(
-      readPluginLoginMessage({ channel_id: 7, step: { type: 'script' } }, 7),
+      readPluginLoginMessage(
+        { channel_id: 7, state: 'flow-2', step: done },
+        7,
+        'flow-1'
+      ),
       null
     )
-    assert.equal(readPluginLoginMessage({ channel_id: 7 }, 7), null)
-    assert.equal(readPluginLoginMessage('done', 7), null)
-    assert.equal(readPluginLoginMessage(null, 7), null)
+    assert.equal(
+      readPluginLoginMessage(
+        { channel_id: 7, state: 'flow-1', step: { type: 'script' } },
+        7,
+        'flow-1'
+      ),
+      null
+    )
+    assert.equal(
+      readPluginLoginMessage(
+        { channel_id: 7, state: 'flow-1', step: { type: 'fields' } },
+        7,
+        'flow-1'
+      ),
+      null
+    )
+    assert.equal(
+      readPluginLoginMessage(
+        {
+          channel_id: 7,
+          state: 'flow-1',
+          step: { type: 'done', credential: { index: 'invalid' } },
+        },
+        7,
+        'flow-1'
+      ),
+      null
+    )
+    assert.equal(
+      readPluginLoginMessage({ channel_id: 7, step: done }, 7, 'flow-1'),
+      null
+    )
+    assert.equal(readPluginLoginMessage('done', 7, 'flow-1'), null)
+    assert.equal(readPluginLoginMessage(null, 7, 'flow-1'), null)
   })
 })
 

@@ -11,14 +11,15 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel/providerplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 )
 
 // balanceQueryTimeout bounds the balance query of one key in an update of all
@@ -142,7 +143,7 @@ func queryPluginKeyBalance(ctx context.Context, channel *model.Channel, plugin *
 	info := &relaycommon.RelayInfo{
 		RelayFormat:    types.RelayFormatOpenAI,
 		RelayMode:      relayconstant.RelayModeUnknown,
-		RequestURLPath: dto.AdvancedCustomBalancePath,
+		RequestURLPath: hostdto.AdvancedCustomBalancePath,
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType:          channel.Type,
 			ChannelId:            channel.Id,
@@ -209,7 +210,7 @@ func updateBalanceInRun(channel *model.Channel) {
 			if channel.ChannelInfo.IsMultiKey {
 				usingKey = balance.key
 			}
-			service.DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, usingKey, channel.GetAutoBan()), "Insufficient balance")
+			service.DisableChannel(*hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, usingKey, channel.GetAutoBan()), "Insufficient balance")
 		}
 		return
 	}
@@ -217,10 +218,10 @@ func updateBalanceInRun(channel *model.Channel) {
 		return // built-in multi-key channels have no balance query
 	}
 	result, err := withBalanceTimeout(func() (channelBalanceResult, error) {
-		return updateChannelBalance(channel)
+		return updateChannelBalance(nil, channel)
 	})
 	if err == nil && result.RawResponse == "" && emptyBalance(jsplugin.BalanceResult{Amount: &result.Balance}) {
-		service.DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, "", channel.GetAutoBan()), "Insufficient balance")
+		service.DisableChannel(*hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, "", channel.GetAutoBan()), "Insufficient balance")
 	}
 }
 

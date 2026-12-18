@@ -36,7 +36,12 @@ func pluginLoginIdentity(c *gin.Context) (service.PluginLoginIdentity, bool) {
 		writeSecurityOperationError(c, service.ErrAuthTokenInvalid)
 		return service.PluginLoginIdentity{}, false
 	}
-	return service.PluginLoginIdentity{UserID: identity.UserID, SessionID: identity.SessionID}, true
+	return service.PluginLoginIdentity{
+		UserID:          identity.UserID,
+		SessionID:       identity.SessionID,
+		UserAuthVersion: identity.UserAuthVersion,
+		SessionVersion:  identity.SessionVersion,
+	}, true
 }
 
 func pluginLoginChannelID(c *gin.Context) (int, bool) {
@@ -79,6 +84,21 @@ func StartPluginLogin(c *gin.Context) {
 	var request pluginLoginStartRequest
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil && !errors.Is(err, io.EOF) {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	context, err := common.Marshal(service.ChannelPluginLoginContext{
+		ChannelID: channelID,
+		KeyIndex:  request.KeyIndex,
+		Add:       request.Add,
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if middleware.RequireSecurityProof(c, service.VerificationOperation{
+		Scope:   service.VerificationScopeChannelPluginLogin,
+		Context: context,
+	}) == nil {
 		return
 	}
 	result, err := service.StartPluginLogin(c.Request.Context(), identity, channelID, request.KeyIndex, request.Add)

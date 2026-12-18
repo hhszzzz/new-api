@@ -65,12 +65,13 @@ it('renders weekday and hour conditions as time windows instead of expression so
     />
   )
   expect(
-    screen.getAllByText('Mon–Fri 09:00–12:00 or 14:00–18:00 (Asia/Shanghai)')
-      .length
+    screen.getAllByText(
+      'Mon - Fri 09:00 - 12:00 or 14:00 - 18:00 (Asia/Shanghai)'
+    ).length
   ).toBeGreaterThan(0)
   expect(
     screen.getAllByText(
-      'Outside these times: Mon–Fri 09:00–12:00 or 14:00–18:00 (Asia/Shanghai)'
+      'Outside these times: Mon - Fri 09:00 - 12:00 or 14:00 - 18:00 (Asia/Shanghai)'
     ).length
   ).toBeGreaterThan(0)
   expect(screen.queryByText(/weekday\(/)).not.toBeInTheDocument()
@@ -141,7 +142,7 @@ it('shows nested task conditions and prices in detail and group tables without a
     screen.queryByText('Special billing expression')
   ).not.toBeInTheDocument()
   expect(
-    screen.getAllByText(/resolution: 4K · 18:00–22:00 \(Asia\/Shanghai\)/)
+    screen.getAllByText(/resolution: 4K · 18:00 - 22:00 \(Asia\/Shanghai\)/)
       .length
   ).toBeGreaterThan(0)
   expect(

@@ -77,11 +77,12 @@ function keyStatusResponse(keys: KeyStatus[]) {
   }
 }
 
-function OpenDialog(props: { channel: Channel }) {
-  const { setCurrentRow } = useChannels()
+function OpenDialog(props: { channel: Channel; hideSensitive?: boolean }) {
+  const { setCurrentRow, setSensitiveVisible } = useChannels()
   useEffect(() => {
     setCurrentRow(props.channel)
-  }, [props.channel, setCurrentRow])
+    if (props.hideSensitive) setSensitiveVisible(false)
+  }, [props.channel, props.hideSensitive, setCurrentRow, setSensitiveVisible])
   return <MultiKeyManageDialog open onOpenChange={() => {}} />
 }
 
@@ -213,11 +214,12 @@ test('a plugin channel shows each key its own balance', async () => {
       { index: 0, status: 1 },
       { index: 1, status: 1 },
       { index: 2, status: 1 },
+      { index: 3, status: 1 },
     ])
   )
   const channel = channelSchema.parse({
     ...multiKeyChannel,
-    channel_info: { ...multiKeyChannel.channel_info, multi_key_size: 3 },
+    channel_info: { ...multiKeyChannel.channel_info, multi_key_size: 4 },
     balance_detail: {
       amount: null,
       currency: 'USD',
@@ -231,6 +233,13 @@ test('a plugin channel shows each key its own balance', async () => {
           unlimited: false,
           windows: [{ name: 'Daily', used: 30, limit: 40 }],
           error: 'Key rejected by upstream',
+        },
+        '2': {
+          amount: null,
+          currency: 'USD',
+          unlimited: false,
+          windows: [],
+          error: 'Balance unavailable',
         },
       },
     },
@@ -256,7 +265,47 @@ test('a plugin channel shows each key its own balance', async () => {
     .getAllByRole('columnheader')
     .findIndex((header) => header.textContent === 'Balance')
   const third = screen.getByRole('row', { name: /^#3\s/ })
+  expect(
+    within(within(third).getAllByRole('cell')[balanceColumn]).getByText('-')
+  ).toBeInTheDocument()
+  expect(
+    within(third).getByText('Last error: Balance unavailable')
+  ).toBeInTheDocument()
+  const fourth = screen.getByRole('row', { name: /^#4\s/ })
   expect(within(third).getAllByRole('cell')[balanceColumn]).toHaveTextContent(
+    /Balance unavailable/
+  )
+  expect(within(fourth).getAllByRole('cell')[balanceColumn]).toHaveTextContent(
     /^-$/
   )
+})
+
+test('a plugin channel hides per-key balances with sensitive channel data', async () => {
+  vi.spyOn(api, 'post').mockResolvedValue(
+    keyStatusResponse([{ index: 0, status: 1 }])
+  )
+  const channel = channelSchema.parse({
+    ...multiKeyChannel,
+    balance_detail: {
+      amount: null,
+      currency: 'USD',
+      unlimited: false,
+      windows: [],
+      keys: { '0': { amount: 42, currency: 'USD', windows: [] } },
+    },
+  })
+
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel} hideSensitive />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  expect(await screen.findByRole('row', { name: /^#1\s/ })).toBeInTheDocument()
+  expect(
+    screen.queryByRole('columnheader', { name: 'Balance' })
+  ).not.toBeInTheDocument()
+  expect(screen.queryByText('US$42')).not.toBeInTheDocument()
 })

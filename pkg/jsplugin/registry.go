@@ -87,11 +87,26 @@ func (r *Registry) RegisterFactory(source string, options Options) (*LoadedPlugi
 	return r.register(source, options, true)
 }
 
+// RegisterNativeRequestFactory registers a host-implemented request
+// processing plugin in the factory layer. Native plugins participate in the
+// same registry and instance API as embedded JavaScript plugins.
+func (r *Registry) RegisterNativeRequestFactory(meta Meta, hooks []string, handler NativeRequestPluginHandler) (*LoadedPlugin, error) {
+	plugin, err := NewNativeRequestPlugin(meta, hooks, handler)
+	if err != nil {
+		return nil, err
+	}
+	return r.registerLoaded(plugin, true)
+}
+
 func (r *Registry) register(source string, options Options, factory bool) (*LoadedPlugin, error) {
 	plugin, err := CompilePlugin(source, options)
 	if err != nil {
 		return nil, err
 	}
+	return r.registerLoaded(plugin, factory)
+}
+
+func (r *Registry) registerLoaded(plugin *LoadedPlugin, factory bool) (*LoadedPlugin, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 

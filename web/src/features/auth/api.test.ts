@@ -23,11 +23,98 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { api, type RefreshOutcome } from '@/lib/api'
 import type { AuthBundle } from '@/stores/auth-store'
 
-import { executeLogout } from './api'
+import {
+  createOAuthAuthorization,
+  executeLogout,
+  wechatLoginByCode,
+} from './api'
 import { useOAuthLogin } from './hooks/use-oauth-login'
 import { consumeOAuthLoginRedirect } from './lib/oauth-callback-mode'
 
 afterEach(() => vi.restoreAllMocks())
+
+test('sends registration codes only for OAuth registration flows', async () => {
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: { flow_token: 'oauth-state' } },
+  } as never)
+
+  await createOAuthAuthorization(
+    'github',
+    'register',
+    undefined,
+    undefined,
+    undefined,
+    '  registration-code  '
+  )
+  await createOAuthAuthorization(
+    'github',
+    'login',
+    undefined,
+    undefined,
+    undefined,
+    'must-not-be-sent'
+  )
+
+  expect(post).toHaveBeenNthCalledWith(
+    1,
+    '/api/oauth/state',
+    expect.objectContaining({
+      provider: 'github',
+      intent: 'register',
+      registration_code: 'registration-code',
+    }),
+    expect.anything()
+  )
+  expect(post).toHaveBeenNthCalledWith(
+    2,
+    '/api/oauth/state',
+    expect.objectContaining({
+      provider: 'github',
+      intent: 'login',
+      registration_code: undefined,
+    }),
+    expect.anything()
+  )
+})
+
+test.each([
+  { registrationMode: false, registrationCode: undefined },
+  { registrationMode: true, registrationCode: 'registration-code' },
+])(
+  'submits WeChat login through the origin-bound POST flow (registration: $registrationMode)',
+  async ({ registrationMode, registrationCode }) => {
+    const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+      if (url === '/api/oauth/wechat/state') {
+        return {
+          data: { success: true, data: { state: 'wechat-state' } },
+        } as never
+      }
+      if (url === '/api/oauth/wechat') {
+        return { data: { success: true, data: {} } } as never
+      }
+      throw new Error(`Unexpected POST ${url}`)
+    })
+
+    await wechatLoginByCode('wechat-code', registrationCode, registrationMode)
+
+    expect(post).toHaveBeenNthCalledWith(
+      1,
+      '/api/oauth/wechat/state',
+      {},
+      { skipAuthRefresh: true }
+    )
+    expect(post).toHaveBeenNthCalledWith(
+      2,
+      '/api/oauth/wechat',
+      {
+        code: 'wechat-code',
+        state: 'wechat-state',
+        registration_code: registrationMode ? registrationCode : undefined,
+      },
+      { skipAuthRefresh: true }
+    )
+  }
+)
 
 test.each([true, false])(
   'starts Telegram OAuth only when configuration is ready: %s',

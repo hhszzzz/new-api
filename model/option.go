@@ -1,27 +1,36 @@
 package model
 
 import (
+	"errors"
+	"fmt"
 	"maps"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/account_pool_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/group_rate_limit_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
 	Value string `json:"value"`
 }
+
+var optionUpdateMu sync.Mutex
 
 func AllOption() ([]*Option, error) {
 	var options []*Option
@@ -92,9 +101,9 @@ func InitOptionMap() {
 	common.OptionMap["CustomCallbackAddress"] = ""
 	common.OptionMap["EpayId"] = ""
 	common.OptionMap["EpayKey"] = ""
-	common.OptionMap["Price"] = strconv.FormatFloat(operation_setting.Price, 'f', -1, 64)
-	common.OptionMap["USDExchangeRate"] = strconv.FormatFloat(operation_setting.USDExchangeRate, 'f', -1, 64)
-	common.OptionMap["MinTopUp"] = strconv.Itoa(operation_setting.MinTopUp)
+	common.OptionMap["Price"] = strconv.FormatFloat(operation_setting.GetPrice(), 'f', -1, 64)
+	common.OptionMap["USDExchangeRate"] = strconv.FormatFloat(operation_setting.GetUSDExchangeRate(), 'f', -1, 64)
+	common.OptionMap["MinTopUp"] = strconv.Itoa(operation_setting.GetMinTopUp())
 	common.OptionMap["StripeMinTopUp"] = strconv.Itoa(setting.StripeMinTopUp)
 	common.OptionMap["StripeApiSecret"] = setting.StripeApiSecret
 	common.OptionMap["StripeWebhookSecret"] = setting.StripeWebhookSecret
@@ -167,7 +176,7 @@ func InitOptionMap() {
 	common.OptionMap["TopUpLink"] = common.TopUpLink
 	//common.OptionMap["ChatLink"] = common.ChatLink
 	//common.OptionMap["ChatLink2"] = common.ChatLink2
-	common.OptionMap["QuotaPerUnit"] = strconv.FormatFloat(common.QuotaPerUnit, 'f', -1, 64)
+	common.OptionMap["QuotaPerUnit"] = strconv.FormatFloat(common.GetQuotaPerUnit(), 'f', -1, 64)
 	common.OptionMap["RetryTimes"] = strconv.Itoa(common.RetryTimes)
 	common.OptionMap["DataExportInterval"] = strconv.Itoa(common.DataExportInterval)
 	common.OptionMap["DataExportDefaultTime"] = common.DataExportDefaultTime
@@ -195,17 +204,21 @@ func InitOptionMap() {
 	}
 }
 
-// LoadOptionsFromDatabase applies every stored option. A failed read keeps
-// the options in memory as they are.
-func LoadOptionsFromDatabase() error {
+func loadOptionsFromDatabase() {
+	if err := LoadOptionsFromDatabase(); err != nil {
+		common.SysLog("failed to load options from database: " + err.Error())
+	}
+}
+
+// publishPersistedOptions groups modular settings before validation so a
+// valid multi-field config never depends on database row order.
+func publishPersistedOptions(options []*Option) {
+	values := make(map[string]string, len(options))
+	pricingValues := make(map[string]string)
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
-	options, err := AllOption()
-	if err != nil {
-		return err
-	}
 	defer func() {
 		if err := refreshRequestPolicySnapshot(); err != nil {
 			common.SysError(common.LogText("invalid request policy: %s", err.Error()))
@@ -217,13 +230,194 @@ func LoadOptionsFromDatabase() error {
 			passkeyOptions[option.Key] = option.Value
 			continue
 		}
-		err := updateOptionMap(option.Key, option.Value)
-		if err != nil {
-			common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
+		values[option.Key] = option.Value
+		if ratio_setting.IsPricingOptionKey(option.Key) {
+			pricingValues[option.Key] = option.Value
 		}
 	}
+	normalizeGroupRatioOptionKeys(values)
+	if _, hasProviderGroups := values[account_pool_setting.ProviderGroupsOptionKey]; !hasProviderGroups {
+		if legacyValue, hasLegacyGroups := values[account_pool_setting.LegacyAllowedGroupsOptionKey]; hasLegacyGroups {
+			var legacyGroups []string
+			if err := common.UnmarshalJsonStr(legacyValue, &legacyGroups); err != nil {
+				common.SysLog("failed to migrate legacy account pool groups: " + err.Error())
+			} else if encoded, err := common.Marshal(map[string][]string{
+				account_pool_setting.ProviderCodex: legacyGroups,
+			}); err != nil {
+				common.SysLog("failed to encode legacy account pool groups: " + err.Error())
+			} else {
+				values[account_pool_setting.ProviderGroupsOptionKey] = string(encoded)
+			}
+		}
+	}
+
+	configValues := make(map[string]map[string]string)
+	for key, value := range values {
+		if ratio_setting.IsPricingOptionKey(key) {
+			continue
+		}
+		parts := strings.SplitN(key, ".", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		if configValues[parts[0]] == nil {
+			configValues[parts[0]] = make(map[string]string)
+		}
+		configValues[parts[0]][parts[1]] = value
+	}
+
+	handledConfigNames := make(map[string]struct{})
+	configNames := make([]string, 0, len(configValues))
+	for configName := range configValues {
+		configNames = append(configNames, configName)
+	}
+	sort.Strings(configNames)
+	for _, configName := range configNames {
+		handled, err := config.GlobalConfig.UpdateFromDB(configName, configValues[configName])
+		if !handled {
+			continue
+		}
+		handledConfigNames[configName] = struct{}{}
+		if err != nil {
+			common.SysLog("failed to update config " + configName + ": " + err.Error())
+			continue
+		}
+		common.OptionMapRWMutex.Lock()
+		if common.OptionMap == nil {
+			common.OptionMap = make(map[string]string)
+		}
+		for field, value := range configValues[configName] {
+			common.OptionMap[configName+"."+field] = value
+		}
+		common.OptionMapRWMutex.Unlock()
+		afterConfigUpdate(configName)
+	}
+
+	for _, key := range sortedOptionKeys(values) {
+		if ratio_setting.IsPricingOptionKey(key) {
+			continue
+		}
+		parts := strings.SplitN(key, ".", 2)
+		if len(parts) == 2 {
+			if _, handled := handledConfigNames[parts[0]]; handled {
+				continue
+			}
+		}
+		if err := updateOptionMapFromDB(key, values[key]); err != nil {
+			common.SysLog("failed to update option map: " + err.Error())
+		}
+	}
+	if err := publishPricingOptions(pricingValues); err != nil {
+		common.SysLog("failed to update pricing option maps: " + err.Error())
+	}
 	applyPasskeyDomainOptions(passkeyOptions)
+	if err := SyncGroupRegistryFromSettings(); err != nil {
+		common.SysLog(common.LogText("failed to synchronize group registry: %s", err.Error()))
+	}
+}
+
+// LoadOptionsFromDatabase applies every stored option. A failed read keeps
+// the options in memory as they are.
+func LoadOptionsFromDatabase() error {
+	optionUpdateMu.Lock()
+	defer optionUpdateMu.Unlock()
+	options, err := AllOption()
+	if err != nil {
+		return err
+	}
+	options, err = migrateLegacyRequestPluginInstances(options)
+	if err != nil {
+		return err
+	}
+	publishPersistedOptions(options)
 	return nil
+}
+
+func migrateLegacyRequestPluginInstances(options []*Option) ([]*Option, error) {
+	common.OptionMapRWMutex.RLock()
+	optionMapInitialized := len(common.OptionMap) > 0
+	common.OptionMapRWMutex.RUnlock()
+	if !optionMapInitialized {
+		// Tests and node-sync replay use an intentionally empty option map and
+		// must apply exactly the rows received from the other node.
+		return options, nil
+	}
+	defaults := request_plugin_setting.LegacyBuiltInInstances()
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		markerInsert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: request_plugin_setting.LegacyMigrationOption, Value: "[]"})
+		if markerInsert.Error != nil {
+			return markerInsert.Error
+		}
+		var markerRow Option
+		if err := lockForUpdate(tx).Where(&Option{Key: request_plugin_setting.LegacyMigrationOption}).First(&markerRow).Error; err != nil {
+			return err
+		}
+		var migrated []string
+		if err := common.UnmarshalJsonStr(markerRow.Value, &migrated); err != nil {
+			return fmt.Errorf("decode native request plugin migration markers: %w", err)
+		}
+		markerSet := make(map[string]struct{}, len(migrated))
+		for _, key := range migrated {
+			markerSet[key] = struct{}{}
+		}
+
+		instances := []request_plugin_setting.Instance{}
+		var stored Option
+		storedErr := lockForUpdate(tx).Where(&Option{Key: request_plugin_setting.InstancesOption}).First(&stored).Error
+		if storedErr != nil && !errors.Is(storedErr, gorm.ErrRecordNotFound) {
+			return storedErr
+		}
+		if storedErr == nil {
+			if err := common.UnmarshalJsonStr(stored.Value, &instances); err != nil {
+				return fmt.Errorf("decode request plugin instances before native plugin migration: %w", err)
+			}
+		}
+		seen := make(map[string]struct{}, len(instances))
+		for _, instance := range instances {
+			seen[instance.Plugin] = struct{}{}
+		}
+		migrationAdded := false
+		for _, instance := range defaults {
+			if _, exists := markerSet[instance.Plugin]; exists {
+				continue
+			}
+			if _, exists := seen[instance.Plugin]; !exists {
+				instances = append(instances, instance)
+				seen[instance.Plugin] = struct{}{}
+			}
+			markerSet[instance.Plugin] = struct{}{}
+			migrated = append(migrated, instance.Plugin)
+			migrationAdded = true
+		}
+		if migrationAdded {
+			sort.Strings(migrated)
+			encodedMarkers, err := common.Marshal(migrated)
+			if err != nil {
+				return err
+			}
+			if err = tx.Model(&Option{}).Where(&Option{Key: request_plugin_setting.LegacyMigrationOption}).Update("value", string(encodedMarkers)).Error; err != nil {
+				return err
+			}
+		}
+		encoded, err := common.Marshal(instances)
+		if err != nil {
+			return err
+		}
+		if storedErr == nil {
+			if stored.Value == string(encoded) {
+				return nil
+			}
+			return tx.Model(&Option{}).Where(&Option{Key: request_plugin_setting.InstancesOption}).Update("value", string(encoded)).Error
+		}
+		return tx.Create(&Option{Key: request_plugin_setting.InstancesOption, Value: string(encoded)}).Error
+	}); err != nil {
+		return options, err
+	}
+	options, err := AllOption()
+	if err != nil {
+		return options, err
+	}
+	return options, nil
 }
 
 func SyncOptions(frequency int) {
@@ -299,43 +493,67 @@ func UpdateOption(key string, value string) error {
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
 	}
-	if err := validateOptionValue(key, value); err != nil {
-		return err
-	}
-	// Save to database first
-	option := Option{
-		Key: key,
-	}
-	// https://gorm.io/docs/update.html#Save-All-Fields
-	DB.FirstOrCreate(&option, Option{Key: key})
-	option.Value = value
-	// Save is a combination function.
-	// If save value does not contain primary key, it will execute Create,
-	// otherwise it will execute Update (with all fields).
-	DB.Save(&option)
-	BumpSyncTopic(SyncTopicOptions)
-	// Update OptionMap
-	return updateOptionMap(key, value)
+	return UpdateOptionsBulk(map[string]string{key: value})
 }
 
-// UpdateOptionsBulk persists multiple key/value pairs in a single database
-// transaction, then dispatches them through updateOptionMap in one pass. If
-// any DB write fails the whole transaction rolls back and no in-memory state
-// is touched — safe for callers that must commit a set of related options
-// atomically (e.g. payment gateway binding).
+// UpdateOptionsBulk persists all database values in one transaction. Pricing
+// options are additionally published as one immutable runtime snapshot.
 func UpdateOptionsBulk(values map[string]string) error {
+	_, err := updateOptionsBulk(values, false, "")
+	return err
+}
+
+func updateOptionsBulk(values map[string]string, preview bool, confirmation string) (*PasskeyDomainChange, error) {
 	if len(values) == 0 {
-		return nil
+		return nil, nil
 	}
-	for key := range values {
-		if IsPasskeyDomainOption(key) {
-			_, err := UpdatePasskeyDomainOptions(values, false, "")
-			return err
+	optionUpdateMu.Lock()
+	defer optionUpdateMu.Unlock()
+	values = maps.Clone(values)
+	normalizeGroupRatioOptionKeys(values)
+
+	pricingValues := pricingOptionsFrom(values)
+	if err := ratio_setting.ValidatePricingOptionsByJSONString(pricingValues); err != nil {
+		return nil, err
+	}
+	configValues := make(map[string]map[string]string)
+	for key, value := range values {
+		parts := strings.SplitN(key, ".", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		if configValues[parts[0]] == nil {
+			configValues[parts[0]] = make(map[string]string)
+		}
+		configValues[parts[0]][parts[1]] = value
+	}
+	handledConfigNames := make(map[string]struct{})
+	for configName, fields := range configValues {
+		if configName == "payment_setting" {
+			if err := operation_setting.ValidateEpaySignOptionsUpdate(fields); err != nil {
+				return nil, err
+			}
+		}
+		handled, err := config.GlobalConfig.ValidateUpdate(configName, fields)
+		if err != nil {
+			return nil, err
+		}
+		if handled {
+			handledConfigNames[configName] = struct{}{}
 		}
 	}
-	for key, value := range values {
-		if err := validateOptionValue(key, value); err != nil {
-			return err
+	for _, key := range sortedOptionKeys(values) {
+		if ratio_setting.IsPricingOptionKey(key) {
+			continue
+		}
+		parts := strings.SplitN(key, ".", 2)
+		if len(parts) == 2 {
+			if _, handled := handledConfigNames[parts[0]]; handled {
+				continue
+			}
+		}
+		if err := validateLegacyOptionUpdate(key, values[key]); err != nil {
+			return nil, err
 		}
 	}
 	var policySnapshot *RequestPolicySnapshot
@@ -352,54 +570,373 @@ func UpdateOptionsBulk(values map[string]string) error {
 			var err error
 			policySnapshot, err = BuildRequestPolicy(options)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			break
 		}
 	}
 
+	// Legacy GroupRatio options can import groups, but group deletion must run
+	// through the registry so live references are rewritten transactionally.
+	_, changesGroupRatios := values["GroupRatio"]
+	_, changesGroupOverrides := values["GroupGroupRatio"]
+	_, changesGroupDescriptions := values["UserUsableGroups"]
+
+	var passkeyChange *PasskeyDomainChange
+	hasPasskeyChange := false
+	for key := range values {
+		if IsPasskeyDomainOption(key) {
+			hasPasskeyChange = true
+			passkeyOptionMutex.Lock()
+			defer passkeyOptionMutex.Unlock()
+			break
+		}
+	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		for k, v := range values {
-			option := Option{Key: k}
-			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
+		registry := (changesGroupRatios || changesGroupOverrides || changesGroupDescriptions) && tx.Migrator().HasTable(&Group{})
+		if registry {
+			if err := lockGroupSettingsWithTx(tx); err != nil {
 				return err
 			}
-			option.Value = v
-			if err := tx.Save(&option).Error; err != nil {
+		}
+		if rawInstances, changesRequestPluginInstances := values[request_plugin_setting.InstancesOption]; changesRequestPluginInstances {
+			var instances []request_plugin_setting.Instance
+			if err := common.UnmarshalJsonStr(rawInstances, &instances); err != nil {
 				return err
 			}
+			groups := make([]string, 0)
+			for _, instance := range instances {
+				groups = append(groups, instance.Groups...)
+			}
+			if err := lockGroupNamesWithTx(tx, groups); err != nil {
+				return err
+			}
+		}
+		if hasPasskeyChange {
+			var err error
+			passkeyChange, err = preparePasskeyDomainOptions(tx, values, preview, confirmation)
+			if err != nil {
+				return err
+			}
+		}
+		if changesGroupRatios {
+			var next map[string]float64
+			if err := common.UnmarshalJsonStr(values["GroupRatio"], &next); err != nil {
+				return err
+			}
+			current, err := readGroupOptionWithTx(tx, "GroupRatio", ratio_setting.GetGroupRatioCopy())
+			if err != nil {
+				return err
+			}
+			for group := range current {
+				if _, kept := next[group]; !kept {
+					return ErrGroupRemovalRequiresRegistry
+				}
+			}
+		}
+		if changesGroupDescriptions {
+			var next map[string]string
+			if err := common.UnmarshalJsonStr(values["UserUsableGroups"], &next); err != nil {
+				return err
+			}
+			current, err := readGroupOptionWithTx(tx, "UserUsableGroups", setting.GetUserUsableGroupsCopy())
+			if err != nil {
+				return err
+			}
+			removed := make([]string, 0)
+			for group := range current {
+				if _, kept := next[group]; !kept {
+					removed = append(removed, group)
+				}
+			}
+			if err := ensureNoActiveSubscriptionsForGroupsWithTx(tx, removed); err != nil {
+				return err
+			}
+		}
+		if err := SnapshotChangedTaskGroupRatiosWithTx(tx, values); err != nil {
+			return err
+		}
+		if err := persistOptionsWithTx(tx, values); err != nil {
+			return err
+		}
+		if changesGroupRatios && registry {
+			return syncGroupRegistryWithTx(tx)
 		}
 		return nil
 	})
+	if errors.Is(err, errPasskeyDomainPreview) {
+		return passkeyChange, nil
+	}
 	if err != nil {
-		return err
+		return passkeyChange, err
 	}
 	BumpSyncTopic(SyncTopicOptions)
-	for k, v := range values {
-		if err := updateOptionMap(k, v); err != nil {
-			return err
+	// Trust settings were normalized while holding the database locks. Publish
+	// that complete domain set, rather than the unnormalized config input.
+	if hasPasskeyChange {
+		applyPasskeyDomainOptions(values)
+		for key, value := range values {
+			if strings.HasPrefix(key, "passkey.") {
+				if configValues["passkey"] == nil {
+					configValues["passkey"] = make(map[string]string)
+				}
+				configValues["passkey"][strings.TrimPrefix(key, "passkey.")] = value
+			}
 		}
+	}
+	configNames := make([]string, 0, len(handledConfigNames))
+	for configName := range handledConfigNames {
+		configNames = append(configNames, configName)
+	}
+	sort.Strings(configNames)
+	for _, configName := range configNames {
+		handled, err := config.GlobalConfig.Update(configName, configValues[configName])
+		if err != nil {
+			return passkeyChange, err
+		}
+		if !handled {
+			return passkeyChange, fmt.Errorf("config %s was unregistered during update", configName)
+		}
+		afterConfigUpdate(configName)
+	}
+	for _, key := range sortedOptionKeys(values) {
+		if ratio_setting.IsPricingOptionKey(key) {
+			continue
+		}
+		parts := strings.SplitN(key, ".", 2)
+		if len(parts) == 2 {
+			if _, handled := handledConfigNames[parts[0]]; handled {
+				common.OptionMapRWMutex.Lock()
+				common.OptionMap[key] = values[key]
+				common.OptionMapRWMutex.Unlock()
+				continue
+			}
+		}
+		if err := updateOptionMap(key, values[key]); err != nil {
+			return passkeyChange, err
+		}
+	}
+	if err := publishPricingOptions(pricingValues); err != nil {
+		return passkeyChange, err
 	}
 	if policySnapshot != nil {
 		requestPolicySnapshot.Store(policySnapshot)
 	}
+	return passkeyChange, nil
+}
+
+// The legacy and modular option names address the same group ratio maps.
+// Always persist and publish the canonical keys used by the registry.
+func normalizeGroupRatioOptionKeys(values map[string]string) {
+	for canonical, alias := range map[string]string{
+		"GroupRatio":      "group_ratio_setting.group_ratio",
+		"GroupGroupRatio": "group_ratio_setting.group_group_ratio",
+	} {
+		if value, exists := values[alias]; exists {
+			if _, canonicalExists := values[canonical]; !canonicalExists {
+				values[canonical] = value
+			}
+			delete(values, alias)
+		}
+	}
+}
+
+func UpdateClientPolicySetting(setting operation_setting.ClientPolicySetting) error {
+	optionUpdateMu.Lock()
+	defer optionUpdateMu.Unlock()
+
+	if setting.Enabled == nil {
+		enabled := operation_setting.GetClientPolicySettingSnapshot().IsEnabled()
+		setting.Enabled = &enabled
+	}
+	prepared, err := operation_setting.PrepareClientPolicySetting(setting)
+	if err != nil {
+		return err
+	}
+	rulesJSON, err := common.Marshal(prepared.Rules)
+	if err != nil {
+		return err
+	}
+	policiesJSON, err := common.Marshal(prepared.GroupPolicies)
+	if err != nil {
+		return err
+	}
+	values := map[string]string{
+		operation_setting.ClientPolicyEnabledOptionKey: strconv.FormatBool(prepared.IsEnabled()),
+		operation_setting.ClientPolicyRulesOptionKey:   string(rulesJSON),
+		operation_setting.ClientPolicyGroupsOptionKey:  string(policiesJSON),
+	}
+
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		groups := make([]string, 0, len(prepared.GroupPolicies))
+		for group := range prepared.GroupPolicies {
+			groups = append(groups, group)
+		}
+		// Validate and lock references after acquiring the option update lock.
+		// A group rename rewrites this option under the same lock, so checking
+		// here prevents a policy prepared against the old registry from restoring
+		// stale group names after that rename commits.
+		if err := lockGroupNamesWithTx(tx, groups); err != nil {
+			return err
+		}
+		return persistOptionsWithTx(tx, values)
+	}); err != nil {
+		return err
+	}
+
+	if err := operation_setting.PublishClientPolicySetting(prepared); err != nil {
+		return err
+	}
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
+	for key, value := range values {
+		common.OptionMap[key] = value
+	}
+	common.OptionMapRWMutex.Unlock()
+	BumpSyncTopic(SyncTopicOptions)
+	return nil
+}
+
+func UpdateGroupRateLimitOptions(
+	memberEnabled bool,
+	sharedPoolEnabled bool,
+	requestCountLimits map[string][2]int,
+	policies map[string]group_rate_limit_setting.GroupPolicy,
+	newUserSettings ...group_rate_limit_setting.NewUserSettings,
+) error {
+	if requestCountLimits == nil {
+		requestCountLimits = map[string][2]int{}
+	}
+	if policies == nil {
+		policies = map[string]group_rate_limit_setting.GroupPolicy{}
+	}
+	candidateSetting := group_rate_limit_setting.Setting{
+		MemberEnabled:     memberEnabled,
+		SharedPoolEnabled: sharedPoolEnabled,
+		Policies:          policies,
+	}
+	if current := group_rate_limit_setting.GetSettingSnapshot(); current != nil {
+		candidateSetting.RegistrationCodeRequired = current.RegistrationCodeRequired
+		candidateSetting.DefaultNewUserRPMLimit = current.DefaultNewUserRPMLimit
+		candidateSetting.DefaultNewUserConcurrencyLimit = current.DefaultNewUserConcurrencyLimit
+	}
+	if len(newUserSettings) > 0 {
+		candidateSetting.RegistrationCodeRequired = newUserSettings[0].RegistrationCodeRequired
+		candidateSetting.DefaultNewUserRPMLimit = newUserSettings[0].DefaultNewUserRPMLimit
+		candidateSetting.DefaultNewUserConcurrencyLimit = newUserSettings[0].DefaultNewUserConcurrencyLimit
+	}
+	prepared, err := group_rate_limit_setting.PrepareSetting(candidateSetting)
+	if err != nil {
+		return err
+	}
+	requestCountJSON, err := common.Marshal(requestCountLimits)
+	if err != nil {
+		return err
+	}
+	if err := setting.CheckModelRequestRateLimitGroup(string(requestCountJSON)); err != nil {
+		return err
+	}
+	policiesJSON, err := common.Marshal(prepared.Policies)
+	if err != nil {
+		return err
+	}
+	return UpdateOptionsBulk(map[string]string{
+		"ModelRequestRateLimitGroup":                                string(requestCountJSON),
+		group_rate_limit_setting.MemberEnabledOptionKey:             strconv.FormatBool(prepared.MemberEnabled),
+		group_rate_limit_setting.SharedPoolEnabledOptionKey:         strconv.FormatBool(prepared.SharedPoolEnabled),
+		group_rate_limit_setting.PoliciesOptionKey:                  string(policiesJSON),
+		group_rate_limit_setting.RegistrationCodeRequiredOptionKey:  strconv.FormatBool(prepared.RegistrationCodeRequired),
+		group_rate_limit_setting.DefaultNewUserRPMOptionKey:         strconv.Itoa(prepared.DefaultNewUserRPMLimit),
+		group_rate_limit_setting.DefaultNewUserConcurrencyOptionKey: strconv.Itoa(prepared.DefaultNewUserConcurrencyLimit),
+	})
+}
+
+func sortedOptionKeys(values map[string]string) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func pricingOptionsFrom(values map[string]string) map[string]string {
+	pricingValues := make(map[string]string)
+	for key, value := range values {
+		if ratio_setting.IsPricingOptionKey(key) {
+			pricingValues[key] = value
+		}
+	}
+	return pricingValues
+}
+
+func persistOptionsWithTx(tx *gorm.DB, values map[string]string) error {
+	if value, ok := values[promptScopePoliciesKey]; ok {
+		if err := validatePromptWordlistBindings(tx, value); err != nil {
+			return err
+		}
+	}
+	for _, key := range sortedOptionKeys(values) {
+		option := Option{Key: key}
+		if err := tx.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
+			return err
+		}
+		option.Value = values[key]
+		if err := tx.Save(&option).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func publishPricingOptions(values map[string]string) error {
+	if len(values) == 0 {
+		return nil
+	}
+	if err := ratio_setting.UpdatePricingOptionsByJSONString(values); err != nil {
+		return err
+	}
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
+	for key, value := range values {
+		common.OptionMap[key] = value
+	}
+	common.OptionMapRWMutex.Unlock()
+	InvalidatePricingCache()
 	return nil
 }
 
 func updateOptionMap(key string, value string) (err error) {
+	return updateOptionMapWithSource(key, value, false)
+}
+
+func updateOptionMapFromDB(key string, value string) error {
+	return updateOptionMapWithSource(key, value, true)
+}
+
+func updateOptionMapWithSource(key string, value string, fromDB bool) (err error) {
 	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
 		common.OptionMapRWMutex.Unlock()
 		return nil
 	}
-	common.OptionMapRWMutex.Lock()
-	defer common.OptionMapRWMutex.Unlock()
-	common.OptionMap[key] = value
+	pricingOptionUpdated := false
 
 	// 检查是否是模型配置 - 使用更规范的方式处理
-	if handleConfigUpdate(key, value) {
-		return nil // 已由配置系统处理
+	handled, err := handleConfigUpdate(key, value, fromDB)
+	if err != nil {
+		return err
+	}
+	if handled {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap[key] = value
+		common.OptionMapRWMutex.Unlock()
+		return nil
 	}
 
 	// 处理传统配置项...
@@ -456,9 +993,7 @@ func updateOptionMap(key string, value string) (err error) {
 			if !boolValue {
 				newVal = "TOKENS"
 			}
-			if cfg := config.GlobalConfig.Get("general_setting"); cfg != nil {
-				_ = config.UpdateConfigFromMap(cfg, map[string]string{"quota_display_type": newVal})
-			}
+			_, _ = config.GlobalConfig.Update("general_setting", map[string]string{"quota_display_type": newVal})
 		case "DisplayTokenStatEnabled":
 			common.DisplayTokenStatEnabled = boolValue
 		case "DrawingEnabled":
@@ -482,10 +1017,14 @@ func updateOptionMap(key string, value string) (err error) {
 			setting.MjForwardUrlEnabled = boolValue
 		case "MjActionCheckSuccessEnabled":
 			setting.MjActionCheckSuccessEnabled = boolValue
+		case "CheckSensitiveEnabled":
+			setting.SetCheckSensitiveEnabled(boolValue)
 		case "DemoSiteEnabled":
 			operation_setting.DemoSiteEnabled = boolValue
 		case "SelfUseModeEnabled":
 			operation_setting.SelfUseModeEnabled = boolValue
+		case "CheckSensitiveOnPromptEnabled":
+			setting.SetCheckSensitiveOnPromptEnabled(boolValue)
 		case "ModelRequestRateLimitEnabled":
 			setting.ModelRequestRateLimitEnabled = boolValue
 		case "SMTPSSLEnabled":
@@ -544,11 +1083,14 @@ func updateOptionMap(key string, value string) (err error) {
 	case "EpayKey":
 		operation_setting.EpayKey = value
 	case "Price":
-		operation_setting.Price, _ = strconv.ParseFloat(value, 64)
+		parsed, _ := strconv.ParseFloat(value, 64)
+		operation_setting.SetPrice(parsed)
 	case "USDExchangeRate":
-		operation_setting.USDExchangeRate, _ = strconv.ParseFloat(value, 64)
+		parsed, _ := strconv.ParseFloat(value, 64)
+		operation_setting.SetUSDExchangeRate(parsed)
 	case "MinTopUp":
-		operation_setting.MinTopUp, _ = strconv.Atoi(value)
+		parsed, _ := strconv.Atoi(value)
+		operation_setting.SetMinTopUp(parsed)
 	case "StripeApiSecret":
 		setting.StripeApiSecret = value
 	case "StripeWebhookSecret":
@@ -671,6 +1213,7 @@ func updateOptionMap(key string, value string) (err error) {
 		common.DataExportDefaultTime = value
 	case "ModelRatio":
 		err = ratio_setting.UpdateModelRatioByJSONString(value)
+		pricingOptionUpdated = true
 	case "GroupRatio":
 		err = ratio_setting.UpdateGroupRatioByJSONString(value)
 	case "GroupGroupRatio":
@@ -679,18 +1222,25 @@ func updateOptionMap(key string, value string) (err error) {
 		err = setting.UpdateUserUsableGroupsByJSONString(value)
 	case "CompletionRatio":
 		err = ratio_setting.UpdateCompletionRatioByJSONString(value)
+		pricingOptionUpdated = true
 	case "ModelPrice":
 		err = ratio_setting.UpdateModelPriceByJSONString(value)
+		pricingOptionUpdated = true
 	case "CacheRatio":
 		err = ratio_setting.UpdateCacheRatioByJSONString(value)
+		pricingOptionUpdated = true
 	case "CreateCacheRatio":
 		err = ratio_setting.UpdateCreateCacheRatioByJSONString(value)
+		pricingOptionUpdated = true
 	case "ImageRatio":
 		err = ratio_setting.UpdateImageRatioByJSONString(value)
+		pricingOptionUpdated = true
 	case "AudioRatio":
 		err = ratio_setting.UpdateAudioRatioByJSONString(value)
+		pricingOptionUpdated = true
 	case "AudioCompletionRatio":
 		err = ratio_setting.UpdateAudioCompletionRatioByJSONString(value)
+		pricingOptionUpdated = true
 	case "TopUpLink":
 		common.TopUpLink = value
 	//case "ChatLink":
@@ -700,7 +1250,14 @@ func updateOptionMap(key string, value string) (err error) {
 	case "ChannelDisableThreshold":
 		common.ChannelDisableThreshold, _ = strconv.ParseFloat(value, 64)
 	case "QuotaPerUnit":
-		common.QuotaPerUnit, _ = strconv.ParseFloat(value, 64)
+		var quotaPerUnit float64
+		quotaPerUnit, err = strconv.ParseFloat(value, 64)
+		if err == nil {
+			err = common.SetQuotaPerUnit(quotaPerUnit)
+		}
+		pricingOptionUpdated = err == nil
+	case "SensitiveWords":
+		setting.SensitiveWordsFromString(value)
 	case "AutomaticDisableKeywords":
 		operation_setting.AutomaticDisableKeywordsFromString(value)
 	case "AutomaticDisableStatusCodes":
@@ -711,46 +1268,90 @@ func updateOptionMap(key string, value string) (err error) {
 		err = operation_setting.UpdatePayMethodsByJsonString(value)
 	case "WaffoPayMethods":
 		// WaffoPayMethods is read directly from OptionMap via setting.GetWaffoPayMethods().
-		// The value is already stored in OptionMap at the top of this function (line: common.OptionMap[key] = value).
-		// No additional in-memory variable to update.
+		// No additional in-memory variable needs to be updated.
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	common.OptionMapRWMutex.Lock()
+	common.OptionMap[key] = value
+	common.OptionMapRWMutex.Unlock()
+	if pricingOptionUpdated {
+		InvalidatePricingCache()
+	}
+	return nil
+}
+
+func validateLegacyOptionUpdate(key, value string) error {
+	if err := validateOptionValue(key, value); err != nil {
+		return err
+	}
+	switch key {
+	case "Chats":
+		return setting.ValidateChatsJsonString(value)
+	case "AutoGroups":
+		var candidate []string
+		return common.UnmarshalJsonStr(value, &candidate)
+	case "TopupGroupRatio":
+		var candidate map[string]float64
+		return common.UnmarshalJsonStr(value, &candidate)
+	case "ModelRequestRateLimitGroup":
+		return setting.CheckModelRequestRateLimitGroup(value)
+	case "GroupRatio":
+		return ratio_setting.CheckGroupRatio(value)
+	case "GroupGroupRatio":
+		return ratio_setting.CheckGroupGroupRatio(value)
+	case "UserUsableGroups":
+		var candidate map[string]string
+		return common.UnmarshalJsonStr(value, &candidate)
+	case "AutomaticDisableStatusCodes", "AutomaticRetryStatusCodes":
+		_, err := operation_setting.ParseHTTPStatusCodeRanges(value)
+		return err
+	case "QuotaPerUnit":
+		quotaPerUnit, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return fmt.Errorf("invalid quota per unit: %w", err)
+		}
+		return common.ValidateQuotaPerUnit(quotaPerUnit)
+	case "PayMethods":
+		var candidate []map[string]string
+		return common.UnmarshalJsonStr(value, &candidate)
+	case "HeaderNavModules":
+		return setting.ValidateHeaderNavModules(value)
+	case "ModelRadarSettings":
+		return setting.ValidateModelRadarSettings(value)
+	default:
+		return nil
+	}
 }
 
 // handleConfigUpdate 处理分层配置更新，返回是否已处理
-func handleConfigUpdate(key, value string) bool {
-	if key == operation_setting.ToolPriceOptionKey {
-		operation_setting.LoadToolPricesFromJSONString(value)
-		return true
-	}
-
+func handleConfigUpdate(key, value string, fromDB bool) (bool, error) {
 	parts := strings.SplitN(key, ".", 2)
 	if len(parts) != 2 {
-		return false // 不是分层配置
+		return false, nil // 不是分层配置
 	}
 
 	configName := parts[0]
 	configKey := parts[1]
-
-	// 获取配置对象
-	cfg := config.GlobalConfig.Get(configName)
-	if cfg == nil {
-		return false // 未注册的配置
+	configMap := map[string]string{configKey: value}
+	var handled bool
+	var err error
+	if fromDB {
+		handled, err = config.GlobalConfig.UpdateFromDB(configName, configMap)
+	} else {
+		handled, err = config.GlobalConfig.Update(configName, configMap)
 	}
-
-	// 更新配置
-	configMap := map[string]string{
-		configKey: value,
+	if err != nil || !handled {
+		return handled, err
 	}
-	config.UpdateConfigFromMap(cfg, configMap)
+	afterConfigUpdate(configName)
+	return true, nil
+}
 
-	// 特定配置的后处理
-	if configName == "performance_setting" {
-		performance_setting.UpdateAndSync()
-	} else if configName == "billing_setting" {
+func afterConfigUpdate(configName string) {
+	if configName == "billing_setting" {
 		InvalidatePricingCache()
 		ratio_setting.InvalidateExposedDataCache()
 	}
-
-	return true // 已处理
 }

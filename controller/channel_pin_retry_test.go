@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,7 +20,6 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -27,7 +27,7 @@ import (
 )
 
 func TestShouldRetryHonorsPinRetryMode(t *testing.T) {
-	openaiErr := types.NewOpenAIError(errors.New("upstream"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError)
+	openaiErr := hosttypes.NewOpenAIError(errors.New("upstream"), hosttypes.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError)
 
 	c := newPinRetryContext()
 	assert.True(t, service.ShouldRetryRelayError(c, openaiErr, 1))
@@ -96,7 +96,7 @@ func TestSameChannelPinsMergeToStricterRetryMode(t *testing.T) {
 	assert.Equal(t, 7, pin.ChannelId)
 	assert.Equal(t, dto.PinRetrySingleAttempt, pin.RetryMode)
 	assert.Empty(t, overridden)
-	assert.False(t, service.ShouldRetryRelayError(c, types.NewOpenAIError(errors.New("upstream"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError), 1))
+	assert.False(t, service.ShouldRetryRelayError(c, hosttypes.NewOpenAIError(errors.New("upstream"), hosttypes.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError), 1))
 }
 
 func newPinRetryContext() *gin.Context {
@@ -197,6 +197,7 @@ func TestChannelAffinityRetryPriorities(t *testing.T) {
 						common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
 						if tc.autoGroups != nil {
 							group = "auto"
+							common.SetContextKey(ctx, constant.ContextKeyUserGroups, tc.autoGroups)
 							common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, tc.autoGroups)
 							common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, tc.crossGroup)
 						}
@@ -211,7 +212,7 @@ func TestChannelAffinityRetryPriorities(t *testing.T) {
 						require.Nil(t, selectionErr)
 						require.NotNil(t, channel)
 						retry := &service.RetryParam{Ctx: ctx, TokenGroup: group, ModelName: modelName}
-						upstreamErr := types.NewOpenAIError(errors.New("upstream failure"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError)
+						upstreamErr := hosttypes.NewOpenAIError(errors.New("upstream failure"), hosttypes.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError)
 						var attempts []int
 						for ; retry.GetRetry() <= common.RetryTimes; retry.IncreaseRetry() {
 							if len(attempts) > 0 {
@@ -304,7 +305,7 @@ func TestRequestPolicyRoutingDatabaseMatrix(t *testing.T) {
 							require.Equal(t, 1, bound)
 
 							request := newPinRetryContext()
-							request.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"policy-test"}`))
+							request.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"policy-test","messages":[{"role":"user","content":"hi"}]}`))
 							request.Request.Header.Set("Content-Type", "application/json")
 							request.Request.Header.Set("X-Session", t.Name())
 							common.SetContextKey(request, constant.ContextKeyUsingGroup, "default")

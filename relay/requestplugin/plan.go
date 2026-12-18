@@ -15,13 +15,17 @@ import (
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/types"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
@@ -63,7 +67,7 @@ func logUnavailable(instance *request_plugin_setting.Instance, loadErr string) {
 	common.SysError(common.LogText("request plugin instance %s (%s) is unavailable, its requests fail: plugin not loaded: %s", instance.ID, instance.Plugin, loadErr))
 }
 
-var mediaPlaceholder = regexp.MustCompile(`\[media:\d+\]`)
+var mediaPlaceholder = regexp.MustCompile(`\[media:[0-9]{1,6}(:[0-9a-f]{32})?\]`)
 
 // Plan is the execution plan of one request: the enabled instances in option
 // order and the plugins they named when the request started. Every stage and
@@ -72,6 +76,10 @@ var mediaPlaceholder = regexp.MustCompile(`\[media:\d+\]`)
 // for concurrent use.
 type Plan struct {
 	instances []request_plugin_setting.Instance
+	managed   map[string]struct{}
+	// format is the client's request format. A converted channel request
+	// still runs outbound hooks with the format the client submitted.
+	format string
 	// plugins maps a plugin key to its loaded plugin, nil when it is missing,
 	// disabled or has no request processing part.
 	plugins map[string]*jsplugin.LoadedPlugin
@@ -99,12 +107,33 @@ type Plan struct {
 	scopes map[string][]*request_plugin_setting.Scope
 }
 
-// NewPlan takes the plan of a new request: nil when no enabled instance has
-// an available plugin. The instances of a plugin that is missing, disabled
-// or has no request processing part do not run. Those of a plugin that is
-// enabled but did not load stay in the plan as unavailable.
-func NewPlan() *Plan {
-	return newPlanOf(request_plugin_setting.GetInstances())
+// NewPlan captures one immutable request-plugin config generation. The context
+// keeps that same generation across channel selection and every later stage.
+func NewPlan(contexts ...*gin.Context) *Plan {
+	var c *gin.Context
+	if len(contexts) > 0 {
+		c = contexts[0]
+	}
+	var snapshot *request_plugin_setting.Snapshot
+	var exists bool
+	if c != nil {
+		snapshot, exists = common.GetContextKeyType[*request_plugin_setting.Snapshot](c, constant.ContextKeyRequestPluginSnapshot)
+	}
+	if !exists || snapshot == nil {
+		snapshot = request_plugin_setting.GetSnapshot()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyRequestPluginSnapshot, snapshot)
+		}
+	}
+	return newPlanOfSnapshot(snapshot)
+}
+
+func (p *Plan) IsManaged(key string) bool {
+	if p == nil {
+		return false
+	}
+	_, managed := p.managed[key]
+	return managed
 }
 
 // unloadedPlugins maps the key of each plugin the last plugin sync found
@@ -138,8 +167,25 @@ func unavailablePlugin(key string) (string, bool) {
 
 // newPlanOf is the plan of instances, in their order.
 func newPlanOf(instances []request_plugin_setting.Instance) *Plan {
+	return newPlanOfSnapshot(&request_plugin_setting.Snapshot{Instances: instances})
+}
+
+func newPlanOfSnapshot(snapshot *request_plugin_setting.Snapshot) *Plan {
+	if snapshot == nil {
+		return nil
+	}
+	instances := snapshot.Instances
 	var plan *Plan
 	var plugins map[string]*jsplugin.LoadedPlugin
+	managed := make(map[string]struct{}, len(instances)+len(snapshot.NativeMigrated))
+	for _, instance := range instances {
+		if request_plugin_setting.IsLegacyBuiltInPlugin(instance.Plugin) {
+			managed[instance.Plugin] = struct{}{}
+		}
+	}
+	for _, key := range snapshot.NativeMigrated {
+		managed[key] = struct{}{}
+	}
 	for _, instance := range instances {
 		if !instance.Enabled {
 			continue
@@ -178,7 +224,7 @@ func newPlanOf(instances []request_plugin_setting.Instance) *Plan {
 			}
 		}
 		if plan == nil {
-			plan = &Plan{plugins: plugins, ingressRan: map[string]bool{}, unavailable: map[string]string{}, scopes: map[string][]*request_plugin_setting.Scope{}}
+			plan = &Plan{plugins: plugins, ingressRan: map[string]bool{}, unavailable: map[string]string{}, scopes: map[string][]*request_plugin_setting.Scope{}, managed: managed}
 		}
 		plan.instances = append(plan.instances, instance)
 		if scopes != nil {
@@ -190,6 +236,9 @@ func newPlanOf(instances []request_plugin_setting.Instance) *Plan {
 		}
 		plan.reports = plan.reports || slices.Contains(plugin.TransformHooks(), jsplugin.ReportHook)
 		plan.replies = plan.replies || slices.Contains(plugin.TransformHooks(), jsplugin.ReplyHook)
+	}
+	if plan == nil && len(managed) > 0 {
+		plan = &Plan{managed: managed}
 	}
 	return plan
 }
@@ -203,6 +252,23 @@ func newPlanOf(instances []request_plugin_setting.Instance) *Plan {
 // out model. An unavailable plugin's instance is in scope at ingress only,
 // where it fails the request.
 func (p *Plan) scope(stage, group, model string, channelType int, bound []string) []*request_plugin_setting.Instance {
+	return p.instancesInScope(group, model, channelType, bound, func(plugin *jsplugin.LoadedPlugin) bool {
+		if plugin == nil {
+			// An unavailable JavaScript plugin is in scope at ingress only, where
+			// it fails closed. Native host hooks are never represented as missing.
+			return stage == StageIngress
+		}
+		return slices.Contains(plugin.TransformHooks(), stage)
+	})
+}
+
+func (p *Plan) nativeScope(hook, group, model string, channelType int, bound []string) []*request_plugin_setting.Instance {
+	return p.instancesInScope(group, model, channelType, bound, func(plugin *jsplugin.LoadedPlugin) bool {
+		return plugin != nil && plugin.HasHostHook(hook)
+	})
+}
+
+func (p *Plan) instancesInScope(group, model string, channelType int, bound []string, includes func(*jsplugin.LoadedPlugin) bool) []*request_plugin_setting.Instance {
 	if p == nil {
 		return nil
 	}
@@ -212,7 +278,7 @@ func (p *Plan) scope(stage, group, model string, channelType int, bound []string
 		if slices.Contains(scoped, instance) {
 			return
 		}
-		if plugin := p.plugins[instance.Plugin]; plugin == nil && stage != StageIngress || plugin != nil && !slices.Contains(plugin.TransformHooks(), stage) {
+		if !includes(p.plugins[instance.Plugin]) {
 			return
 		}
 		// The models are matched without the @ modifiers of the client's
@@ -285,8 +351,13 @@ type Call struct {
 	// Unpriced marks the late ingress of a task attempt: it runs on the
 	// client body before the attempt is priced, so billing fields may change.
 	Unpriced bool
-	Attempt  int
-	User     jsplugin.TransformUser
+	// BillingInputs are the request fields read by the frozen tiered billing
+	// expression. Outbound effects must preserve them just like built-in
+	// billing fields.
+	BillingInputs      billingexpr.RequestInputDependencies
+	BillingInputsError bool
+	Attempt            int
+	User               jsplugin.TransformUser
 	// Token is nil when the request has none.
 	Token *jsplugin.TransformToken
 	// Effort is the reasoning effort the client or an @ model modifier set,
@@ -560,8 +631,9 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 			// file, an image or a form file would have to be written anew. Text
 			// written from part of a file would drop the rest. Either way the
 			// file goes on as it is, and the record says so.
-			if effect.Media >= len(media) || !rewritable(media[effect.Media]) || attachments.readInPart(mediaRef(effect.Media)) {
-				attachments.markNotRewritable(mediaRef(effect.Media))
+			ref, _ := attachments.ref(effect.Media)
+			if effect.Media >= len(media) || !rewritable(media[effect.Media]) || attachments.readInPart(ref) {
+				attachments.markNotRewritable(ref)
 				refused = true
 				continue
 			}
@@ -605,7 +677,7 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	if call.Stage == StageIngress {
 		// Routing, rate limits and the billing estimate already read them.
 		guarded := []string{"model", "stream"}
-		if call.Format == string(types.RelayFormatMjProxy) {
+		if call.Format == string(relaytypes.RelayFormatMjProxy) {
 			// A Midjourney submission's model derives from these.
 			guarded = append(guarded, "action", "customId", "content")
 		}
@@ -616,7 +688,13 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		}
 	}
 	if call.Stage == StageOutbound || call.Late && !call.Unpriced {
-		if err = relaycommon.SameBillingFields(body, next.body); err != nil {
+		if call.BillingInputsError {
+			return change{}, errorGuard, errors.New("could not verify the request fields used by the billing expression")
+		}
+		if err = relaycommon.SameBillingFields(body, next.body, call.BillingInputs.ParamPaths...); err != nil {
+			return change{}, errorGuard, err
+		}
+		if err = relaycommon.SameBillingHeaders(next.headers, call.BillingInputs.HeaderNames); err != nil {
 			return change{}, errorGuard, err
 		}
 	}
@@ -624,7 +702,7 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	next.record.Headers = describeHeaders(next.headers)
 	if len(rewritten) > 0 {
 		for _, index := range rewritten {
-			attachments.markRewritten(mediaRef(index))
+			attachments.markRewritten(media[index].ref)
 		}
 		next.record.Attachments, next.record.MoreAttachments = attachments.record()
 	}

@@ -22,6 +22,7 @@ type ClaudeMediaMessage struct {
 	Source       *ClaudeMessageSource `json:"source,omitempty"`
 	Usage        *ClaudeUsage         `json:"usage,omitempty"`
 	StopReason   *string              `json:"stop_reason,omitempty"`
+	StopSequence *string              `json:"stop_sequence,omitempty"`
 	PartialJson  *string              `json:"partial_json,omitempty"`
 	Role         string               `json:"role,omitempty"`
 	Thinking     *string              `json:"thinking,omitempty"`
@@ -48,6 +49,8 @@ type ClaudeMediaMessage struct {
 	Input     any    `json:"input,omitempty"`
 	Content   any    `json:"content,omitempty"`
 	ToolUseId string `json:"tool_use_id,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Filename  string `json:"filename,omitempty"`
 }
 
 func (c *ClaudeMediaMessage) SetText(s string) {
@@ -139,6 +142,15 @@ type ClaudeMessage struct {
 	// OutputConfig carries per-message effort (beta): an effort-only system
 	// message has empty content and the new level in output_config.effort.
 	OutputConfig json.RawMessage `json:"output_config,omitempty"`
+	// ProviderResponsesOutput is gateway-owned state for replaying an assistant
+	// turn to the same Responses channel. It is never exposed on the Anthropic
+	// wire format and must only be populated after the host verifies session,
+	// tenant, model, and channel affinity.
+	ProviderResponsesOutput []ResponsesOutput `json:"-"`
+	// ProviderResponsesRawOutput is the lossless form of the same server-owned
+	// state. Hosts should prefer it when replay must retain provider extensions
+	// that are not modeled by ResponsesOutput.
+	ProviderResponsesRawOutput []json.RawMessage `json:"-"`
 }
 
 func (c *ClaudeMessage) IsStringContent() bool {
@@ -356,24 +368,33 @@ func (c *ClaudeRequest) GetTokenCountMeta() *types.TokenCountMeta {
 					texts = append(texts, string(b))
 				}
 			case "tool_result":
-				// Count tool output as the text the model reads; JSON-encoding it
-				// would escape newlines and quotes and count image base64 as text.
-				if media.IsStringContent() {
-					texts = append(texts, media.GetStringContent())
-					break
+				// Extract content blocks instead of marshaling the whole payload:
+				// inlined images (base64) in tool results are media, counted per
+				// file. Counting their base64 as ordinary text inflates the
+				// estimation several-fold (desktop-agent screenshot sessions).
+				if media.Content == nil {
+					continue
 				}
-				for _, part := range media.ParseMediaContent() {
-					if source := part.ToFileSource(); source != nil {
-						fileType := types.FileTypeFile
-						if part.Type == "image" {
-							fileType = types.FileTypeImage
+				if text, ok := media.Content.(string); ok {
+					if text != "" {
+						texts = append(texts, text)
+					}
+					continue
+				}
+				blocks, _ := kitutil.Any2Type[[]ClaudeMediaMessage](media.Content)
+				for _, block := range blocks {
+					switch block.Type {
+					case "text":
+						if blockText := block.GetText(); blockText != "" {
+							texts = append(texts, blockText)
 						}
-						fileMeta = append(fileMeta, &types.FileMeta{FileType: fileType, Source: source})
-					} else if part.Type == "text" {
-						texts = append(texts, part.GetText())
-					} else {
-						b, _ := kitutil.Marshal(part)
-						texts = append(texts, string(b))
+					case "image":
+						if source := block.ToFileSource(); source != nil {
+							fileMeta = append(fileMeta, &types.FileMeta{
+								FileType: types.FileTypeImage,
+								Source:   source,
+							})
+						}
 					}
 				}
 			}
@@ -383,39 +404,54 @@ func (c *ClaudeRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	// tools
 	if c.Tools != nil {
 		tools := c.GetTools()
-		normalTools, webSearchTools := ProcessTools(tools)
-		if normalTools != nil {
-			for _, t := range normalTools {
-				tokenCountMeta.ToolsCount++
-				if t.Name != "" {
-					texts = append(texts, t.Name)
-				}
-				if t.Description != "" {
-					texts = append(texts, t.Description)
-				}
-				if t.InputSchema != nil {
-					b, _ := kitutil.Marshal(t.InputSchema)
-					texts = append(texts, string(b))
-				}
+		if tools == nil {
+			tools, _ = kitutil.Any2Type[[]any](c.Tools)
+		}
+		for _, tool := range tools {
+			tokenCountMeta.ToolsCount++
+			if data, err := kitutil.Marshal(tool); err == nil {
+				texts = append(texts, string(data))
 			}
 		}
-		if webSearchTools != nil {
-			for _, t := range webSearchTools {
-				tokenCountMeta.ToolsCount++
-				if t.Name != "" {
-					texts = append(texts, t.Name)
-				}
-				if t.UserLocation != nil {
-					b, _ := kitutil.Marshal(t.UserLocation)
-					texts = append(texts, string(b))
-				}
-			}
+	}
+	if c.ToolChoice != nil {
+		if data, err := kitutil.Marshal(c.ToolChoice); err == nil {
+			texts = append(texts, string(data))
 		}
 	}
 
 	tokenCountMeta.CombineText = strings.Join(texts, "\n")
 	tokenCountMeta.Files = fileMeta
 	return &tokenCountMeta
+}
+
+type ClaudeCountTokensResponse struct {
+	InputTokens int `json:"input_tokens"`
+}
+
+func (c *ClaudeRequest) GetSensitiveText() string {
+	texts := make([]string, 0)
+	for _, message := range c.Messages {
+		if !strings.EqualFold(message.Role, "user") {
+			continue
+		}
+		if message.IsStringContent() {
+			if content := message.GetStringContent(); content != "" {
+				texts = append(texts, content)
+			}
+			continue
+		}
+		content, _ := message.ParseContent()
+		for _, media := range content {
+			if text := media.GetText(); media.Type == ContentTypeText && text != "" {
+				texts = append(texts, text)
+			}
+		}
+	}
+	if len(c.Messages) == 0 && c.Prompt != "" {
+		texts = append(texts, c.Prompt)
+	}
+	return strings.Join(texts, "\n")
 }
 
 func (c *ClaudeRequest) IsStream(ctx *http.Request) bool {
@@ -619,6 +655,7 @@ type ClaudeResponse struct {
 	Content      []ClaudeMediaMessage `json:"content,omitempty"`
 	Completion   string               `json:"completion,omitempty"`
 	StopReason   string               `json:"stop_reason,omitempty"`
+	StopSequence *string              `json:"stop_sequence,omitempty"`
 	Model        string               `json:"model,omitempty"`
 	Error        any                  `json:"error,omitempty"`
 	Usage        *ClaudeUsage         `json:"usage,omitempty"`

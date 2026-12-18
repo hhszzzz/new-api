@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -32,6 +33,7 @@ import (
 	"github.com/QuantumNous/new-api/router"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/service/protocolpolicy"
 	_ "github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
@@ -49,6 +51,12 @@ var buildFS embed.FS
 var indexPage []byte
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "prompt-audit" {
+		os.Exit(service.RunPromptAuditStorageCLI(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "protocol-policy" {
+		os.Exit(protocolpolicy.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "plugin" {
 		os.Exit(jsplugin.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -63,6 +71,9 @@ func main() {
 		common.FatalLog(common.LogText("failed to initialize resources: %s", err.Error()))
 		return
 	}
+	wsManagerCtx, cancelWSManager := context.WithCancel(context.Background())
+	defer cancelWSManager()
+	wsmanager.StartSubscriber(wsManagerCtx)
 
 	common.SysLog(common.LogText("New API %s started", common.Version))
 	if os.Getenv("GIN_MODE") != "debug" {
@@ -142,6 +153,7 @@ func main() {
 
 	// 热更新配置
 	go model.SyncOptions(common.SyncFrequency)
+	service.StartPromptWordlistRunner()
 	go controller.SyncTaskPlugins()
 
 	// 周期性重载授权策略，保证多节点/多 master 部署下权限变更能传播到每个实例
@@ -170,6 +182,7 @@ func main() {
 	// Report this process as a system instance so the System Info page can show
 	// all currently alive nodes in multi-instance deployments.
 	service.StartSystemInstanceReporter()
+	service.StartDistributionRiskPruneTask()
 
 	// Wire task polling adaptor factory (breaks service -> relay import cycle).
 	// Must run before the system task runner starts: the async_task_poll handler
@@ -190,6 +203,7 @@ func main() {
 	// switch are enforced inside the runner and each handler's Enabled().
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
+	service.StartPromptAuditRunner()
 
 	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
 		common.BatchUpdateEnabled = true
@@ -213,6 +227,10 @@ func main() {
 
 	// Initialize HTTP server
 	server := gin.New()
+	// Protocol conversion keeps attempt-scoped tool/reasoning state in the
+	// request context. Let gin.Context expose that state to relaykit converters
+	// while preserving the gin context itself for media resolution.
+	server.ContextWithFallback = true
 	if err := middleware.ConfigureTrustedProxies(server); err != nil {
 		common.FatalLog(common.LogText("failed to configure trusted proxies: %s", err.Error()))
 		return
@@ -268,7 +286,9 @@ func main() {
 	}
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
-		model.SaveQuotaDataCache()
+		if err := model.SaveQuotaDataCache(); err != nil {
+			common.SysError(fmt.Sprintf("关机前保存数据看板数据失败: %v", err))
+		}
 	}
 	common.SysLog(common.LogText("server exited"))
 }
@@ -363,12 +383,20 @@ func InitResources() error {
 
 	// Initialize options, should after model.InitDB()
 	if common.IsMasterNode {
+		if err := protocolpolicy.MigrateOnStartup(model.DB, protocolpolicy.BackupDirectory()); err != nil {
+			return err
+		}
 		if err := model.MigrateRetiredFrontendOptions(); err != nil {
 			common.SysError(common.LogText("failed to migrate retired frontend options: %s", err.Error()))
 		}
 		if err := model.MigrateSensitiveWords(); err != nil {
 			common.SysError(common.LogText("failed to migrate sensitive words: %s", err.Error()))
 		}
+		if err := migrateContentModerationAtStartup(); err != nil {
+			return err
+		}
+	} else if err := model.EnsureNoEnabledLegacyContentModeration(); err != nil {
+		return fmt.Errorf("failed to validate content moderation on non-master node: %w", err)
 	}
 	model.InitOptionMap()
 
@@ -414,5 +442,12 @@ func InitResources() error {
 
 	service.StartAuthArtifactCleanup()
 
+	return nil
+}
+
+func migrateContentModerationAtStartup() error {
+	if err := model.MigrateContentModeration(); err != nil {
+		return fmt.Errorf("failed to migrate content moderation: %w", err)
+	}
 	return nil
 }

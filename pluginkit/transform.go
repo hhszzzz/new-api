@@ -106,9 +106,10 @@ func decodeTransformScope(value any) (*TransformScope, error) {
 	return scope, nil
 }
 
-// HasTransformPart reports whether the plugin exports a stage hook.
+// HasTransformPart reports whether the plugin has a request-processing part,
+// either JavaScript stage hooks or a host-owned native implementation.
 func (m Meta) HasTransformPart() bool {
-	return len(m.transformHooks) > 0
+	return len(m.transformHooks) > 0 || m.nativeRequestPart
 }
 
 // TransformHooks returns the stage hooks the plugin exports, in
@@ -123,6 +124,23 @@ func (m Meta) TransformHooks() []string {
 // nil when it has no request processing part.
 func (p *LoadedPlugin) TransformHooks() []string {
 	return p.Meta.TransformHooks()
+}
+
+// HostHooks returns the lifecycle hooks of a native request-processing plugin.
+// JavaScript plugins have no host hooks.
+func (m Meta) HostHooks() []string {
+	return slices.Clone(m.hostHooks)
+}
+
+// HostHooks returns the lifecycle hooks of a native request-processing plugin.
+func (p *LoadedPlugin) HostHooks() []string {
+	return p.Meta.HostHooks()
+}
+
+// HasHostHook reports whether a native request-processing plugin participates
+// in hook.
+func (p *LoadedPlugin) HasHostHook(hook string) bool {
+	return p != nil && p.IsNative() && slices.Contains(p.Meta.hostHooks, hook)
 }
 
 type TransformChannel struct {
@@ -230,6 +248,81 @@ type TransformResult struct {
 	// Notice is the plugin's plain explanation of what it did, which the host
 	// shows users in the log; nil when absent.
 	Notice LocalizedText
+}
+
+const (
+	// NativeHookCandidate runs while the host evaluates a concrete channel.
+	NativeHookCandidate = "candidate"
+	// NativeHookRelay runs after the host selected a channel and before it relays.
+	NativeHookRelay = "relay"
+	// NativeHookPromptInput runs after channel selection and before upstream use.
+	NativeHookPromptInput = "prompt_input"
+	// NativeHookPromptOutput inspects model output before client delivery.
+	NativeHookPromptOutput = "prompt_output"
+	// NativeHookPromptRecord writes the host's prompt audit record.
+	NativeHookPromptRecord = "prompt_record"
+)
+
+var nativeRequestHostHooks = []string{
+	NativeHookCandidate, NativeHookRelay, NativeHookPromptInput,
+	NativeHookPromptOutput, NativeHookPromptRecord,
+}
+
+// NativeRequestPluginHandler validates host-owned request plugin settings.
+// Runtime capabilities are supplied by the optional native policy interfaces
+// below, rather than by pretending the plugin exports JavaScript hooks.
+type NativeRequestPluginHandler interface {
+	ValidateConfig(json.RawMessage) (json.RawMessage, error)
+}
+
+// NativeCandidatePolicyHandler is an optional host hook for channel candidate
+// filtering. It receives the request-plugin instance scope like other hooks.
+type NativeCandidatePolicyHandler interface {
+	Candidate(context.Context, NativeCandidateContext) (NativePolicyResult, error)
+}
+
+// NativeRelayPolicyHandler is an optional hook for checks that need the
+// selected channel and authenticated relay identity, such as distribution
+// risk. It runs at the same point where the legacy host check used to run.
+type NativeRelayPolicyHandler interface {
+	Relay(context.Context, NativeRelayContext) (NativePolicyResult, error)
+}
+
+type NativeRelayContext struct {
+	Host           any
+	UserID         int
+	TokenID        int
+	IP             string
+	UserAgent      string
+	SessionID      string
+	Plugin         string
+	InstanceID     string
+	InstanceName   string
+	InstanceConfig json.RawMessage
+}
+
+type NativeCandidateContext struct {
+	Host           any
+	Channel        any
+	Features       any
+	Group          string
+	Path           string
+	Model          string
+	Format         string
+	ChannelID      int
+	ChannelType    int
+	UpstreamModel  string
+	Plugin         string
+	InstanceID     string
+	InstanceName   string
+	InstanceConfig json.RawMessage
+}
+
+type NativePolicyResult struct {
+	Allowed bool
+	Code    string
+	Message string
+	Release func()
 }
 
 // Classes of a TransformError.
@@ -436,8 +529,8 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 		if err := allowMembers(object, "", "action", "effects", "findings", "notice"); err != nil {
 			return TransformResult{}, err.Error()
 		}
-		if object["effects"] != nil {
-			if _, isArray := object["effects"].([]any); !isArray {
+		if effectsValue, present := object["effects"]; present {
+			if _, isArray := effectsValue.([]any); !isArray {
 				return TransformResult{}, "effects must be an array"
 			}
 			decoded.Effects = effects
@@ -446,7 +539,7 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 		if err := allowMembers(object, "", "action", "code", "message", "ruleId", "findings", "notice"); err != nil {
 			return TransformResult{}, err.Error()
 		}
-		code, err := optionalString(object, "code", "")
+		code, err := optionalTransformString(object, "code")
 		if err != nil || !transformCodePattern.MatchString(code) {
 			return TransformResult{}, "code must match " + transformCodePattern.String()
 		}
@@ -455,7 +548,7 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 			name   string
 			target *string
 		}{{"message", &decoded.Message}, {"ruleId", &decoded.RuleID}} {
-			text, err := optionalString(object, member.name, "")
+			text, err := optionalTransformString(object, member.name)
 			if err != nil || utf8.RuneCountInString(text) > maxTransformTextRunes {
 				return TransformResult{}, fmt.Sprintf("%s must be a string of at most %d characters", member.name, maxTransformTextRunes)
 			}
@@ -472,17 +565,18 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 func decodeNoticeAndFindings(object map[string]any) (LocalizedText, []TransformFinding, string) {
 	var notice LocalizedText
 	var findings []TransformFinding
-	if object["notice"] != nil {
+	if noticeValue, present := object["notice"]; present {
 		var err error
-		notice, err = decodeLocalizedText(object["notice"], "notice", maxTransformNoticeRunes)
+		notice, err = decodeLocalizedText(noticeValue, "notice", maxTransformNoticeRunes)
 		if err != nil || len(notice) > maxTransformNoticeLocales {
 			return nil, nil, fmt.Sprintf(`notice must be a string or a locale object with "en", at most %d locales of at most %d characters`, maxTransformNoticeLocales, maxTransformNoticeRunes)
 		}
 	}
-	if object["findings"] == nil {
+	findingsValue, present := object["findings"]
+	if !present {
 		return notice, nil, ""
 	}
-	items, isArray := object["findings"].([]any)
+	items, isArray := findingsValue.([]any)
 	if !isArray {
 		return nil, nil, "findings must be an array"
 	}
@@ -504,7 +598,7 @@ func decodeNoticeAndFindings(object map[string]any) (LocalizedText, []TransformF
 			target   *string
 			required bool
 		}{{"rule", &entry.Rule, true}, {"category", &entry.Category, false}, {"path", &entry.Path, false}} {
-			text, err := optionalString(finding, member.name, subject)
+			text, err := optionalTransformString(finding, member.name)
 			if err != nil || (member.required && text == "") || utf8.RuneCountInString(text) > maxTransformTextRunes {
 				return nil, nil, fmt.Sprintf("%s.%s must be a string of at most %d characters", subject, member.name, maxTransformTextRunes)
 			}
@@ -601,17 +695,18 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 		if err := allowMembers(object, "", "action", "mask", "hold", "findings", "notice"); err != nil {
 			return ReplyResult{}, err.Error()
 		}
-		if object["hold"] != nil {
-			hold, isInteger := integerValue(object["hold"])
+		if holdValue, present := object["hold"]; present {
+			hold, isInteger := integerValue(holdValue)
 			if !isInteger || hold < 0 || hold > maxReplyHold {
 				return ReplyResult{}, fmt.Sprintf("hold must be an integer from 0 to %d", maxReplyHold)
 			}
 			decoded.Hold = int(hold)
 		}
-		if object["mask"] == nil {
+		maskValue, present := object["mask"]
+		if !present {
 			return decoded, ""
 		}
-		items, isArray := object["mask"].([]any)
+		items, isArray := maskValue.([]any)
 		if !isArray || len(items) > maxReplyMasks {
 			return ReplyResult{}, fmt.Sprintf("mask must be an array of at most %d entries", maxReplyMasks)
 		}
@@ -634,7 +729,7 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 			if !startInteger || !endInteger || start < 0 || start >= end || end > int64(length) {
 				return ReplyResult{}, subject + " must satisfy 0 <= start < end <= text.length"
 			}
-			category, err := optionalString(mask, "category", subject)
+			category, err := optionalTransformString(mask, "category")
 			if err != nil || utf8.RuneCountInString(category) > maxTransformTextRunes {
 				return ReplyResult{}, fmt.Sprintf("%s.category must be a string of at most %d characters", subject, maxTransformTextRunes)
 			}
@@ -648,12 +743,12 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 		if err := allowMembers(object, "", "action", "code", "message", "findings", "notice"); err != nil {
 			return ReplyResult{}, err.Error()
 		}
-		code, err := optionalString(object, "code", "")
+		code, err := optionalTransformString(object, "code")
 		if err != nil || !transformCodePattern.MatchString(code) {
 			return ReplyResult{}, "code must match " + transformCodePattern.String()
 		}
 		decoded.Code = code
-		message, err := optionalString(object, "message", "")
+		message, err := optionalTransformString(object, "message")
 		if err != nil || utf8.RuneCountInString(message) > maxTransformTextRunes {
 			return ReplyResult{}, fmt.Sprintf("message must be a string of at most %d characters", maxTransformTextRunes)
 		}
@@ -662,6 +757,20 @@ func decodeReplyResult(result any, lengths map[int]int) (ReplyResult, string) {
 		return ReplyResult{}, `action must be "continue", "pass" or "stop"`
 	}
 	return decoded, ""
+}
+
+// optionalTransformString accepts an omitted optional string and rejects
+// null, which the request-plugin result contract does not treat as omission.
+func optionalTransformString(object map[string]any, name string) (string, error) {
+	value, present := object[name]
+	if !present {
+		return "", nil
+	}
+	text, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("%s must be a string", name)
+	}
+	return text, nil
 }
 
 // UTF16Len is the length of text in UTF-16 code units, as JavaScript counts

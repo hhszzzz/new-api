@@ -1,14 +1,15 @@
 package controller
 
 import (
-	"fmt"
 	"net/http"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
@@ -202,31 +203,34 @@ type modelListGroups struct {
 
 func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 	tokenGroup := common.GetContextKeyString(c, constant.ContextKeyTokenGroup)
-	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-	if userGroup == "" && (tokenGroup == "" || tokenGroup == "auto") {
-		var err error
-		userGroup, err = model.GetUserGroup(c.GetInt("id"), false)
+	userGroups := common.GetContextKeyStringSlice(c, constant.ContextKeyUserGroups)
+	if len(userGroups) == 0 {
+		if legacyGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup); legacyGroup != "" {
+			userGroups = []string{legacyGroup}
+		}
+	}
+	if len(userGroups) == 0 && c.GetInt("id") > 0 {
+		user, err := model.GetUserCache(c.GetInt("id"))
 		if err != nil {
 			return modelListGroups{}, err
 		}
+		userGroups = user.Groups
 	}
-
-	if tokenGroup == "auto" {
-		return modelListGroups{
-			userGroup:   userGroup,
-			tokenGroup:  tokenGroup,
-			ownerGroups: service.GetRequestAutoGroups(c, userGroup),
-		}, nil
+	userGroup := ""
+	if len(userGroups) > 0 {
+		userGroup = userGroups[0]
 	}
-
-	group := userGroup
-	if tokenGroup != "" {
-		group = tokenGroup
+	ownerGroups := userGroups
+	switch {
+	case tokenGroup == "auto":
+		ownerGroups = service.GetRequestAutoGroupsForGroups(c, userGroups)
+	case tokenGroup != "" && service.GroupInUserUsableGroupsForGroups(userGroups, tokenGroup):
+		ownerGroups = []string{tokenGroup}
 	}
 	return modelListGroups{
 		userGroup:   userGroup,
 		tokenGroup:  tokenGroup,
-		ownerGroups: []string{group},
+		ownerGroups: ownerGroups,
 	}, nil
 }
 
@@ -249,7 +253,6 @@ func requestModelListPolicy(c *gin.Context) modelListPolicy {
 			}
 		}
 	}
-
 	limits, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
 	return modelListPolicy{
 		acceptUnsetPrice: acceptUnsetRatioModel,
@@ -265,33 +268,146 @@ func (p modelListPolicy) allows(name string) bool {
 	return p.acceptUnsetPrice || helper.HasModelBillingConfig(name)
 }
 
-func ListModels(c *gin.Context, modelType int) {
-	policy := requestModelListPolicy(c)
-	userModelNames := make([]string, 0)
+func getAllowedModelNames(c *gin.Context, acceptUnsetRatioModel bool) ([]string, []string, error) {
 	groups, err := getModelListGroups(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	models := service.GetGroupsEnabledModels(groups.ownerGroups)
+	if userId := c.GetInt("id"); userId > 0 {
+		routeSources, routeErr := model.GetEnabledUserModelRouteSources(userId, groups.ownerGroups)
+		if routeErr != nil {
+			return nil, nil, routeErr
+		}
+		seen := make(map[string]struct{}, len(models)+len(routeSources))
+		for _, modelName := range models {
+			seen[modelName] = struct{}{}
+		}
+		for _, modelName := range routeSources {
+			if _, exists := seen[modelName]; exists {
+				continue
+			}
+			if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
+				continue
+			}
+			models = append(models, modelName)
+			seen[modelName] = struct{}{}
+		}
+		sort.Strings(models)
+	}
+	userLimitEnabled := common.GetContextKeyBool(c, constant.ContextKeyUserModelLimitEnabled)
+	userLimits, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyUserModelLimit)
+	userBlocklistEnabled := common.GetContextKeyBool(c, constant.ContextKeyUserModelBlocklistEnabled)
+	userBlocklist, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyUserModelBlocklist)
+	tokenLimitEnabled := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
+	tokenLimits, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
+	// A token allowlist has historically been able to expose a priced model
+	// even when that model is not present in the selected group's channel
+	// catalog (for example, a tiered-billing-only model). Keep that contract,
+	// while still applying the user allowlist as an intersection below.
+	if tokenLimitEnabled {
+		seen := make(map[string]struct{}, len(models)+len(tokenLimits))
+		for _, modelName := range models {
+			seen[modelName] = struct{}{}
+		}
+		for modelName := range tokenLimits {
+			modelName = strings.TrimSpace(modelName)
+			if modelName == "" {
+				continue
+			}
+			if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
+				continue
+			}
+			if _, exists := seen[modelName]; exists {
+				continue
+			}
+			models = append(models, modelName)
+			seen[modelName] = struct{}{}
+		}
+		sort.Strings(models)
+	}
+
+	allowed := make([]string, 0, len(models))
+	for _, modelName := range models {
+		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
+			continue
+		}
+		matchName := ratio_setting.FormatMatchingModelName(modelName)
+		if userLimitEnabled && !userLimits[matchName] {
+			continue
+		}
+		if userBlocklistEnabled && userBlocklist[matchName] {
+			continue
+		}
+		if tokenLimitEnabled && !tokenLimits[matchName] {
+			continue
+		}
+		allowed = append(allowed, modelName)
+	}
+	return allowed, groups.ownerGroups, nil
+}
+
+// getListedModelContextLimits merges the global metadata declaration with the
+// smallest channel-level declaration reachable by the given groups. Clients
+// must compact before the smallest window they may land on, so the channel
+// floor wins when it is stricter than the global value.
+func getListedModelContextLimits(modelNames []string, groups []string) map[string]int {
+	globalLimits, err := model.GetModelContextLimits(modelNames)
+	if err != nil {
+		common.SysError("failed to load model context limits: " + err.Error())
+		globalLimits = nil
+	}
+	channelFloors, err := model.GetChannelContextLimitFloor(modelNames, groups)
+	if err != nil {
+		common.SysError("failed to load channel context limits: " + err.Error())
+		channelFloors = nil
+	}
+	limits := make(map[string]int, len(modelNames))
+	for _, name := range modelNames {
+		limit, ok := globalLimits[name]
+		if floor, exists := channelFloors[name]; exists && (!ok || floor < limit) {
+			limit, ok = floor, true
+		}
+		if ok && limit > 0 {
+			limits[name] = limit
+		}
+	}
+	return limits
+}
+
+func ListModels(c *gin.Context, modelType int) {
+	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
+	if !acceptUnsetRatioModel {
+		userId := c.GetInt("id")
+		if userId > 0 {
+			userSettings, _ := model.GetUserSetting(userId, false)
+			if userSettings.AcceptUnsetRatioModel {
+				acceptUnsetRatioModel = true
+			}
+		}
+	}
+
+	userModelNames, ownerGroups, err := getAllowedModelNames(c, acceptUnsetRatioModel)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
-			"message": "get user group failed",
+			"message": common.TranslateMessage(c, i18n.MsgModelGetUserGroupFailed),
 		})
 		return
 	}
-	ownerGroups := groups.ownerGroups
-	models := service.GetGroupsEnabledModels(ownerGroups)
-	for _, modelName := range models {
-		if !policy.allows(modelName) {
-			continue
-		}
-		userModelNames = append(userModelNames, modelName)
-	}
-
 	ownerByModel := map[string]string{}
 	if len(ownerGroups) > 0 {
 		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
 	}
 	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
+	contextLimits := getListedModelContextLimits(userModelNames, ownerGroups)
 	for _, modelName := range userModelNames {
-		userOpenAiModels = append(userOpenAiModels, buildOpenAIModel(modelName, ownerByModel))
+		oaiModel := buildOpenAIModel(modelName, ownerByModel)
+		if limit, ok := contextLimits[modelName]; ok {
+			oaiModel.MaxInputTokens = limit
+			oaiModel.ContextLength = limit
+		}
+		userOpenAiModels = append(userOpenAiModels, oaiModel)
 	}
 
 	switch modelType {
@@ -299,10 +415,11 @@ func ListModels(c *gin.Context, modelType int) {
 		useranthropicModels := make([]dto.AnthropicModel, len(userOpenAiModels))
 		for i, model := range userOpenAiModels {
 			useranthropicModels[i] = dto.AnthropicModel{
-				ID:          model.Id,
-				CreatedAt:   time.Unix(int64(model.Created), 0).UTC().Format(time.RFC3339),
-				DisplayName: model.Id,
-				Type:        "model",
+				ID:             model.Id,
+				CreatedAt:      time.Unix(int64(model.Created), 0).UTC().Format(time.RFC3339),
+				DisplayName:    model.Id,
+				Type:           "model",
+				MaxInputTokens: model.MaxInputTokens,
 			}
 		}
 		firstID := ""
@@ -355,6 +472,35 @@ func DashboardListModels(c *gin.Context) {
 			modelsByChannel[channelType] = models
 		}
 	}
+	if c.GetInt("role") != common.RoleRootUser {
+		acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
+		if !acceptUnsetRatioModel {
+			if userSettings, err := model.GetUserSetting(c.GetInt("id"), false); err == nil {
+				acceptUnsetRatioModel = userSettings.AcceptUnsetRatioModel
+			}
+		}
+		allowedModels, _, err := getAllowedModelNames(c, acceptUnsetRatioModel)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"success": false,
+				"message": common.TranslateMessage(c, i18n.MsgModelGetUserGroupFailed),
+			})
+			return
+		}
+		allowed := make(map[string]struct{}, len(allowedModels))
+		for _, modelName := range allowedModels {
+			allowed[modelName] = struct{}{}
+		}
+		for channelType, modelNames := range modelsByChannel {
+			visible := make([]string, 0, len(modelNames))
+			for _, modelName := range modelNames {
+				if _, ok := allowed[modelName]; ok {
+					visible = append(visible, modelName)
+				}
+			}
+			modelsByChannel[channelType] = visible
+		}
+	}
 	c.JSON(200, gin.H{
 		"success": true,
 		"data":    modelsByChannel,
@@ -370,21 +516,35 @@ func EnabledListModels(c *gin.Context) {
 
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := c.Param("model")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
+	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
+	if !acceptUnsetRatioModel && c.GetInt("id") > 0 {
+		if userSettings, err := model.GetUserSetting(c.GetInt("id"), false); err == nil {
+			acceptUnsetRatioModel = userSettings.AcceptUnsetRatioModel
+		}
+	}
+	allowedModels, ownerGroups, err := getAllowedModelNames(c, acceptUnsetRatioModel)
+	if err == nil && common.StringsContains(allowedModels, modelId) {
+		owners := getPreferredModelOwners([]string{modelId}, ownerGroups)
+		aiModel := buildOpenAIModel(modelId, owners)
+		if limit, ok := getListedModelContextLimits([]string{modelId}, ownerGroups)[modelId]; ok {
+			aiModel.MaxInputTokens = limit
+			aiModel.ContextLength = limit
+		}
 		switch modelType {
 		case constant.ChannelTypeAnthropic:
 			c.JSON(200, dto.AnthropicModel{
-				ID:          aiModel.Id,
-				CreatedAt:   time.Unix(int64(aiModel.Created), 0).UTC().Format(time.RFC3339),
-				DisplayName: aiModel.Id,
-				Type:        "model",
+				ID:             aiModel.Id,
+				CreatedAt:      time.Unix(int64(aiModel.Created), 0).UTC().Format(time.RFC3339),
+				DisplayName:    aiModel.Id,
+				Type:           "model",
+				MaxInputTokens: aiModel.MaxInputTokens,
 			})
 		default:
 			c.JSON(200, aiModel)
 		}
 	} else {
 		openAIError := types.OpenAIError{
-			Message: fmt.Sprintf("The model '%s' does not exist", modelId),
+			Message: i18n.T(c, i18n.MsgModelDoesNotExist, map[string]any{"Model": modelId}),
 			Type:    "invalid_request_error",
 			Param:   "model",
 			Code:    "model_not_found",

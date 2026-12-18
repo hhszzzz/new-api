@@ -9,8 +9,6 @@ import (
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 )
 
-const responsesEventOutputTextDone = "response.output_text.done"
-
 type ResponsesToClaudeStreamState struct {
 	ID    string
 	Model string
@@ -64,7 +62,7 @@ func (s *ResponsesToClaudeStreamState) Done() bool {
 
 func (s *ResponsesToClaudeStreamState) SetUsage(usage *dto.Usage) {
 	if s != nil && usage != nil {
-		s.Usage = usage
+		s.Usage = dto.MergeUsageNonZero(s.Usage, usage)
 	}
 }
 
@@ -401,7 +399,7 @@ func (s *ResponsesToClaudeStreamState) applyOutputItem(event *dto.ResponsesStrea
 	var responses []*dto.ClaudeResponse
 	switch kind {
 	case "thinking":
-		responses = append(responses, s.mergeFinalValue(block, reasoningOutputText(item), estimatedInputTokens)...)
+		responses = append(responses, s.mergeFinalValue(block, extractReasoningTextFromOutput(item), estimatedInputTokens)...)
 	case "text":
 		var text strings.Builder
 		var annotations []any

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,13 +17,14 @@ import (
 	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -39,6 +41,76 @@ func normalizeResponsesWSTestMessage(message []byte) (responsesWSCreateRequest, 
 	}
 	create, err := normalizeResponsesWSCreateEvent(message, envelope, streamID)
 	return create, envelope.EventID, err
+}
+
+type responsesWSSigningAdaptor struct {
+	relaychannel.Adaptor
+	seenBeta    string
+	seenPlugin  string
+	seenChannel string
+}
+
+func (a *responsesWSSigningAdaptor) SignUpstreamRequest(_ *gin.Context, _ *relaycommon.RelayInfo, _ string, _ *url.URL, headers http.Header) error {
+	a.seenBeta = headers.Get("OpenAI-Beta")
+	a.seenPlugin = headers.Get("X-Plugin-Only")
+	a.seenChannel = headers.Get("X-Plugin")
+	headers.Set("X-Signature", "signed")
+	return nil
+}
+
+func TestResponsesWebSocketAppliesPluginAndChannelHeadersBeforeSigning(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handshake := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		handshake <- request.Header.Clone()
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		connection, err := upgrader.Upgrade(writer, request, nil)
+		if err == nil {
+			_ = connection.Close()
+		}
+	}))
+	defer server.Close()
+
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	info := &relaycommon.RelayInfo{
+		RelayMode:      relayconstant.RelayModeResponses,
+		RequestURLPath: "/v1/responses",
+		RequestPluginHeaders: []requestpatch.Effect{{
+			Type: requestpatch.EffectHeaderPatch,
+			Set: map[string]string{
+				"X-Plugin":      "plugin",
+				"X-Plugin-Only": "plugin-only",
+			},
+		}},
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:    constant.ChannelTypeOpenAI,
+			ApiType:        constant.APITypeOpenAI,
+			ApiKey:         "channel-key",
+			ChannelBaseUrl: server.URL,
+			HeadersOverride: map[string]any{
+				"X-Plugin": "channel",
+			},
+		},
+	}
+	adaptor := &responsesWSSigningAdaptor{Adaptor: GetAdaptor(constant.APITypeOpenAI)}
+	adaptor.Init(info)
+	target, err := relaychannel.DoWssRequest(adaptor, context, info, nil)
+	require.NoError(t, err)
+	defer target.Close()
+
+	select {
+	case headers := <-handshake:
+		assert.Equal(t, "responses_websockets=2026-02-06", headers.Get("OpenAI-Beta"))
+		assert.Equal(t, "channel", headers.Get("X-Plugin"), "channel overrides remain authoritative")
+		assert.Equal(t, "plugin-only", headers.Get("X-Plugin-Only"))
+		assert.Equal(t, "signed", headers.Get("X-Signature"))
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for websocket handshake")
+	}
+	assert.Equal(t, "responses_websockets=2026-02-06", adaptor.seenBeta)
+	assert.Equal(t, "plugin-only", adaptor.seenPlugin)
+	assert.Equal(t, "channel", adaptor.seenChannel)
 }
 
 func TestNormalizeResponsesWSMaxOutputTokens(t *testing.T) {
@@ -77,7 +149,7 @@ func TestSelectResponsesWSChannelHonorsPinsAndFilters(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)
 	enabled := &model.Channel{Name: "enabled", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}
-	enabled.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	enabled.SetSetting(appdto.ChannelSettings{ResponsesWebSocketEnabled: true})
 	wsDisabled := &model.Channel{Name: "ws-disabled", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}
 	disabled := &model.Channel{Name: "disabled", Key: "sk-test", Status: common.ChannelStatusManuallyDisabled, Type: constant.ChannelTypeOpenAI}
 	filtered := &model.Channel{Name: "filtered", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeAdvancedCustom}
@@ -151,14 +223,14 @@ func TestCheckResponsesWSModelAccessMatchesHTTPTokenLimits(t *testing.T) {
 func TestSelectResponsesWSChannelAcceptsNativeResponsesChannelTypes(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)
-	nativeRoute := &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses"}}}
-	noneRoute := &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses", Converter: "none"}}}
-	convertedRoute := &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/chat/completions", Converter: "openai_responses_to_openai_chat_completions"}}}
-	chatRoute := &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/chat/completions", UpstreamPath: "/v1/chat/completions"}}}
+	nativeRoute := &appdto.AdvancedCustomConfig{Routes: []appdto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses"}}}
+	noneRoute := &appdto.AdvancedCustomConfig{Routes: []appdto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses", Converter: "none"}}}
+	convertedRoute := &appdto.AdvancedCustomConfig{Routes: []appdto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/chat/completions", Converter: "openai_responses_to_openai_chat_completions"}}}
+	chatRoute := &appdto.AdvancedCustomConfig{Routes: []appdto.AdvancedCustomRoute{{IncomingPath: "/v1/chat/completions", UpstreamPath: "/v1/chat/completions"}}}
 	for _, tc := range []struct {
 		name        string
 		channelType int
-		advanced    *dto.AdvancedCustomConfig
+		advanced    *appdto.AdvancedCustomConfig
 		rejectedBy  appdto.ChannelFilterKind
 	}{
 		{name: "azure", channelType: constant.ChannelTypeAzure},
@@ -172,8 +244,8 @@ func TestSelectResponsesWSChannelAcceptsNativeResponsesChannelTypes(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			channel := &model.Channel{Name: tc.name, Key: "sk-test", Status: common.ChannelStatusEnabled, Type: tc.channelType}
-			channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
-			channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: tc.advanced})
+			channel.SetSetting(appdto.ChannelSettings{ResponsesWebSocketEnabled: true})
+			channel.SetOtherSettings(appdto.ChannelOtherSettings{AdvancedCustom: tc.advanced})
 			require.NoError(t, database.Create(channel).Error)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
@@ -239,7 +311,7 @@ func TestResponsesWSAzureDialUsesAzureResponsesURLAndAPIKey(t *testing.T) {
 					ApiVersion:           tc.channelAPIVer,
 					ApiKey:               "azure-key",
 					UpstreamModelName:    "gpt-test",
-					ChannelOtherSettings: dto.ChannelOtherSettings{AzureResponsesVersion: tc.responsesVer},
+					ChannelOtherSettings: appdto.ChannelOtherSettings{AzureResponsesVersion: tc.responsesVer},
 				},
 			}
 			adaptor := GetAdaptor(info.ApiType)
@@ -261,8 +333,8 @@ func TestRestoreConnectionContextRejectsChangedAdvancedCustomRoute(t *testing.T)
 	database := setupRelayChannelDB(t)
 	baseURL := "http://upstream.example"
 	channel := &model.Channel{Name: "advanced", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeAdvancedCustom, BaseURL: &baseURL}
-	channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
-	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses"}}}})
+	channel.SetSetting(appdto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	channel.SetOtherSettings(appdto.ChannelOtherSettings{AdvancedCustom: &appdto.AdvancedCustomConfig{Routes: []appdto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses"}}}})
 	require.NoError(t, database.Create(channel).Error)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
@@ -274,11 +346,11 @@ func TestRestoreConnectionContextRejectsChangedAdvancedCustomRoute(t *testing.T)
 	require.Nil(t, session.restoreConnectionContext(c, "ws-model"))
 
 	// Request-level edits (model list, explicit none converter) keep the connection.
-	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses", Converter: "none", Models: []string{"ws-model", "other-model"}}}}})
+	channel.SetOtherSettings(appdto.ChannelOtherSettings{AdvancedCustom: &appdto.AdvancedCustomConfig{Routes: []appdto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses", Converter: "none", Models: []string{"ws-model", "other-model"}}}}})
 	require.NoError(t, database.Model(channel).Update("settings", channel.OtherSettings).Error)
 	require.Nil(t, session.restoreConnectionContext(c, "ws-model"))
 
-	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v2/responses"}}}})
+	channel.SetOtherSettings(appdto.ChannelOtherSettings{AdvancedCustom: &appdto.AdvancedCustomConfig{Routes: []appdto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v2/responses"}}}})
 	require.NoError(t, database.Model(channel).Update("settings", channel.OtherSettings).Error)
 	apiErr := session.restoreConnectionContext(c, "ws-model")
 	require.NotNil(t, apiErr)
@@ -293,8 +365,8 @@ func TestResponsesWSChannelRoutingRequiresExplicitOptIn(t *testing.T) {
 	legacy := &model.Channel{Name: "legacy-http", Key: "sk-test", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Group: "default", Models: "ws-model", Priority: common.GetPointer(int64(10))}
 	enabled := &model.Channel{Name: "websocket", Key: "sk-test", Type: constant.ChannelTypeCodex, Status: common.ChannelStatusEnabled, Group: "default", Models: "ws-model", Priority: common.GetPointer(int64(0))}
 	unsupported := &model.Channel{Name: "unsupported", Key: "sk-test", Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Group: "default", Models: "ws-model", Priority: common.GetPointer(int64(5))}
-	enabled.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
-	unsupported.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	enabled.SetSetting(appdto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	unsupported.SetSetting(appdto.ChannelSettings{ResponsesWebSocketEnabled: true})
 	for _, channel := range []*model.Channel{legacy, enabled, unsupported} {
 		require.NoError(t, database.Create(channel).Error)
 		require.NoError(t, database.Create(&model.Ability{ChannelId: channel.Id, Model: "ws-model", Group: "default", Enabled: true, Priority: channel.Priority}).Error)
@@ -316,13 +388,13 @@ func TestResponsesWSChannelRoutingRequiresExplicitOptIn(t *testing.T) {
 	require.Nil(t, apiErr)
 	require.NotNil(t, channel)
 	assert.Equal(t, enabled.Id, channel.Id)
-	httpChannel, err := model.GetRandomSatisfiedChannel("default", "ws-model", 0, nil)
+	httpChannel, err := model.GetRandomSatisfiedChannel("default", "ws-model", 0, "")
 	require.NoError(t, err)
 	require.NotNil(t, httpChannel)
 	assert.Equal(t, legacy.Id, httpChannel.Id)
 
 	// Disabling the saved setting takes effect for the next create on an existing session.
-	enabled.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: false})
+	enabled.SetSetting(appdto.ChannelSettings{ResponsesWebSocketEnabled: false})
 	require.NoError(t, database.Model(enabled).Update("setting", enabled.Setting).Error)
 	model.InitChannelCache()
 	session := &responsesWSSession{lockedChannelID: enabled.Id, lockedModel: "ws-model"}
@@ -344,7 +416,7 @@ func TestSelectResponsesWSChannelHonorsStrictSessionBinding(t *testing.T) {
 	bound := &model.Channel{Name: "bound", Key: "sk-test", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusAutoDisabled, Group: "default", Models: "ws-model", Priority: common.GetPointer(int64(10))}
 	fallback := &model.Channel{Name: "fallback", Key: "sk-test", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Group: "default", Models: "ws-model", Priority: common.GetPointer(int64(0))}
 	for _, channel := range []*model.Channel{bound, fallback} {
-		channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+		channel.SetSetting(appdto.ChannelSettings{ResponsesWebSocketEnabled: true})
 		require.NoError(t, database.Create(channel).Error)
 		require.NoError(t, database.Create(&model.Ability{ChannelId: channel.Id, Model: "ws-model", Group: "default", Enabled: channel.Status == common.ChannelStatusEnabled, Priority: channel.Priority}).Error)
 	}
@@ -679,6 +751,74 @@ func TestResponsesWSShutdownInterruptsBusyWriter(t *testing.T) {
 	assert.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure), "want a 1000 close frame, got %v", err)
 }
 
+func TestResponsesWSSessionClosesOnlyOnAuthorizationFailures(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tests := []struct {
+		name      string
+		first     *types.NewAPIError
+		keepsOpen bool
+	}{
+		{name: "probe block keeps the session", first: types.NewErrorWithStatusCode(errors.New("probe blocked"), types.ErrorCodeProbeRequestBlocked, http.StatusBadRequest), keepsOpen: true},
+		{name: "upstream 400 keeps the session", first: types.NewErrorWithStatusCode(errors.New("upstream rejected"), types.ErrorCode("invalid_input"), http.StatusBadRequest), keepsOpen: true},
+		{name: "sensitive words keep the session", first: types.NewErrorWithStatusCode(errors.New("blocked"), types.ErrorCodeSensitiveWordsDetected, http.StatusBadRequest), keepsOpen: true},
+		{name: "unauthorized closes the session", first: types.NewErrorWithStatusCode(errors.New("unauthorized"), types.ErrorCodeAccessDenied, http.StatusUnauthorized), keepsOpen: false},
+		{name: "forbidden closes the session", first: types.NewErrorWithStatusCode(errors.New("forbidden"), types.ErrorCodeAccessDenied, http.StatusForbidden), keepsOpen: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, server, cleanup := newTestWebSocketPair(t)
+			defer cleanup()
+			var calls atomic.Int32
+			runner := func(*http.Request, string, func(*gin.Context) *types.NewAPIError) *types.NewAPIError {
+				if calls.Add(1) == 1 {
+					return tt.first
+				}
+				return types.NewErrorWithStatusCode(errors.New("second"), types.ErrorCodeInvalidRequest, http.StatusBadRequest)
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = ResponsesWebSocketHelper(c, server, runner)
+			}()
+
+			readEventID := func() (string, error) {
+				require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+				_, payload, err := client.ReadMessage()
+				if err != nil {
+					return "", err
+				}
+				var event struct {
+					EventID string `json:"event_id"`
+				}
+				require.NoError(t, common.Unmarshal(payload, &event))
+				return event.EventID, nil
+			}
+			require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"evt-1","model":"m","input":"one"}`)))
+			eventID, err := readEventID()
+			require.NoError(t, err)
+			assert.Equal(t, "evt-1", eventID)
+
+			if tt.keepsOpen {
+				require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"evt-2","model":"m","input":"two"}`)))
+				eventID, err = readEventID()
+				require.NoError(t, err)
+				assert.Equal(t, "evt-2", eventID)
+				_ = client.Close()
+			} else {
+				_, err = readEventID()
+				assert.Error(t, err)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("websocket session did not stop")
+			}
+		})
+	}
+}
+
 func TestResponsesWSPassthroughPreservesRawPricingParameters(t *testing.T) {
 	create, _, err := normalizeResponsesWSTestMessage([]byte(`{"type":"response.create","generate":false,"response":{"model":"gpt-5.1","input":"hi","vendor":{"tier":"premium"},"stream":true}}`))
 	require.NoError(t, err)
@@ -687,7 +827,7 @@ func TestResponsesWSPassthroughPreservesRawPricingParameters(t *testing.T) {
 	c.Request.Header.Set("Content-Type", "application/json")
 	common.SetContextKey(c, constant.ContextKeyOriginalModel, create.Request.Model)
 	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
-	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, appdto.ChannelSettings{PassThroughBodyEnabled: true})
 	info := relaycommon.GenRelayInfoResponses(c, &create.Request)
 	payload, apiErr := buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
 	require.Nil(t, apiErr)
@@ -730,7 +870,7 @@ func TestResponsesWSStreamIdentity(t *testing.T) {
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(create.Body)))
 				common.SetContextKey(c, constant.ContextKeyOriginalModel, create.Request.Model)
 				common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
-				common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: passthrough})
+				common.SetContextKey(c, constant.ContextKeyChannelSetting, appdto.ChannelSettings{PassThroughBodyEnabled: passthrough})
 				info := relaycommon.GenRelayInfoResponses(c, &create.Request)
 				payload, apiErr := buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
 				require.Nil(t, apiErr)

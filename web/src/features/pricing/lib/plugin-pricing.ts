@@ -88,12 +88,19 @@ export function withPluginPricing(
   }
 }
 
-// The model-level price as ordinary requests pay it: no plugin usage facts.
+// Ordinary requests use the model-level price and usage schema, without plugin variants.
 export function withOrdinaryPricing(model: PricingModel): PricingModel {
+  const expression = compileBillingExpression(model.billing_expr ?? '')
+  const usesUsageSchema =
+    expression.status === 'ready' && expression.functions.has('u')
   return {
     ...model,
-    billing_usage_schema: undefined,
-    billing_usage_examples: undefined,
+    billing_usage_schema: usesUsageSchema
+      ? model.billing_usage_schema
+      : undefined,
+    billing_usage_examples: usesUsageSchema
+      ? model.billing_usage_examples
+      : undefined,
     billing_plugin_variants: undefined,
     ordinary_pricing: undefined,
   }

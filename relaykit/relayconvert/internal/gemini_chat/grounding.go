@@ -30,8 +30,10 @@ type geminiGroundingSupport struct {
 }
 
 type renderedGeminiPart struct {
-	text      string
-	startByte int
+	text          string
+	emittedText   string
+	startByte     int
+	partStartByte int
 }
 
 type streamedGeminiPartSpan struct {
@@ -146,10 +148,11 @@ func (s *geminiGroundingStreamCandidate) appendContent(content dto.GeminiChatCon
 	}
 
 	renderedBase := s.rendered.Len()
+	renderedCursor := 0
 	for index := range content.Parts {
 		partContent := content.Parts[index]
 		text := partContent.Text
-		if text == "" || partContent.Thought {
+		if text == "" || partContent.Thought || index >= len(renderedParts) || renderedParts[index].startByte < 0 {
 			continue
 		}
 		part := s.parts[index]
@@ -157,16 +160,31 @@ func (s *geminiGroundingStreamCandidate) appendContent(content dto.GeminiChatCon
 			part = &streamedGeminiPart{}
 			s.parts[index] = part
 		}
-		partStart := part.text.Len()
-		part.text.WriteString(text)
+		previousText := part.text.String()
+		partDelta, accumulatedText := GeminiStreamDelta(previousText, text)
+		part.text.Reset()
+		part.text.WriteString(accumulatedText)
 
-		if index >= len(renderedParts) || renderedParts[index].startByte < 0 {
+		renderedPart := renderedParts[index]
+		if renderedPart.startByte < 0 || renderedPart.emittedText == "" || partDelta == "" {
 			continue
 		}
-		renderedStart := renderedBase + renderedParts[index].startByte
+		relativeStart := renderedPart.startByte
+		if relativeStart < 0 {
+			continue
+		}
+		if relativeStart < renderedCursor {
+			continue
+		}
+		renderedCursor = relativeStart + len(renderedPart.emittedText)
+		renderedStart := renderedBase + relativeStart
+		partStart := renderedPart.partStartByte
+		if !strings.HasPrefix(text, previousText) {
+			partStart += len(previousText)
+		}
 		part.spans = append(part.spans, streamedGeminiPartSpan{
 			partStartByte:     partStart,
-			partEndByte:       partStart + len(text),
+			partEndByte:       partStart + len(renderedPart.emittedText),
 			renderedStartByte: renderedStart,
 		})
 	}

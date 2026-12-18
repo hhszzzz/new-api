@@ -25,9 +25,9 @@ import {
 } from './section-registry.tsx'
 
 const defaultModelSettings: ModelSettings = {
-  'global.pass_through_request_enabled': false,
   'global.thinking_model_blacklist': '[]',
-  'global.chat_completions_to_responses_policy': '{}',
+  'global.protocol_policy':
+    '{"version":1,"conversion":"safe","selection":"declared","request_mode":"structured","state_scope":"bridge"}',
   'general_setting.ping_interval_enabled': false,
   'general_setting.ping_interval_seconds': 60,
   'gemini.safety_settings': '',

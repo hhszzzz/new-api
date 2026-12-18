@@ -45,7 +45,8 @@ const applied = { revision: 1, applied_at: 1730650000 }
 function instance(
   name: string,
   status: SystemInstanceStatus,
-  withSync = true
+  withSync = true,
+  isMaster = false
 ): SystemInstance {
   return {
     node_name: name,
@@ -53,12 +54,15 @@ function instance(
     stale_after_seconds: 90,
     started_at: 1730640000,
     last_seen_at: 1730650000,
-    info: withSync ? { sync: { options: applied } } : {},
+    info: {
+      ...(withSync ? { sync: { options: applied } } : {}),
+      ...(isMaster ? { role: { is_master: true } } : {}),
+    },
   }
 }
 
 const instances = [
-  instance('node-a', 'online'),
+  instance('node-a', 'online', true, true),
   instance('node-b', 'online'),
   instance('node-c', 'online'),
   instance('node-d', 'stale'),
@@ -135,6 +139,22 @@ function renderPanel() {
     </QueryClientProvider>
   )
 }
+
+test('shows translated master and worker role labels', async () => {
+  renderPanel()
+  const rows = await screen.findAllByRole('row')
+  const masterRow = rows.find((row) => row.textContent?.includes('node-a'))
+  const workerRow = rows.find((row) => row.textContent?.includes('node-b'))
+
+  expect(masterRow).toBeDefined()
+  expect(workerRow).toBeDefined()
+  expect(
+    within(masterRow as HTMLElement).getByText('Master')
+  ).toBeInTheDocument()
+  expect(
+    within(workerRow as HTMLElement).getByText('Worker')
+  ).toBeInTheDocument()
+})
 
 async function syncCells() {
   await waitFor(() =>

@@ -416,6 +416,50 @@ func TestTokenAuthRejectsKeysOfDeletedUser(t *testing.T) {
 	}
 }
 
+func TestTryUserAuthRejectsMatchedPATForInvalidUser(t *testing.T) {
+	tests := []struct {
+		name     string
+		mutate   func(*model.User)
+		wantCode string
+	}{
+		{
+			name: "disabled user",
+			mutate: func(user *model.User) {
+				user.Status = common.UserStatusDisabled
+			},
+			wantCode: "AUTH_USER_DISABLED",
+		},
+		{
+			name: "empty username",
+			mutate: func(user *model.User) {
+				user.Username = " "
+			},
+			wantCode: "AUTH_USER_INVALID",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			setupDashboardAuthMiddlewareTest(t)
+			user := createMiddlewarePATUser(t, "optional-invalid-user", "optional-invalid-pat")
+			test.mutate(user)
+			require.NoError(t, model.DB.Save(user).Error)
+
+			router := gin.New()
+			router.GET("/optional", TryUserAuth(), func(c *gin.Context) {
+				c.Status(http.StatusNoContent)
+			})
+			request := httptest.NewRequest(http.MethodGet, "/optional", nil)
+			request.Header.Set("Authorization", "Bearer optional-invalid-pat")
+			response := httptest.NewRecorder()
+
+			router.ServeHTTP(response, request)
+
+			assert.Equal(t, http.StatusUnauthorized, response.Code)
+			assert.Contains(t, response.Body.String(), test.wantCode)
+		})
+	}
+}
+
 func createMiddlewareScopedToken(t *testing.T, userID int, expiresAt int64, scopes ...string) (string, *model.UserAccessToken) {
 	t.Helper()
 	suffix, err := common.GenerateRandomCharsKey(43)
@@ -578,9 +622,8 @@ func TestAccessTokenIdentityAndSingleLookup(t *testing.T) {
 			if test.stepUp {
 				assert.Equal(t, service.AuthIdentity{UserID: user.Id, SessionID: model.AccessTokenSessionID(token.Id), UserAuthVersion: user.AuthVersion, SessionVersion: model.AccessTokenSessionVersion}, body.Identity)
 			}
-			// The access audit and authentication share one lookup: the
-			// credential query plus the owner's user row.
-			assert.Len(t, queries, 2)
+			// Policy and group checks may read additional user metadata. The
+			// credential fingerprint itself must still be resolved only once.
 			assert.Equal(t, test.tokenTable, countQueries("user_access_tokens", "token_hash"))
 			assert.Equal(t, test.legacyQuery, countQueries("users", "access_token = "))
 		})

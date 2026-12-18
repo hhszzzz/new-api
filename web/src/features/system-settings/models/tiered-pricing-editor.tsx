@@ -76,6 +76,7 @@ import {
   getRequestRuleMatchOptions,
   splitBillingExprAndRequestRules,
   tryParseRequestRuleExpr,
+  localizedTierLabel,
   type ParamHeaderCondition,
   type RequestCondition,
   type RequestRuleGroup,
@@ -108,7 +109,58 @@ import {
 } from './billing-time-fields'
 import { DraftNumberInput } from './draft-number-input'
 import { RequestSimulation } from './request-simulation'
+import { TimeBasedPricingEditor } from './time-based-pricing-editor'
 import { VisualBillingDocumentEditor } from './visual-billing-document-editor'
+
+type EditorRequestCondition = RequestCondition & { __uiKey: string }
+type EditorRequestRuleGroup = Omit<RequestRuleGroup, 'conditions'> & {
+  __uiKey: string
+  conditions: EditorRequestCondition[]
+}
+
+let nextEditorItemKey = 0
+
+function createEditorItemKey(prefix: string): string {
+  nextEditorItemKey += 1
+  return `${prefix}-${nextEditorItemKey}`
+}
+
+function readEditorItemKey(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const key = (value as { __uiKey?: unknown }).__uiKey
+  return typeof key === 'string' && key ? key : undefined
+}
+
+function normalizeEditorRequestCondition(
+  condition: RequestCondition,
+  existingKey?: string
+): EditorRequestCondition {
+  return {
+    ...condition,
+    __uiKey:
+      existingKey ??
+      readEditorItemKey(condition) ??
+      createEditorItemKey('request-condition'),
+  }
+}
+
+function normalizeEditorRequestRuleGroup(
+  group: RequestRuleGroup
+): EditorRequestRuleGroup {
+  return {
+    ...group,
+    __uiKey: readEditorItemKey(group) ?? createEditorItemKey('request-group'),
+    conditions: (group.conditions || []).map((condition) =>
+      normalizeEditorRequestCondition(condition)
+    ),
+  }
+}
+
+function normalizeEditorRequestRuleGroups(
+  groups: RequestRuleGroup[] | null | undefined
+): EditorRequestRuleGroup[] {
+  return (groups || []).map(normalizeEditorRequestRuleGroup)
+}
 
 type Preset = {
   key: string
@@ -391,8 +443,11 @@ function RuleConditionRow({
     }
   }
   let sourceLabel = t('Time')
-  if (condition.source === SOURCE_PARAM) sourceLabel = t('Body param')
-  else if (condition.source === SOURCE_HEADER) sourceLabel = t('Header')
+  if (condition.source === SOURCE_PARAM) {
+    sourceLabel = t('Body param')
+  } else if (condition.source === SOURCE_HEADER) {
+    sourceLabel = t('Header')
+  }
 
   const handleSourceChange = (source: string) => {
     if (source === SOURCE_TIME) {
@@ -553,9 +608,9 @@ function RuleConditionRow({
 // ---------------------------------------------------------------------------
 
 type RuleGroupCardProps = {
-  group: RequestRuleGroup
+  group: EditorRequestRuleGroup
   index: number
-  onChange: (next: RequestRuleGroup) => void
+  onChange: (next: EditorRequestRuleGroup) => void
   onRemove: () => void
 }
 
@@ -572,7 +627,10 @@ function RuleGroupCard({
     next: RequestCondition
   ) => {
     const conditions = [...group.conditions]
-    conditions[conditionIndex] = next
+    conditions[conditionIndex] = normalizeEditorRequestCondition(
+      next,
+      group.conditions[conditionIndex].__uiKey
+    )
     onChange({ ...group, conditions })
   }
 
@@ -581,7 +639,9 @@ function RuleGroupCard({
       ...group,
       conditions: [
         ...group.conditions,
-        timeMode ? createEmptyTimeCondition() : createEmptyCondition(),
+        normalizeEditorRequestCondition(
+          timeMode ? createEmptyTimeCondition() : createEmptyCondition()
+        ),
       ],
     })
   }
@@ -605,8 +665,7 @@ function RuleGroupCard({
       <div className='space-y-2'>
         {group.conditions.map((condition, conditionIndex) => (
           <RuleConditionRow
-            // eslint-disable-next-line react/no-array-index-key -- Parsed editor rows have no IDs; preserve input identity while their editable labels and values change.
-            key={conditionIndex}
+            key={condition.__uiKey}
             condition={condition}
             onChange={(next) => handleConditionChange(conditionIndex, next)}
             onRemove={() =>
@@ -943,7 +1002,7 @@ function CostEstimator({
             </span>
             {result.matchedTier && (
               <Badge variant='outline' className='text-xs'>
-                {t('Hit tier')}: {result.matchedTier}
+                {t('Hit tier')}: {localizedTierLabel(result.matchedTier, t)}
               </Badge>
             )}
           </div>
@@ -1124,7 +1183,7 @@ export type TieredPricingEditorProps = {
   onRequestRuleExprChange: (next: string) => void
 }
 
-type EditorMode = 'visual' | 'raw'
+type EditorMode = 'visual' | 'time' | 'raw'
 
 function parseTierEditorDocument(source: string): VisualBillingDocument | null {
   return parseVisualBillingDocument(
@@ -1155,8 +1214,12 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
     combineBillingExpr(currentExpr, currentRequestRuleExpr)
   )
   const [requestRuleGroups, setRequestRuleGroups] = useState<
-    RequestRuleGroup[]
-  >(() => tryParseRequestRuleExpr(currentRequestRuleExpr) || [])
+    EditorRequestRuleGroup[]
+  >(() =>
+    normalizeEditorRequestRuleGroups(
+      tryParseRequestRuleExpr(currentRequestRuleExpr)
+    )
+  )
   const loadedModel = useRef(modelName)
   useEffect(() => {
     if (loadedModel.current === modelName) return
@@ -1167,7 +1230,11 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
     setBaseExpr(currentExpr)
     setRuleExpr(currentRequestRuleExpr)
     setRawExpr(combineBillingExpr(currentExpr, currentRequestRuleExpr))
-    setRequestRuleGroups(tryParseRequestRuleExpr(currentRequestRuleExpr) || [])
+    setRequestRuleGroups(
+      normalizeEditorRequestRuleGroups(
+        tryParseRequestRuleExpr(currentRequestRuleExpr)
+      )
+    )
   }, [modelName, currentExpr, currentRequestRuleExpr])
 
   const serialized = useMemo(
@@ -1223,13 +1290,26 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
           return
         }
         setVisualDocument(document)
-        setRequestRuleGroups(tryParseRequestRuleExpr(ruleExpr) || [])
+        setRequestRuleGroups(
+          normalizeEditorRequestRuleGroups(tryParseRequestRuleExpr(ruleExpr))
+        )
+      } else if (next === 'time') {
+        setVisualDocument(null)
       } else {
         setRawExpr(combineBillingExpr(baseExpr, ruleExpr))
       }
       setEditorMode(next)
     },
     [editorMode, invalidDraft, baseExpr, ruleExpr, t]
+  )
+
+  const handleTimeChange = useCallback(
+    (next: string) => {
+      setBaseExpr(next)
+      setRawExpr(combineBillingExpr(next, ruleExpr))
+      onBillingExprChange(next)
+    },
+    [ruleExpr, onBillingExprChange]
   )
 
   const applyPreset = useCallback(
@@ -1242,7 +1322,7 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
       setRuleExpr(rules)
       setVisualDocument(document)
       setEditorMode(document ? 'visual' : 'raw')
-      setRequestRuleGroups(groups)
+      setRequestRuleGroups(normalizeEditorRequestRuleGroups(groups))
       onBillingExprChange(preset.expr)
       onRequestRuleExprChange(rules)
     },
@@ -1250,7 +1330,7 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
   )
 
   const handleRuleGroupsChange = useCallback(
-    (next: RequestRuleGroup[]) => {
+    (next: EditorRequestRuleGroup[]) => {
       setRequestRuleGroups(next)
       const rules = buildRequestRuleExpr(next)
       setRuleExpr(rules)
@@ -1267,6 +1347,7 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
           <Select
             items={[
               { value: 'visual', label: t('Visual editor') },
+              { value: 'time', label: t('Time-based pricing') },
               { value: 'raw', label: t('Expression editor') },
             ]}
             value={editorMode}
@@ -1282,6 +1363,7 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
             <SelectContent alignItemWithTrigger={false}>
               <SelectGroup>
                 <SelectItem value='visual'>{t('Visual editor')}</SelectItem>
+                <SelectItem value='time'>{t('Time-based pricing')}</SelectItem>
                 <SelectItem value='raw' disabled={invalidDraft}>
                   {t('Expression editor')}
                 </SelectItem>
@@ -1316,6 +1398,13 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
             currency={currency}
             issues={serialized && !serialized.ok ? serialized.issues : []}
             onChange={handleDocumentChange}
+          />
+        )}
+        {editorMode === 'time' && (
+          <TimeBasedPricingEditor
+            currency={currency}
+            billingExpr={baseExpr}
+            onBillingExprChange={handleTimeChange}
           />
         )}
         {editorMode === 'raw' && (
@@ -1354,8 +1443,7 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
               <>
                 {requestRuleGroups.map((group, groupIndex) => (
                   <RuleGroupCard
-                    // eslint-disable-next-line react/no-array-index-key -- Parsed editor rows have no IDs; preserve input identity while their editable labels and values change.
-                    key={groupIndex}
+                    key={group.__uiKey}
                     group={group}
                     index={groupIndex}
                     onChange={(next) => {
@@ -1377,7 +1465,7 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
                   onClick={() =>
                     handleRuleGroupsChange([
                       ...requestRuleGroups,
-                      createEmptyRuleGroup(),
+                      normalizeEditorRequestRuleGroup(createEmptyRuleGroup()),
                     ])
                   }
                 >

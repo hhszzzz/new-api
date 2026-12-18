@@ -40,6 +40,9 @@ func TestMain(m *testing.M) {
 	sqlDB.SetMaxOpenConns(1)
 
 	if err := db.AutoMigrate(
+		&Group{},
+		&GroupNameHistory{},
+		&Option{},
 		&Task{},
 		&User{},
 		&UserSession{},
@@ -52,6 +55,7 @@ func TestMain(m *testing.M) {
 		&Log{},
 		&Channel{},
 		&QuotaData{},
+		&ScopedQuotaData{},
 		&Ability{},
 		&TopUp{},
 		&SubscriptionPlan{},
@@ -66,37 +70,46 @@ func TestMain(m *testing.M) {
 	); err != nil {
 		panic("failed to migrate: " + err.Error())
 	}
+	if err := SyncGroupRegistryFromSettings(); err != nil {
+		panic("failed to sync test group registry: " + err.Error())
+	}
 
 	os.Exit(m.Run())
 }
 
 func truncateTables(t *testing.T) {
 	t.Helper()
+	clearTestTables(t)
 	t.Cleanup(func() {
-		DB.Exec("DELETE FROM tasks")
-		DB.Exec("DELETE FROM auth_flows")
-		DB.Exec("DELETE FROM external_identity_claims")
-		DB.Exec("DELETE FROM user_sessions")
-		DB.Exec("DELETE FROM passkey_credentials")
-		DB.Exec("DELETE FROM two_fa_backup_codes")
-		DB.Exec("DELETE FROM two_fas")
-		DB.Exec("DELETE FROM tokens")
-		DB.Exec("DELETE FROM user_access_tokens")
-		DB.Exec("DELETE FROM user_oauth_bindings")
-		DB.Exec("DELETE FROM users")
-		DB.Exec("DELETE FROM logs")
-		DB.Exec("DELETE FROM channels")
-		DB.Exec("DELETE FROM quota_data")
-		DB.Exec("DELETE FROM abilities")
-		DB.Exec("DELETE FROM top_ups")
-		DB.Exec("DELETE FROM subscription_orders")
-		DB.Exec("DELETE FROM subscription_plans")
-		DB.Exec("DELETE FROM user_subscriptions")
-		DB.Exec("DELETE FROM perf_metrics")
-		DB.Exec("DELETE FROM system_instances")
-		DB.Exec("DELETE FROM system_task_locks")
-		DB.Exec("DELETE FROM system_tasks")
+		clearTestTables(t)
 	})
+}
+
+func clearTestTables(t *testing.T) {
+	t.Helper()
+	require.NoError(t, DB.Exec("DELETE FROM tasks").Error)
+	require.NoError(t, DB.Exec("DELETE FROM auth_flows").Error)
+	require.NoError(t, DB.Exec("DELETE FROM external_identity_claims").Error)
+	require.NoError(t, DB.Exec("DELETE FROM user_sessions").Error)
+	require.NoError(t, DB.Exec("DELETE FROM passkey_credentials").Error)
+	require.NoError(t, DB.Exec("DELETE FROM two_fa_backup_codes").Error)
+	require.NoError(t, DB.Exec("DELETE FROM two_fas").Error)
+	require.NoError(t, DB.Exec("DELETE FROM tokens").Error)
+	require.NoError(t, DB.Exec("DELETE FROM user_oauth_bindings").Error)
+	require.NoError(t, DB.Exec("DELETE FROM users").Error)
+	require.NoError(t, DB.Exec("DELETE FROM logs").Error)
+	require.NoError(t, DB.Exec("DELETE FROM channels").Error)
+	require.NoError(t, DB.Exec("DELETE FROM quota_data").Error)
+	require.NoError(t, DB.Exec("DELETE FROM quota_data_scoped").Error)
+	require.NoError(t, DB.Exec("DELETE FROM abilities").Error)
+	require.NoError(t, DB.Exec("DELETE FROM top_ups").Error)
+	require.NoError(t, DB.Exec("DELETE FROM subscription_orders").Error)
+	require.NoError(t, DB.Exec("DELETE FROM subscription_plans").Error)
+	require.NoError(t, DB.Exec("DELETE FROM user_subscriptions").Error)
+	require.NoError(t, DB.Exec("DELETE FROM perf_metrics").Error)
+	require.NoError(t, DB.Exec("DELETE FROM system_instances").Error)
+	require.NoError(t, DB.Exec("DELETE FROM system_task_locks").Error)
+	require.NoError(t, DB.Exec("DELETE FROM system_tasks").Error)
 }
 
 func insertTask(t *testing.T, task *Task) {
@@ -420,4 +433,30 @@ func TestUpdateWithStatus_PersistsPluginStateAndPollFailures(t *testing.T) {
 	assert.EqualValues(t, TaskStatusInProgress, reloaded.Status)
 	assert.JSONEq(t, `{"req_key":"new"}`, string(reloaded.PrivateData.PluginState))
 	assert.Equal(t, 4, reloaded.PrivateData.PollFailures)
+}
+
+func TestUpdateWithStatusPreservesConcurrentGroupRatioSnapshot(t *testing.T) {
+	truncateTables(t)
+
+	task := &Task{
+		TaskID: "task_cas_group_ratio_snapshot",
+		Group:  "default",
+		Status: TaskStatusQueued,
+	}
+	insertTask(t, task)
+
+	var stale Task
+	require.NoError(t, DB.First(&stale, task.ID).Error)
+	require.NoError(t, SnapshotUnfinishedTaskGroupRatiosWithTx(DB, "default", 1.75))
+
+	stale.Status = TaskStatusInProgress
+	won, err := stale.UpdateWithStatus(TaskStatusQueued)
+	require.NoError(t, err)
+	require.True(t, won)
+
+	var reloaded Task
+	require.NoError(t, DB.First(&reloaded, task.ID).Error)
+	require.NotNil(t, reloaded.PrivateData.BillingContext)
+	assert.True(t, reloaded.PrivateData.BillingContext.GroupRatioSnapshot)
+	assert.Equal(t, 1.75, reloaded.PrivateData.BillingContext.GroupRatio)
 }

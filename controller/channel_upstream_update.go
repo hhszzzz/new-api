@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"io"
 	"net/http"
 	"net/url"
@@ -24,7 +25,6 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/providerplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
@@ -60,6 +60,12 @@ var channelUpstreamModelUpdateSelectFields = []string{
 	"tag",
 	"channel_info",
 	"header_override",
+	"schedule",
+	"aggregate_id",
+	"inherit_aggregate_base_url",
+	"inherit_aggregate_proxy",
+	"inherit_aggregate_client_policy",
+	"inherit_aggregate_header_override",
 }
 
 var channelUpstreamModelUpdateNotifyState = struct {
@@ -240,7 +246,7 @@ func collectPendingUpstreamModelChangesFromModels(
 	return normalizeModelNames(pendingAdd), normalizeModelNames(pendingRemove)
 }
 
-func collectPendingUpstreamModelChanges(channel *model.Channel, settings dto.ChannelOtherSettings) (pendingAddModels []string, pendingRemoveModels []string, err error) {
+func collectPendingUpstreamModelChanges(channel *model.Channel, settings hostdto.ChannelOtherSettings) (pendingAddModels []string, pendingRemoveModels []string, err error) {
 	upstreamModels, err := fetchChannelUpstreamModelIDs(channel)
 	if err != nil {
 		return nil, nil, err
@@ -371,7 +377,12 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 	if err != nil {
 		return nil, err
 	}
-	return client.Do(request)
+	// Model-list and balance hooks can attach arbitrary vendor credential
+	// headers. Return redirects to the plugin so net/http cannot forward those
+	// headers to a different host.
+	noRedirects := *client
+	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return noRedirects.Do(request)
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
@@ -404,7 +415,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	if channel.Type == constant.ChannelTypeGemini {
 		key, _, apiErr := channel.GetNextEnabledKey()
 		if apiErr != nil {
-			return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+			return nil, i18n.NewError(i18n.MsgChannelNoAvailableKey, nil)
 		}
 		key = strings.TrimSpace(key)
 		models, err := gemini.FetchGeminiModels(baseURL, key, channel.GetSetting())
@@ -453,7 +464,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 
 	key, _, apiErr := channel.GetNextEnabledKey()
 	if apiErr != nil {
-		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+		return nil, i18n.NewError(i18n.MsgChannelNoAvailableKey, nil)
 	}
 	key = strings.TrimSpace(key)
 
@@ -483,14 +494,14 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
 	key, _, apiErr := channel.GetNextEnabledKey()
 	if apiErr != nil {
-		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+		return nil, i18n.NewError(i18n.MsgChannelNoAvailableKey, nil)
 	}
 	key = strings.TrimSpace(key)
 
 	info := &relaycommon.RelayInfo{
 		RelayFormat:    types.RelayFormatOpenAI,
 		RelayMode:      relayconstant.RelayModeUnknown,
-		RequestURLPath: dto.AdvancedCustomModelListPath,
+		RequestURLPath: hostdto.AdvancedCustomModelListPath,
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType:          channel.Type,
 			ChannelBaseUrl:       baseURL,
@@ -528,11 +539,11 @@ func fetchProviderPluginUpstreamModelIDs(channel *model.Channel, plugin *jsplugi
 		return nil, err
 	}
 	settings := channel.GetOtherSettings()
-	settings.AdvancedCustom = plugin.Meta.ChannelRelayConfig(plugin.ChannelConfigFor(settings.PluginConfig), settings.PluginRoutes)
+	settings.AdvancedCustom = model.ChannelRelayConfigFromPlugin(plugin, settings.PluginConfig, settings.PluginRoutes)
 	info := &relaycommon.RelayInfo{
 		RelayFormat:    types.RelayFormatOpenAI,
 		RelayMode:      relayconstant.RelayModeUnknown,
-		RequestURLPath: dto.AdvancedCustomModelListPath,
+		RequestURLPath: hostdto.AdvancedCustomModelListPath,
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType:          channel.Type,
 			ChannelId:            channel.Id,
@@ -577,10 +588,15 @@ func sendChannelRequest(channel *model.Channel, request *http.Request) (*http.Re
 	if err != nil {
 		return nil, err
 	}
-	return client.Do(request)
+	// Provider plugins can attach arbitrary vendor credential headers. Return
+	// redirects to the plugin so net/http cannot forward those headers to a
+	// different host.
+	noRedirects := *client
+	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return noRedirects.Do(request)
 }
 
-func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool) error {
+func updateChannelUpstreamModelSettings(channel *model.Channel, settings hostdto.ChannelOtherSettings, updateModels bool) error {
 	channel.SetOtherSettings(settings)
 	updates := map[string]any{
 		"settings": channel.OtherSettings,
@@ -593,7 +609,7 @@ func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.Cha
 
 func checkAndPersistChannelUpstreamModelUpdates(
 	channel *model.Channel,
-	settings *dto.ChannelOtherSettings,
+	settings *hostdto.ChannelOtherSettings,
 	force bool,
 	allowAutoApply bool,
 ) (modelsChanged bool, autoAdded int, err error) {
@@ -799,10 +815,11 @@ func runChannelUpstreamModelUpdateTaskOnce(ctx context.Context, force bool, allo
 	removeModelSamples := make([]string, 0)
 	refreshNeeded := false
 
-	// Count the enabled channels up front so progress can be reported as a
-	// percentage; a count error is non-fatal (progress just won't show a %).
+	// Count all channels up front so progress can be reported as a percentage.
+	// Disabled channels still need upstream model discovery; their routing status
+	// is independent from whether model changes should be staged for review.
 	var totalChannels int64
-	if err := model.DB.Model(&model.Channel{}).Where("status = ?", common.ChannelStatusEnabled).Count(&totalChannels).Error; err != nil {
+	if err := model.DB.Model(&model.Channel{}).Count(&totalChannels).Error; err != nil {
 		totalChannels = 0
 	}
 	processed := 0
@@ -816,7 +833,6 @@ scanLoop:
 		var channels []*model.Channel
 		query := model.DB.
 			Select(channelUpstreamModelUpdateSelectFields).
-			Where("status = ?", common.ChannelStatusEnabled).
 			Order("id asc").
 			Limit(channelUpstreamModelUpdateTaskBatchSize)
 		if lastID > 0 {
@@ -838,6 +854,9 @@ scanLoop:
 			}
 			if ctx != nil && ctx.Err() != nil {
 				break scanLoop
+			}
+			if !force && !channel.Schedule.IsAvailableAt(time.Now()) {
+				continue
 			}
 
 			processed++
@@ -961,10 +980,7 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 		return
 	}
 	if req.ID <= 0 {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "invalid channel id",
-		})
+		common.ApiErrorI18n(c, i18n.MsgChannelIdFormatError)
 		return
 	}
 
@@ -1017,10 +1033,7 @@ func DetectChannelUpstreamModelUpdates(c *gin.Context) {
 		return
 	}
 	if req.ID <= 0 {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "invalid channel id",
-		})
+		common.ApiErrorI18n(c, i18n.MsgChannelIdFormatError)
 		return
 	}
 
@@ -1106,7 +1119,7 @@ func applyChannelUpstreamModelUpdates(
 	return addModels, removeModels, remainingModels, remainingRemoveModels, modelsChanged, nil
 }
 
-func collectPendingApplyUpstreamModelChanges(settings dto.ChannelOtherSettings) (pendingAddModels []string, pendingRemoveModels []string) {
+func collectPendingApplyUpstreamModelChanges(settings hostdto.ChannelOtherSettings) (pendingAddModels []string, pendingRemoveModels []string) {
 	return normalizeModelNames(settings.UpstreamModelUpdateLastDetectedModels), normalizeModelNames(settings.UpstreamModelUpdateLastRemovedModels)
 }
 
@@ -1120,7 +1133,13 @@ func findEnabledChannelsAfterID(lastID int, batchSize int) ([]*model.Channel, er
 	if lastID > 0 {
 		query = query.Where("id > ?", lastID)
 	}
-	return channels, query.Find(&channels).Error
+	if err := query.Find(&channels).Error; err != nil {
+		return nil, err
+	}
+	if err := model.HydrateChannelAggregateSnapshots(channels); err != nil {
+		return nil, err
+	}
+	return channels, nil
 }
 
 func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
@@ -1220,12 +1239,15 @@ func DetectAllChannelUpstreamModelUpdates(c *gin.Context) {
 		return
 	}
 	if !created {
-		msg := common.NewMessage("A model update task is already running or queued. Cannot start this manual task")
-		common.ApiErrorStatus(c, http.StatusConflict, msg, gin.H{"data": gin.H{
-			"task_id": task.TaskID,
-			"status":  task.Status,
-			"type":    task.Type,
-		}})
+		c.JSON(http.StatusConflict, gin.H{
+			"success": false,
+			"message": i18n.T(c, i18n.MsgChannelModelUpdateTaskAlreadyRunning),
+			"data": gin.H{
+				"task_id": task.TaskID,
+				"status":  task.Status,
+				"type":    task.Type,
+			},
+		})
 		return
 	}
 

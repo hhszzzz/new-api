@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Code2, Copy, Eye, Plus, Trash2 } from 'lucide-react'
-import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -29,6 +29,7 @@ import { Field, FieldError } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 
 import { useUpdateOption } from '../hooks/use-update-option'
+import { isToolPriceRecord, isValidToolPriceEntry } from '../utils/tool-price'
 
 const OPTION_KEY = 'tool_price_setting.prices'
 
@@ -111,7 +112,7 @@ function parseInitialPrices(
     ) {
       const validPrices: Record<string, number> = {}
       for (const [key, value] of Object.entries(parsed)) {
-        if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        if (isValidToolPriceEntry(key, value)) {
           validPrices[key] = value
         }
       }
@@ -142,17 +143,27 @@ export const ToolPriceSettings = memo(function ToolPriceSettings({
   const [jsonText, setJsonText] = useState('')
   const [jsonError, setJsonError] = useState('')
   const [nextRowId, setNextRowId] = useState(1)
+  const [prevDefaultValue, setPrevDefaultValue] = useState<string | null>(null)
 
-  useEffect(() => {
+  if (prevDefaultValue !== defaultValue) {
+    setPrevDefaultValue(defaultValue)
     const prices = parseInitialPrices(defaultValue)
     const initialRows = objectToRows(prices)
     setRows(initialRows)
     setJsonText(JSON.stringify(prices, null, 2))
     setJsonError('')
     setNextRowId(initialRows.length + 1)
-  }, [defaultValue])
+  }
 
   const currentPrices = useMemo(() => rowsToObject(rows), [rows])
+  const rowsAreValid = useMemo(
+    () =>
+      rows.every((row) => {
+        const price = parseToolPrice(row.price)
+        return price !== null && isValidToolPriceEntry(row.key, price)
+      }),
+    [rows]
+  )
   const invalidRowIds = useMemo(
     () =>
       new Set(
@@ -174,23 +185,15 @@ export const ToolPriceSettings = memo(function ToolPriceSettings({
       setJsonText(text)
       try {
         const parsed = JSON.parse(text) as unknown
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          setJsonError(t('JSON must be an object'))
+        if (!isToolPriceRecord(parsed)) {
+          setJsonError(
+            t(
+              'Tool prices require non-empty identifiers and non-negative finite numbers'
+            )
+          )
           return
         }
-        const prices: Record<string, number> = {}
-        for (const [key, value] of Object.entries(parsed)) {
-          if (
-            typeof value !== 'number' ||
-            !Number.isFinite(value) ||
-            value < 0
-          ) {
-            setJsonError(t('Please enter a valid number'))
-            return
-          }
-          prices[key] = value
-        }
-        const nextRows = objectToRows(prices)
+        const nextRows = objectToRows(parsed)
         setRows(nextRows)
         setNextRowId(nextRows.length + 1)
         setJsonError('')
@@ -241,11 +244,7 @@ export const ToolPriceSettings = memo(function ToolPriceSettings({
   }, [jsonText, t])
 
   const handleSave = useCallback(async () => {
-    if (invalidRowIds.size > 0) {
-      toast.error(t('Please enter a valid number'))
-      return
-    }
-    if (editMode === 'json' && jsonError) {
+    if (!rowsAreValid || (editMode === 'json' && jsonError)) {
       toast.error(t('Please fix JSON errors before saving'))
       return
     }
@@ -253,7 +252,7 @@ export const ToolPriceSettings = memo(function ToolPriceSettings({
       key: OPTION_KEY,
       value: JSON.stringify(currentPrices),
     })
-  }, [currentPrices, editMode, invalidRowIds.size, jsonError, t, updateOption])
+  }, [currentPrices, editMode, jsonError, rowsAreValid, t, updateOption])
 
   const toggleEditMode = useCallback(() => {
     setEditMode((prev) => (prev === 'visual' ? 'json' : 'visual'))
@@ -287,7 +286,7 @@ export const ToolPriceSettings = memo(function ToolPriceSettings({
           {editMode === 'visual' ? (
             <>
               <Button variant='outline' size='sm' onClick={addRow}>
-                <Plus className='mr-2 h-4 w-4' />
+                <Plus data-icon='inline-start' />
                 {t('Add')}
               </Button>
               <Button variant='ghost' size='sm' onClick={resetToDefault}>
@@ -297,7 +296,7 @@ export const ToolPriceSettings = memo(function ToolPriceSettings({
           ) : (
             <>
               <Button variant='ghost' size='sm' onClick={handleCopyJson}>
-                <Copy className='mr-2 h-4 w-4' />
+                <Copy data-icon='inline-start' />
                 {t('Copy')}
               </Button>
               <Button variant='ghost' size='sm' onClick={resetToDefault}>
@@ -309,12 +308,12 @@ export const ToolPriceSettings = memo(function ToolPriceSettings({
         <Button variant='outline' size='sm' onClick={toggleEditMode}>
           {editMode === 'visual' ? (
             <>
-              <Code2 className='mr-2 h-4 w-4' />
+              <Code2 data-icon='inline-start' />
               {t('Switch to JSON')}
             </>
           ) : (
             <>
-              <Eye className='mr-2 h-4 w-4' />
+              <Eye data-icon='inline-start' />
               {t('Switch to Visual')}
             </>
           )}
@@ -322,69 +321,78 @@ export const ToolPriceSettings = memo(function ToolPriceSettings({
       </div>
 
       {editMode === 'visual' ? (
-        <StaticDataTable
-          data={rows}
-          getRowKey={(row) => row.id}
-          emptyClassName='text-muted-foreground py-8'
-          emptyContent={t('No tools configured')}
-          columns={[
-            {
-              id: 'tool',
-              header: t('Tool identifier'),
-              cell: (row) => (
-                <Input
-                  value={row.key}
-                  placeholder='web_search_preview:gpt-4o*'
-                  onChange={(e) => updateRow(row.id, 'key', e.target.value)}
-                />
-              ),
-            },
-            {
-              id: 'price',
-              header: t('Price ($/1K calls)'),
-              className: 'w-[200px]',
-              cell: (row) => {
-                const isInvalid = invalidRowIds.has(row.id)
-                return (
-                  <Field data-invalid={isInvalid}>
-                    <Input
-                      type='number'
-                      min={0}
-                      step={0.0001}
-                      value={row.price}
-                      aria-invalid={isInvalid}
-                      aria-label={`${t('Price ($/1K calls)')}: ${row.key || t('Tool identifier')}`}
-                      onChange={(e) =>
-                        updateRow(row.id, 'price', e.target.value)
-                      }
-                    />
-                    {isInvalid ? (
-                      <FieldError>
-                        {t('Please enter a valid number')}
-                      </FieldError>
-                    ) : null}
-                  </Field>
-                )
+        <>
+          <StaticDataTable
+            data={rows}
+            getRowKey={(row) => row.id}
+            emptyClassName='text-muted-foreground py-8'
+            emptyContent={t('No tools configured')}
+            columns={[
+              {
+                id: 'tool',
+                header: t('Tool identifier'),
+                cell: (row) => (
+                  <Input
+                    value={row.key}
+                    placeholder='web_search_preview:gpt-4o*'
+                    onChange={(e) => updateRow(row.id, 'key', e.target.value)}
+                  />
+                ),
               },
-            },
-            {
-              id: 'actions',
-              header: t('Actions'),
-              className: 'text-right',
-              cellClassName: 'text-right',
-              cell: (row) => (
-                <Button
-                  variant='ghost'
-                  size='icon'
-                  onClick={() => removeRow(row.id)}
-                  aria-label={t('Delete')}
-                >
-                  <Trash2 className='text-destructive h-4 w-4' />
-                </Button>
-              ),
-            },
-          ]}
-        />
+              {
+                id: 'price',
+                header: t('Price ($/1K calls)'),
+                className: 'w-[200px]',
+                cell: (row) => {
+                  const isInvalid = invalidRowIds.has(row.id)
+                  return (
+                    <Field data-invalid={isInvalid}>
+                      <Input
+                        type='number'
+                        min={0}
+                        step={0.0001}
+                        value={row.price}
+                        aria-invalid={isInvalid}
+                        aria-label={`${t('Price ($/1K calls)')}: ${row.key || t('Tool identifier')}`}
+                        onChange={(e) =>
+                          updateRow(row.id, 'price', e.target.value)
+                        }
+                      />
+                      {isInvalid ? (
+                        <FieldError>
+                          {t('Please enter a valid number')}
+                        </FieldError>
+                      ) : null}
+                    </Field>
+                  )
+                },
+              },
+              {
+                id: 'actions',
+                header: t('Actions'),
+                className: 'text-right',
+                cellClassName: 'text-right',
+                cell: (row) => (
+                  <Button
+                    variant='ghost'
+                    size='icon'
+                    onClick={() => removeRow(row.id)}
+                    aria-label={t('Delete')}
+                  >
+                    <Trash2 className='text-destructive' />
+                  </Button>
+                ),
+              },
+            ]}
+          />
+          {!rowsAreValid && (
+            <p className='text-destructive text-sm'>
+              {t(
+                'Tool prices require non-empty identifiers and non-negative finite numbers'
+              )}
+            </p>
+          )}
+        </>
       ) : (
         <div className='space-y-2'>
           <JsonCodeEditor
@@ -402,7 +410,7 @@ export const ToolPriceSettings = memo(function ToolPriceSettings({
           onClick={handleSave}
           disabled={
             updateOption.isPending ||
-            invalidRowIds.size > 0 ||
+            !rowsAreValid ||
             (editMode === 'json' && !!jsonError)
           }
         >

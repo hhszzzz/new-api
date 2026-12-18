@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
@@ -24,7 +25,7 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 
 	var req SubscriptionStripePayRequest
 	if err := c.ShouldBindJSON(&req); err != nil || req.PlanId <= 0 {
-		common.ApiErrorT(c, "Invalid parameters")
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 
@@ -33,20 +34,20 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if !plan.Enabled {
-		common.ApiErrorT(c, "Subscription plan is not enabled")
+	if err := model.ValidateSubscriptionPlanPurchase(plan); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 	if plan.StripePriceId == "" {
-		common.ApiErrorT(c, "StripePriceId is not configured for this plan")
+		common.ApiErrorI18n(c, i18n.MsgPaymentPriceIdNotConfig)
 		return
 	}
 	if !strings.HasPrefix(setting.StripeApiSecret, "sk_") && !strings.HasPrefix(setting.StripeApiSecret, "rk_") {
-		common.ApiErrorT(c, "Stripe is not configured or key is invalid")
+		common.ApiErrorI18n(c, i18n.MsgPaymentStripeNotConfig)
 		return
 	}
 	if setting.StripeWebhookSecret == "" {
-		common.ApiErrorT(c, "Stripe webhook is not configured")
+		common.ApiErrorI18n(c, i18n.MsgPaymentWebhookNotConfig)
 		return
 	}
 
@@ -57,7 +58,7 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 		return
 	}
 	if user == nil {
-		common.ApiErrorT(c, "User does not exist")
+		common.ApiErrorI18n(c, i18n.MsgUserNotExists)
 		return
 	}
 
@@ -68,12 +69,34 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 			return
 		}
 		if count >= int64(plan.MaxPurchasePerUser) {
-			common.ApiErrorT(c, "Purchase limit for this plan has been reached")
+			common.ApiErrorI18n(c, i18n.MsgSubscriptionPurchaseMax)
 			return
 		}
 	}
+	randomReference, err := common.GenerateKey()
+	if err != nil {
+		common.ApiErrorI18n(c, i18n.MsgPaymentStartFailed)
+		return
+	}
+	referenceId := "ref_" + common.Sha1([]byte(randomReference))
+	order := &model.SubscriptionOrder{
+		UserId:          userId,
+		PlanId:          plan.Id,
+		Money:           plan.PriceAmount,
+		TradeNo:         referenceId,
+		PaymentMethod:   model.PaymentMethodStripe,
+		PaymentProvider: model.PaymentProviderStripe,
+		CreateTime:      time.Now().Unix(),
+		Status:          common.TopUpStatusPending,
+	}
+	if err := order.Insert(); err != nil {
+		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create subscription order user_id=%d plan_id=%d error=%q", userId, plan.Id, err.Error()))
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgPaymentCreateFailed)})
+		return
+	}
 
 	params := &stripe.CheckoutSessionParams{
+		ClientReferenceID: stripe.String(referenceId),
 		SuccessURL: stripe.String(paymentReturnPath("/wallet")),
 		CancelURL:  stripe.String(paymentReturnPath("/wallet")),
 		LineItems: []*stripe.CheckoutSessionLineItemParams{
@@ -87,22 +110,11 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 	checkout, err := createStripeCheckoutSession(params, user.StripeCustomer, user.Email)
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create subscription payment link user_id=%d plan_id=%d error=%q", userId, plan.Id, err.Error()))
-		paymentError(c, common.NewMessage("Failed to start payment"))
-		return
-	}
-
-	order := &model.SubscriptionOrder{
-		UserId:          userId,
-		PlanId:          plan.Id,
-		Money:           plan.PriceAmount,
-		TradeNo:         stripeTradeNo(checkout.ID),
-		PaymentMethod:   model.PaymentMethodStripe,
-		PaymentProvider: model.PaymentProviderStripe,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
-	}
-	if err := order.Insert(); err != nil {
-		paymentError(c, common.NewMessage("Failed to create order"))
+		order.Status = common.TopUpStatusFailed
+		if updateErr := order.Update(); updateErr != nil {
+			logger.LogError(c.Request.Context(), common.LogText("Stripe failed to mark subscription order as failed trade_no=%s error=%q", referenceId, updateErr.Error()))
+		}
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": common.TranslateMessage(c, i18n.MsgPaymentStartFailed)})
 		return
 	}
 

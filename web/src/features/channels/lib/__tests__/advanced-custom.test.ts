@@ -18,30 +18,39 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { describe, expect, test } from 'vitest'
 
+import type { ProtocolCatalog } from '@/features/protocols/types'
+
 import {
-  ADVANCED_CUSTOM_CONVERTER_OPTIONS,
   ADVANCED_CUSTOM_INCOMING_PATH_OPTIONS,
-  getAdvancedCustomConverterDefaults,
-  getAdvancedCustomConverterOptions,
+  getAdvancedCustomTarget,
+  getAdvancedCustomTargetDefaults,
+  getAdvancedCustomTargetOptions,
   getAdvancedCustomIncomingPathLabel,
-  getAdvancedCustomIncomingPathOptions,
-  isAdvancedCustomIncomingPathAllowed,
+  validateAdvancedCustomConfig,
 } from '../advanced-custom'
 
 describe('advanced custom incoming path options', () => {
-  test('the web search and web fetch paths are selectable with native forwarding', () => {
+  test('the web search and web fetch paths use native protocol forwarding', () => {
     const values = ADVANCED_CUSTOM_INCOMING_PATH_OPTIONS.map(
       (option) => option.value
     )
 
     expect(values).toContain('/v1/tools/search')
     expect(values).toContain('/v1/tools/fetch')
-    expect(
-      isAdvancedCustomIncomingPathAllowed('/v1/tools/search', 'none')
-    ).toBe(true)
-    expect(isAdvancedCustomIncomingPathAllowed('/v1/tools/fetch', 'none')).toBe(
-      true
-    )
+    for (const path of ['/v1/tools/search', '/v1/tools/fetch']) {
+      const route = {
+        incoming_path: path,
+        upstream_path: path,
+        target_protocol: 'native',
+      }
+      expect(getAdvancedCustomTarget(route)).toBe('native')
+      expect(getAdvancedCustomTargetOptions(path)).toEqual([
+        { value: 'native', label: 'Native forwarding' },
+      ])
+      expect(
+        validateAdvancedCustomConfig({ advanced_routes: [route] })
+      ).toBeNull()
+    }
   })
 
   test('the web search and web fetch paths are labelled after DeepSeek', () => {
@@ -53,83 +62,80 @@ describe('advanced custom incoming path options', () => {
     )
   })
 
-  test('the web search and web fetch paths reject every converting converter', () => {
-    const convertingConverters = ADVANCED_CUSTOM_CONVERTER_OPTIONS.map(
-      (option) => option.value
-    ).filter((value) => value !== 'none')
-
-    expect(convertingConverters.length).toBeGreaterThan(0)
-    for (const converter of convertingConverters) {
-      expect(
-        isAdvancedCustomIncomingPathAllowed('/v1/tools/search', converter)
-      ).toBe(false)
-      expect(
-        isAdvancedCustomIncomingPathAllowed('/v1/tools/fetch', converter)
-      ).toBe(false)
+  test('native forwarding keeps each tool path and bearer authentication', () => {
+    for (const path of ['/v1/tools/search', '/v1/tools/fetch']) {
+      expect(getAdvancedCustomTargetDefaults('native', path)).toEqual({
+        upstream_path: path,
+        auth: {
+          type: 'header',
+          name: 'Authorization',
+          value: 'Bearer {api_key}',
+        },
+      })
     }
   })
 
-  test('the web search path only offers native forwarding as its converter', () => {
-    expect(
-      getAdvancedCustomConverterOptions('/v1/tools/search').map(
-        (option) => option.value
-      )
-    ).toEqual(['none'])
-    expect(
-      getAdvancedCustomConverterOptions('/v1/tools/fetch').map(
-        (option) => option.value
-      )
-    ).toEqual(['none'])
-  })
-
-  test('native forwarding keeps the web search path as its own upstream path', () => {
-    expect(
-      getAdvancedCustomConverterDefaults('none', '/v1/tools/search')
-    ).toEqual({
-      upstream_path: '/v1/tools/search',
-      auth: {
-        type: 'header',
-        name: 'Authorization',
-        value: 'Bearer {api_key}',
-      },
-    })
-  })
-
-  test('the web search and web fetch paths are offered for native forwarding only', () => {
-    const nativePaths = getAdvancedCustomIncomingPathOptions('none').map(
-      (option) => option.value
+  test('the tool route labels remain provider-specific', () => {
+    expect(getAdvancedCustomIncomingPathLabel('/v1/tools/search')).toBe(
+      'DeepSeek Search'
     )
-    const convertedPaths = getAdvancedCustomIncomingPathOptions(
-      'openai_chat_completions_to_openai_responses'
-    ).map((option) => option.value)
-
-    expect(nativePaths).toContain('/v1/tools/search')
-    expect(nativePaths).toContain('/v1/tools/fetch')
-    expect(convertedPaths).not.toContain('/v1/tools/search')
-    expect(convertedPaths).not.toContain('/v1/tools/fetch')
+    expect(getAdvancedCustomIncomingPathLabel('/v1/tools/fetch')).toBe(
+      'DeepSeek Fetch'
+    )
   })
 })
 
-describe('advanced custom Responses to Anthropic Messages converter', () => {
-  const converter = 'openai_responses_to_claude_messages'
+describe('advanced custom targets from protocol catalog', () => {
+  const catalog: ProtocolCatalog = {
+    version: 1,
+    protocols: [
+      { id: 'openai', format: 'openai', name: 'OpenAI' },
+      { id: 'anthropic', format: 'anthropic', name: 'Anthropic' },
+    ],
+    operations: [
+      {
+        id: 'generate',
+        protocol: 'openai',
+        path: '/v1/responses',
+        transports: ['http'],
+        convertible: true,
+      },
+      {
+        id: 'generate',
+        protocol: 'anthropic',
+        path: '/v1/messages',
+        transports: ['http'],
+        convertible: true,
+      },
+    ],
+    conversions: [
+      {
+        id: 'openai_responses_to_anthropic_messages',
+        from: 'openai',
+        to: 'anthropic',
+        request_steps: [],
+        response_steps: [],
+      },
+    ],
+  }
 
-  test('is offered on the Responses path only', () => {
-    expect(
-      getAdvancedCustomConverterOptions('/v1/responses').map(
-        (option) => option.value
-      )
-    ).toContain(converter)
-    expect(isAdvancedCustomIncomingPathAllowed('/v1/responses', converter)).toBe(
-      true
-    )
-    for (const path of ['/v1/messages', '/v1/chat/completions']) {
-      expect(isAdvancedCustomIncomingPathAllowed(path, converter)).toBe(false)
-    }
+  test('offers compatible target protocols for the incoming operation', () => {
+    expect(getAdvancedCustomTargetOptions('/v1/responses', catalog)).toEqual([
+      { value: 'native', label: 'Native forwarding' },
+      { value: 'openai', label: 'OpenAI' },
+      { value: 'anthropic', label: 'Anthropic' },
+    ])
   })
 
-  test('defaults to the Anthropic Messages upstream with the x-api-key header', () => {
+  test('defaults the upstream path and authentication for the selected protocol', () => {
+    const route = {
+      incoming_path: '/v1/responses',
+      upstream_path: '/v1/messages',
+      target_protocol: 'anthropic',
+    }
+    expect(getAdvancedCustomTarget(route, catalog)).toBe('anthropic')
     expect(
-      getAdvancedCustomConverterDefaults(converter, '/v1/responses')
+      getAdvancedCustomTargetDefaults('anthropic', '/v1/responses', catalog)
     ).toEqual({
       upstream_path: '/v1/messages',
       auth: { type: 'header', name: 'x-api-key', value: '{api_key}' },

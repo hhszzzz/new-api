@@ -3,6 +3,7 @@ package claude
 import (
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
 	"net/url"
@@ -30,7 +31,11 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 	if err != nil {
 		return nil, err
 	}
-	return result.Value, nil
+	claudeRequest, ok := result.Value.(*dto.ClaudeRequest)
+	if !ok {
+		return nil, fmt.Errorf("expected Claude Messages request, got %T", result.Value)
+	}
+	return a.ConvertClaudeRequest(c, info, claudeRequest)
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) (any, error) {
@@ -74,7 +79,14 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
-	requestURL := fmt.Sprintf("%s/v1/messages", info.ChannelBaseUrl)
+	requestPath := "/v1/messages"
+	if info.IsMessagesCountTokensRequest() {
+		requestPath = "/v1/messages/count_tokens"
+	}
+	requestURL, fullEndpoint := relaycommon.ResolveFullEndpointURL(info.ChannelBaseUrl, requestPath, requestPath)
+	if !fullEndpoint {
+		requestURL = fmt.Sprintf("%s%s", info.ChannelBaseUrl, requestPath)
+	}
 	if !shouldAppendClaudeBetaQuery(info) {
 		return requestURL, nil
 	}
@@ -104,24 +116,37 @@ func shouldAppendClaudeBetaQuery(info *relaycommon.RelayInfo) bool {
 
 func CommonClaudeHeadersOperation(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) {
 	// common headers operation
-	// A client may send several anthropic-beta lines; the API reads one
-	// comma-separated list, so forward all of them.
-	anthropicBeta := strings.Join(c.Request.Header.Values("anthropic-beta"), ",")
-	if anthropicBeta != "" {
-		req.Set("anthropic-beta", anthropicBeta)
+	if c != nil && c.Request != nil && info != nil && info.RelayFormat == types.RelayFormatClaude {
+		anthropicBeta := strings.Join(c.Request.Header.Values("anthropic-beta"), ",")
+		if anthropicBeta != "" {
+			req.Set("anthropic-beta", anthropicBeta)
+		}
 	}
-	model_setting.GetClaudeSettings().WriteHeaders(info.OriginModelName, req)
+	model_setting.GetClaudeSettings().WriteHeaders(info.UpstreamModelName, req)
+}
+
+// ApplyClaudeRequestHeaders adds the protocol headers required by an
+// Anthropic-compatible Messages upstream without changing its authentication
+// scheme. Provider adaptors can keep Bearer or cloud-specific auth while still
+// sharing the version and native-client beta semantics.
+func ApplyClaudeRequestHeaders(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) {
+	if req.Get("anthropic-version") == "" {
+		anthropicVersion := ""
+		if c != nil && c.Request != nil {
+			anthropicVersion = c.Request.Header.Get("anthropic-version")
+		}
+		if anthropicVersion == "" {
+			anthropicVersion = "2023-06-01"
+		}
+		req.Set("anthropic-version", anthropicVersion)
+	}
+	CommonClaudeHeadersOperation(c, req, info)
 }
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
 	req.Set("x-api-key", info.ApiKey)
-	anthropicVersion := c.Request.Header.Get("anthropic-version")
-	if anthropicVersion == "" {
-		anthropicVersion = "2023-06-01"
-	}
-	req.Set("anthropic-version", anthropicVersion)
-	CommonClaudeHeadersOperation(c, req, info)
+	ApplyClaudeRequestHeaders(c, req, info)
 	return nil
 }
 
@@ -132,6 +157,12 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	result, err := service.ConvertRequest(c, info, types.RelayFormatClaude, request)
 	if err != nil {
 		return nil, err
+	}
+	// Conversion is where an OpenAI-style reasoning_effort (or a thinking model
+	// suffix) becomes an Anthropic thinking config, so the effort can only be
+	// recorded once the converted request exists.
+	if claudeRequest, ok := result.Value.(*dto.ClaudeRequest); ok {
+		relaycommon.RecordClaudeReasoningEffort(info, claudeRequest)
 	}
 	return result.Value, nil
 }
@@ -157,20 +188,22 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	return claudeRequest, nil
 }
 
-func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
-	return channel.DoApiRequest(a, c, info, requestBody)
+func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*channel.TransportResult, error) {
+	return channel.HTTPResult(channel.DoApiRequest(a, c, info, requestBody))
 }
 
-func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
+func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage dto.UsageResult, err *hosttypes.NewAPIError) {
 	info.FinalRequestRelayFormat = types.RelayFormatClaude
+	var claudeUsage *dto.Usage
+	var relayErr *types.NewAPIError
 	if info.RelayFormat == types.RelayFormatOpenAIResponses && info.IsStream {
-		return ClaudeResponsesStreamHandler(c, resp, info)
-	}
-	if info.IsStream {
-		return ClaudeStreamHandler(c, resp, info)
+		claudeUsage, relayErr = ClaudeResponsesStreamHandler(c, resp, info)
+	} else if info.IsStream {
+		claudeUsage, relayErr = ClaudeStreamHandler(c, resp, info)
 	} else {
-		return ClaudeHandler(c, resp, info)
+		claudeUsage, relayErr = ClaudeHandler(c, resp, info)
 	}
+	return claudeUsage, hosttypes.FromRelayKitError(relayErr)
 }
 
 func (a *Adaptor) GetModelList() []string {

@@ -39,7 +39,7 @@ const adminEntries = ['Channels', 'Models', 'Users', 'Redemption Codes']
 const superAdminEntries = [
   'System Info',
   'Plugins',
-  'Request processing',
+  'Request plugins',
   'System Settings',
 ]
 
@@ -108,7 +108,7 @@ test('regular users only find their own console pages in search', async () => {
   const entries = await searchEntriesFor(ROLE.USER)
 
   expect(entries).toEqual(
-    expect.arrayContaining(['API Keys', 'Usage Logs', 'Wallet', 'Profile'])
+    expect.arrayContaining(['API Keys', 'Logs', 'Wallet', 'Profile'])
   )
   for (const entry of [...adminEntries, ...superAdminEntries]) {
     expect(entries).not.toContain(entry)
@@ -124,11 +124,11 @@ test('admins find admin pages in search but not super admin pages', async () => 
   }
 })
 
-test('super admins find Request processing right after Plugins', async () => {
+test('super admins find Request plugins right after Plugins', async () => {
   const entries = await searchEntriesFor(ROLE.SUPER_ADMIN)
 
   expect(entries).toEqual(expect.arrayContaining(superAdminEntries))
-  expect(entries.indexOf('Request processing')).toBe(
+  expect(entries.indexOf('Request plugins')).toBe(
     entries.indexOf('Plugins') + 1
   )
 })

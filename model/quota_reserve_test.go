@@ -170,6 +170,34 @@ func TestBatchUpdateAccumulatorSaturatesOverflow(t *testing.T) {
 	batchUpdateLocks[BatchUpdateTypeUserQuota].Unlock()
 }
 
+func TestGetSettledUserQuotaSaturatesPendingDeltaOverflow(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	previousRedisEnabled := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previousRedisEnabled })
+	common.BatchUpdateEnabled = true
+
+	for _, tc := range []struct {
+		name       string
+		quota      int
+		pending    int
+		wantQuota  int
+	}{
+		{name: "positive overflow", quota: math.MaxInt, pending: 1, wantQuota: math.MaxInt},
+		{name: "negative underflow", quota: math.MinInt, pending: -1, wantQuota: math.MinInt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := createReserveTestUser(t, tc.quota)
+			addNewRecord(BatchUpdateTypeUserQuota, user.Id, tc.pending)
+
+			quota, err := GetSettledUserQuota(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantQuota, quota)
+		})
+	}
+}
+
 func TestReserveFallsBackToDatabaseWhenRedisIsUnavailable(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)

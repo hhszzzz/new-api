@@ -1185,7 +1185,7 @@ func TestValidateRequestURL(t *testing.T) {
 		{name: "approved host with explicit default port", requestURL: "https://upload.example.com/task", baseURL: "https://api.example.com", allowedHosts: []string{"upload.example.com:443"}},
 		{name: "approved host port mismatch", requestURL: "http://192.168.1.10:9000/task", baseURL: "http://192.168.1.10:8000", allowedHosts: []string{"192.168.1.10:8080"}, wantError: "not allowed"},
 		{name: "subdomain is not implicit", requestURL: "https://evil.api.example.com/task", baseURL: "https://api.example.com", wantError: "not allowed"},
-		{name: "userinfo trick", requestURL: "https://api.example.com@evil.example/task", baseURL: "https://api.example.com", wantError: "not allowed"},
+		{name: "userinfo trick", requestURL: "https://api.example.com@evil.example/task", baseURL: "https://api.example.com", wantError: "without credentials"},
 		{name: "relative URL", requestURL: "/v1/task", baseURL: "https://api.example.com", wantError: "absolute"},
 	}
 	for _, test := range tests {
@@ -1353,4 +1353,9 @@ func TestEngineCancelWaiterHandsOffPoppedSlot(t *testing.T) {
 	value, err := engine.Call(t.Context(), "run")
 	require.NoError(t, err)
 	assert.Equal(t, int64(42), value)
+}
+
+func TestValidateServiceURLRejectsURLCredentials(t *testing.T) {
+	err := ValidateServiceURL("https://user:password@api.example.com/hook", []string{"api.example.com"})
+	require.ErrorContains(t, err, "without credentials")
 }

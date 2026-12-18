@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -18,6 +19,37 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func configureModelRequestRateLimitTest(t *testing.T, totalMax, successMax int) {
+	t.Helper()
+	previousEnabled := setting.ModelRequestRateLimitEnabled
+	previousDuration := setting.ModelRequestRateLimitDurationMinutes
+	previousTotal := setting.ModelRequestRateLimitCount
+	previousSuccess := setting.ModelRequestRateLimitSuccessCount
+	previousRedis := common.RedisEnabled
+	previousRDB := common.RDB
+	setting.ModelRequestRateLimitEnabled = true
+	setting.ModelRequestRateLimitDurationMinutes = 1
+	setting.ModelRequestRateLimitCount = totalMax
+	setting.ModelRequestRateLimitSuccessCount = successMax
+	common.RedisEnabled = false
+	common.RDB = nil
+	t.Cleanup(func() {
+		setting.ModelRequestRateLimitEnabled = previousEnabled
+		setting.ModelRequestRateLimitDurationMinutes = previousDuration
+		setting.ModelRequestRateLimitCount = previousTotal
+		setting.ModelRequestRateLimitSuccessCount = previousSuccess
+		common.RedisEnabled = previousRedis
+		common.RDB = previousRDB
+	})
+}
+
+func newModelRateLimitTestContext(userID int) *gin.Context {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Set("id", userID)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	return ctx
+}
 
 func TestModelRedisRateLimitUsesUTCRegardlessOfLocalTimezone(t *testing.T) {
 	redisServer, redisClient := useRateLimitMiniRedis(t)
@@ -43,6 +75,124 @@ func TestModelRedisRateLimitUsesUTCRegardlessOfLocalTimezone(t *testing.T) {
 	assert.False(t, allowed, "an existing UTC timestamp inside the window must remain limited on a non-UTC host")
 }
 
+func TestResponsesWebSocketHandshakeDetectionRequiresRealUpgradeHeaders(t *testing.T) {
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		connection string
+		upgrade    string
+		want       bool
+	}{
+		{name: "responses websocket", method: http.MethodGet, path: "/v1/responses", connection: "keep-alive, Upgrade", upgrade: "websocket", want: true},
+		{name: "missing connection upgrade", method: http.MethodGet, path: "/v1/responses", upgrade: "websocket"},
+		{name: "responses post", method: http.MethodPost, path: "/v1/responses", connection: "Upgrade", upgrade: "websocket"},
+		{name: "other websocket path", method: http.MethodGet, path: "/v1/realtime", connection: "Upgrade", upgrade: "websocket"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(test.method, test.path, nil)
+			ctx.Request.Header.Set("Connection", test.connection)
+			ctx.Request.Header.Set("Upgrade", test.upgrade)
+			assert.Equal(t, test.want, isResponsesWebSocketHandshake(ctx))
+		})
+	}
+}
+
+func TestCheckModelRequestRateLimitCountsEveryCreateButOnlyCommitsSuccess(t *testing.T) {
+	configureModelRequestRateLimitTest(t, 0, 1)
+
+	failedCommit, apiErr := CheckModelRequestRateLimit(newModelRateLimitTestContext(101))
+	require.Nil(t, apiErr)
+	failedCommit(false)
+
+	successCommit, apiErr := CheckModelRequestRateLimit(newModelRateLimitTestContext(101))
+	require.Nil(t, apiErr)
+	successCommit(true)
+
+	commit, apiErr := CheckModelRequestRateLimit(newModelRateLimitTestContext(101))
+	assert.Nil(t, commit)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+}
+
+func TestCheckModelRequestRateLimitCountsFailedRequestsTowardTotal(t *testing.T) {
+	configureModelRequestRateLimitTest(t, 1, 0)
+
+	commit, apiErr := CheckModelRequestRateLimit(newModelRateLimitTestContext(102))
+	require.Nil(t, apiErr)
+	commit(false)
+
+	commit, apiErr = CheckModelRequestRateLimit(newModelRateLimitTestContext(102))
+	assert.Nil(t, commit)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+}
+
+func TestCheckModelRequestRateLimitFallsBackWhenRedisClientIsNil(t *testing.T) {
+	configureModelRequestRateLimitTest(t, 1, 0)
+	common.RedisEnabled = true
+	common.RDB = nil
+
+	assert.NotPanics(t, func() {
+		commit, apiErr := CheckModelRequestRateLimit(newModelRateLimitTestContext(103))
+		require.Nil(t, apiErr)
+		commit(false)
+	})
+	commit, apiErr := CheckModelRequestRateLimit(newModelRateLimitTestContext(103))
+	assert.Nil(t, commit)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+}
+
+func TestModelRequestRateLimitDoesNotChargeResponsesWebSocketHandshake(t *testing.T) {
+	configureModelRequestRateLimitTest(t, 1, 0)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("id", 104)
+		c.Next()
+	})
+	router.Use(ModelRequestRateLimit())
+	router.Any("/v1/responses", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	handshake := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	handshake.Header.Set("Connection", "Upgrade")
+	handshake.Header.Set("Upgrade", "websocket")
+	handshakeResponse := httptest.NewRecorder()
+	router.ServeHTTP(handshakeResponse, handshake)
+	assert.Equal(t, http.StatusNoContent, handshakeResponse.Code)
+
+	firstCreate := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	firstResponse := httptest.NewRecorder()
+	router.ServeHTTP(firstResponse, firstCreate)
+	assert.Equal(t, http.StatusNoContent, firstResponse.Code)
+
+	secondCreate := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	secondResponse := httptest.NewRecorder()
+	router.ServeHTTP(secondResponse, secondCreate)
+	assert.Equal(t, http.StatusTooManyRequests, secondResponse.Code)
+}
+
+func TestModelRequestSucceededHandlesRequestsWithoutStreamStatus(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		want   bool
+	}{
+		{name: "successful non-stream response", status: http.StatusNoContent, want: true},
+		{name: "failed response", status: http.StatusBadRequest, want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Status(test.status)
+
+			assert.Equal(t, test.want, modelRequestSucceeded(ctx))
+		})
+	}
+}
+
 var modelRateLimitTestUsers atomic.Int64
 
 func TestModelRateLimitStreamFailuresDoNotConsumeSuccessLimit(t *testing.T) {
@@ -61,6 +211,8 @@ func TestModelRateLimitStreamFailuresDoNotConsumeSuccessLimit(t *testing.T) {
 					status := relaycommon.NewStreamStatus()
 					if c.Param("outcome") == "failed" {
 						status.MarkFailed("server_error", "", 0)
+					} else if c.Param("outcome") == "truncated" {
+						status.MarkTerminalFailure(fmt.Errorf("stream ended without a terminal event"))
 					} else {
 						status.MarkCompleted()
 					}
@@ -68,9 +220,8 @@ func TestModelRateLimitStreamFailuresDoNotConsumeSuccessLimit(t *testing.T) {
 					c.Status(http.StatusOK)
 				})
 				assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/failed", "127.0.0.1:1000").Code)
-				if totalLimit > 0 {
-					assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/failed", "127.0.0.1:1000").Code)
-				} else {
+				assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/truncated", "127.0.0.1:1000").Code)
+				if totalLimit == 0 {
 					assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/completed", "127.0.0.1:1000").Code)
 				}
 				assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/completed", "127.0.0.1:1000").Code)
@@ -148,11 +299,12 @@ func TestModelRateLimitCountsConfiguredGroupsSeparately(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	previousEnabled, previousMinutes := setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes
 	previousTotal, previousSuccess := setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount
-	previousGroups, previousRedisEnabled := setting.ModelRequestRateLimitGroup, common.RedisEnabled
+	previousGroups, previousRedisEnabled := setting.ModelRequestRateLimitGroup2JSONString(), common.RedisEnabled
 	t.Cleanup(func() {
 		setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = previousEnabled, previousMinutes
 		setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = previousTotal, previousSuccess
-		setting.ModelRequestRateLimitGroup, common.RedisEnabled = previousGroups, previousRedisEnabled
+		require.NoError(t, setting.UpdateModelRequestRateLimitGroupByJSONString(previousGroups))
+		common.RedisEnabled = previousRedisEnabled
 	})
 	setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = true, 1
 	common.RedisEnabled = false
@@ -181,7 +333,9 @@ func TestModelRateLimitCountsConfiguredGroupsSeparately(t *testing.T) {
 				useRateLimitMiniRedis(t)
 			}
 			setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = tc.counts[0], tc.counts[1]
-			setting.ModelRequestRateLimitGroup = map[string][2]int{"a": tc.counts, "b": tc.counts}
+			groupLimits, err := common.Marshal(map[string][2]int{"a": tc.counts, "b": tc.counts})
+			require.NoError(t, err)
+			require.NoError(t, setting.UpdateModelRequestRateLimitGroupByJSONString(string(groupLimits)))
 			userID := 7200000 + int(modelRateLimitTestUsers.Add(1))
 			router := gin.New()
 			router.GET("/:group", func(c *gin.Context) {

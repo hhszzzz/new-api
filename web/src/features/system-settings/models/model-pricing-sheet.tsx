@@ -30,7 +30,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
 import { sideDrawerContentClassName } from '@/components/drawer-layout'
@@ -283,7 +283,10 @@ export const ModelPricingEditorPanel = forwardRef<
       audioCompletionRatio: '',
     },
   })
-  const watchedValues = form.watch()
+  const watchedValues = useWatch({
+    control: form.control,
+    defaultValue: form.getValues(),
+  }) as ModelPricingFormValues
   let previewRequest = ''
   if (pricingMode === 'per-token' && watchedValues.name.trim()) {
     try {
@@ -345,6 +348,7 @@ export const ModelPricingEditorPanel = forwardRef<
 
   useEffect(() => {
     conversionGeneration.current += 1
+    // eslint-disable-next-line react/set-state-in-effect -- Hydrating a different model resets its draft and invalidates pending conversion responses together.
     setConversionReason('')
     setPluginExpressions(editData?.pluginBillingExpr ?? {})
     setOrdinaryPricingModel(null)

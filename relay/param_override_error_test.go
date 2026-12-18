@@ -5,8 +5,8 @@ import (
 	"testing"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -25,14 +25,14 @@ func TestParamOverrideFailureClassification(t *testing.T) {
 		name     string
 		body     string
 		override map[string]any
-		code     types.ErrorCode
+		code     hosttypes.ErrorCode
 		status   int
 		source   string
 	}{
-		{name: "numeric rule meets a string request value", body: `{"temperature":"hot"}`, override: condition("gt", 1), code: types.ErrorCodeInvalidRequest, status: http.StatusBadRequest, source: "local"},
-		{name: "equality rule meets a request value of another type", body: `{"temperature":"1"}`, override: condition("full", 1), code: types.ErrorCodeInvalidRequest, status: http.StatusBadRequest, source: "local"},
-		{name: "numeric rule with a non-numeric rule value", body: `{"temperature":2}`, override: condition("gt", "1"), code: types.ErrorCodeChannelParamOverrideInvalid, status: http.StatusInternalServerError, source: "channel"},
-		{name: "unsupported comparison mode", body: `{"temperature":2}`, override: condition("between", 1), code: types.ErrorCodeChannelParamOverrideInvalid, status: http.StatusInternalServerError, source: "channel"},
+		{name: "numeric rule meets a string request value", body: `{"temperature":"hot"}`, override: condition("gt", 1), code: hosttypes.ErrorCodeInvalidRequest, status: http.StatusBadRequest, source: "local"},
+		{name: "equality rule meets a request value of another type", body: `{"temperature":"1"}`, override: condition("full", 1), code: hosttypes.ErrorCodeInvalidRequest, status: http.StatusBadRequest, source: "local"},
+		{name: "numeric rule with a non-numeric rule value", body: `{"temperature":2}`, override: condition("gt", "1"), code: hosttypes.ErrorCodeChannelParamOverrideInvalid, status: http.StatusInternalServerError, source: "channel"},
+		{name: "unsupported comparison mode", body: `{"temperature":2}`, override: condition("between", 1), code: hosttypes.ErrorCodeChannelParamOverrideInvalid, status: http.StatusInternalServerError, source: "channel"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := relaycommon.ApplyParamOverride([]byte(tc.body), tc.override, nil)

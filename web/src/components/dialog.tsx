@@ -42,8 +42,11 @@ type DialogProps = React.ComponentProps<typeof DialogRoot> & {
   descriptionClassName?: string
   bodyClassName?: string
   footerClassName?: string
-  initialFocus?: boolean
+  initialFocus?: React.ComponentProps<typeof DialogContent>['initialFocus']
+  finalFocus?: React.ComponentProps<typeof DialogContent>['finalFocus']
+  contentRef?: React.Ref<HTMLDivElement>
   showCloseButton?: boolean
+  scrollResetKey?: React.Key
 }
 
 const dialogContentMotionClassName =
@@ -63,19 +66,41 @@ export function Dialog({
   bodyClassName,
   footerClassName,
   initialFocus,
+  finalFocus,
+  contentRef,
   showCloseButton,
+  scrollResetKey,
   ...dialogProps
 }: DialogProps) {
+  const bodyRef = React.useRef<HTMLDivElement>(null)
+  const headerRef = React.useRef<HTMLDivElement>(null)
+
+  // Dialog content is retained during close transitions. Reset both the main
+  // body and any nested Base UI viewports before paint when opening or when a
+  // retained dialog switches records.
+  React.useLayoutEffect(() => {
+    if (!dialogProps.open || !bodyRef.current) return
+
+    bodyRef.current.scrollTop = 0
+    bodyRef.current
+      .querySelectorAll<HTMLElement>('[data-slot="scroll-area-viewport"]')
+      .forEach((viewport) => {
+        viewport.scrollTop = 0
+      })
+  }, [dialogProps.open, scrollResetKey])
+
   return (
     <DialogRoot {...dialogProps}>
       {trigger ? <DialogTrigger render={trigger} /> : null}
       <DialogContent
+        ref={contentRef}
         className={cn(
           'flex w-full flex-col gap-4 overflow-x-hidden overflow-y-auto p-4 sm:max-w-2xl sm:p-6',
           contentClassName,
           dialogContentMotionClassName
         )}
-        initialFocus={initialFocus}
+        initialFocus={initialFocus ?? headerRef}
+        finalFocus={finalFocus}
         showCloseButton={showCloseButton}
         style={
           {
@@ -84,7 +109,12 @@ export function Dialog({
         }
       >
         <DialogHeader
-          className={cn('flex-shrink-0 text-start', headerClassName)}
+          ref={headerRef}
+          tabIndex={-1}
+          className={cn(
+            'flex-shrink-0 text-start outline-none',
+            headerClassName
+          )}
         >
           <DialogTitle className={titleClassName}>{title}</DialogTitle>
           {description ? (
@@ -95,6 +125,8 @@ export function Dialog({
         </DialogHeader>
 
         <div
+          ref={bodyRef}
+          data-slot='dialog-body'
           className={cn(
             '-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain',
             'h-[var(--dialog-content-height)]'

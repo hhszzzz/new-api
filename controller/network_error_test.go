@@ -1,14 +1,17 @@
 package controller
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -38,13 +41,17 @@ func TestServiceOutagesHideConnectionDetails(t *testing.T) {
 
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousRedis := common.RedisEnabled
+	previousSessionSecret := common.SessionSecret
 	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.RedisEnabled = previousRedis
+		common.SessionSecret = previousSessionSecret
 		common.SetDatabaseTypes(previousMain, previousLog)
 	})
+	common.SessionSecret = "network-error-wechat-test-secret"
 	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.AuthFlow{}))
 	require.NoError(t, db.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeOllama, BaseURL: &server.URL}).Error)
 	configureEmailDelivery(t, map[string]string{"EmailProvider": "smtp"})
 	oldPort, oldWeChat, oldAddress := common.SMTPPort, common.WeChatAuthEnabled, common.WeChatServerAddress
@@ -80,9 +87,21 @@ func TestServiceOutagesHideConnectionDetails(t *testing.T) {
 			common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": cacheErr.Error()})
 		}},
 		{"SMTP", "/api/verification?email=reader@example.org", "", `"success":true`, SendEmailVerification},
-		{"WeChat", "/api/oauth/wechat?code=private-test-code", "", public, WeChatAuth},
+		{"WeChat", "/api/oauth/wechat", `{}`, public, func(c *gin.Context) {
+			flowSessionID := base64.RawURLEncoding.EncodeToString(make([]byte, model.AuthFlowTokenBytes))
+			state, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
+				Purpose: model.AuthFlowPurposeWeChatLogin, Provider: "wechat", Intent: model.AuthFlowIntentLogin,
+				SessionId: wechatLoginFlowSessionBinding(flowSessionID), ExpiresAt: time.Now().Add(time.Minute),
+			})
+			require.NoError(t, err)
+			body, err := common.Marshal(map[string]string{"code": "private-test-code", "state": state})
+			require.NoError(t, err)
+			c.Request.Body = io.NopCloser(strings.NewReader(string(body)))
+			c.Request.AddCookie(&http.Cookie{Name: currentWeChatLoginFlowCookieName(), Value: flowSessionID})
+			WeChatAuth(c)
+		}},
 		{"Turnstile", "/api/verification?turnstile=private-test-code", "", "Turnstile verification failed", middleware.TurnstileCheck()},
-		{"OIDC", "/api/custom-oauth-provider/discovery", fmt.Sprintf(`{"well_known_url":%q}`, server.URL+"/private-test-code"), "Unable to connect to OIDC server", FetchCustomOAuthDiscovery},
+		{"OIDC", "/api/custom-oauth-provider/discovery", fmt.Sprintf(`{"well_known_url":%q}`, server.URL+"/private-test-code"), "Failed to fetch the Discovery configuration", FetchCustomOAuthDiscovery},
 		{"Ollama stream", "/api/channel/ollama/pull/stream", `{"channel_id":1,"model_name":"demo"}`, public, OllamaPullModelStream},
 		{"ratio sync", "/api/ratio_sync/fetch", fmt.Sprintf(`{"upstreams":[{"name":"local","base_url":%q}],"timeout":1}`, server.URL), public, FetchUpstreamRatios},
 	} {
@@ -112,12 +131,30 @@ func TestServiceOutagesHideConnectionDetails(t *testing.T) {
 	}
 }
 
+func TestCustomOAuthDiscoveryDoesNotReflectProviderErrorBody(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("private upstream diagnostic"))
+	}))
+	defer provider.Close()
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/custom-oauth-provider/discovery", strings.NewReader(fmt.Sprintf(`{"well_known_url":%q}`, provider.URL)))
+	c.Request.Header.Set("Content-Type", "application/json")
+	FetchCustomOAuthDiscovery(c)
+
+	assert.Contains(t, rec.Body.String(), "502 Bad Gateway")
+	assert.NotContains(t, rec.Body.String(), "private upstream diagnostic")
+}
+
 func TestStoredFailureHidesEndpointsInEveryRepresentation(t *testing.T) {
 	const private = "dial tcp [fd00::7]:16379: i/o timeout"
 	const public = "Network connection failed or server not responding"
 	task := &model.Task{Status: model.TaskStatusFailure, FailReason: private}
 	task.SetData(map[string]any{"error": map[string]any{"message": private}})
-	projected := relay.TaskModel2Dto(task)
+	projected := relay.TaskModel2Dto(task, relay.TaskDtoAudiencePublic)
 	assert.Equal(t, public, projected.FailReason)
 	assert.Empty(t, projected.ResultURL)
 	task.PrivateData.ResultURL = private

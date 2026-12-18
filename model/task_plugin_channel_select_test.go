@@ -27,23 +27,29 @@ func TestTaskPluginChannelSelectionFiltersBothCachePaths(t *testing.T) {
 	for i := range channels {
 		require.NoError(t, channels[i].Insert())
 	}
+	selectWithFilters := func(modelName string, filters []dto.ChannelFilter) (*Channel, error) {
+		return GetChannelInPoolWithFilter("default", modelName, 0, "", nil, func(channel *Channel) bool {
+			matches, _ := ChannelSatisfiesFilters(channel, modelName, filters)
+			return matches
+		})
+	}
 
-	selected, err := GetChannel("default", "shared", 0, identityFilters("alpha", nil))
+	selected, err := selectWithFilters("shared", identityFilters("alpha", nil))
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Equal(t, "alpha", selected.Name)
-	selected, err = GetChannel("default", "shared", 0, identityFilters("", nil))
+	selected, err = selectWithFilters("shared", identityFilters("", nil))
 	require.NoError(t, err)
 	assert.Nil(t, selected)
-	selected, err = GetChannel("default", "ordinary", 0, identityFilters("", nil))
+	selected, err = selectWithFilters("ordinary", identityFilters("", nil))
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Equal(t, "ordinary", selected.Name)
-	selected, err = GetChannel("default", "legacy", 0, identityFilters("legacy-alpha", []int{constant.ChannelTypeKling}))
+	selected, err = selectWithFilters("legacy", identityFilters("legacy-alpha", []int{constant.ChannelTypeKling}))
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Equal(t, "legacy-alpha", selected.Name)
-	selected, err = GetChannel("default", "legacy", 0, identityFilters("legacy-alpha", []int{constant.ChannelTypeKling, constant.ChannelTypeJimeng}))
+	selected, err = selectWithFilters("legacy", identityFilters("legacy-alpha", []int{constant.ChannelTypeKling, constant.ChannelTypeJimeng}))
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Contains(t, []string{"legacy-alpha", "legacy-beta"}, selected.Name)
@@ -72,7 +78,19 @@ func TestSharedPluginKeysFilterBothChannelSources(t *testing.T) {
 		matches, _ := ChannelSatisfiesFilters(&channel, "shared", filters)
 		assert.Equal(t, index < 2, matches)
 	}
-	assert.Equal(t, abilities[:2], filterAbilitiesByConstraints(abilities, "shared", filters))
+	for index, ability := range abilities {
+		channel, err := GetChannelInPoolWithFilter("default", "shared", 0, "", []int{ability.ChannelId}, func(candidate *Channel) bool {
+			matches, _ := ChannelSatisfiesFilters(candidate, "shared", filters)
+			return matches
+		})
+		if index < 2 {
+			require.NoError(t, err)
+			require.NotNil(t, channel)
+			assert.Equal(t, ability.ChannelId, channel.Id)
+		} else {
+			assert.Nil(t, channel)
+		}
+	}
 	InitChannelCache()
 	channelSyncLock.RLock()
 	kept, emptied := filterCandidateIDs([]int{910001, 910002, 910003}, "shared", filters)
@@ -96,23 +114,29 @@ func TestNewAPIChannelServesExtendedTaskPlugins(t *testing.T) {
 		require.NoError(t, channels[i].Insert())
 	}
 
-	selected, err := GetChannel("default", "shared", 0, identityFilters("alpha", nil))
+	selectWithFilters := func(modelName string, filters []dto.ChannelFilter) (*Channel, error) {
+		return GetChannelInPoolWithFilter("default", modelName, 0, "", nil, func(channel *Channel) bool {
+			matches, _ := ChannelSatisfiesFilters(channel, modelName, filters)
+			return matches
+		})
+	}
+	selected, err := selectWithFilters("shared", identityFilters("alpha", nil))
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Equal(t, "gateway", selected.Name)
-	selected, err = GetChannel("default", "shared", 0, identityFilters("delta", nil))
+	selected, err = selectWithFilters("shared", identityFilters("delta", nil))
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Equal(t, "gateway-single", selected.Name, "a single task_plugin_key still binds a New API channel")
-	selected, err = GetChannel("default", "shared", 0, identityFilters("beta", nil))
+	selected, err = selectWithFilters("shared", identityFilters("beta", nil))
 	require.NoError(t, err)
 	assert.Nil(t, selected, "unbound plugins never reach the gateway channel")
 	shared := []dto.ChannelFilter{{Kind: dto.FilterTaskPluginIdentity, TaskPluginKey: "beta", TaskPluginKeys: []string{"beta", "gamma"}}}
-	selected, err = GetChannel("default", "shared", 0, shared)
+	selected, err = selectWithFilters("shared", shared)
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Equal(t, "gateway", selected.Name, "a bound shared-model candidate admits the channel")
-	selected, err = GetChannel("default", "chat", 0, identityFilters("", nil))
+	selected, err = selectWithFilters("chat", identityFilters("", nil))
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Equal(t, "gateway", selected.Name, "requests without a pinned plugin keep using the gateway")
@@ -128,11 +152,11 @@ func TestModelModifierNamesRouteWithAndWithoutMemoryCache(t *testing.T) {
 	for _, memoryCache := range []bool{false, true} {
 		common.MemoryCacheEnabled = memoryCache
 		InitChannelCache()
-		selected, err := GetRandomSatisfiedChannel("default", "deepseek-flash@effort:max", 0, nil)
+		selected, err := GetRandomSatisfiedChannel("default", "deepseek-flash@effort:max", 0, "")
 		require.NoError(t, err)
 		require.NotNil(t, selected, "memory cache %v", memoryCache)
 		assert.Equal(t, "deepseek", selected.Name)
-		selected, err = GetRandomSatisfiedChannel("default", "deepseek-pro@effort:max", 0, nil)
+		selected, err = GetRandomSatisfiedChannel("default", "deepseek-pro@effort:max", 0, "")
 		require.NoError(t, err)
 		assert.Nil(t, selected, "memory cache %v", memoryCache)
 	}

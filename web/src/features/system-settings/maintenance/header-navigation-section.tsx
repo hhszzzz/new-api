@@ -18,9 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useEffect, useMemo } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
-import * as z from 'zod'
 
 import {
   Form,
@@ -47,19 +46,12 @@ import {
   type HeaderNavModulesConfig,
   serializeHeaderNavModules,
 } from './config'
-
-const headerNavSchema = z.object({
-  home: z.boolean(),
-  console: z.boolean(),
-  pricingEnabled: z.boolean(),
-  pricingRequireAuth: z.boolean(),
-  rankingsEnabled: z.boolean(),
-  rankingsRequireAuth: z.boolean(),
-  docs: z.boolean(),
-  about: z.boolean(),
-})
-
-type HeaderNavFormValues = z.infer<typeof headerNavSchema>
+import { HeaderNavigationCustomEditor } from './header-navigation-custom-editor'
+import {
+  headerNavSchema,
+  type HeaderNavBooleanField,
+  type HeaderNavFormValues,
+} from './header-navigation-form'
 
 type HeaderNavigationSectionProps = {
   config: HeaderNavModulesConfig
@@ -81,6 +73,14 @@ const toFormValues = (config: HeaderNavModulesConfig): HeaderNavFormValues => ({
     config.pricing?.requireAuth === undefined
       ? HEADER_NAV_DEFAULT.pricing.requireAuth
       : Boolean(config.pricing.requireAuth),
+  modelRadarEnabled:
+    config.modelRadar?.enabled === undefined
+      ? HEADER_NAV_DEFAULT.modelRadar.enabled
+      : Boolean(config.modelRadar.enabled),
+  modelRadarRequireAuth:
+    config.modelRadar?.requireAuth === undefined
+      ? HEADER_NAV_DEFAULT.modelRadar.requireAuth
+      : Boolean(config.modelRadar.requireAuth),
   rankingsEnabled:
     config.rankings?.enabled === undefined
       ? HEADER_NAV_DEFAULT.rankings.enabled
@@ -95,6 +95,8 @@ const toFormValues = (config: HeaderNavModulesConfig): HeaderNavFormValues => ({
     config.about === undefined
       ? HEADER_NAV_DEFAULT.about
       : Boolean(config.about),
+  custom: config.custom.map((item) => ({ ...item, icon: item.icon ?? '' })),
+  order: [...config.order],
 })
 
 export function HeaderNavigationSection({
@@ -109,6 +111,7 @@ export function HeaderNavigationSection({
     resolver: zodResolver(headerNavSchema),
     defaultValues: formDefaults,
   })
+  const navigationValues = useWatch({ control: form.control })
 
   useEffect(() => {
     form.reset(formDefaults)
@@ -126,11 +129,23 @@ export function HeaderNavigationSection({
         enabled: values.pricingEnabled,
         requireAuth: values.pricingRequireAuth,
       },
+      modelRadar: {
+        ...(config.modelRadar ?? HEADER_NAV_DEFAULT.modelRadar),
+        enabled: values.modelRadarEnabled,
+        requireAuth: values.modelRadarRequireAuth,
+      },
       rankings: {
         ...(config.rankings ?? HEADER_NAV_DEFAULT.rankings),
         enabled: values.rankingsEnabled,
         requireAuth: values.rankingsRequireAuth,
       },
+      custom: values.custom.map((item) => ({
+        ...item,
+        title: item.title.trim(),
+        url: item.url.trim(),
+        icon: item.icon.trim(),
+      })),
+      order: values.order,
     }
 
     const serialized = serializeHeaderNavModules(payload)
@@ -149,7 +164,7 @@ export function HeaderNavigationSection({
   }
 
   const simpleModules: Array<{
-    key: keyof HeaderNavFormValues
+    key: HeaderNavBooleanField
     title: string
     description: string
   }> = [
@@ -176,9 +191,12 @@ export function HeaderNavigationSection({
   ]
 
   const accessModules: Array<{
-    enabledKey: keyof HeaderNavFormValues
-    requireAuthKey: keyof HeaderNavFormValues
-    requireAuthDependsOn: 'pricingEnabled' | 'rankingsEnabled'
+    enabledKey: HeaderNavBooleanField
+    requireAuthKey: HeaderNavBooleanField
+    requireAuthDependsOn:
+      | 'pricingEnabled'
+      | 'modelRadarEnabled'
+      | 'rankingsEnabled'
     title: string
     description: string
     requireAuthTitle: string
@@ -193,6 +211,17 @@ export function HeaderNavigationSection({
       requireAuthTitle: t('Require login to view models'),
       requireAuthDescription: t(
         'Visitors must authenticate before accessing the pricing directory.'
+      ),
+    },
+    {
+      enabledKey: 'modelRadarEnabled',
+      requireAuthKey: 'modelRadarRequireAuth',
+      requireAuthDependsOn: 'modelRadarEnabled',
+      title: t('Model Radar'),
+      description: t('Model capability and efficiency data from Codex Radar.'),
+      requireAuthTitle: t('Require login to view model radar'),
+      requireAuthDescription: t(
+        'Visitors must authenticate before accessing the model radar page.'
       ),
     },
     {
@@ -283,7 +312,9 @@ export function HeaderNavigationSection({
                           <Switch
                             checked={field.value}
                             onCheckedChange={field.onChange}
-                            disabled={!form.watch(module.requireAuthDependsOn)}
+                            disabled={
+                              !navigationValues[module.requireAuthDependsOn]
+                            }
                           />
                         </FormControl>
                         <FormMessage />
@@ -294,6 +325,8 @@ export function HeaderNavigationSection({
               </SettingsControlGroup>
             ))}
           </div>
+
+          <HeaderNavigationCustomEditor form={form} />
         </SettingsForm>
       </Form>
     </SettingsSection>

@@ -18,11 +18,16 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
+import type { OnChangeFn, SortingState } from '@tanstack/react-table'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { DataTablePage, useDataTable } from '@/components/data-table'
+import {
+  DataTablePage,
+  useDataTable,
+  usePersistedTableSorting,
+} from '@/components/data-table'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -41,7 +46,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { deleteDeployment, listDeployments, searchDeployments } from '../api'
 import { getDeploymentStatusOptions } from '../constants'
 import { deploymentsQueryKeys } from '../lib'
-import type { Deployment } from '../types'
+import type { Deployment, DeploymentSortBy } from '../types'
 import { useDeploymentsColumns } from './deployments-columns'
 import { ExtendDeploymentDialog } from './dialogs/extend-deployment-dialog'
 import { RenameDeploymentDialog } from './dialogs/rename-deployment-dialog'
@@ -50,11 +55,24 @@ import { ViewDetailsDialog } from './dialogs/view-details-dialog'
 import { ViewLogsDialog } from './dialogs/view-logs-dialog'
 
 const route = getRouteApi('/_authenticated/models/$section')
+const DEPLOYMENTS_TABLE_STATE_STORAGE_KEY = 'model-deployments:admin'
+
+const DEPLOYMENT_SORTABLE_COLUMNS = new Set<DeploymentSortBy>([
+  'id',
+  'name',
+  'status',
+  'created_at',
+])
 
 export function DeploymentsTable() {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const isMobile = useMediaQuery('(max-width: 640px)')
+  const defaultPageSize = isMobile ? 8 : 10
+  const [sorting, setSorting] = usePersistedTableSorting(
+    DEPLOYMENTS_TABLE_STATE_STORAGE_KEY,
+    DEPLOYMENT_SORTABLE_COLUMNS
+  )
 
   // URL state (use dedicated keys so it won't collide with metadata table)
   const {
@@ -72,7 +90,8 @@ export function DeploymentsTable() {
       pageKey: 'dPage',
       pageSizeKey: 'dPageSize',
       defaultPage: 1,
-      defaultPageSize: isMobile ? 8 : 10,
+      defaultPageSize,
+      pageSizeStorageKey: 'model-deployments:admin:page-size',
     },
     globalFilter: { enabled: true, key: 'dFilter' },
     columnFilters: [
@@ -87,6 +106,27 @@ export function DeploymentsTable() {
     statusFilter.length > 0 && !statusFilter.includes('all')
       ? statusFilter[0]
       : undefined
+
+  const sortParams = useMemo(() => {
+    const activeSort = sorting[0]
+    if (
+      !activeSort ||
+      !DEPLOYMENT_SORTABLE_COLUMNS.has(activeSort.id as DeploymentSortBy)
+    ) {
+      return {}
+    }
+    return {
+      sort_by: activeSort.id as DeploymentSortBy,
+      sort_order: activeSort.desc ? 'desc' : 'asc',
+    } as const
+  }, [sorting])
+
+  const handleSortingChange: OnChangeFn<SortingState> = (updater) => {
+    setSorting(updater)
+    if (pagination.pageIndex > 0) {
+      onPaginationChange({ ...pagination, pageIndex: 0 })
+    }
+  }
 
   // Dialog state
   const [logsOpen, setLogsOpen] = useState(false)
@@ -120,6 +160,7 @@ export function DeploymentsTable() {
     queryKey: deploymentsQueryKeys.list({
       keyword,
       status: activeStatus,
+      ...sortParams,
       p: pagination.pageIndex + 1,
       page_size: pagination.pageSize,
     }),
@@ -137,6 +178,7 @@ export function DeploymentsTable() {
       return requireServerSuccess(
         await listDeployments({
           status: activeStatus,
+          ...sortParams,
           p: pagination.pageIndex + 1,
           page_size: pagination.pageSize,
         })
@@ -201,16 +243,20 @@ export function DeploymentsTable() {
   const { table } = useDataTable({
     data: deployments,
     columns,
+    tableStateStorageKey: DEPLOYMENTS_TABLE_STATE_STORAGE_KEY,
     totalCount,
+    sorting,
+    initialPagination: { pageIndex: 0, pageSize: defaultPageSize },
     columnFilters,
     pagination,
     globalFilter,
     onColumnFiltersChange,
     onPaginationChange,
     onGlobalFilterChange,
+    onSortingChange: handleSortingChange,
     manualPagination: true,
+    manualSorting: true,
     manualFiltering: true,
-    withSortedRowModel: false,
     ensurePageInRange,
   })
 

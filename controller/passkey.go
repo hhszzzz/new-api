@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -44,7 +45,10 @@ func parsePasskeyFinishRequest(c *gin.Context) (*passkeyFinishRequest, error) {
 
 func PasskeyRegisterBegin(c *gin.Context) {
 	if !system_setting.PasskeySettingsSnapshot().Enabled {
-		common.ApiErrorT(c, "Passkey authentication is disabled.")
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgPasskeyNotEnabled),
+		})
 		return
 	}
 
@@ -91,7 +95,7 @@ func PasskeyRegisterBegin(c *gin.Context) {
 
 	identity, ok := middleware.GetStepUpIdentity(c)
 	if !ok {
-		common.ApiErrorT(c, "The current sign-in method does not support security verification")
+		common.ApiErrorI18n(c, i18n.MsgSecurityProofAuthMethodUnsupported)
 		return
 	}
 	flowToken, expiresAt, err := passkeysvc.CreateSessionDataFlow(
@@ -117,7 +121,10 @@ func PasskeyRegisterBegin(c *gin.Context) {
 
 func PasskeyRegisterFinish(c *gin.Context) {
 	if !system_setting.PasskeySettingsSnapshot().Enabled {
-		common.ApiErrorT(c, "Passkey authentication is disabled.")
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgPasskeyNotEnabled),
+		})
 		return
 	}
 
@@ -128,7 +135,7 @@ func PasskeyRegisterFinish(c *gin.Context) {
 	}
 	request, err := parsePasskeyFinishRequest(c)
 	if err != nil {
-		common.ApiErrorT(c, "Invalid Passkey verification request")
+		common.ApiErrorI18n(c, i18n.MsgPasskeyInvalidRequest)
 		return
 	}
 	parsedCredential, err := protocol.ParseCredentialCreationResponseBytes(request.Credential)
@@ -148,7 +155,7 @@ func PasskeyRegisterFinish(c *gin.Context) {
 
 	identity, ok := middleware.GetStepUpIdentity(c)
 	if !ok {
-		common.ApiErrorT(c, "The current sign-in method does not support security verification")
+		common.ApiErrorI18n(c, i18n.MsgSecurityProofAuthMethodUnsupported)
 		return
 	}
 	sessionData, security, err := passkeysvc.PopSessionDataFlow(
@@ -184,7 +191,7 @@ func PasskeyRegisterFinish(c *gin.Context) {
 
 	passkeyCredential := model.NewPasskeyCredentialFromWebAuthn(user.Id, credential)
 	if passkeyCredential == nil {
-		common.ApiErrorT(c, "Unable to create the Passkey credential")
+		common.ApiErrorI18n(c, i18n.MsgPasskeyCreateFailed)
 		return
 	}
 
@@ -200,7 +207,11 @@ func PasskeyRegisterFinish(c *gin.Context) {
 	}
 
 	recordUserSecurityAudit(c, user.Id, "user.passkey_register", nil)
-	common.ApiSuccessT(c, "Passkey registered successfully", authRotationData(bundle))
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgPasskeyRegisterSuccess),
+		"data":    authRotationData(bundle),
+	})
 }
 
 func PasskeyDelete(c *gin.Context) {
@@ -216,7 +227,7 @@ func PasskeyDelete(c *gin.Context) {
 
 	identity, ok := middleware.GetStepUpIdentity(c)
 	if !ok {
-		common.ApiErrorT(c, "The current sign-in method does not support security verification")
+		common.ApiErrorI18n(c, i18n.MsgSecurityProofAuthMethodUnsupported)
 		return
 	}
 	if err := model.DeletePasskeyForSession(identity); err != nil {
@@ -230,7 +241,11 @@ func PasskeyDelete(c *gin.Context) {
 	}
 
 	recordUserSecurityAudit(c, user.Id, "user.passkey_delete", nil)
-	common.ApiSuccessT(c, "Passkey removed successfully", authRotationData(bundle))
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": common.TranslateMessage(c, i18n.MsgPasskeyUnbindSuccess),
+		"data":    authRotationData(bundle),
+	})
 }
 
 func PasskeyStatus(c *gin.Context) {
@@ -270,7 +285,10 @@ func PasskeyStatus(c *gin.Context) {
 
 func PasskeyLoginBegin(c *gin.Context) {
 	if !system_setting.PasskeySettingsSnapshot().Enabled {
-		common.ApiErrorT(c, "Passkey authentication is disabled.")
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgPasskeyNotEnabled),
+		})
 		return
 	}
 
@@ -279,7 +297,7 @@ func PasskeyLoginBegin(c *gin.Context) {
 	}
 	if c.Request.Body != nil && c.Request.ContentLength != 0 {
 		if common.DecodeJson(c.Request.Body, &request) != nil {
-			common.ApiErrorT(c, "Invalid Passkey verification request")
+			common.ApiErrorI18n(c, i18n.MsgPasskeyInvalidRequest)
 			return
 		}
 	}
@@ -319,13 +337,16 @@ func PasskeyLoginBegin(c *gin.Context) {
 
 func PasskeyLoginFinish(c *gin.Context) {
 	if !system_setting.PasskeySettingsSnapshot().Enabled {
-		common.ApiErrorT(c, "Passkey authentication is disabled.")
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgPasskeyNotEnabled),
+		})
 		return
 	}
 
 	request, err := parsePasskeyFinishRequest(c)
 	if err != nil {
-		common.ApiErrorT(c, "Invalid Passkey verification request")
+		common.ApiErrorI18n(c, i18n.MsgPasskeyInvalidRequest)
 		return
 	}
 	parsedCredential, err := protocol.ParseCredentialRequestResponseBytes(request.Credential)
@@ -396,18 +417,18 @@ func PasskeyLoginFinish(c *gin.Context) {
 
 	userWrapper, ok := waUser.(*passkeysvc.WebAuthnUser)
 	if !ok {
-		common.ApiErrorT(c, "Invalid Passkey login state")
+		common.ApiErrorI18n(c, i18n.MsgPasskeyLoginAbnormal)
 		return
 	}
 
 	modelUser := userWrapper.ModelUser()
 	if modelUser == nil {
-		common.ApiErrorT(c, "Invalid Passkey login state")
+		common.ApiErrorI18n(c, i18n.MsgPasskeyLoginAbnormal)
 		return
 	}
 
 	if modelUser.Status != common.UserStatusEnabled {
-		common.ApiErrorT(c, "This user account is disabled.")
+		common.ApiErrorI18n(c, i18n.MsgUserDisabled)
 		return
 	}
 
@@ -423,7 +444,7 @@ func PasskeyLoginFinish(c *gin.Context) {
 func AdminResetPasskey(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		common.ApiErrorT(c, "Invalid user ID")
+		common.ApiErrorI18n(c, i18n.MsgPasskeyInvalidUserId)
 		return
 	}
 
@@ -434,7 +455,7 @@ func AdminResetPasskey(c *gin.Context) {
 	}
 	myRole := c.GetInt("role")
 	if !canManageTargetRole(myRole, user.Role) {
-		common.ApiErrorMsg(c, "no permission")
+		common.ApiErrorI18n(c, i18n.MsgForbidden)
 		return
 	}
 	authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserPasskeyReset, service.AdminUserContext{UserID: user.Id})
@@ -444,7 +465,10 @@ func AdminResetPasskey(c *gin.Context) {
 
 	if _, err := model.GetPasskeyByUserID(user.Id); err != nil {
 		if errors.Is(err, model.ErrPasskeyNotFound) {
-			common.ApiErrorT(c, "No Passkey is registered.")
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": common.TranslateMessage(c, i18n.MsgPasskeyNotBound),
+			})
 			return
 		}
 		writeSecurityOperationError(c, err)
@@ -470,7 +494,10 @@ func AdminResetPasskey(c *gin.Context) {
 
 func PasskeyVerifyBegin(c *gin.Context) {
 	if !system_setting.PasskeySettingsSnapshot().Enabled {
-		common.ApiErrorT(c, "Passkey authentication is disabled.")
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgPasskeyNotEnabled),
+		})
 		return
 	}
 
@@ -481,7 +508,7 @@ func PasskeyVerifyBegin(c *gin.Context) {
 	}
 	var request passkeyVerifyBeginRequest
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
-		common.ApiErrorT(c, "Invalid Passkey verification request")
+		common.ApiErrorI18n(c, i18n.MsgPasskeyInvalidRequest)
 		return
 	}
 	binding, err := service.BindVerificationOperation(service.VerificationOperation{Scope: request.Scope, Context: request.Context})
@@ -501,7 +528,10 @@ func PasskeyVerifyBegin(c *gin.Context) {
 
 	credential, err := model.GetPasskeyByUserID(user.Id)
 	if err != nil {
-		common.ApiErrorT(c, "No Passkey is registered.")
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgPasskeyNotBound),
+		})
 		return
 	}
 
@@ -546,7 +576,10 @@ func PasskeyVerifyBegin(c *gin.Context) {
 
 func PasskeyVerifyFinish(c *gin.Context) {
 	if !system_setting.PasskeySettingsSnapshot().Enabled {
-		common.ApiErrorT(c, "Passkey authentication is disabled.")
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgPasskeyNotEnabled),
+		})
 		return
 	}
 
@@ -558,7 +591,7 @@ func PasskeyVerifyFinish(c *gin.Context) {
 
 	request, err := parsePasskeyFinishRequest(c)
 	if err != nil {
-		common.ApiErrorT(c, "Invalid Passkey verification request")
+		common.ApiErrorI18n(c, i18n.MsgPasskeyInvalidRequest)
 		return
 	}
 	parsedCredential, err := protocol.ParseCredentialRequestResponseBytes(request.Credential)
@@ -569,13 +602,16 @@ func PasskeyVerifyFinish(c *gin.Context) {
 
 	credential, err := model.GetPasskeyByUserID(user.Id)
 	if err != nil {
-		common.ApiErrorT(c, "No Passkey is registered.")
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgPasskeyNotBound),
+		})
 		return
 	}
 
 	identity, ok := middleware.GetStepUpIdentity(c)
 	if !ok {
-		common.ApiErrorT(c, "The current sign-in method does not support security verification")
+		common.ApiErrorI18n(c, i18n.MsgSecurityProofAuthMethodUnsupported)
 		return
 	}
 	sessionData, security, err := passkeysvc.PopSessionDataFlow(

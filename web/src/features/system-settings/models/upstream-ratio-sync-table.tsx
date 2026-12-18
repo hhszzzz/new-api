@@ -163,6 +163,7 @@ export function UpstreamRatioSyncTable(props: UpstreamRatioSyncTableProps) {
   const { table } = useDataTable({
     data: filteredRows,
     columns,
+    tableStateStorageKey: 'upstream-ratio-sync:admin',
     getRowId: (row) => row.model,
     pagination,
     onPaginationChange: setPagination,

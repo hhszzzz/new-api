@@ -19,17 +19,14 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import type { TopNavLink } from '@/components/layout/types'
 import { useStatus } from '@/hooks/use-status'
-import { parseHeaderNavModulesFromStatus } from '@/lib/nav-modules'
+import {
+  getCustomHeaderNavOrderKey,
+  getCustomHeaderNavPath,
+  parseHeaderNavModulesFromStatus,
+} from '@/lib/nav-modules'
 import { useAuthStore } from '@/stores/auth-store'
-
-export type TopNavLink = {
-  title: string
-  href: string
-  disabled?: boolean
-  requiresAuth?: boolean
-  external?: boolean
-}
 
 /**
  * Generate top navigation links based on HeaderNavModules configuration from backend /api/status
@@ -38,6 +35,7 @@ export type TopNavLink = {
  *   home: true,
  *   console: true,
  *   pricing: { enabled: true, requireAuth: false },
+ *   modelRadar: { enabled: true, requireAuth: false },
  *   rankings: { enabled: true, requireAuth: false },
  *   docs: true,
  *   about: true
@@ -60,45 +58,83 @@ export function useTopNavLinks(): TopNavLink[] {
 
   const isAuthed = !!auth?.user
 
-  const links: TopNavLink[] = []
-
-  // Home
-  if (modules?.home !== false) {
-    links.push({ title: t('Home'), href: '/' })
-  }
+  const linksByKey = new Map<string, TopNavLink>()
 
   // Console -> /dashboard (new console path)
   if (modules?.console !== false) {
-    links.push({ title: t('Console'), href: '/dashboard' })
+    linksByKey.set('console', {
+      title: t('Console'),
+      href: '/dashboard',
+    })
   }
 
   // Pricing
   const pricing = modules?.pricing
   if (pricing && typeof pricing === 'object' && pricing.enabled) {
     const requiresAuth = pricing.requireAuth && !isAuthed
-    links.push({ title: t('Model Square'), href: '/pricing', requiresAuth })
+    linksByKey.set('pricing', {
+      title: t('Model Square'),
+      href: '/pricing',
+      requiresAuth,
+    })
+  }
+
+  // Model radar
+  const modelRadar = modules?.modelRadar
+  if (modelRadar && typeof modelRadar === 'object' && modelRadar.enabled) {
+    const requiresAuth = modelRadar.requireAuth && !isAuthed
+    linksByKey.set('modelRadar', {
+      title: t('Model Radar'),
+      href: '/model-radar',
+      requiresAuth,
+    })
   }
 
   // Rankings
   const rankings = modules?.rankings
   if (rankings && typeof rankings === 'object' && rankings.enabled) {
     const requiresAuth = rankings.requireAuth && !isAuthed
-    links.push({ title: t('Rankings'), href: '/rankings', requiresAuth })
+    linksByKey.set('rankings', {
+      title: t('Rankings'),
+      href: '/rankings',
+      requiresAuth,
+    })
   }
 
   // Docs (supports external links)
   if (modules?.docs !== false) {
     if (docsLink) {
-      links.push({ title: t('Docs'), href: docsLink, external: true })
+      linksByKey.set('docs', {
+        title: t('Docs'),
+        href: docsLink,
+        external: true,
+      })
     } else {
-      links.push({ title: t('Docs'), href: '/docs' })
+      linksByKey.set('docs', {
+        title: t('Docs'),
+        href: '/docs',
+      })
     }
   }
 
   // About
   if (modules?.about !== false) {
-    links.push({ title: t('About'), href: '/about' })
+    linksByKey.set('about', {
+      title: t('About'),
+      href: '/about',
+    })
   }
 
-  return links
+  for (const item of modules.custom) {
+    if (!item.enabled) continue
+    linksByKey.set(getCustomHeaderNavOrderKey(item.id), {
+      title: item.title,
+      href: getCustomHeaderNavPath(item.id),
+    })
+  }
+
+  return modules.order.flatMap((key) => {
+    const link = linksByKey.get(key)
+    return link ? [link] : []
+  })
 }

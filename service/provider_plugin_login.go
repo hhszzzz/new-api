@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"gorm.io/gorm"
 )
 
 const (
@@ -33,8 +34,10 @@ const (
 
 // PluginLoginIdentity is the administrator session a login flow is bound to.
 type PluginLoginIdentity struct {
-	UserID    int
-	SessionID string
+	UserID          int
+	SessionID       string
+	UserAuthVersion int64
+	SessionVersion  int64
 }
 
 // PluginLoginStepView is the step the browser shows. It never holds the
@@ -81,21 +84,23 @@ type PluginLoginResult struct {
 // every write, so the compare-and-swap on the whole payload never confuses
 // two states.
 type pluginLoginPayload struct {
-	Seq             int64               `json:"seq"`
-	ChannelID       int                 `json:"channel_id"`
-	KeyIndex        *int                `json:"key_index"`
-	Add             bool                `json:"add,omitempty"`
-	CodeVerifier    string              `json:"code_verifier"`
-	Nonce           string              `json:"nonce"`
-	Session         json.RawMessage     `json:"session,omitempty"`
-	Step            string              `json:"step"`
-	Issuer          string              `json:"issuer,omitempty"`
-	Fields          []string            `json:"fields,omitempty"`
-	Interval        int                 `json:"interval,omitempty"`
-	NextPollAt      int64               `json:"next_poll_at,omitempty"`
-	DeviceExpiresAt int64               `json:"device_expires_at,omitempty"`
-	ClaimedUntil    int64               `json:"claimed_until,omitempty"`
-	View            PluginLoginStepView `json:"view"`
+	Seq             int64                     `json:"seq"`
+	AuthIdentity    model.AuthSessionIdentity `json:"auth_identity"`
+	ChannelID       int                       `json:"channel_id"`
+	ChannelBinding  string                    `json:"channel_binding"`
+	KeyIndex        *int                      `json:"key_index"`
+	Add             bool                      `json:"add,omitempty"`
+	CodeVerifier    string                    `json:"code_verifier"`
+	Nonce           string                    `json:"nonce"`
+	Session         json.RawMessage           `json:"session,omitempty"`
+	Step            string                    `json:"step"`
+	Issuer          string                    `json:"issuer,omitempty"`
+	Fields          []string                  `json:"fields,omitempty"`
+	Interval        int                       `json:"interval,omitempty"`
+	NextPollAt      int64                     `json:"next_poll_at,omitempty"`
+	DeviceExpiresAt int64                     `json:"device_expires_at,omitempty"`
+	ClaimedUntil    int64                     `json:"claimed_until,omitempty"`
+	View            PluginLoginStepView       `json:"view"`
 }
 
 var vendorErrorCodePattern = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,64}$`)
@@ -114,6 +119,36 @@ func loginPluginOfChannel(channel *model.Channel) (*jsplugin.LoadedPlugin, error
 		return nil, common.NewMessage("This channel's plugin does not support login")
 	}
 	return plugin, nil
+}
+
+// pluginLoginChannelBinding changes when a channel's login context or key
+// changes while its browser flow is open. The flow stores only this digest,
+// never the channel's key, proxy credentials or plugin configuration.
+func pluginLoginChannelBinding(channel *model.Channel, plugin *jsplugin.LoadedPlugin) (string, error) {
+	setting := channel.GetSetting()
+	other := channel.GetOtherSettings()
+	encoded, err := common.Marshal(struct {
+		Plugin   string          `json:"plugin"`
+		Version  string          `json:"version"`
+		BaseURL  string          `json:"base_url"`
+		Proxy    string          `json:"proxy"`
+		Config   json.RawMessage `json:"config"`
+		Key      string          `json:"key"`
+		MultiKey bool            `json:"multi_key"`
+	}{
+		Plugin:   setting.TaskPluginKey,
+		Version:  plugin.Meta.Version,
+		BaseURL:  channel.GetBaseURL(),
+		Proxy:    setting.Proxy,
+		Config:   plugin.ChannelConfigFor(other.PluginConfig),
+		Key:      channel.Key,
+		MultiKey: channel.ChannelInfo.IsMultiKey,
+	})
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(encoded)
+	return base64.RawURLEncoding.EncodeToString(digest[:]), nil
 }
 
 // ChannelSupportsPluginLogin reports a task plugin channel whose plugin
@@ -146,6 +181,10 @@ func StartPluginLogin(ctx context.Context, identity PluginLoginIdentity, channel
 	if err != nil {
 		return PluginLoginResult{}, err
 	}
+	channelBinding, err := pluginLoginChannelBinding(channel, plugin)
+	if err != nil {
+		return PluginLoginResult{}, err
+	}
 	var credential json.RawMessage
 	if keyIndex != nil {
 		lines := pluginCredentialKeyLines(channel)
@@ -166,11 +205,18 @@ func StartPluginLogin(ctx context.Context, identity PluginLoginIdentity, channel
 	}
 	now := time.Now()
 	payload := pluginLoginPayload{
-		ChannelID:    channelID,
-		KeyIndex:     keyIndex,
-		Add:          add,
-		CodeVerifier: verifier,
-		Nonce:        nonce,
+		AuthIdentity: model.AuthSessionIdentity{
+			UserID:          identity.UserID,
+			SessionID:       identity.SessionID,
+			UserAuthVersion: identity.UserAuthVersion,
+			SessionVersion:  identity.SessionVersion,
+		},
+		ChannelID:      channelID,
+		ChannelBinding: channelBinding,
+		KeyIndex:       keyIndex,
+		Add:            add,
+		CodeVerifier:   verifier,
+		Nonce:          nonce,
 		// The first call holds the flow until it returns its first step.
 		ClaimedUntil: now.Add(pluginLoginClaimTTL).Unix(),
 	}
@@ -192,6 +238,11 @@ func StartPluginLogin(ctx context.Context, identity PluginLoginIdentity, channel
 	flow := pluginLoginFlow{token: token, plugin: plugin, channel: channel, identity: identity, payload: payload, stored: string(encoded), credential: credential}
 	step, err := flow.call(ctx, nil)
 	if err != nil {
+		// The caller never receives this flow token, so an unsuccessful first
+		// step must not leave its verifier or plugin session usable.
+		_, _ = model.ConsumeAuthFlowWithAction(token, flow.match(), func(tx *gorm.DB, stored *model.AuthFlow) error {
+			return tx.Model(&model.AuthFlow{}).Where("id = ?", stored.Id).Update("payload", "").Error
+		})
 		return PluginLoginResult{}, err
 	}
 	return flow.result(step), nil
@@ -347,6 +398,14 @@ func loadPluginLoginFlow(identity PluginLoginIdentity, token, pluginKey string) 
 	if err = common.UnmarshalJsonStr(stored.Payload, &payload); err != nil {
 		return nil, invalid
 	}
+	if payload.AuthIdentity != (model.AuthSessionIdentity{
+		UserID:          identity.UserID,
+		SessionID:       identity.SessionID,
+		UserAuthVersion: identity.UserAuthVersion,
+		SessionVersion:  identity.SessionVersion,
+	}) {
+		return nil, invalid
+	}
 	channel, err := model.GetChannelById(payload.ChannelID, true)
 	if err != nil {
 		return nil, invalid
@@ -356,6 +415,10 @@ func loadPluginLoginFlow(identity PluginLoginIdentity, token, pluginKey string) 
 		return nil, err
 	}
 	if plugin.Meta.Key != stored.Provider {
+		return nil, invalid
+	}
+	channelBinding, err := pluginLoginChannelBinding(channel, plugin)
+	if err != nil || channelBinding != payload.ChannelBinding {
 		return nil, invalid
 	}
 	flow := &pluginLoginFlow{token: token, plugin: plugin, channel: channel, identity: identity, payload: payload, stored: stored.Payload}
@@ -577,14 +640,27 @@ func (f *pluginLoginFlow) finish(step jsplugin.LoginStep) (PluginLoginStepView, 
 		}
 		revokePluginCredentialData(f.plugin.Meta.Key, f.channel.GetBaseURL(), f.channel.GetSetting().Proxy, f.payload.ChannelID, f.channel.GetOtherSettings().PluginConfig, []json.RawMessage{step.Result.Credential})
 	}
-	if _, err := model.ConsumeAuthFlow(f.token, f.match()); err != nil {
-		revoke()
-		return PluginLoginStepView{}, common.NewMessage("Login flow is invalid or has expired")
-	}
-	view, err := StorePluginLoginCredential(f.payload.ChannelID, f.plugin.Meta.Key, f.payload.KeyIndex, f.payload.Add, *step.Result)
+	view, err := storePluginLoginCredential(f.payload.ChannelID, f.plugin.Meta.Key, f.payload.KeyIndex, f.payload.Add, *step.Result, f.payload.ChannelBinding, func(tx *gorm.DB) error {
+		if err := model.ValidateAuthSessionWithTx(tx, f.payload.AuthIdentity); err != nil {
+			return err
+		}
+		_, err := model.ConsumeAuthFlowWithTx(tx, f.token, f.match(), func(tx *gorm.DB, flow *model.AuthFlow) error {
+			return tx.Model(&model.AuthFlow{}).Where("id = ?", flow.Id).Update("payload", "").Error
+		})
+		return err
+	})
 	if err != nil {
 		f.logFailure("store_failed")
+		// A failed credential write is terminal for this authorization code.
+		// Clear the flow in a separate transaction if the atomic write rolled
+		// back, so its verifier and plugin session do not remain retryable.
+		_, _ = model.ConsumeAuthFlowWithAction(f.token, f.match(), func(tx *gorm.DB, flow *model.AuthFlow) error {
+			return tx.Model(&model.AuthFlow{}).Where("id = ?", flow.Id).Update("payload", "").Error
+		})
 		revoke()
+		if errors.Is(err, model.ErrUserSessionInactive) {
+			return PluginLoginStepView{}, common.NewMessage("Login flow is invalid or has expired")
+		}
 		return PluginLoginStepView{}, err
 	}
 	return PluginLoginStepView{Type: jsplugin.LoginStepDone, Credential: &view}, nil
@@ -619,10 +695,24 @@ func pluginAccountLoggedIn(pluginKey, accountID string) bool {
 // first key and turns the channel multi-key: a plugin credential is always
 // one line, so no key is split or dropped.
 func StorePluginLoginCredential(channelID int, pluginKey string, keyIndex *int, add bool, result jsplugin.CredentialResult) (PluginCredentialView, error) {
+	return storePluginLoginCredential(channelID, pluginKey, keyIndex, add, result, "", nil)
+}
+
+func storePluginLoginCredential(channelID int, pluginKey string, keyIndex *int, add bool, result jsplugin.CredentialResult, expectedBinding string, beforeUpdate func(*gorm.DB) error) (PluginCredentialView, error) {
 	var view PluginCredentialView
-	err := model.UpdateTaskPluginChannelLocked(channelID, func(channel *model.Channel, others []*model.Channel) error {
+	err := model.UpdateTaskPluginChannelLockedWithTx(channelID, beforeUpdate, func(channel *model.Channel, others []*model.Channel) error {
 		if channel.GetSetting().TaskPluginKey != pluginKey {
 			return common.NewMessage("This channel's plugin does not support login")
+		}
+		if expectedBinding != "" {
+			plugin, ok := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(pluginKey)
+			if !ok {
+				return common.NewMessage("Login flow is invalid or has expired")
+			}
+			binding, err := pluginLoginChannelBinding(channel, plugin)
+			if err != nil || binding != expectedBinding {
+				return common.NewMessage("Login flow is invalid or has expired")
+			}
 		}
 		if strings.HasPrefix(strings.TrimSpace(channel.Key), "[") {
 			return common.NewMessage("This channel's key format cannot hold plugin credentials")

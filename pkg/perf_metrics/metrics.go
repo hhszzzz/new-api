@@ -3,22 +3,24 @@ package perfmetrics
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
-
-	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/QuantumNous/new-api/types"
 )
 
-var hotBuckets sync.Map
+var (
+	hotBuckets sync.Map
+	// bucketFlushMu keeps aggregate reads consistent while completed hot buckets move into the database.
+	bucketFlushMu sync.RWMutex
+)
 
 // seriesSchema is a stable client cache/schema marker. Do not change it when
 // hiding fields or making response-only privacy hardening changes.
@@ -31,6 +33,7 @@ const recentSuccessHistoryHours = 7 * 24
 
 func Init() {
 	go flushLoop()
+	startRedisPublisher()
 }
 
 // RecordRelayResult samples one finished relay exactly once, at the request
@@ -58,14 +61,16 @@ func RecordRelayResult(ctx context.Context, info *relaycommon.RelayInfo, apiErr 
 		generationMs = latencyMs
 	}
 	Record(Sample{
-		Model:        info.OriginModelName,
-		Group:        info.UsingGroup,
-		LatencyMs:    latencyMs,
-		TtftMs:       ttftMs,
-		HasTtft:      hasTtft,
-		Success:      outcome == OutcomeSuccess,
-		OutputTokens: info.PerformanceOutputTokens,
-		GenerationMs: generationMs,
+		Model:           info.OriginModelName,
+		Group:           info.UsingGroup,
+		LatencyMs:       latencyMs,
+		TtftMs:          ttftMs,
+		HasTtft:         hasTtft,
+		Success:         outcome == OutcomeSuccess,
+		OutputTokens:    info.PerformanceOutputTokens,
+		GenerationMs:    generationMs,
+		CacheHitTokens:  info.PerformanceCacheHitTokens,
+		CacheMissTokens: info.PerformanceCacheMissTokens,
 	})
 }
 
@@ -124,7 +129,7 @@ func RecordImmediateTaskResult(info *relaycommon.RelayInfo, result *relaycommon.
 
 func Record(sample Sample) {
 	setting := perf_metrics_setting.GetSetting()
-	if !setting.Enabled || sample.Model == "" {
+	if !setting.Enabled || strings.TrimSpace(sample.Model) == "" {
 		return
 	}
 	if sample.Group == "" {
@@ -140,10 +145,11 @@ func Record(sample Sample) {
 		bucketTs: bucketStart(time.Now().Unix()),
 	}
 	actual, _ := hotBuckets.LoadOrStore(key, &atomicBucket{})
-	actual.(*atomicBucket).add(sample)
-	gopool.Go(func() {
-		recordRedis(key, sample)
-	})
+	bucket := actual.(*atomicBucket)
+	bucket.add(sample)
+	if common.RedisEnabled {
+		markRedisBucketDirty(key, bucket)
+	}
 }
 
 // queryWindow covers the current partial hour plus the preceding complete
@@ -161,9 +167,14 @@ func Query(params QueryParams) (QueryResult, error) {
 	startTs, endTs := queryWindow(time.Now(), params.Hours)
 	allowedGroups := allowedGroupSet(params.AllowedGroups)
 
+	// Keep the database snapshot and in-memory snapshot on the same side of a
+	// completed-bucket flush. Otherwise the flush can drain a bucket after the
+	// database query but before the hot-bucket scan, making that bucket vanish.
+	bucketFlushMu.RLock()
 	merged := map[bucketKey]counters{}
 	rows, err := model.GetPerfMetrics(params.Model, params.Group, startTs, endTs)
 	if err != nil {
+		bucketFlushMu.RUnlock()
 		return QueryResult{}, err
 	}
 	for _, row := range rows {
@@ -177,13 +188,15 @@ func Query(params QueryParams) (QueryResult, error) {
 			group:    row.Group,
 			bucketTs: row.BucketTs,
 		}, counters{
-			requestCount:   row.RequestCount,
-			successCount:   row.SuccessCount,
-			totalLatencyMs: row.TotalLatencyMs,
-			ttftSumMs:      row.TtftSumMs,
-			ttftCount:      row.TtftCount,
-			outputTokens:   row.OutputTokens,
-			generationMs:   row.GenerationMs,
+			requestCount:    row.RequestCount,
+			successCount:    row.SuccessCount,
+			totalLatencyMs:  row.TotalLatencyMs,
+			ttftSumMs:       row.TtftSumMs,
+			ttftCount:       row.TtftCount,
+			outputTokens:    row.OutputTokens,
+			generationMs:    row.GenerationMs,
+			cacheHitTokens:  row.CacheHitTokens,
+			cacheMissTokens: row.CacheMissTokens,
 		})
 	}
 
@@ -203,6 +216,7 @@ func Query(params QueryParams) (QueryResult, error) {
 		mergeCounters(merged, k, value.(*atomicBucket).snapshot())
 		return true
 	})
+	bucketFlushMu.RUnlock()
 
 	result := buildQueryResult(params.Model, merged)
 	result.WindowStart, result.WindowEnd = startTs, endTs
@@ -218,7 +232,9 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 	recentStartTs, _ := queryWindow(now, recentSuccessHistoryHours)
 	allowedGroups := allowedGroupSet(groups)
 	queryStartTs := startTs
-
+	// The history, summary, and hot buckets must stay on one side of a flush.
+	bucketFlushMu.RLock()
+	defer bucketFlushMu.RUnlock()
 	recentBuckets := make(map[string]map[int64]counters, len(recentModels))
 	for _, name := range recentModels {
 		if name == "" {
@@ -249,11 +265,13 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 	modelBuckets := map[string]map[int64]counters{}
 	for _, row := range rows {
 		value := counters{
-			requestCount:   row.RequestCount,
-			successCount:   row.SuccessCount,
-			totalLatencyMs: row.TotalLatencyMs,
-			outputTokens:   row.OutputTokens,
-			generationMs:   row.GenerationMs,
+			requestCount:    row.RequestCount,
+			successCount:    row.SuccessCount,
+			totalLatencyMs:  row.TotalLatencyMs,
+			outputTokens:    row.OutputTokens,
+			generationMs:    row.GenerationMs,
+			cacheHitTokens:  row.CacheHitTokens,
+			cacheMissTokens: row.CacheMissTokens,
 		}
 		mergeModelBucket(modelBuckets, row.ModelName, row.BucketTs, value)
 	}
@@ -318,6 +336,8 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 		all.totalLatencyMs += total.totalLatencyMs
 		all.outputTokens += total.outputTokens
 		all.generationMs += total.generationMs
+		all.cacheHitTokens += total.cacheHitTokens
+		all.cacheMissTokens += total.cacheMissTokens
 		avgLatency := total.totalLatencyMs / total.requestCount
 		successRate := float64(total.successCount) / float64(total.requestCount) * 100
 		avgTps := 0.0
@@ -329,6 +349,7 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 			AvgLatencyMs:        avgLatency,
 			SuccessRate:         math.Round(successRate*100) / 100,
 			AvgTps:              math.Round(avgTps*100) / 100,
+			CacheHitRate:        roundedCacheHitRate(total),
 			RecentSuccessSeries: recentSuccessSeries(modelBuckets[name]),
 			RequestCount:        total.requestCount,
 		})
@@ -355,6 +376,8 @@ func mergeModelTotals(totals map[string]counters, modelName string, value counte
 	current.ttftCount += value.ttftCount
 	current.outputTokens += value.outputTokens
 	current.generationMs += value.generationMs
+	current.cacheHitTokens += value.cacheHitTokens
+	current.cacheMissTokens += value.cacheMissTokens
 	totals[modelName] = current
 }
 
@@ -373,6 +396,8 @@ func mergeModelBucket(modelBuckets map[string]map[int64]counters, modelName stri
 	current.ttftCount += value.ttftCount
 	current.outputTokens += value.outputTokens
 	current.generationMs += value.generationMs
+	current.cacheHitTokens += value.cacheHitTokens
+	current.cacheMissTokens += value.cacheMissTokens
 	modelBuckets[modelName][bucketTs] = current
 }
 
@@ -442,6 +467,8 @@ func mergeCounters(merged map[bucketKey]counters, key bucketKey, value counters)
 	current.ttftCount += value.ttftCount
 	current.outputTokens += value.outputTokens
 	current.generationMs += value.generationMs
+	current.cacheHitTokens += value.cacheHitTokens
+	current.cacheMissTokens += value.cacheMissTokens
 	merged[key] = current
 }
 
@@ -488,6 +515,8 @@ func buildQueryResult(modelName string, merged map[bucketKey]counters) QueryResu
 			total.ttftCount += value.ttftCount
 			total.outputTokens += value.outputTokens
 			total.generationMs += value.generationMs
+			total.cacheHitTokens += value.cacheHitTokens
+			total.cacheMissTokens += value.cacheMissTokens
 			series = append(series, bucketPoint(ts, value))
 		}
 		all.requestCount += total.requestCount
@@ -502,6 +531,7 @@ func buildQueryResult(modelName string, merged map[bucketKey]counters) QueryResu
 			AvgLatencyMs: avg(total.totalLatencyMs, total.requestCount),
 			SuccessRate:  successRate(total),
 			AvgTps:       avgTps(total),
+			CacheHitRate: roundedCacheHitRate(total),
 			Series:       series,
 		})
 	}
@@ -543,6 +573,7 @@ func bucketPoint(ts int64, value counters) BucketPoint {
 		AvgLatencyMs: avg(value.totalLatencyMs, value.requestCount),
 		SuccessRate:  successRate(value),
 		AvgTps:       avgTps(value),
+		CacheHitRate: roundedCacheHitRate(value),
 	}
 }
 
@@ -560,59 +591,19 @@ func successRate(value counters) float64 {
 	return float64(value.successCount) / float64(value.requestCount) * 100
 }
 
+// roundedCacheHitRate rounds the cache hit ratio to two decimals for display.
+func roundedCacheHitRate(value counters) *float64 {
+	rate := value.CacheHitRate()
+	if rate == nil {
+		return nil
+	}
+	rounded := math.Round(*rate*100) / 100
+	return &rounded
+}
+
 func avgTps(value counters) float64 {
 	if value.outputTokens <= 0 || value.generationMs <= 0 {
 		return 0
 	}
 	return float64(value.outputTokens) / (float64(value.generationMs) / 1000)
-}
-
-func recordRedis(key bucketKey, sample Sample) {
-	if !common.RedisEnabled || common.RDB == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	redisKey := redisBucketKey(key)
-	pipe := common.RDB.TxPipeline()
-	pipe.HIncrBy(ctx, redisKey, "req", 1)
-	if sample.Success {
-		pipe.HIncrBy(ctx, redisKey, "ok", 1)
-	}
-	if sample.LatencyMs > 0 {
-		pipe.HIncrBy(ctx, redisKey, "lat", sample.LatencyMs)
-	}
-	if sample.HasTtft && sample.TtftMs >= 0 {
-		pipe.HIncrBy(ctx, redisKey, "ttft", sample.TtftMs)
-		pipe.HIncrBy(ctx, redisKey, "ttft_n", 1)
-	}
-	if sample.OutputTokens > 0 && sample.GenerationMs > 0 {
-		pipe.HIncrBy(ctx, redisKey, "out", sample.OutputTokens)
-		pipe.HIncrBy(ctx, redisKey, "gen_ms", sample.GenerationMs)
-	}
-	pipe.Expire(ctx, redisKey, time.Hour)
-	_, _ = pipe.Exec(ctx)
-}
-
-func mergeRedisActiveBuckets(merged map[bucketKey]counters, params QueryParams, startTs int64, endTs int64) {
-	if !common.RedisEnabled || common.RDB == nil || params.Model == "" || params.Group == "" {
-		return
-	}
-	active := bucketStart(time.Now().Unix())
-	if active < startTs || active > endTs {
-		return
-	}
-	key := bucketKey{model: params.Model, group: params.Group, bucketTs: active}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	values, err := common.RDB.HGetAll(ctx, redisBucketKey(key)).Result()
-	if err != nil || len(values) == 0 {
-		return
-	}
-	mergeCounters(merged, key, redisCounters(values))
-}
-
-func redisBucketKey(key bucketKey) string {
-	return fmt.Sprintf("perf:%s:%s:%d", key.model, key.group, key.bucketTs)
 }

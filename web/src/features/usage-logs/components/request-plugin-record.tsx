@@ -381,7 +381,31 @@ function ChangeLine(props: {
   const opLabel = CHANGE_OP_LABELS[change.op]
   const target = change.from ? `${change.from} → ${change.path}` : change.path
   let detail = null
-  if (change.value !== undefined) {
+  if (typeof change.value === 'string') {
+    detail = (
+      <span className='text-muted-foreground text-xs'>
+        {t('Text, {{value}} characters', {
+          value: formatNumber([...change.value].length, props.locale),
+        })}
+      </span>
+    )
+  } else if (Array.isArray(change.value)) {
+    detail = (
+      <span className='text-muted-foreground text-xs'>
+        {t('List, {{value}} items', {
+          value: formatNumber(change.value.length, props.locale),
+        })}
+      </span>
+    )
+  } else if (change.value && typeof change.value === 'object') {
+    detail = (
+      <span className='text-muted-foreground text-xs'>
+        {t('Object, {{value}} fields', {
+          value: formatNumber(Object.keys(change.value).length, props.locale),
+        })}
+      </span>
+    )
+  } else if (change.value !== undefined) {
     detail = (
       <span
         className={cn(

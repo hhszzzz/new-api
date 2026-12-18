@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/protocolstate"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/gin-gonic/gin"
@@ -199,6 +200,21 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 		}
 		countClaudeStreamBillableTools(info, &claudeResponse)
 		return s.sendGeminiStreamResults(c, results)
+	} else if info.RelayFormat == types.RelayFormatOpenAIResponses {
+		state, err := claudeToResponsesStreamState(c, info, s.Created)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeBadResponseBody)
+		}
+		results, err := service.ConvertStreamResponseChunk(c, info, state, &claudeResponse)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeBadResponseBody)
+		}
+		if !FormatClaudeResponseInfo(&claudeResponse, nil, s.ClaudeResponseInfo) {
+			return nil
+		}
+		s.hasOutput = s.hasOutput || s.ResponseText.Len() > 0
+		countClaudeStreamBillableTools(info, &claudeResponse)
+		return s.sendResponsesStreamResults(c, info, results)
 	}
 	return nil
 }
@@ -236,6 +252,43 @@ func claudeToGeminiStreamState(info *relaycommon.RelayInfo) (*relayconvert.Respo
 		info.ChatToGeminiStreamState = state
 	}
 	return state, nil
+}
+
+func claudeToResponsesStreamState(c *gin.Context, info *relaycommon.RelayInfo, created int64) (*relayconvert.ResponseStreamState, error) {
+	return info.ConversionSession().StreamState(types.RelayFormatClaude, types.RelayFormatOpenAIResponses, relayconvert.ResponseStreamOptions{
+		ID:                 helper.GetResponseID(c),
+		Model:              info.PublicResponseModelName(),
+		Created:            created,
+		IncludeUsage:       info.ShouldIncludeUsage,
+		EmitSequenceNumber: true,
+	})
+}
+
+func (s *Stream) sendResponsesStreamResults(c *gin.Context, info *relaycommon.RelayInfo, results []relayconvert.ResponseResult) *types.NewAPIError {
+	for _, result := range results {
+		event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
+		if !ok {
+			return types.NewError(fmt.Errorf("expected OpenAI Responses stream event, got %T", result.Value), types.ErrorCodeBadResponseBody)
+		}
+		protocolstate.ObserveResponsesStream(c, &event.Payload)
+		data, err := common.Marshal(event.Payload)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeBadResponseBody)
+		}
+		if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: event.Type}, string(data)); err != nil {
+			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+		}
+		s.started = true
+		switch event.Type {
+		case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+			s.hasOutput = true
+		}
+		if event.Type == "response.completed" {
+			info.StreamStatus.MarkTerminalDelivered()
+			protocolstate.MarkStreamCompleted(c)
+		}
+	}
+	return nil
 }
 
 func (s *Stream) sendGeminiStreamResults(c *gin.Context, results []relayconvert.ResponseResult) *types.NewAPIError {
@@ -326,11 +379,28 @@ func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *
 			return nil, streamErr
 		}
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-		helper.StreamErrorData(c, info.RelayFormat, streamErr)
+		if info.RelayFormat == types.RelayFormatOpenAIResponses {
+			state, stateErr := claudeToResponsesStreamState(c, info, s.Created)
+			if stateErr == nil {
+				failureResults, handled := service.FailResponsesStream(c, state, streamErr)
+				if handled {
+					if sendErr := s.sendResponsesStreamResults(c, info, failureResults); sendErr != nil {
+						return s.Usage, types.NewError(sendErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+					}
+				} else {
+					helper.StreamErrorData(c, info.RelayFormat, streamErr)
+				}
+			} else {
+				helper.StreamErrorData(c, info.RelayFormat, streamErr)
+			}
+		} else {
+			helper.StreamErrorData(c, info.RelayFormat, streamErr)
+		}
 		completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
 		return s.Usage, nil
 	}
 	completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
+	finalUsage := s.Usage
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
@@ -357,8 +427,25 @@ func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *
 		if sendErr := s.sendGeminiStreamResults(c, results); sendErr != nil {
 			common.SysLog(common.LogText("send final Gemini stream response failed: %s", sendErr.Error()))
 		}
+	case types.RelayFormatOpenAIResponses:
+		state, err := claudeToResponsesStreamState(c, info, s.Created)
+		if err != nil {
+			common.SysLog(common.LogText("error creating Responses stream state: %s", err.Error()))
+			break
+		}
+		results, err := service.FinalizeStreamResponse(c, info, state)
+		if err != nil {
+			common.SysLog(common.LogText("error finalizing Responses stream response: %s", err.Error()))
+			break
+		}
+		if sendErr := s.sendResponsesStreamResults(c, info, results); sendErr != nil {
+			common.SysLog(common.LogText("send final Responses stream response failed: %s", sendErr.Error()))
+		}
+		if convertedUsage := state.Usage(); convertedUsage != nil {
+			finalUsage = convertedUsage
+		}
 	}
-	return s.Usage, nil
+	return finalUsage, nil
 }
 
 // completeClaudeStreamUsage fills the usage a stream left unreported from the
@@ -417,6 +504,9 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
 	info.ObserveResponseModel(claudeResponse.Model)
+	if info.HasModelRouting() {
+		claudeResponse.Model = info.PublicResponseModelName()
+	}
 	maybeMarkClaudeRefusal(c, info, claudeResponse.StopReason)
 	if claudeInfo.Usage == nil {
 		claudeInfo.Usage = &dto.Usage{}
@@ -462,7 +552,14 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
 	case types.RelayFormatClaude:
-		responseData = data
+		if info.HasModelRouting() {
+			responseData, err = common.Marshal(claudeResponse)
+			if err != nil {
+				return types.NewError(err, types.ErrorCodeJsonMarshalFailed)
+			}
+		} else {
+			responseData = data
+		}
 	case types.RelayFormatGemini:
 		{
 			convertResult, convertErr := service.ConvertResponse(c, info, types.RelayFormatGemini, &claudeResponse)

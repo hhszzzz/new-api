@@ -49,6 +49,19 @@ function renderDrawer(currentRow?: User) {
     if (url === '/api/group/') {
       return { data: { success: true, data: ['default'] } }
     }
+    if (url === '/api/pricing') {
+      return {
+        data: {
+          success: true,
+          data: [],
+          vendors: [],
+          group_ratio: {},
+          usable_group: {},
+          supported_endpoint: {},
+          auto_groups: [],
+        },
+      }
+    }
     return { data: { success: true, data: target } }
   })
   const client = new QueryClient({

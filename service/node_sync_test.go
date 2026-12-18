@@ -22,7 +22,7 @@ import (
 func useNodeSync(t *testing.T) *gorm.DB {
 	t.Helper()
 	database := useProviderPluginDatabase(t)
-	tables := []any{&model.SystemTask{}, &model.SystemInstance{}, &model.Option{}}
+	tables := []any{&model.SystemTask{}, &model.SystemTaskLock{}, &model.SystemInstance{}, &model.Option{}}
 	require.NoError(t, database.AutoMigrate(tables...))
 	t.Cleanup(func() { require.NoError(t, database.Migrator().DropTable(tables...)) })
 	previousRegistry, previousNodeName := nodeSync, common.NodeName
@@ -364,7 +364,7 @@ func TestOAuthProviderWritesBumpTheirTopicInTheSameTransaction(t *testing.T) {
 func TestNodeSyncCapsWhatTheRegistryRowCarries(t *testing.T) {
 	useNodeSync(t)
 	common.NodeName = "node-caps"
-	long := strings.Repeat("é", 400)
+	long := strings.Repeat("<", 400)
 	loadErrors := map[string]string{}
 	for i := range 60 {
 		loadErrors[fmt.Sprintf("plugin-%02d", i)] = long
@@ -386,6 +386,7 @@ func TestNodeSyncCapsWhatTheRegistryRowCarries(t *testing.T) {
 	assert.Contains(t, state.Errors, "plugin-49")
 	assert.NotContains(t, state.Errors, "plugin-50")
 	for _, message := range state.Errors {
-		assert.Equal(t, 300, utf8.RuneCountInString(message))
+		assert.Equal(t, nodeSyncDetailLimit, utf8.RuneCountInString(message))
 	}
+	assert.Less(t, len(instances[0].Info), 64*1024, "node registry info must fit MySQL TEXT after JSON escaping")
 }

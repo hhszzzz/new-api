@@ -20,7 +20,6 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
@@ -574,7 +573,6 @@ func setupTaskBillingDatabase(t *testing.T) *gorm.DB {
 		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldMemory, oldBatch, oldConsume, oldExport
 		_ = model.PurgeSubscriptionPlanCache()
 	})
-
 	return db
 }
 
@@ -615,7 +613,7 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 				_, _ = w.Write(encoded)
 			}))
 			defer server.Close()
-			initial := int(20 * common.QuotaPerUnit)
+			initial := int(20 * common.GetQuotaPerUnit())
 			user := model.User{Username: fmt.Sprintf("task_user_%d", index), AffCode: fmt.Sprintf("task_aff_%d", index), Quota: initial}
 			require.NoError(t, db.Create(&user).Error)
 			ch := model.Channel{Name: "test provider", Type: constant.ChannelTypeTaskPlugin}
@@ -641,7 +639,7 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			outcome, taskErr := executeTaskSubmission(c, info)
 			require.Nil(t, taskErr)
 			require.NotNil(t, outcome)
-			want := common.QuotaRound(tc.count * 0.01 * common.QuotaPerUnit)
+			want := common.QuotaRound(tc.count * 0.01 * common.GetQuotaPerUnit())
 			assert.Equal(t, want, outcome.Result.Quota)
 			assert.Equal(t, want, info.PriceData.Quota)
 			var stored model.Task
@@ -649,7 +647,7 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			assert.Equal(t, want, stored.Quota)
 			assert.Equal(t, model.TaskStatus(tc.status), stored.Status)
 			assert.Positive(t, stored.FinishTime)
-			assert.Equal(t, float64(4), info.TieredBillingSnapshot.EstimatedQuotaBeforeGroup/(0.01*common.QuotaPerUnit))
+			assert.Equal(t, float64(4), info.TieredBillingSnapshot.EstimatedQuotaBeforeGroup/(0.01*common.GetQuotaPerUnit()))
 			if tc.status == "SUCCESS" {
 				assert.Equal(t, tc.count, stored.PrivateData.BillingContext.TieredSnapshot.UsageFacts["units"])
 			}
@@ -736,8 +734,8 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 				// which deadlocks on a single-connection SQLite :memory: pool.
 				t.Skip("subscription refund requires multi-connection DB (verified on MySQL and PostgreSQL)")
 			}
-			initial := int(20 * common.QuotaPerUnit)
-			charge := common.QuotaRound(0.01 * common.QuotaPerUnit)
+			initial := common.QuotaRound(20 * common.GetQuotaPerUnit())
+			charge := common.QuotaRound(0.01 * common.GetQuotaPerUnit())
 			user := model.User{Username: fmt.Sprintf("retry_user_%d", i), AffCode: fmt.Sprintf("retry_%d", i), Quota: initial}
 			require.NoError(t, db.Create(&user).Error)
 			token := model.Token{UserId: user.Id, Key: fmt.Sprintf("retry-token-%d", i), RemainQuota: initial}
@@ -801,7 +799,7 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 			channels := make([]model.Channel, len(candidates))
 			for j, candidate := range candidates {
 				channels[j] = model.Channel{Name: candidate.Plugin.Meta.Key, Type: constant.ChannelTypeTaskPlugin, Key: "test", BaseURL: &server.URL}
-				channels[j].SetSetting(kitdto.ChannelSettings{TaskPluginKey: candidate.Plugin.Meta.Key})
+				channels[j].SetSetting(dto.ChannelSettings{TaskPluginKey: candidate.Plugin.Meta.Key})
 				require.NoError(t, db.Create(&channels[j]).Error)
 			}
 			rec := httptest.NewRecorder()
@@ -814,7 +812,7 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 			c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{Generation: gen, Plugin: candidates[0].Plugin, Route: candidates[0].Route, Candidates: candidates})
 			middleware.PrepareTaskPluginRoute()(c)
 			require.False(t, c.IsAborted(), rec.Body.String())
-			require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channels[0], "document-model"))
+			require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channels[0], "document-model", true))
 			info := taskSubmissionRelayInfo(nil)
 			info.RequestId = fmt.Sprintf("retry-req-%d", i)
 			info.UserId, info.TokenId, info.TokenKey = user.Id, token.Id, token.Key
@@ -918,6 +916,47 @@ func TestRespondTaskSubmissionErrorWithoutCause(t *testing.T) {
 	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "request_failed", Source: "system"}, events[0].Decision)
 	assert.Equal(t, http.StatusServiceUnavailable, events[0].Status)
 	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "local_rejection", Source: "system"}, decideTaskRetry(c, &dto.TaskError{StatusCode: http.StatusForbidden, LocalError: true, Message: "billing"}, 2), "local errors stop once the status rules do not force a retry")
+}
+
+func TestRespondTaskErrorPreservesLocalRateLimitMessageAndMasksUpstream(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		localError bool
+		message    string
+		want       string
+	}{
+		{
+			name:       "local rate limit",
+			localError: true,
+			message:    "Concurrency limit reached. Please try again later",
+			want:       "Concurrency limit reached. Please try again later",
+		},
+		{
+			name:    "upstream rate limit",
+			message: "upstream response details",
+			want:    "rate_limit_exceeded",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/plugin/submit", strings.NewReader(`{}`))
+
+			respondTaskError(c, &dto.TaskError{
+				Code:       "rate_limit_exceeded",
+				Message:    tc.message,
+				StatusCode: http.StatusTooManyRequests,
+				LocalError: tc.localError,
+			})
+
+			assert.Equal(t, http.StatusTooManyRequests, recorder.Code)
+			var response struct {
+				Message string `json:"message"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.Equal(t, tc.want, response.Message)
+		})
+	}
 }
 
 func TestExecuteTaskSubmissionRefundsWhenFinalReserveFails(t *testing.T) {

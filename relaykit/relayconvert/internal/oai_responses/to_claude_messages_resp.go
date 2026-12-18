@@ -16,6 +16,9 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 	if resp == nil {
 		return nil, nil, errors.New("response is nil")
 	}
+	if err := validateResponsesTerminalResponse(resp); err != nil {
+		return nil, nil, err
+	}
 
 	usage := UsageFromResponsesUsage(resp.Usage)
 	claudeResponse := &dto.ClaudeResponse{
@@ -26,6 +29,7 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 		Usage: sharedclaude.UsageFromOpenAI(usage),
 	}
 	sawToolCall := false
+	usedIDs := make(map[string]bool)
 	for index := range resp.Output {
 		output := resp.Output[index]
 		if output.Type == responsesOutputTypeMessage && output.Role != "" && output.Role != "assistant" {
@@ -33,7 +37,7 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 		}
 		switch output.Type {
 		case responsesOutputTypeReasoning:
-			if thinking := reasoningOutputText(&output); thinking != "" {
+			if thinking := extractReasoningTextFromOutput(&output); thinking != "" {
 				claudeResponse.Content = append(claudeResponse.Content, dto.ClaudeMediaMessage{
 					Type:     "thinking",
 					Thinking: kitutil.GetPointer(thinking),
@@ -41,6 +45,10 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 			}
 		case responsesOutputTypeMessage:
 			for _, content := range output.Content {
+				if content.Type == "refusal" {
+					claudeResponse.Content = append(claudeResponse.Content, dto.ClaudeMediaMessage{Type: "text", Text: kitutil.GetPointer(content.Refusal)})
+					continue
+				}
 				if content.Type != "output_text" {
 					continue
 				}
@@ -50,17 +58,25 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 				}
 				claudeResponse.Content = append(claudeResponse.Content, block)
 			}
-		case responsesOutputTypeFunctionCall, responsesOutputTypeCustomToolCall:
+		case responsesOutputTypeFunctionCall, responsesOutputTypeCustomToolCall, responsesOutputTypeToolSearchCall:
+			name := responsesToolCallName(&output)
+			if name == "" {
+				continue
+			}
 			sawToolCall = true
 			callID := strings.TrimSpace(output.CallId)
 			if callID == "" {
 				callID = strings.TrimSpace(output.ID)
 			}
+			for callID == "" || usedIDs[callID] {
+				callID = "toolu_" + kitutil.GetUUID()
+			}
+			usedIDs[callID] = true
 			claudeResponse.Content = append(claudeResponse.Content, dto.ClaudeMediaMessage{
 				Type:  "tool_use",
 				Id:    callID,
-				Name:  output.Name,
-				Input: responsesArgumentsToClaudeInput(output.ArgumentsString()),
+				Name:  name,
+				Input: responsesArgumentsToClaudeInput(responsesToolCallArguments(&output)),
 			})
 		}
 	}

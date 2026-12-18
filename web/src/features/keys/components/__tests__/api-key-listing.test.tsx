@@ -83,6 +83,7 @@ function QuotaTable(props: { apiKey: ApiKey }) {
   const columns = useApiKeysColumns(now).filter(
     (column) => column.id === 'quota'
   )
+  // eslint-disable-next-line react/incompatible-library -- The test renders one static TanStack Table row without compiler memoization.
   const table = useReactTable({
     columns,
     data: [props.apiKey],

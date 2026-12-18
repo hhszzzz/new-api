@@ -57,7 +57,12 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { toIntlLocale } from '@/i18n/languages'
-import { formatTimestampRelative, formatTimestampToDate } from '@/lib/format'
+import {
+  formatBytes,
+  formatNumber,
+  formatTimestampRelative,
+  formatTimestampToDate,
+} from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
@@ -95,8 +100,8 @@ const STATUS_DOT_CLASS_NAME: Record<SystemInstanceStatus, string> = {
 }
 
 function roleLabel(instance: SystemInstance) {
-  if (instance.info?.role?.is_master) return 'master'
-  return 'worker'
+  if (instance.info?.role?.is_master) return 'Master'
+  return 'Worker'
 }
 
 function roleDescriptionKey(instance: SystemInstance) {
@@ -119,29 +124,6 @@ function runtimeLabel(instance: SystemInstance) {
 
 function getNodeName(instance: SystemInstance) {
   return instance.info?.node?.name || instance.node_name
-}
-
-function formatPercent(value?: number) {
-  if (typeof value !== 'number' || Number.isNaN(value)) return '-'
-  return `${new Intl.NumberFormat(undefined, {
-    maximumFractionDigits: 1,
-  }).format(value)}%`
-}
-
-function formatBytes(bytes?: number): string {
-  if (typeof bytes !== 'number' || Number.isNaN(bytes)) return '-'
-  if (bytes === 0) return '0 B'
-  if (bytes < 0) return `-${formatBytes(-bytes)}`
-
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  const index = Math.min(
-    Math.floor(Math.log(bytes) / Math.log(1024)),
-    units.length - 1
-  )
-  const value = bytes / 1024 ** index
-  return `${new Intl.NumberFormat(undefined, {
-    maximumFractionDigits: index === 0 ? 0 : 1,
-  }).format(value)} ${units[index]}`
 }
 
 function ringColorClass(percent: number | null) {
@@ -208,6 +190,8 @@ type ResourceCellProps = {
 }
 
 function ResourceCell(props: ResourceCellProps) {
+  const { i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const percent =
     typeof props.value === 'number' && !Number.isNaN(props.value)
       ? Math.max(0, Math.min(100, props.value))
@@ -216,7 +200,9 @@ function ResourceCell(props: ResourceCellProps) {
     <div className='flex items-center gap-2'>
       <RingProgress percent={percent} />
       <span className='font-mono text-[11px] tabular-nums'>
-        {formatPercent(props.value)}
+        {props.value == null || Number.isNaN(props.value)
+          ? '-'
+          : `${formatNumber(Math.round(props.value * 10) / 10, locale)}%`}
       </span>
     </div>
   )
@@ -332,6 +318,7 @@ type SystemInstancesTableProps = {
 
 function SystemInstancesList(props: SystemInstancesTableProps) {
   const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
 
   return (
     <div className='overflow-x-auto rounded-md border'>
@@ -474,7 +461,9 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
                         className='inline-flex shrink-0 rounded-full focus-visible:ring-2 focus-visible:outline-none'
                         aria-label={t('Node role')}
                       >
-                        <Badge variant='outline'>{roleLabel(instance)}</Badge>
+                        <Badge variant='outline'>
+                          {t(roleLabel(instance))}
+                        </Badge>
                       </TooltipTrigger>
                       <TooltipContent>
                         {t(roleDescriptionKey(instance))}
@@ -502,19 +491,25 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
                               {t('Used')}
                             </span>
                             <span className='font-mono'>
-                              {formatBytes(storage.used_bytes)}
+                              {storage.used_bytes == null
+                                ? '-'
+                                : formatBytes(storage.used_bytes, locale)}
                             </span>
                             <span className='text-muted-foreground'>
                               {t('Free')}
                             </span>
                             <span className='font-mono'>
-                              {formatBytes(storage.free_bytes)}
+                              {storage.free_bytes == null
+                                ? '-'
+                                : formatBytes(storage.free_bytes, locale)}
                             </span>
                             <span className='text-muted-foreground'>
                               {t('Total')}
                             </span>
                             <span className='font-mono'>
-                              {formatBytes(storage.total_bytes)}
+                              {storage.total_bytes == null
+                                ? '-'
+                                : formatBytes(storage.total_bytes, locale)}
                             </span>
                           </div>
                         </div>
@@ -542,7 +537,7 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
                   {formatTimestampRelative(
                     instance.last_seen_at,
                     'seconds',
-                    toIntlLocale(i18n.language)
+                    locale
                   )}
                 </TableCell>
                 <TableCell className='py-2.5 pr-4 text-right align-middle'>

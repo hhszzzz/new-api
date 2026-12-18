@@ -21,6 +21,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
@@ -29,9 +30,9 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
-	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -47,7 +48,7 @@ type Adaptor struct {
 
 	plugin *jsplugin.LoadedPlugin
 	// route is the manifest route of the request, with its own converter.
-	route dto.AdvancedCustomRoute
+	route hostdto.AdvancedCustomRoute
 	// credential is the key's plugin credential, nil for a static key.
 	credential *jsplugin.Credential
 	// headerEffects are the header.patch effects of prepareRequest.
@@ -75,9 +76,9 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 	a.credential = credential
 	// A credential replaces the route auth template.
 	if config := info.ChannelOtherSettings.AdvancedCustom; config != nil {
-		routes := make([]dto.AdvancedCustomRoute, len(config.Routes))
+		routes := make([]hostdto.AdvancedCustomRoute, len(config.Routes))
 		for index, route := range config.Routes {
-			route.Auth = &dto.AdvancedCustomRouteAuth{Type: dto.AdvancedCustomAuthTypeNone}
+			route.Auth = &hostdto.AdvancedCustomRouteAuth{Type: hostdto.AdvancedCustomAuthTypeNone}
 			routes[index] = route
 		}
 		withoutAuth := *config
@@ -88,7 +89,27 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	requestURL, err := a.Adaptor.GetRequestURL(info)
-	if err != nil || a.credential == nil || len(a.credential.Query) == 0 {
+	if err != nil {
+		return "", err
+	}
+	if a.plugin != nil {
+		validationURL := requestURL
+		if parsed, parseErr := url.Parse(requestURL); parseErr == nil {
+			switch strings.ToLower(parsed.Scheme) {
+			case "ws":
+				parsed.Scheme = "http"
+				validationURL = parsed.String()
+			case "wss":
+				parsed.Scheme = "https"
+				validationURL = parsed.String()
+			}
+		}
+		allowedHosts := append(slices.Clone(a.plugin.Meta.AllowedHosts), a.plugin.ChannelConfigURLHosts(a.config)...)
+		if err := jsplugin.ValidateRequestURL(validationURL, info.ChannelBaseUrl, allowedHosts); err != nil {
+			return "", err
+		}
+	}
+	if a.credential == nil || len(a.credential.Query) == 0 {
 		return requestURL, err
 	}
 	parsed, err := url.Parse(requestURL)
@@ -185,7 +206,22 @@ func (a *Adaptor) prepareKey(c *gin.Context, info *relaycommon.RelayInfo) error 
 	return a.useToken(c, info)
 }
 
-func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
+func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*channel.TransportResult, error) {
+	result, err := a.doRequest(c, info, requestBody)
+	if err != nil || result == nil {
+		return nil, err
+	}
+	switch result := result.(type) {
+	case *channel.TransportResult:
+		return result, nil
+	case *http.Response:
+		return channel.HTTPResult(result, nil)
+	default:
+		return nil, fmt.Errorf("unexpected provider plugin transport result %T", result)
+	}
+}
+
+func (a *Adaptor) doRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
 	if err := a.prepareKey(c, info); err != nil {
 		return nil, err
 	}
@@ -232,6 +268,10 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		if first.WebSocket != nil {
+			if service.PromptAuditEnforcesInput(c) {
+				return nil, service.PromptAuditUnavailableError(c)
+			}
+			service.MarkDeferredPromptAuditCoverageIncomplete(c)
 			return a.openWebSocket(c, info, first)
 		}
 		if first.HasBody() {
@@ -258,6 +298,24 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 			return nil, types.NewError(fmt.Errorf("plugin %s convertRequest result: %w", a.plugin.Meta.Key, err), types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 	}
+	if common.GetContextKeyBool(c, constant.ContextKeyPromptAuditChecked) && (formOrFile || !bytes.Equal(input.Body, body)) {
+		// Most prepareRequest hooks keep the gateway protocol. A converter may
+		// instead produce a vendor-specific schema; keep that coverage explicit.
+		format := info.GetFinalRequestRelayFormat()
+		snapshot, auditErr := service.PromptAuditSnapshotFromBody(format, c.Request.URL.Path, body)
+		if formOrFile || auditErr != nil {
+			if service.PromptAuditEnforcesInput(c) {
+				return nil, service.PromptAuditUnavailableError(c)
+			}
+			service.MarkDeferredPromptAuditCoverageIncomplete(c)
+		} else if apiErr := service.ReinspectPromptAfterRequestProcessing(c, service.PromptAuditRequest{
+			Snapshot: snapshot, Protocol: string(format), Model: info.OriginModelName, Stream: info.IsStream,
+			WordlistOnly:       info.IsMessagesCountTokensRequest(),
+			CoverageIncomplete: gjson.GetBytes(body, "previous_response_id").Str != "",
+		}); apiErr != nil {
+			return nil, apiErr
+		}
+	}
 	if pluginRoute {
 		return a.runChain(c, info, first, body, a.contentType, files)
 	}
@@ -271,7 +329,11 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	if err != nil {
 		return nil, err
 	}
-	resp, _ := response.(*http.Response)
+	transportResult, _ := response.(*channel.TransportResult)
+	var resp *http.Response
+	if transportResult != nil {
+		resp = transportResult.Response
+	}
 	if resp == nil || !a.canRenew() || !a.rejected(c, info, resp) || a.renew(c, info) != nil {
 		return response, nil
 	}
@@ -282,7 +344,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 // DoResponse relays the response as the route's handler does, then bills the
 // tool calls the plugin counted, which replace the handler's count of the
 // same tools.
-func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (any, *types.NewAPIError) {
+func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (relaydto.UsageResult, *types.NewAPIError) {
 	usage, err := a.Adaptor.DoResponse(c, resp, info)
 	for name, count := range a.tools {
 		info.SetBillableToolCount(name, min(count, relaycommon.MaxBillableToolCallCount))
@@ -532,7 +594,13 @@ func (a *Adaptor) bind(c *gin.Context, info *relaycommon.RelayInfo) error {
 	if !ok {
 		return fmt.Errorf("plugin %s has no relay route for %s and model %s", a.plugin.Meta.Key, path, info.OriginModelName)
 	}
-	a.route = route
+	rawRoute, err := common.Marshal(route)
+	if err != nil {
+		return err
+	}
+	if err := common.Unmarshal(rawRoute, &a.route); err != nil {
+		return err
+	}
 	if a.credential != nil && a.credential.Plugin != a.plugin.Meta.Key {
 		return types.NewError(fmt.Errorf("channel credential belongs to plugin %s", a.credential.Plugin), types.ErrorCodeChannelInvalidKey)
 	}
@@ -681,7 +749,7 @@ func (a *Adaptor) protectedHeader(name string) bool {
 		return false
 	}
 	auth := a.route.Auth
-	return auth != nil && strings.TrimSpace(auth.Type) == dto.AdvancedCustomAuthTypeHeader && strings.EqualFold(strings.TrimSpace(auth.Name), name)
+	return auth != nil && strings.TrimSpace(auth.Type) == hostdto.AdvancedCustomAuthTypeHeader && strings.EqualFold(strings.TrimSpace(auth.Name), name)
 }
 
 // prepare runs prepareRequest and applies its effects to the body and, when

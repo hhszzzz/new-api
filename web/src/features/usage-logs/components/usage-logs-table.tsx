@@ -18,14 +18,15 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
-import type { ColumnDef } from '@tanstack/react-table'
-import { useCallback } from 'react'
+import type { ColumnDef, OnChangeFn, SortingState } from '@tanstack/react-table'
+import { useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
   DataTablePage,
   DataTableRow,
   useDataTable,
+  usePersistedTableSorting,
 } from '@/components/data-table'
 import {
   getAdminPlans,
@@ -45,8 +46,9 @@ import {
 import { shouldShowBillingSource } from '../lib/billing-source'
 import { useColumnsByCategory } from '../lib/columns'
 import { parseLogOther } from '../lib/format'
+import { isSameUsageLogsQueryScope } from '../lib/query-params'
 import { fetchLogsByCategory } from '../lib/utils'
-import type { LogCategory } from '../types'
+import type { LogCategory, LogSortOrder, UsageLogSortBy } from '../types'
 import { CommonLogsFilterBar } from './common-logs-filter-bar'
 import { TaskLogsFilterBar } from './task-logs-filter-bar'
 import { UsageLogsMobileList } from './usage-logs-mobile-card'
@@ -65,6 +67,36 @@ const emptyFailureRowTint = 'bg-amber-50 dark:bg-amber-950/30'
 // Warning tint for logs where a quota conversion saturated (admin-only marker).
 // Takes precedence over the per-type tint since it flags a billing anomaly.
 const quotaSaturationRowTint = 'bg-amber-50/60 dark:bg-amber-950/25'
+
+const LOG_SORTABLE_COLUMNS: Record<LogCategory, Set<UsageLogSortBy>> = {
+  common: new Set([
+    'created_at',
+    'channel',
+    'user',
+    'token_name',
+    'model_name',
+    'is_stream',
+    'prompt_tokens',
+    'quota',
+    'use_time',
+  ]),
+  drawing: new Set([
+    'submit_time',
+    'channel_id',
+    'action',
+    'mj_id',
+    'code',
+    'progress',
+  ]),
+  task: new Set([
+    'submit_time',
+    'channel_id',
+    'user',
+    'task_id',
+    'status',
+    'progress',
+  ]),
+}
 
 function getColumnVisibilityStorageKey(
   logCategory: LogCategory,
@@ -94,21 +126,37 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     [logCategory]
   )
   const {
-    isAdminView: isAdmin,
+    isAdminView,
     isRootView: isRoot,
     viewAccess,
+    canViewModelRoute,
   } = useLogsViewScope()
   const isMobile = useMediaQuery('(max-width: 640px)')
+  const defaultPageSize = isMobile ? 20 : 100
   const searchParams = route.useSearch()
+  const tableStateStorageKey = `usage-logs:${logCategory}:${viewAccess}`
+  const sortableColumns = useMemo(() => {
+    const configured = LOG_SORTABLE_COLUMNS[logCategory]
+    if (logCategory !== 'common' || canViewModelRoute) return configured
+
+    const publicColumns = new Set(configured)
+    publicColumns.delete('channel')
+    publicColumns.delete('model_name')
+    return publicColumns
+  }, [canViewModelRoute, logCategory])
+  const [sorting, setSorting] = usePersistedTableSorting(
+    tableStateStorageKey,
+    sortableColumns
+  )
   const userId = useAuthStore((state) => state.auth.user?.id)
   const { data: showBillingSource = false } = useQuery({
-    queryKey: ['usage-log-billing-source', isAdmin, userId],
+    queryKey: ['usage-log-billing-source', isAdminView, userId],
     enabled: logCategory === 'common' && userId != null,
     queryFn: async () => {
-      if (isAdmin) {
+      if (isAdminView) {
         const plansResult = await getAdminPlans()
         return shouldShowBillingSource({
-          isAdmin,
+          isAdmin: isAdminView,
           plans: plansResult.success ? plansResult.data : undefined,
           subscriptions: undefined,
         })
@@ -116,7 +164,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
 
       const selfResult = await getSelfSubscriptionFull()
       return shouldShowBillingSource({
-        isAdmin,
+        isAdmin: isAdminView,
         plans: undefined,
         subscriptions: selfResult.success
           ? selfResult.data?.subscriptions
@@ -134,7 +182,11 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   } = useTableUrlState({
     search: route.useSearch(),
     navigate: route.useNavigate(),
-    pagination: { defaultPage: 1, defaultPageSize: isMobile ? 20 : 100 },
+    pagination: {
+      defaultPage: 1,
+      defaultPageSize,
+      pageSizeStorageKey: `usage-logs:${logCategory}:${viewAccess}:page-size`,
+    },
     globalFilter: { enabled: false },
     columnFilters: [
       {
@@ -146,7 +198,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       { columnId: 'model_name', searchKey: 'model', type: 'string' as const },
       { columnId: 'token_name', searchKey: 'token', type: 'string' as const },
       { columnId: 'group', searchKey: 'group', type: 'string' as const },
-      ...(isAdmin
+      ...(isAdminView
         ? [
             {
               columnId: 'channel',
@@ -163,25 +215,49 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     ],
   })
 
+  const activeSort = sorting[0]
+  const sortBy =
+    activeSort && sortableColumns.has(activeSort.id as UsageLogSortBy)
+      ? (activeSort.id as UsageLogSortBy)
+      : undefined
+  let sortOrder: LogSortOrder | undefined
+  if (sortBy) {
+    sortOrder = activeSort?.desc ? 'desc' : 'asc'
+  }
+  const queryScope = [
+    'logs',
+    logCategory,
+    viewAccess,
+    canViewModelRoute,
+  ] as const
+
+  const handleSortingChange: OnChangeFn<SortingState> = (updater) => {
+    setSorting(updater)
+    if (pagination.pageIndex > 0) {
+      onPaginationChange({ ...pagination, pageIndex: 0 })
+    }
+  }
+
   const { data, isLoading, isFetching } = useQuery({
     queryKey: [
-      'logs',
-      logCategory,
-      viewAccess,
+      ...queryScope,
       pagination.pageIndex + 1,
       pagination.pageSize,
       columnFilters,
+      sorting,
       searchParams,
       t,
     ],
     queryFn: async () => {
       const result = await fetchLogsByCategory({
         logCategory,
-        isAdmin,
+        isAdmin: isAdminView,
         page: pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,
         columnFilters,
+        sortBy,
+        sortOrder,
       })
 
       if (!result?.success) {
@@ -191,10 +267,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       return result.data || DEFAULT_LOGS_DATA
     },
     placeholderData: (previousData, previousQuery) => {
-      if (
-        previousQuery?.queryKey[1] === logCategory &&
-        previousQuery.queryKey[2] === viewAccess
-      ) {
+      if (isSameUsageLogsQueryScope(previousQuery?.queryKey, queryScope)) {
         return previousData
       }
       return undefined
@@ -202,27 +275,54 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   })
 
   const logs = data?.items || []
-  const columns = useColumnsByCategory(
+  const rawColumns = useColumnsByCategory(
     logCategory,
-    isAdmin,
+    isAdminView,
     isRoot,
+    canViewModelRoute,
     showBillingSource
+  )
+  const columns = useMemo(
+    () =>
+      rawColumns.map((column) => {
+        let columnId = column.id
+        if (!columnId && 'accessorKey' in column) {
+          const accessorKey = column.accessorKey
+          if (typeof accessorKey === 'string') columnId = accessorKey
+        }
+        return {
+          ...column,
+          enableSorting: Boolean(
+            columnId && sortableColumns.has(columnId as UsageLogSortBy)
+          ),
+        }
+      }),
+    [rawColumns, sortableColumns]
   )
   const isLoadingData = isLoading || (isFetching && !data)
 
   const { table } = useDataTable({
     data: logs as Record<string, unknown>[],
     columns: columns as ColumnDef<Record<string, unknown>>[],
+    tableStateStorageKey,
     columnFilters,
     columnVisibilityStorageKey: getColumnVisibilityStorageKey(
       logCategory,
       viewAccess
     ),
+    initialColumnVisibility:
+      logCategory === 'common'
+        ? { client: false, protocol: false, ip: false }
+        : undefined,
     pagination,
+    sorting,
+    initialPagination: { pageIndex: 0, pageSize: defaultPageSize },
     enableRowSelection: false,
     onPaginationChange,
     onColumnFiltersChange,
+    onSortingChange: handleSortingChange,
     manualPagination: true,
+    manualSorting: true,
     manualFiltering: true,
     totalCount: data?.total || 0,
     ensurePageInRange,
@@ -273,7 +373,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
           if (other?.empty_failure) {
             tintClass = emptyFailureRowTint
           }
-          if (isAdmin && other?.admin_info?.quota_saturation) {
+          if (isAdminView && other?.admin_info?.quota_saturation) {
             tintClass = quotaSaturationRowTint
           }
         }

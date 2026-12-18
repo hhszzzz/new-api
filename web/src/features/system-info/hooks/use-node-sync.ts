@@ -22,7 +22,11 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getNodeSync } from '../api'
-import { NODE_SYNC_QUERY_KEY, registeredSyncTopics } from '../lib/node-sync'
+import {
+  NODE_SYNC_QUERY_KEY,
+  nodeSyncState,
+  registeredSyncTopics,
+} from '../lib/node-sync'
 
 const UPDATING_INTERVAL_MS = 3_000
 const IDLE_INTERVAL_MS = 30_000
@@ -49,8 +53,7 @@ export function useNodeSync(topics?: string[]) {
       if (!sync) return IDLE_INTERVAL_MS
       const watched = registeredSyncTopics(sync, topics)
       const updating = sync.nodes.some(
-        (node) =>
-          node.online && watched.some((topic) => !node.topics[topic]?.synced)
+        (node) => node.online && nodeSyncState(node, watched) === 'updating'
       )
       return updating ? UPDATING_INTERVAL_MS : IDLE_INTERVAL_MS
     },

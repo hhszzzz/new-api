@@ -3,14 +3,17 @@ package common
 import (
 	"encoding/json"
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"reflect"
 	"testing"
 
 	common2 "github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
-	"github.com/QuantumNous/new-api/relaykit/dto"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1465,7 +1468,7 @@ func TestApplyParamOverrideNormalizeThinkingSignatureUnsupported(t *testing.T) {
 func TestApplyParamOverrideConditionFromRetryAndLastErrorContext(t *testing.T) {
 	info := &RelayInfo{
 		RetryIndex: 1,
-		LastError: types.WithOpenAIError(types.OpenAIError{
+		LastError: hosttypes.WithOpenAIError(types.OpenAIError{
 			Message: "invalid thinking signature",
 			Type:    "invalid_request_error",
 			Code:    "bad_thought_signature",
@@ -2360,7 +2363,7 @@ func TestRemoveDisabledFieldsSkipWhenChannelPassThroughEnabled(t *testing.T) {
 		"store":true,
 		"stream_options":{"include_obfuscation":false}
 	}`
-	settings := dto.ChannelOtherSettings{}
+	settings := hostdto.ChannelOtherSettings{}
 
 	out, err := RemoveDisabledFields([]byte(input), settings, true)
 	if err != nil {
@@ -2381,7 +2384,7 @@ func TestRemoveDisabledFieldsSkipWhenGlobalPassThroughEnabled(t *testing.T) {
 		"safety_identifier":"user-123",
 		"stream_options":{"include_obfuscation":false}
 	}`
-	settings := dto.ChannelOtherSettings{}
+	settings := hostdto.ChannelOtherSettings{}
 
 	out, err := RemoveDisabledFields([]byte(input), settings, false)
 	if err != nil {
@@ -2400,7 +2403,7 @@ func TestRemoveDisabledFieldsDefaultFiltering(t *testing.T) {
 		"store":true,
 		"stream_options":{"include_obfuscation":false}
 	}`
-	settings := dto.ChannelOtherSettings{}
+	settings := hostdto.ChannelOtherSettings{}
 
 	out, err := RemoveDisabledFields([]byte(input), settings, false)
 	if err != nil {
@@ -2414,7 +2417,7 @@ func TestRemoveDisabledFieldsDefaultFiltering(t *testing.T) {
 func TestRemoveDisabledFieldsKeepsNestedKeyOrder(t *testing.T) {
 	input := `{"service_tier":"flex","response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"reasoning":{"type":"string"},"answer":{"type":"string"}}}}},"stream_options":{"include_usage":true,"include_obfuscation":false}}`
 
-	out, err := RemoveDisabledFields([]byte(input), dto.ChannelOtherSettings{}, false)
+	out, err := RemoveDisabledFields([]byte(input), hostdto.ChannelOtherSettings{}, false)
 
 	require.NoError(t, err)
 	assert.Equal(t, `{"response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"reasoning":{"type":"string"},"answer":{"type":"string"}}}}},"stream_options":{"include_usage":true}}`, string(out))
@@ -2425,7 +2428,7 @@ func TestRemoveDisabledFieldsKeepsNestedKeyOrder(t *testing.T) {
 func TestRemoveDisabledFieldsKeepsUntouchedBytes(t *testing.T) {
 	input := `{"model":"m","service_tier":"flex","temperature":1.0,"max_tokens":1e3,"stop":["<|end|>"],"service\u005ftier":"priority","stream_options":{"include_obfuscation":false}}`
 
-	out, err := RemoveDisabledFields([]byte(input), dto.ChannelOtherSettings{}, false)
+	out, err := RemoveDisabledFields([]byte(input), hostdto.ChannelOtherSettings{}, false)
 
 	require.NoError(t, err)
 	assert.Equal(t, `{"model":"m","temperature":1.0,"max_tokens":1e3,"stop":["<|end|>"]}`, string(out))
@@ -2433,7 +2436,7 @@ func TestRemoveDisabledFieldsKeepsUntouchedBytes(t *testing.T) {
 
 func TestRemoveDisabledFieldsNoControlledFieldsKeepsBody(t *testing.T) {
 	input := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`
-	settings := dto.ChannelOtherSettings{}
+	settings := hostdto.ChannelOtherSettings{}
 
 	out, err := RemoveDisabledFields([]byte(input), settings, false)
 	if err != nil {
@@ -2447,7 +2450,7 @@ func TestRemoveDisabledFieldsAllowInferenceGeo(t *testing.T) {
 		"inference_geo":"eu",
 		"store":true
 	}`
-	settings := dto.ChannelOtherSettings{
+	settings := hostdto.ChannelOtherSettings{
 		AllowInferenceGeo: true,
 	}
 
@@ -2463,7 +2466,7 @@ func TestRemoveDisabledFieldsAllowSpeed(t *testing.T) {
 		"speed":"fast",
 		"store":true
 	}`
-	settings := dto.ChannelOtherSettings{
+	settings := hostdto.ChannelOtherSettings{
 		AllowSpeed: true,
 	}
 
@@ -2660,6 +2663,73 @@ func TestShouldAuditParamPathUsesFieldBoundaryPrefixMatching(t *testing.T) {
 	require.True(t, shouldAuditParamPath("systemInstruction.parts.0.text"))
 	require.False(t, shouldAuditParamPath("model_name"))
 	require.False(t, shouldAuditParamPath("message"))
+}
+
+func TestApplyParamOverrideWithRelayInfoTracksFinalModelRoute(t *testing.T) {
+	tests := []struct {
+		name           string
+		originModel    string
+		upstreamModel  string
+		wasMapped      bool
+		relayMode      int
+		overrideModel  string
+		expectMapped   bool
+		expectUpstream string
+		expectBilling  string
+	}{
+		{
+			name:           "override routes public model to private model",
+			originModel:    "public-model",
+			upstreamModel:  "public-model",
+			overrideModel:  "private-model",
+			expectMapped:   true,
+			expectUpstream: "private-model",
+		},
+		{
+			name:           "override restores mapped model to requested model",
+			originModel:    "public-model",
+			upstreamModel:  "private-model",
+			wasMapped:      true,
+			overrideModel:  "public-model",
+			expectMapped:   false,
+			expectUpstream: "public-model",
+		},
+		{
+			name:           "compact override updates final billing model",
+			originModel:    ratio_setting.WithCompactModelSuffix("public-model"),
+			upstreamModel:  "private-mapped-model",
+			wasMapped:      true,
+			relayMode:      relayconstant.RelayModeResponsesCompact,
+			overrideModel:  "private-final-model",
+			expectMapped:   true,
+			expectUpstream: "private-final-model",
+			expectBilling:  ratio_setting.WithCompactModelSuffix("private-final-model"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := &RelayInfo{
+				OriginModelName: tt.originModel,
+				RelayMode:       tt.relayMode,
+				ChannelMeta: &ChannelMeta{
+					UpstreamModelName: tt.upstreamModel,
+					IsModelMapped:     tt.wasMapped,
+					ParamOverride: map[string]interface{}{
+						"model": tt.overrideModel,
+					},
+				},
+			}
+
+			result, err := ApplyParamOverrideWithRelayInfo([]byte(`{"model":"public-model"}`), info)
+			require.NoError(t, err)
+			require.JSONEq(t, fmt.Sprintf(`{"model":%q}`, tt.overrideModel), string(result))
+			require.Equal(t, tt.expectUpstream, info.UpstreamModelName)
+			require.Equal(t, tt.expectMapped, info.IsModelMapped)
+			require.Equal(t, tt.expectBilling, info.BillingModelName)
+			require.NotEmpty(t, info.ParamOverrideAudit)
+		})
+	}
 }
 
 func assertJSONEqual(t *testing.T, want, got string) {

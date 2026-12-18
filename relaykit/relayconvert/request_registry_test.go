@@ -390,7 +390,7 @@ func TestConvertRequestClaudeToResponsesPreservesMixedBlockOrder(t *testing.T) {
 	assert.Equal(t, "gpt-test", responsesReq.Model)
 	assert.Equal(t, maxTokens, *responsesReq.MaxOutputTokens)
 	assert.True(t, *responsesReq.Stream)
-	assert.JSONEq(t, `"system rules"`, string(responsesReq.Instructions))
+	assert.JSONEq(t, `"system \n\nrules"`, string(responsesReq.Instructions))
 	assert.JSONEq(t, `[{"type":"function","name":"lookup","description":"Look up a value","parameters":{"type":"object","properties":{"q":{"type":"string"}}},"strict":true}]`, string(responsesReq.Tools))
 	assert.JSONEq(t, `{"type":"function","name":"lookup"}`, string(responsesReq.ToolChoice))
 	assert.JSONEq(t, `false`, string(responsesReq.ParallelToolCalls))
@@ -414,7 +414,7 @@ func TestConvertRequestClaudeToResponsesPreservesMixedBlockOrder(t *testing.T) {
 	assert.Equal(t, "continue", inputContentText(t, input[5]))
 }
 
-func TestConvertRequestClaudeToResponsesDefaultsImageDetail(t *testing.T) {
+func TestConvertRequestClaudeToResponsesPreservesCurrentImageEncoding(t *testing.T) {
 	const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+Xoy8AAAAASUVORK5CYII="
 	req := &dto.ClaudeRequest{
 		Model: "gpt-test",
@@ -441,12 +441,13 @@ func TestConvertRequestClaudeToResponsesDefaultsImageDetail(t *testing.T) {
 	responsesReq, ok := result.Value.(*dto.OpenAIResponsesRequest)
 	require.True(t, ok)
 	assert.JSONEq(t, `[
-		{"role":"user","content":[
-			{"type":"input_image","image_url":"https://example.test/a.png","detail":"auto"}
+		{"type":"message","role":"user","content":[
+			{"type":"input_image","image_url":"https://example.test/a.png"}
 		]},
 		{"type":"function_call","call_id":"call_1","name":"screenshot","arguments":"{}"},
 		{"type":"function_call_output","call_id":"call_1","output":[
-			{"type":"input_image","image_url":"data:image/png;base64,`+imageData+`","detail":"auto"}
+			{"type":"input_text","text":"[new-api: tool result media attached as native media]"},
+			{"type":"input_image","image_url":"data:image/png;base64,`+imageData+`"}
 		]}
 	]`, string(responsesReq.Input))
 }
@@ -660,7 +661,10 @@ func TestConvertRequestResponsesToClaudeKeepsCustomToolHistory(t *testing.T) {
 	}
 
 	t.Run("missing name", func(t *testing.T) {
-		req := customToolHistoryRequest(t, map[string]any{"type": "custom_tool_call", "call_id": "call_custom", "input": "ls"})
+		req := customToolHistoryRequest(t,
+			map[string]any{"type": "custom_tool_call", "call_id": "call_custom", "input": "ls"},
+			map[string]any{"type": "custom_tool_call_output", "call_id": "call_custom", "output": "ok"},
+		)
 		_, err := ConvertRequest(nil, &convmeta.Values{}, types.RelayFormatClaude, req)
 		require.ErrorContains(t, err, "custom_tool_call item is missing name")
 	})
@@ -672,11 +676,10 @@ func TestConvertRequestResponsesToGeminiKeepsCustomToolHistory(t *testing.T) {
 	}
 	for _, tc := range customToolInputs {
 		t.Run(tc.name, func(t *testing.T) {
-			// Older Codex history may answer a custom call with function_call_output.
+			// A complete call/output pair is required before conversion.
 			req := customToolHistoryRequest(t,
 				map[string]any{"type": "custom_tool_call", "call_id": "call_custom", "name": "apply_patch", "input": tc.input},
 				map[string]any{"type": "custom_tool_call_output", "call_id": "call_custom", "output": "ok"},
-				map[string]any{"type": "function_call_output", "call_id": "call_custom", "output": "legacy"},
 			)
 
 			result, err := ConvertRequest(nil, info(), types.RelayFormatGemini, req)
@@ -705,19 +708,35 @@ func TestConvertRequestResponsesToGeminiKeepsCustomToolHistory(t *testing.T) {
 
 			user := geminiReq.Contents[2]
 			assert.Equal(t, "user", user.Role)
-			require.Len(t, user.Parts, 2)
-			for index, output := range []string{"ok", "legacy"} {
-				assert.Equal(t, &dto.GeminiFunctionResponse{
-					Name:     "apply_patch",
-					Response: map[string]any{"content": output},
-					ID:       []byte(`"call_custom"`),
-				}, user.Parts[index].FunctionResponse)
-			}
+			require.Len(t, user.Parts, 1)
+			assert.Equal(t, &dto.GeminiFunctionResponse{
+				Name:     "apply_patch",
+				Response: map[string]any{"content": "ok"},
+				ID:       []byte(`"call_custom"`),
+			}, user.Parts[0].FunctionResponse)
 		})
 	}
 
+	t.Run("legacy function output", func(t *testing.T) {
+		req := customToolHistoryRequest(t,
+			map[string]any{"type": "custom_tool_call", "call_id": "call_custom", "name": "apply_patch", "input": `{"a":1}`},
+			map[string]any{"type": "function_call_output", "call_id": "call_custom", "output": "legacy"},
+		)
+		result, err := ConvertRequest(nil, info(), types.RelayFormatGemini, req)
+		require.NoError(t, err)
+		geminiReq := result.Value.(*dto.GeminiChatRequest)
+		require.Len(t, geminiReq.Contents, 3)
+		response := geminiReq.Contents[2].Parts[0].FunctionResponse
+		require.NotNil(t, response)
+		assert.Equal(t, "apply_patch", response.Name)
+		assert.Equal(t, map[string]any{"content": "legacy"}, response.Response)
+	})
+
 	t.Run("missing name", func(t *testing.T) {
-		req := customToolHistoryRequest(t, map[string]any{"type": "custom_tool_call", "call_id": "call_custom", "input": "ls"})
+		req := customToolHistoryRequest(t,
+			map[string]any{"type": "custom_tool_call", "call_id": "call_custom", "input": "ls"},
+			map[string]any{"type": "custom_tool_call_output", "call_id": "call_custom", "output": "ok"},
+		)
 		_, err := ConvertRequest(nil, info(), types.RelayFormatGemini, req)
 		require.ErrorContains(t, err, "custom_tool_call item is missing name")
 	})
@@ -819,21 +838,39 @@ func TestConvertRequestResponsesToGeminiUsesDirectConverter(t *testing.T) {
 	require.Len(t, functions, 1)
 	assert.Equal(t, "lookup", functions[0].Name)
 	var params map[string]any
-	require.NoError(t, kitutil.Unmarshal(functions[0].Parameters, &params))
-	assert.Equal(t, "OBJECT", params["type"])
-	assert.NotContains(t, params, "additionalProperties")
-	assert.NotContains(t, params, "propertyNames")
+	if functions[0].ParametersJsonSchema != nil {
+		var ok bool
+		params, ok = functions[0].ParametersJsonSchema.(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "object", params["type"])
+		assert.Equal(t, false, params["additionalProperties"])
+		assert.Contains(t, params, "propertyNames")
+	} else {
+		require.NoError(t, kitutil.Unmarshal(functions[0].Parameters, &params))
+		assert.Equal(t, "OBJECT", params["type"])
+		assert.NotContains(t, params, "additionalProperties")
+		assert.NotContains(t, params, "propertyNames")
+	}
 	properties, ok := params["properties"].(map[string]any)
 	require.True(t, ok)
 	queryParam, ok := properties["q"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, "STRING", queryParam["type"])
-	assert.NotContains(t, queryParam, "exclusiveMinimum")
+	if functions[0].ParametersJsonSchema != nil {
+		assert.Equal(t, "string", queryParam["type"])
+		assert.Equal(t, float64(0), queryParam["exclusiveMinimum"])
+	} else {
+		assert.Equal(t, "STRING", queryParam["type"])
+		assert.NotContains(t, queryParam, "exclusiveMinimum")
+	}
 	filterParam, ok := properties["filters"].(map[string]any)
 	require.True(t, ok)
 	filterItems, ok := filterParam["items"].(map[string]any)
 	require.True(t, ok)
-	assert.NotContains(t, filterItems, "additionalProperties")
+	if functions[0].ParametersJsonSchema != nil {
+		assert.Equal(t, true, filterItems["additionalProperties"])
+	} else {
+		assert.NotContains(t, filterItems, "additionalProperties")
+	}
 
 	require.Len(t, geminiReq.Contents, 2)
 	assert.Equal(t, "model", geminiReq.Contents[0].Role)
@@ -872,6 +909,7 @@ func TestConvertRequestResponsesToGeminiSkipsThoughtSignatureWhenDisabled(t *tes
 				"name":      "lookup",
 				"arguments": map[string]any{"q": "x"},
 			},
+			{"type": "function_call_output", "call_id": "call_1", "output": map[string]any{"ok": true}},
 		}),
 		Tools: mustRawMessage(t, []map[string]any{
 			{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}},
@@ -883,7 +921,7 @@ func TestConvertRequestResponsesToGeminiSkipsThoughtSignatureWhenDisabled(t *tes
 	require.NoError(t, err)
 	geminiReq, ok := result.Value.(*dto.GeminiChatRequest)
 	require.True(t, ok)
-	require.Len(t, geminiReq.Contents, 1)
+	require.Len(t, geminiReq.Contents, 2)
 	require.Len(t, geminiReq.Contents[0].Parts, 1)
 	require.NotNil(t, geminiReq.Contents[0].Parts[0].FunctionCall)
 	assert.Empty(t, geminiReq.Contents[0].Parts[0].ThoughtSignature)

@@ -42,7 +42,12 @@ type UseChannelMutateFormParams = {
   currentRow?: Channel | null
   isEditing: boolean
   isMultiKeyChannel: boolean
-  onSuccess: () => void
+  onSuccess: (channelId: number | undefined, data: ChannelFormValues) => void
+}
+
+type ChannelMutateRequest = {
+  data: ChannelFormValues
+  isCurrent: () => boolean
 }
 
 const SENSITIVE_UPDATE_FIELDS = [
@@ -55,6 +60,8 @@ const SENSITIVE_UPDATE_FIELDS = [
   'setting',
   'settings',
   'other',
+  'aggregate_id',
+  'inherit_aggregate_base_url',
 ] satisfies (keyof Channel)[]
 
 export function useChannelMutateForm(props: UseChannelMutateFormParams) {
@@ -67,9 +74,12 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
   )
 
   return useMutation({
-    mutationFn: async (
-      data: ChannelFormValues
-    ): Promise<{ messageKey: string; channelId?: number }> => {
+    mutationFn: async ({
+      data,
+    }: ChannelMutateRequest): Promise<{
+      messageKey: string
+      channelId?: number
+    }> => {
       if (props.isEditing && props.currentRow) {
         const payload = transformFormDataToUpdatePayload(
           data,
@@ -117,11 +127,13 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
         channelId: response.data?.ids?.[0],
       }
     },
-    onSuccess: (result) => {
+    onSuccess: (result, request) => {
+      if (!request.isCurrent()) return
       toast.success(t(result.messageKey))
-      props.onSuccess()
+      props.onSuccess(result.channelId, request.data)
     },
-    onError: (error: unknown) => {
+    onError: (error: unknown, request) => {
+      if (!request.isCurrent()) return
       handleServerError(error, t(ERROR_MESSAGES.CREATE_FAILED))
     },
   })

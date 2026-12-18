@@ -26,6 +26,9 @@ import { render, screen, within, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
+
 import { usageLogSchema, type UsageLog } from '../../data/schema'
 import { useCommonLogsColumns } from '../columns/common-logs-columns'
 import { UsageLogsMobileList } from '../usage-logs-mobile-card'
@@ -61,8 +64,13 @@ function Fixture(props: {
   logs?: UsageLog[]
   loading?: boolean
 }) {
-  const columns = useCommonLogsColumns(props.admin ?? true, false)
+  const columns = useCommonLogsColumns(
+    props.admin ?? true,
+    false,
+    props.admin ?? true
+  )
   const context = useUsageLogsContext()
+  // eslint-disable-next-line react/incompatible-library -- TanStack Table manages its own state; this instance is not compiler-memoized.
   const table = useReactTable({
     data: props.logs ?? [log],
     columns,
@@ -97,7 +105,15 @@ function renderLogs(props: Parameters<typeof Fixture>[0] = {}) {
   )
 }
 
-it('shows model mismatch evidence when tapping the mobile model badge', async () => {
+it('shows model mismatch evidence when tapping the mobile model badge', async (context) => {
+  const originalAuth = useAuthStore.getState().auth
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
+    },
+  })
+  context.onTestFinished(() => useAuthStore.setState({ auth: originalAuth }))
   const user = userEvent.setup()
   renderLogs({
     logs: [
@@ -126,6 +142,88 @@ it('shows model mismatch evidence when tapping the mobile model badge', async ()
   expect(within(dialog).getByText('unexpected-model')).toBeVisible()
 })
 
+function convertedLog(diagnostics?: Record<string, unknown>[]): UsageLog {
+  const other = JSON.parse(log.other as string) as Record<string, unknown>
+  return {
+    ...log,
+    other: JSON.stringify({
+      ...other,
+      request_conversion: ['responses', 'chat'],
+      admin_info: {
+        upstream_protocol: 'chat',
+        protocol_converter: 'responses_to_chat',
+        ...(diagnostics ? { conversion_diagnostics: diagnostics } : {}),
+      },
+    }),
+  }
+}
+
+/** Authenticate as a super admin and return the auth state to restore. */
+function setAdminRole() {
+  const originalAuth = useAuthStore.getState().auth
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
+    },
+  })
+  return originalAuth
+}
+
+it('shows the protocol translation below the mobile model badge', async (context) => {
+  const originalAuth = setAdminRole()
+  context.onTestFinished(() => useAuthStore.setState({ auth: originalAuth }))
+  renderLogs({ logs: [convertedLog()] })
+  const badge = (await screen.findByText('chat translation')).closest(
+    '[data-slot="status-badge"]'
+  )
+  expect(badge).toHaveClass('text-info')
+  expect(badge?.parentElement).toHaveClass('flex-col', 'items-start')
+  expect(badge?.previousElementSibling).toHaveTextContent(longName)
+  expect(badge?.querySelector('[data-protocol-field-adjustment]')).toBeNull()
+})
+
+it('marks a mobile translation that adjusted fields with the amber icon', async (context) => {
+  const originalAuth = setAdminRole()
+  context.onTestFinished(() => useAuthStore.setState({ auth: originalAuth }))
+  renderLogs({
+    logs: [
+      convertedLog([
+        {
+          code: 'omitted_presentation_metadata',
+          severity: 'warning',
+          loss_class: 'presentation',
+          path: 'metadata',
+          message: 'target protocol does not carry this display metadata',
+        },
+      ]),
+    ],
+  })
+  const badge = (await screen.findByText('chat translation')).closest(
+    '[data-slot="status-badge"]'
+  )
+  const icon = badge?.querySelector('[data-protocol-field-adjustment]')
+  expect(icon).toHaveAttribute(
+    'title',
+    'Fields were adjusted during conversion'
+  )
+  expect(badge?.lastElementChild).toBe(icon)
+})
+
+it('hides the mobile protocol translation outside the admin view', async (context) => {
+  const originalAuth = useAuthStore.getState().auth
+  context.onTestFinished(() => useAuthStore.setState({ auth: originalAuth }))
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 2, username: 'member', role: ROLE.USER },
+    },
+  })
+  renderLogs({ admin: false, logs: [convertedLog()] })
+  expect(screen.getByText(longName)).toBeVisible()
+  expect(screen.queryByText('chat translation')).not.toBeInTheDocument()
+})
+
 it('opens long channel text on tap and copies the complete value', async () => {
   const user = userEvent.setup()
   const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
@@ -150,47 +248,52 @@ it('opens long channel text on tap and copies the complete value', async () => {
   ).toHaveFocus()
 })
 
-it.each([false, true])(
-  'copies the full mobile model name with the keyboard without opening details when there is no mapping or difference (response observed: %s)',
-  async (observed) => {
-    const user = userEvent.setup()
-    const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
-    renderLogs({
-      logs: [
-        {
-          ...log,
-          other: observed
-            ? JSON.stringify({
-                response_model: {
-                  requested_model: longName,
-                  upstream_model: longName,
-                  returned_model: longName,
-                },
-              })
-            : log.other,
-        },
-      ],
-    })
-    const button = screen.getByRole('button', { name: `Model: ${longName}` })
-    const modelText = within(button).getByText(longName)
-    expect(modelText).toHaveClass(
-      'line-clamp-2',
-      'leading-5',
-      '[overflow-wrap:anywhere]'
-    )
-    expect(modelText.closest('[data-slot="status-badge"]')).toHaveClass(
-      'max-w-full',
-      'min-h-6',
-      'py-px'
-    )
-    button.focus()
-    await user.keyboard('{Enter}')
-    expect(copy).toHaveBeenCalledWith(longName)
-    expect(
-      screen.queryByRole('dialog', { name: 'Model' })
-    ).not.toBeInTheDocument()
-  }
-)
+it('copies the full mobile model name when no response model was observed', async () => {
+  const user = userEvent.setup()
+  const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+  renderLogs()
+  const button = screen.getByRole('button', { name: `Model: ${longName}` })
+  expect(within(button).getByText(longName)).toHaveClass(
+    'line-clamp-2',
+    '[overflow-wrap:anywhere]'
+  )
+  button.focus()
+  await user.keyboard('{Enter}')
+  expect(copy).toHaveBeenCalledWith(longName)
+  expect(
+    screen.queryByRole('dialog', { name: 'Model' })
+  ).not.toBeInTheDocument()
+})
+
+it('opens the mobile response-model details when an unchanged model was observed', async (context) => {
+  const originalAuth = useAuthStore.getState().auth
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
+    },
+  })
+  context.onTestFinished(() => useAuthStore.setState({ auth: originalAuth }))
+  const user = userEvent.setup()
+  renderLogs({
+    logs: [
+      {
+        ...log,
+        other: JSON.stringify({
+          response_model: {
+            requested_model: longName,
+            upstream_model: longName,
+            returned_model: longName,
+          },
+        }),
+      },
+    ],
+  })
+  await user.click(screen.getByRole('button', { name: `Model: ${longName}` }))
+  const dialog = await screen.findByRole('dialog', { name: 'Model' })
+  expect(within(dialog).getByText('Response Model')).toBeVisible()
+  expect(within(dialog).getAllByText(longName)).toHaveLength(4)
+})
 
 it('hides sensitive names and disables full-text inspection when privacy is enabled', async () => {
   const user = userEvent.setup()
@@ -304,27 +407,39 @@ it('labels a task whose result was returned in the response as synchronous', () 
 })
 
 it('shows mapped model names in full when inspecting a mobile model badge', async () => {
-  const user = userEvent.setup()
-  renderLogs({
-    logs: [
-      {
-        ...log,
-        other: JSON.stringify({
-          is_model_mapped: true,
-          upstream_model_name:
-            'provider-production-mapped-model-with-a-long-name',
-        }),
-      },
-    ],
+  // Model routing details are permission-gated; view them as an admin.
+  const originalAuth = useAuthStore.getState().auth
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
+    },
   })
-  await user.click(screen.getByRole('button', { name: `Model: ${longName}` }))
-  const dialog = await screen.findByRole('dialog', { name: 'Model' })
-  expect(within(dialog).getByText('Actual Model')).toBeVisible()
-  expect(
-    within(dialog).getByText(
-      'provider-production-mapped-model-with-a-long-name'
-    )
-  ).toBeVisible()
+  try {
+    const user = userEvent.setup()
+    renderLogs({
+      logs: [
+        {
+          ...log,
+          other: JSON.stringify({
+            is_model_mapped: true,
+            upstream_model_name:
+              'provider-production-mapped-model-with-a-long-name',
+          }),
+        },
+      ],
+    })
+    await user.click(screen.getByRole('button', { name: `Model: ${longName}` }))
+    const dialog = await screen.findByRole('dialog', { name: 'Model' })
+    expect(within(dialog).getByText('Actual Model')).toBeVisible()
+    expect(
+      within(dialog).getByText(
+        'provider-production-mapped-model-with-a-long-name'
+      )
+    ).toBeVisible()
+  } finally {
+    useAuthStore.setState({ auth: originalAuth })
+  }
 })
 
 it('shows loading placeholders without displaying stale log fields', () => {

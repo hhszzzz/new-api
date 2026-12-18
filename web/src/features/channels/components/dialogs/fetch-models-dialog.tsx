@@ -18,12 +18,19 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useState, useEffect, useMemo, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
+import { useLatestAsyncTask } from '@/hooks/use-latest-async-task'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { fetchUpstreamModels, updateChannel } from '../../api'
@@ -73,6 +80,7 @@ export function FetchModelsDialog({
   const { t } = useTranslation()
   const { currentRow } = useChannels()
   const activeChannel = customFetcher ? null : currentRow
+  const activeChannelId = activeChannel?.id
   const queryClient = useQueryClient()
   const [isFetching, setIsFetching] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
@@ -81,11 +89,40 @@ export function FetchModelsDialog({
   const [selectedModels, setSelectedModels] = useState<string[]>([])
 
   // Parse existing models
-  const existingModels = useMemo(
+  const parsedExistingModels =
+    existingModelsOverride ?? parseModelsString(activeChannel?.models || '')
+  const existingModelsKey = JSON.stringify(parsedExistingModels)
+  const [existingModelsSnapshot, setExistingModelsSnapshot] = useState({
+    key: existingModelsKey,
+    models: parsedExistingModels,
+  })
+  if (existingModelsSnapshot.key !== existingModelsKey) {
+    setExistingModelsSnapshot({
+      key: existingModelsKey,
+      models: parsedExistingModels,
+    })
+  }
+  const existingModels = existingModelsSnapshot.models
+  const fetchScope = useMemo(
     () =>
-      existingModelsOverride ?? parseModelsString(activeChannel?.models || ''),
-    [existingModelsOverride, activeChannel?.models]
+      open
+        ? {
+            existingModelsKey,
+            source: customFetcher ?? activeChannelId ?? null,
+          }
+        : null,
+    [activeChannelId, customFetcher, existingModelsKey, open]
   )
+  const [syncedFetchScope, setSyncedFetchScope] = useState(fetchScope)
+  if (syncedFetchScope !== fetchScope) {
+    setSyncedFetchScope(fetchScope)
+    setIsSaving(false)
+    setIsFetching(false)
+  }
+  const { begin: beginFetchTask, invalidate: invalidateFetchTask } =
+    useLatestAsyncTask(fetchScope)
+  const { begin: beginSaveTask, invalidate: invalidateSaveTask } =
+    useLatestAsyncTask(fetchScope)
 
   const fetchedModelSet = new Set(normalizeModelNameList(fetchedModels))
   const redirectSourceSet = new Set(
@@ -98,26 +135,23 @@ export function FetchModelsDialog({
     (model) => !fetchedModelSet.has(model) && !redirectSourceSet.has(model)
   )
 
-  useEffect(() => {
-    if (open && (activeChannel || customFetcher)) {
-      handleFetchModels()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, activeChannel?.id, customFetcher])
+  const handleFetchModels = useCallback(async () => {
+    if (!activeChannelId && !customFetcher) return
 
-  const handleFetchModels = async () => {
-    if (!activeChannel && !customFetcher) return
-
+    const isCurrent = beginFetchTask()
     setIsFetching(true)
     try {
       if (customFetcher) {
         const list = await customFetcher()
+        if (!isCurrent()) return
         setFetchedModels(list)
         setCandidateModels(existingModels)
         setSelectedModels(existingModels)
         toast.success(t('Fetched {{count}} models', { count: list.length }))
-      } else if (activeChannel) {
-        const response = await fetchUpstreamModels(activeChannel.id)
+      } else {
+        if (!activeChannelId) return
+        const response = await fetchUpstreamModels(activeChannelId)
+        if (!isCurrent()) return
         if (response.success) {
           const list = Array.isArray(response.data) ? response.data : []
           setFetchedModels(list)
@@ -130,45 +164,72 @@ export function FetchModelsDialog({
         }
       }
     } catch (error: unknown) {
+      if (!isCurrent()) return
       handleServerError(error, t('Failed to fetch models'))
       setFetchedModels([])
     } finally {
-      setIsFetching(false)
+      if (isCurrent()) setIsFetching(false)
     }
-  }
+  }, [activeChannelId, beginFetchTask, customFetcher, existingModels, t])
+
+  useEffect(() => {
+    invalidateSaveTask()
+    if (open && (activeChannelId || customFetcher)) {
+      void Promise.resolve().then(() => handleFetchModels())
+    } else {
+      invalidateFetchTask()
+    }
+    return invalidateFetchTask
+  }, [
+    activeChannelId,
+    customFetcher,
+    handleFetchModels,
+    invalidateFetchTask,
+    invalidateSaveTask,
+    open,
+  ])
 
   const handleSave = async () => {
     // If onModelsSelected callback is provided, use it (form filling mode)
     if (onModelsSelected) {
       onModelsSelected(selectedModels)
       toast.success(t('Models filled to form'))
+      invalidateFetchTask()
       onOpenChange(false)
       return
     }
 
     // Otherwise, directly save to API (standalone mode)
     if (!activeChannel) return
+    const isCurrent = beginSaveTask()
     setIsSaving(true)
     try {
       const modelsString = selectedModels.join(',')
       const response = await updateChannel(activeChannel.id, {
         models: modelsString,
       })
+      if (!isCurrent()) return
       if (response.success) {
         toast.success(t('Models updated successfully'))
         queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+        invalidateFetchTask()
         onOpenChange(false)
       } else {
         handleServerError(response, t('Failed to update models'))
       }
     } catch (error: unknown) {
+      if (!isCurrent()) return
       handleServerError(error, t('Failed to update models'))
     } finally {
-      setIsSaving(false)
+      if (isCurrent()) setIsSaving(false)
     }
   }
 
   const handleClose = () => {
+    invalidateFetchTask()
+    invalidateSaveTask()
+    setIsFetching(false)
+    setIsSaving(false)
     setFetchedModels([])
     setCandidateModels([])
     setSelectedModels([])

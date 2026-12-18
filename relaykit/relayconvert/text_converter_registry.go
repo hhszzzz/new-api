@@ -191,11 +191,14 @@ var builtinTextConverters = []TextConverterSpec{
 			},
 		},
 		Resp: TextResponseSide{
-			StepConverters: []string{
-				ConverterGeminiContentToOpenAIChat,
-				ConverterOpenAIChatToClaudeMessages,
-			},
-			Aliases: []string{responseConverterGeminiToClaude},
+			Convert: convertGeminiChatResponseToClaudeMessages,
+			// No stateless ConvertStream: this route needs per-stream state; a
+			// per-chunk stateless conversion would emit a full message envelope
+			// for every chunk. Stateless callers fail loudly instead.
+			NewStreamState:     newGeminiToClaudeStreamState,
+			ConvertStreamChunk: convertGeminiChatStreamResponseChunkToClaudeMessages,
+			FinalizeStream:     finalizeGeminiChatStreamResponseToClaudeMessages,
+			Aliases:            []string{responseConverterGeminiToClaude},
 		},
 	},
 	{
@@ -267,6 +270,18 @@ func LookupTextConverter(converter string) (TextConverterSpec, bool) {
 		return TextConverterSpec{}, false
 	}
 	return cloneTextConverterSpec(spec), true
+}
+
+func LookupTextConverterRoute(from, to types.RelayFormat) (TextConverterSpec, bool) {
+	textConverterMu.RLock()
+	defer textConverterMu.RUnlock()
+
+	for _, spec := range textConverters {
+		if spec.From == from && spec.To == to {
+			return cloneTextConverterSpec(spec), true
+		}
+	}
+	return TextConverterSpec{}, false
 }
 
 func registerBuiltinTextConverter(spec TextConverterSpec) {

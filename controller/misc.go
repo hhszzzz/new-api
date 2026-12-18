@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/console_setting"
+	"github.com/QuantumNous/new-api/setting/group_rate_limit_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
@@ -24,17 +25,27 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+func GetRelayConcurrency(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    middleware.GetStats(),
+	})
+}
+
 func TestStatus(c *gin.Context) {
 	err := model.PingDB()
 	if err != nil {
-		writeAccountStatusError(c, http.StatusServiceUnavailable, "Database connection failed")
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"message": common.TranslateMessage(c, i18n.MsgDatabaseConnectionFailed),
+		})
 		return
 	}
 	// 获取HTTP统计信息
 	httpStats := middleware.GetStats()
 	c.JSON(http.StatusOK, gin.H{
 		"success":    true,
-		"message":    "Server is running",
+		"message":    common.TranslateMessage(c, i18n.MsgServerRunning),
 		"http_stats": httpStats,
 	})
 	return
@@ -43,11 +54,25 @@ func TestStatus(c *gin.Context) {
 func GetStatus(c *gin.Context) {
 
 	cs := console_setting.GetConsoleSetting()
+	generalSetting := operation_setting.GetGeneralSetting()
 	passkeySetting := system_setting.PasskeySettingsSnapshot()
+
+	// Resolve the caller before taking the option-map read lock: the credential
+	// path may touch settings, and RWMutex re-entrancy must be avoided.
+	siteClosure := operation_setting.GetSiteClosureSetting()
+	siteClosureBypass := true
+	if siteClosure.WebClosed {
+		siteClosureBypass = middleware.IsAdminRequest(c)
+	}
+
 	common.OptionMapRWMutex.RLock()
 	defer common.OptionMapRWMutex.RUnlock()
 
 	legalSetting := system_setting.GetLegalSettings()
+	registrationCodeRequired := false
+	if rateLimitSettings := group_rate_limit_setting.GetSettingSnapshot(); rateLimitSettings != nil {
+		registrationCodeRequired = rateLimitSettings.RegistrationCodeRequired
+	}
 
 	data := gin.H{
 		"version":                     common.Version,
@@ -72,13 +97,13 @@ func GetStatus(c *gin.Context) {
 		"server_address":              system_setting.ServerAddress,
 		"turnstile_check":             common.TurnstileCheckEnabled,
 		"turnstile_site_key":          common.TurnstileSiteKey,
-		"docs_link":                   operation_setting.GetGeneralSetting().DocsLink,
-		"quota_per_unit":              common.QuotaPerUnit,
+		"docs_link":                   generalSetting.DocsLink,
+		"quota_per_unit":              common.GetQuotaPerUnit(),
 		// 兼容旧前端：保留 display_in_currency，同时提供新的 quota_display_type
 		"display_in_currency":           operation_setting.IsCurrencyDisplay(),
 		"quota_display_type":            operation_setting.GetQuotaDisplayType(),
-		"custom_currency_symbol":        operation_setting.GetGeneralSetting().CustomCurrencySymbol,
-		"custom_currency_exchange_rate": operation_setting.GetGeneralSetting().CustomCurrencyExchangeRate,
+		"custom_currency_symbol":        generalSetting.CustomCurrencySymbol,
+		"custom_currency_exchange_rate": generalSetting.CustomCurrencyExchangeRate,
 		"enable_batch_update":           common.BatchUpdateEnabled,
 		"enable_drawing":                common.DrawingEnabled,
 		"enable_task":                   common.TaskEnabled,
@@ -86,18 +111,19 @@ func GetStatus(c *gin.Context) {
 		"data_export_default_time":      common.DataExportDefaultTime,
 		"default_collapse_sidebar":      common.DefaultCollapseSidebar,
 		"mj_notify_enabled":             setting.MjNotifyEnabled,
-		"chats":                         setting.Chats,
+		"chats":                         setting.GetChats(),
 		"demo_site_enabled":             operation_setting.DemoSiteEnabled,
 		"self_use_mode_enabled":         operation_setting.SelfUseModeEnabled,
 		"register_enabled":              common.RegisterEnabled,
 		"password_login_enabled":        common.PasswordLoginEnabled,
 		"password_register_enabled":     common.PasswordRegisterEnabled,
+		"registration_code_required":    registrationCodeRequired,
 		"default_use_auto_group":        setting.DefaultUseAutoGroup,
 
 		"password_login_encryption_enabled": common.PasswordLoginEncryptionEnabled,
 
-		"usd_exchange_rate": operation_setting.USDExchangeRate,
-		"price":             operation_setting.Price,
+		"usd_exchange_rate": operation_setting.GetUSDExchangeRate(),
+		"price":             operation_setting.GetPrice(),
 		"stripe_unit_price": setting.StripeUnitPrice,
 
 		// 面板启用开关
@@ -122,13 +148,21 @@ func GetStatus(c *gin.Context) {
 		"passkey_user_verification":   passkeySetting.UserVerification,
 		"passkey_attachment":          passkeySetting.AttachmentPreference,
 		"setup":                       constant.Setup,
-		"user_agreement_enabled":      legalSetting.UserAgreement != "",
-		"privacy_policy_enabled":      legalSetting.PrivacyPolicy != "",
-		"checkin_enabled":             operation_setting.GetCheckinSetting().Enabled,
-		"log_export_enabled":          operation_setting.GetLogSetting().UserExportEnabled,
-		"log_max_range_days":          operation_setting.GetLogSetting().MaxRangeDays,
-		"quota_remind_enabled":        common.QuotaRemindEnabled,
-		"quota_remind_threshold":      common.QuotaRemindThreshold,
+		"site_closure": gin.H{
+			"web_closed":           siteClosure.WebClosed,
+			"api_paused":           siteClosure.APIPaused,
+			"title":                siteClosure.Title,
+			"message":              siteClosure.Message,
+			"expected_recovery_at": siteClosure.ExpectedRecoveryAt,
+			"bypass":               siteClosureBypass,
+		},
+		"user_agreement_enabled": legalSetting.UserAgreement != "",
+		"privacy_policy_enabled": legalSetting.PrivacyPolicy != "",
+		"checkin_enabled":        operation_setting.GetCheckinSetting().Enabled,
+		"log_export_enabled":     operation_setting.GetLogSetting().UserExportEnabled,
+		"log_max_range_days":     operation_setting.GetLogSetting().MaxRangeDays,
+		"quota_remind_enabled":   common.QuotaRemindEnabled,
+		"quota_remind_threshold": common.QuotaRemindThreshold,
 	}
 
 	// 根据启用状态注入可选内容
@@ -176,6 +210,20 @@ func GetStatus(c *gin.Context) {
 		"data":    data,
 	})
 	return
+}
+
+func GetUserChatPresets(c *gin.Context) {
+	userGroups := common.GetContextKeyStringSlice(c, constant.ContextKeyUserGroups)
+	if len(userGroups) == 0 {
+		if userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup); userGroup != "" {
+			userGroups = []string{userGroup}
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data":    setting.GetChatPresetsForGroups(userGroups),
+	})
 }
 
 func GetNotice(c *gin.Context) {

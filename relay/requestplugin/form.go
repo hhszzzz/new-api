@@ -245,7 +245,7 @@ func (f *formBody) segments() (int, []byte, [][]byte, error) {
 		if index < 0 {
 			return 0, nil, nil, errFormLayout
 		}
-		if index += offset; index == 0 || f.raw[index-1] == '\n' {
+		if index += offset; (index == 0 || f.raw[index-1] == '\n') && formOpeningDelimiter(f.raw[index+len(dashBoundary):]) {
 			first = index
 		}
 		offset = index + 1
@@ -263,12 +263,52 @@ func (f *formBody) segments() (int, []byte, [][]byte, error) {
 	// Segment 0 is empty, before the first delimiter. The segments are
 	// slices of the raw body, not a copy.
 	delimiter := append(slices.Clone(newline), dashBoundary...)
-	segments := append([][]byte{nil}, bytes.Split(f.raw[first:], delimiter)...)
+	body := f.raw[first:]
+	segments := [][]byte{nil}
+	start, search := 0, 0
+	for {
+		index := bytes.Index(body[search:], delimiter)
+		if index < 0 {
+			segments = append(segments, body[start:])
+			break
+		}
+		index += search
+		after := index + len(delimiter)
+		closing, valid := formDelimiterSuffix(body[after:], newline)
+		if !valid {
+			search = index + 1
+			continue
+		}
+		segments = append(segments, body[start:index])
+		start, search = after, after
+		if closing {
+			segments = append(segments, body[start:])
+			break
+		}
+	}
 	segments[1] = segments[1][len(dashBoundary):]
 	if len(segments) != f.parts+2 || !bytes.HasPrefix(segments[len(segments)-1], []byte("--")) {
 		return 0, nil, nil, errFormLayout
 	}
 	return first, newline, segments, nil
+}
+
+func formOpeningDelimiter(suffix []byte) bool {
+	for len(suffix) > 0 && (suffix[0] == ' ' || suffix[0] == '\t') {
+		suffix = suffix[1:]
+	}
+	return bytes.HasPrefix(suffix, []byte("\r\n")) || bytes.HasPrefix(suffix, []byte("\n"))
+}
+
+func formDelimiterSuffix(suffix, newline []byte) (closing, valid bool) {
+	if bytes.HasPrefix(suffix, []byte("--")) {
+		closing = true
+		suffix = suffix[2:]
+	}
+	for len(suffix) > 0 && (suffix[0] == ' ' || suffix[0] == '\t') {
+		suffix = suffix[1:]
+	}
+	return closing, bytes.HasPrefix(suffix, newline) || closing && len(suffix) == 0
 }
 
 // contentStart is the offset of a part's content in its segment: past the

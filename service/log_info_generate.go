@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -30,6 +31,32 @@ func attachQuotaSaturationToOther(other *model.LogOther, clamp *common.QuotaClam
 	other.SetAdmin("quota_saturation", clamp.AuditMap())
 }
 
+// AppendModelRoutingAdminInfo records model mapping details under the
+// admin-only section of a log payload.
+func AppendModelRoutingAdminInfo(other *model.LogOther, isModelMapped bool, upstreamModelName string) {
+	if other == nil {
+		return
+	}
+	other.SetAdmin("model_routing_checked", true)
+	if isModelMapped {
+		other.SetAdmin("is_model_mapped", true)
+		other.SetAdmin("upstream_model_name", upstreamModelName)
+	}
+}
+
+// AppendDifyWorkflowAdminInfo records Dify workflow identity and terminal status.
+func AppendDifyWorkflowAdminInfo(relayInfo *relaycommon.RelayInfo, other *model.LogOther) {
+	if relayInfo == nil || other == nil {
+		return
+	}
+	if relayInfo.DifyWorkflowRunID != "" {
+		other.SetAdmin("dify_workflow_run_id", relayInfo.DifyWorkflowRunID)
+	}
+	if relayInfo.DifyWorkflowStatus != "" {
+		other.SetAdmin("dify_workflow_status", relayInfo.DifyWorkflowStatus)
+	}
+}
+
 // attachQuotaSaturation records the request's quota clamp (if any) onto the
 // consume log's other.admin_info and emits a request-correlated backend audit
 // line. Called right before RecordConsumeLog on the text/audio/wss paths.
@@ -44,6 +71,12 @@ func attachQuotaSaturation(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, o
 	attachQuotaSaturationToOther(other, clamp)
 	logger.LogWarn(ctx, common.LogText("quota saturation on consume log: op=%s kind=%s original=%g clamped=%d user=%d model=%s",
 		clamp.Op, clamp.Kind, clamp.Original, clamp.Clamped, relayInfo.UserId, relayInfo.GetBillingModelName()))
+}
+
+// AttachQuotaSaturation exposes the shared quota-saturation audit step to
+// controllers that write consume logs outside the standard billing flow.
+func AttachQuotaSaturation(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other *model.LogOther) {
+	attachQuotaSaturation(ctx, relayInfo, other)
 }
 
 func appendRequestPath(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other *model.LogOther) {
@@ -73,6 +106,9 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	}
 	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
 	if relayInfo != nil {
+		if relayInfo.CompactionMode != "" {
+			other.SetAdmin("compaction_mode", relayInfo.CompactionMode)
+		}
 		if billingModel := relayInfo.GetBillingModelName(); billingModel != "" && billingModel != relayInfo.OriginModelName {
 			other.SetAdmin("billing_model", billingModel)
 		}
@@ -95,6 +131,15 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	}
 
 	AppendChannelAffinityAdminInfo(ctx, other)
+	AppendPromptAuditAdminInfo(ctx, other)
+	if relayInfo != nil {
+		AppendModelRoutingAdminInfo(other, relayInfo.HasModelRouting(), relayInfo.GetUpstreamModelName())
+		AppendDifyWorkflowAdminInfo(relayInfo, other)
+		AppendParamOverrideAdminInfo(relayInfo, other)
+		if relayInfo.RouteSystemPrompt() != "" {
+			other.SetAdmin("route_prompt_injected", true)
+		}
+	}
 	if events := RequestPolicy(ctx).Events(); len(events) > 0 {
 		other.SetAdmin("request_policy", events)
 	}
@@ -112,14 +157,33 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	other.SetPublic("model_price", modelPrice)
 	other.SetPublic("user_group_ratio", userGroupRatio)
 	other.SetPublic("frt", float64(relayInfo.FirstResponseTime.UnixMilli()-relayInfo.StartTime.UnixMilli()))
+	if !relayInfo.StartTime.IsZero() {
+		durationMs := time.Since(relayInfo.StartTime).Milliseconds()
+		if durationMs < 0 {
+			durationMs = 0
+		}
+		other.SetPublic("duration_ms", durationMs)
+	}
 	if relayInfo.ReasoningEffort != "" {
 		other.SetPublic("reasoning_effort", relayInfo.ReasoningEffort)
 	}
-	if relayInfo.IsModelMapped {
-		other.SetPublic("is_model_mapped", true)
-		other.SetPublic("upstream_model_name", relayInfo.UpstreamModelName)
+	// The user's own auto-effort decision is public so the usage log can explain
+	// why a request ran on a different tier than the client asked for.
+	if decision := relayInfo.RadarAutoEffort; decision != nil {
+		autoEffort := map[string]any{
+			"applied": decision.Applied,
+			"reason":  decision.SkipReason,
+			"policy":  decision.Policy,
+			"iq":      decision.IQ,
+		}
+		if decision.From != "" {
+			autoEffort["from"] = string(decision.From)
+		}
+		if decision.To != "" {
+			autoEffort["to"] = string(decision.To)
+		}
+		other.SetPublic("reasoning_effort_auto", autoEffort)
 	}
-
 	isSystemPromptOverwritten := common.GetContextKeyBool(ctx, constant.ContextKeySystemPromptOverride)
 	if isSystemPromptOverwritten {
 		other.SetPublic("is_system_prompt_overwritten", true)
@@ -131,9 +195,11 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	appendRequestConversionChain(relayInfo, other)
 	appendFinalRequestFormat(relayInfo, other)
 	appendBillingInfo(relayInfo, other)
-	appendParamOverrideInfo(relayInfo, other)
+	AppendParamOverrideAdminInfo(relayInfo, other)
 	appendRequestPluginRecord(relayInfo, other)
 	appendStreamStatus(relayInfo, other)
+	AppendUserRateLimitAdminInfo(ctx, other)
+	AppendChannelRateLimitAdminInfo(ctx, other)
 	return other
 }
 
@@ -141,20 +207,14 @@ func AppendResponseModelLogInfo(relayInfo *relaycommon.RelayInfo, other *model.L
 	if relayInfo == nil || relayInfo.ResponseModel == nil || other == nil {
 		return
 	}
-	observation := relayInfo.ResponseModel
-	if observation.ReturnedModel == observation.RequestedModel &&
-		(observation.UpstreamModel == "" || observation.UpstreamModel == observation.RequestedModel) &&
-		(relayInfo.ChannelMeta == nil || !relayInfo.IsModelMapped) {
-		return
-	}
-	other.SetPublic("response_model", *observation)
+	other.SetAdmin("response_model", *relayInfo.ResponseModel)
 }
 
-func appendParamOverrideInfo(relayInfo *relaycommon.RelayInfo, other *model.LogOther) {
+func AppendParamOverrideAdminInfo(relayInfo *relaycommon.RelayInfo, other *model.LogOther) {
 	if relayInfo == nil || other == nil || len(relayInfo.ParamOverrideAudit) == 0 {
 		return
 	}
-	other.SetPublic("po", relayInfo.ParamOverrideAudit)
+	other.SetAdmin("po", relayInfo.ParamOverrideAudit)
 }
 
 // appendRequestPluginRecord shows users what the request plugins changed in
@@ -172,6 +232,7 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
 		return
 	}
 	ss := relayInfo.StreamStatus
+	snapshot := ss.Snapshot()
 	status := "ok"
 	emptyFailure := ss.EndedWithoutEvent()
 	if !ss.IsNormalEnd() || ss.HasErrors() || ss.ResponseFailed() || emptyFailure {
@@ -182,19 +243,31 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
 		other.SetPublic("empty_failure", true)
 	}
 	streamInfo := map[string]any{
-		"status":     status,
-		"end_reason": string(ss.EndReason),
+		"status":               status,
+		"end_reason":           string(snapshot.EndReason),
+		"terminal_seen":        snapshot.TerminalSeen,
+		"terminal_delivered":   snapshot.TerminalDelivered,
+		"client_gone":          snapshot.ClientGone,
+		"response_committed":   snapshot.ResponseCommitted,
+		"usage_complete":       snapshot.UsageComplete,
+		"semantic_output_seen": snapshot.SemanticOutput,
 	}
 	if outcome := ss.ResponseOutcome(); outcome != "" {
 		streamInfo["response_status"] = outcome
 	}
-	if ss.EndError != nil {
-		streamInfo["end_error"] = common.PublicError(ss.EndError).Error()
+	if snapshot.DrainResult != "" {
+		streamInfo["drain_result"] = string(snapshot.DrainResult)
 	}
-	if ss.ErrorCount > 0 {
-		streamInfo["error_count"] = ss.ErrorCount
-		messages := make([]string, 0, len(ss.Errors))
-		for _, e := range ss.Errors {
+	if snapshot.WriteError != nil {
+		streamInfo["write_error"] = common.PublicError(snapshot.WriteError).Error()
+	}
+	if snapshot.EndError != nil {
+		streamInfo["end_error"] = common.PublicError(snapshot.EndError).Error()
+	}
+	if snapshot.ErrorCount > 0 {
+		streamInfo["error_count"] = snapshot.ErrorCount
+		messages := make([]string, 0, len(snapshot.Errors))
+		for _, e := range snapshot.Errors {
 			messages = append(messages, common.PublicErrorText(e.Message))
 		}
 		streamInfo["errors"] = messages
@@ -214,41 +287,15 @@ func appendBillingInfo(relayInfo *relaycommon.RelayInfo, other *model.LogOther) 
 		other.SetPublic("billing_preference", relayInfo.UserSetting.BillingPreference)
 	}
 	if relayInfo.BillingSource == "subscription" {
-		if relayInfo.SubscriptionId != 0 {
-			other.SetPublic("subscription_id", relayInfo.SubscriptionId)
-		}
-		if relayInfo.SubscriptionPreConsumed > 0 {
-			other.SetPublic("subscription_pre_consumed", relayInfo.SubscriptionPreConsumed)
-		}
-		// post_delta: settlement delta applied after actual usage is known (can be negative for refund)
-		if relayInfo.SubscriptionPostDelta != 0 {
-			other.SetPublic("subscription_post_delta", relayInfo.SubscriptionPostDelta)
-		}
-		if relayInfo.SubscriptionPlanId != 0 {
-			other.SetPublic("subscription_plan_id", relayInfo.SubscriptionPlanId)
-		}
+		// Plan title is the name fallback for subscriptions that grant no group.
 		if relayInfo.SubscriptionPlanTitle != "" {
 			other.SetPublic("subscription_plan_title", relayInfo.SubscriptionPlanTitle)
 		}
-		// Compute "this request" subscription consumed + remaining
-		consumed := relayInfo.SubscriptionPreConsumed + relayInfo.SubscriptionPostDelta
-		usedFinal := relayInfo.SubscriptionAmountUsedAfterPreConsume + relayInfo.SubscriptionPostDelta
-		if consumed < 0 {
-			consumed = 0
+		if relayInfo.SubscriptionGroup != "" {
+			other.SetPublic("subscription_group", relayInfo.SubscriptionGroup)
 		}
-		if usedFinal < 0 {
-			usedFinal = 0
-		}
-		if relayInfo.SubscriptionAmountTotal > 0 {
-			remain := max(relayInfo.SubscriptionAmountTotal-usedFinal, 0)
-			other.SetPublic("subscription_total", relayInfo.SubscriptionAmountTotal)
-			other.SetPublic("subscription_used", usedFinal)
-			other.SetPublic("subscription_remain", remain)
-		}
-		if consumed > 0 {
-			other.SetPublic("subscription_consumed", consumed)
-		}
-		// Wallet quota is not deducted when billed from subscription.
+		// Wallet quota is not deducted when billed from subscription; the log's
+		// own quota is the amount deducted from the subscription.
 		other.SetPublic("wallet_quota_deducted", 0)
 	}
 }

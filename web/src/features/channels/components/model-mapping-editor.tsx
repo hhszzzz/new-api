@@ -158,13 +158,10 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
       }
       setRows((previousRows) => {
         const remainingRows = [...previousRows]
-        const mapped = entries.map(([from, to], index) => {
+        const mapped = entries.map(([from, to]) => {
           const toString = String(to)
           const existingIndex = remainingRows.findIndex(
-            (row) =>
-              row.from === from ||
-              (row.from === from && row.to === toString) ||
-              previousRows[index]?.id === row.id
+            (row) => row.from === from
           )
           if (existingIndex >= 0) {
             const [existing] = remainingRows.splice(existingIndex, 1)
@@ -199,7 +196,7 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
   const syncExternalValue = useEffectEvent(() => {
     lastEmittedRef.current = props.value
     setJsonValue(props.value)
-    parseJsonToRows(props.value)
+    if (!parseJsonToRows(props.value)) setRows([])
   })
 
   const commit = () => {
@@ -208,6 +205,7 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
 
   // Only replace the draft when the external value changes, not on language changes.
   useEffect(() => {
+    // eslint-disable-next-line react/set-state-in-effect -- Server hydration updates the controlled value; incomplete mapping rows remain local drafts.
     syncExternalValue()
   }, [props.value])
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -21,6 +22,28 @@ type OpenAIError struct {
 type ClaudeError struct {
 	Type    string `json:"type,omitempty"`
 	Message string `json:"message,omitempty"`
+}
+
+func ClaudeErrorTypeForStatus(statusCode int) string {
+	switch statusCode {
+	case http.StatusUnauthorized:
+		return "authentication_error"
+	case http.StatusForbidden:
+		return "permission_error"
+	case http.StatusNotFound:
+		return "not_found_error"
+	case http.StatusRequestEntityTooLarge:
+		return "request_too_large"
+	case http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case 529:
+		return "overloaded_error"
+	default:
+		if statusCode >= http.StatusInternalServerError {
+			return "api_error"
+		}
+		return "invalid_request_error"
+	}
 }
 
 type ErrorType string
@@ -228,6 +251,8 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 	case ErrorTypeOpenAIError:
 		if openAIError, ok := e.RelayError.(OpenAIError); ok {
 			result = openAIError
+		} else if openAIError, ok := e.RelayError.(*OpenAIError); ok && openAIError != nil {
+			result = *openAIError
 		}
 	case ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
@@ -245,6 +270,9 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 			Param:   "",
 			Code:    e.errorCode,
 		}
+	}
+	if e.Err != nil {
+		result.Message = e.Error()
 	}
 	result.Message = e.publicMessage(result.Message, upstreamURLs)
 	if result.Message == kitutil.NetworkErrorMessage {
@@ -271,14 +299,13 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 	var result ClaudeError
 	switch e.errorType {
 	case ErrorTypeOpenAIError:
-		if openAIError, ok := e.RelayError.(OpenAIError); ok {
+		if _, ok := e.RelayError.(OpenAIError); ok {
 			result = ClaudeError{
 				Message: e.Error(),
-				Type:    fmt.Sprintf("%v", openAIError.Code),
+				Type:    ClaudeErrorTypeForStatus(e.StatusCode),
 			}
-			if containsNetworkErrorDetail(openAIError.Code) {
-				result.Type = string(ErrorTypeUpstreamError)
-			}
+		} else if openAIError, ok := e.RelayError.(*OpenAIError); ok && openAIError != nil {
+			result = ClaudeError{Message: e.Error(), Type: ClaudeErrorTypeForStatus(e.StatusCode)}
 		}
 	case ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
@@ -289,6 +316,9 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 			Message: e.Error(),
 			Type:    string(e.errorType),
 		}
+	}
+	if e.Err != nil {
+		result.Message = e.Error()
 	}
 	result.Message = e.publicMessage(result.Message, upstreamURLs)
 	if kitutil.PublicErrorText(result.Type) != result.Type {
@@ -302,10 +332,25 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 
 type NewAPIErrorOptions func(*NewAPIError)
 
+func normalizeNilError(err error) error {
+	if err == nil {
+		return nil
+	}
+	value := reflect.ValueOf(err)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		if value.IsNil() {
+			return nil
+		}
+	}
+	return err
+}
+
 func NewError(err error, errorCode ErrorCode, ops ...NewAPIErrorOptions) *NewAPIError {
+	err = normalizeNilError(err)
 	var newErr *NewAPIError
 	// 保留深层传递的 new err
-	if errors.As(err, &newErr) {
+	if errors.As(err, &newErr) && newErr != nil {
 		for _, op := range ops {
 			op(newErr)
 		}
@@ -325,9 +370,10 @@ func NewError(err error, errorCode ErrorCode, ops ...NewAPIErrorOptions) *NewAPI
 }
 
 func NewOpenAIError(err error, errorCode ErrorCode, statusCode int, ops ...NewAPIErrorOptions) *NewAPIError {
+	err = normalizeNilError(err)
 	var newErr *NewAPIError
 	// 保留深层传递的 new err
-	if errors.As(err, &newErr) {
+	if errors.As(err, &newErr) && newErr != nil {
 		if newErr.RelayError == nil {
 			openaiError := OpenAIError{
 				Message: newErr.Error(),
@@ -341,8 +387,12 @@ func NewOpenAIError(err error, errorCode ErrorCode, statusCode int, ops ...NewAP
 		}
 		return newErr
 	}
+	message := ""
+	if err != nil {
+		message = err.Error()
+	}
 	openaiError := OpenAIError{
-		Message: err.Error(),
+		Message: message,
 		Type:    string(errorCode),
 		Code:    errorCode,
 	}
@@ -358,10 +408,15 @@ func InitOpenAIError(errorCode ErrorCode, statusCode int, ops ...NewAPIErrorOpti
 }
 
 func NewErrorWithStatusCode(err error, errorCode ErrorCode, statusCode int, ops ...NewAPIErrorOptions) *NewAPIError {
+	err = normalizeNilError(err)
+	message := ""
+	if err != nil {
+		message = err.Error()
+	}
 	e := &NewAPIError{
 		Err: err,
 		RelayError: OpenAIError{
-			Message: err.Error(),
+			Message: message,
 			Type:    string(errorCode),
 		},
 		errorType:  ErrorTypeNewAPIError,

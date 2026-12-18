@@ -3,13 +3,14 @@ package model
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 
-	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/relaykit/dto"
+	hostdto "github.com/QuantumNous/new-api/dto"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -229,7 +230,7 @@ func TestUpdateUserSettingOnlyUpdatesSetting(t *testing.T) {
 		"request_count": gorm.Expr("request_count + ?", 1),
 	}).Error)
 
-	require.NoError(t, UpdateUserSetting(user.Id, dto.UserSetting{Language: "zh"}))
+	require.NoError(t, UpdateUserSetting(user.Id, hostdto.UserSetting{Language: "zh"}))
 
 	var got User
 	require.NoError(t, DB.First(&got, user.Id).Error)
@@ -261,6 +262,8 @@ func TestEnsureEmailAvailableRejectsExistingEmailCaseInsensitive(t *testing.T) {
 
 func TestInsertRejectsDuplicateEmailWithoutUniqueIndex(t *testing.T) {
 	setupUserUpdateTestState(t)
+	require.NoError(t, DB.Where("name = ?", defaultUserGroup).
+		FirstOrCreate(&Group{Name: defaultUserGroup, Description: "Default group", Ratio: 1}).Error)
 
 	require.NoError(t, DB.Create(&User{
 		Username: "existing",
@@ -286,6 +289,8 @@ func TestInsertRejectsDuplicateEmailWithoutUniqueIndex(t *testing.T) {
 
 func TestInsertKeepsBlankPasswordForPasswordlessUser(t *testing.T) {
 	setupUserUpdateTestState(t)
+	require.NoError(t, DB.Where("name = ?", defaultUserGroup).
+		FirstOrCreate(&Group{Name: defaultUserGroup, Description: "Default group", Ratio: 1}).Error)
 
 	user := &User{
 		Username: "passwordless-user",
@@ -364,61 +369,6 @@ func TestValidateAndFillRejectsPasswordlessUser(t *testing.T) {
 	var stored User
 	require.NoError(t, DB.Where("username = ?", "passwordless-user").First(&stored).Error)
 	assert.Empty(t, stored.Password)
-}
-
-func TestExactAccountEmailLookup(t *testing.T) {
-	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
-		t.Run(dialect, func(t *testing.T) {
-			var driver gorm.Dialector = sqlite.Open(":memory:")
-			emailType := "varchar(80)"
-			switch dialect {
-			case "mysql":
-				dsn := os.Getenv("TEST_MYSQL_DSN")
-				if dsn == "" {
-					t.Skip("TEST_MYSQL_DSN is not configured")
-				}
-				driver = mysql.Open(dsn)
-				emailType += " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-			case "postgres":
-				dsn := os.Getenv("TEST_POSTGRES_DSN")
-				if dsn == "" {
-					t.Skip("TEST_POSTGRES_DSN is not configured")
-				}
-				driver = postgres.Open(dsn)
-			}
-			db, err := gorm.Open(driver, &gorm.Config{})
-			require.NoError(t, err)
-			sqlDB, err := db.DB()
-			require.NoError(t, err)
-			sqlDB.SetMaxOpenConns(1) // Keep the temporary users table on one connection.
-			previous := DB
-			DB = db
-			t.Cleanup(func() { DB = previous; assert.NoError(t, sqlDB.Close()) })
-			require.NoError(t, db.Exec("CREATE TEMPORARY TABLE users (id integer primary key, username varchar(20), email "+emailType+", password varchar(256), status integer, deleted_at timestamp null)").Error)
-			password := "test-lookup-password"
-			hash, err := common.HashAccountPassword(password)
-			require.NoError(t, err)
-			const domain = "@" + "example.test"
-			address := "cafe" + domain
-			for i, local := range []string{"café", "cafè"} {
-				require.NoError(t, db.Exec("INSERT INTO users (id, email) VALUES (?, ?)", i+1, local+domain).Error)
-			}
-			lookup := User{Email: address}
-			require.ErrorIs(t, lookup.FillUserByEmail(), ErrEmailNotFound)
-			require.NoError(t, db.Exec("INSERT INTO users (id, username, email, password, status) VALUES (3, ?, ?, ?, ?)", "member", address, hash, common.UserStatusEnabled).Error)
-			require.NoError(t, lookup.FillUserByEmail())
-			assert.Equal(t, 3, lookup.Id)
-			for _, identifier := range []string{"member", "CAFE" + domain} {
-				login := User{Username: identifier, Password: password}
-				require.NoError(t, login.ValidateAndFill())
-				assert.Equal(t, 3, login.Id)
-			}
-			require.NoError(t, db.Exec("INSERT INTO users (id, email) VALUES (4, ?)", address).Error)
-			require.ErrorIs(t, lookup.FillUserByEmail(), ErrEmailAmbiguous)
-			login := User{Username: address, Password: password}
-			require.ErrorIs(t, login.ValidateAndFill(), ErrInvalidCredentials)
-		})
-	}
 }
 
 func TestResetUserPasswordByEmailRequiresSingleActiveMatch(t *testing.T) {
@@ -519,6 +469,116 @@ func TestLegacyAccessTokenRetireAtIsWrittenOnceAndReadOnly(t *testing.T) {
 
 	require.NoError(t, updateOptionMap(legacyAccessTokenRetireAtKey, stored.Value))
 	assert.NotContains(t, common.OptionMap, legacyAccessTokenRetireAtKey)
+}
+
+func TestEnsureLegacyAccessTokenRetireAtDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
+			}
+
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+
+			table := "legacy_token_deadline_" + dialect + "_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+			tableDB := db.Table(table)
+			require.NoError(t, tableDB.AutoMigrate(&Option{}))
+			previousDB := DB
+			previousDeadline := legacyAccessTokenRetireAt.Swap(0)
+			DB = tableDB
+			t.Cleanup(func() {
+				DB = previousDB
+				legacyAccessTokenRetireAt.Store(previousDeadline)
+				assert.NoError(t, db.Migrator().DropTable(table))
+				assert.NoError(t, sqlDB.Close())
+			})
+
+			const startedAt = int64(1_800_000_000)
+			want := startedAt + legacyAccessTokenTransitionDays*24*60*60
+			require.NoError(t, EnsureLegacyAccessTokenRetireAt(startedAt))
+			assert.Equal(t, want, LegacyAccessTokenRetireAt())
+			require.NoError(t, EnsureLegacyAccessTokenRetireAt(startedAt+24*60*60))
+			assert.Equal(t, want, LegacyAccessTokenRetireAt())
+
+			var stored Option
+			require.NoError(t, DB.Where(&Option{Key: legacyAccessTokenRetireAtKey}).First(&stored).Error)
+			assert.Equal(t, strconv.FormatInt(want, 10), stored.Value)
+		})
+	}
+}
+
+func useInitDBStartupTestDatabase(t *testing.T, master bool) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "startup.db")
+	previousDB, previousLogDB := DB, LOG_DB
+	previousSQLitePath := common.SQLitePath
+	previousMaster := common.IsMasterNode
+	previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	previousRetireAt := legacyAccessTokenRetireAt.Load()
+	common.SQLitePath = path
+	common.IsMasterNode = master
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	legacyAccessTokenRetireAt.Store(0)
+	t.Setenv("SQL_DSN", "local-startup-test")
+	t.Cleanup(func() {
+		if DB != nil && DB != previousDB {
+			if sqlDB, err := DB.DB(); err == nil {
+				_ = sqlDB.Close()
+			}
+		}
+		DB, LOG_DB = previousDB, previousLogDB
+		common.SQLitePath = previousSQLitePath
+		common.IsMasterNode = previousMaster
+		common.SetDatabaseTypes(previousMainType, previousLogType)
+		initCol()
+		legacyAccessTokenRetireAt.Store(previousRetireAt)
+	})
+	return path
+}
+
+func TestInitDBMasterLoadsExistingLegacyAccessTokenRetireAt(t *testing.T) {
+	path := useInitDBStartupTestDatabase(t, true)
+	seedDB, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, seedDB.AutoMigrate(&Option{}))
+	const storedDeadline = int64(1_900_000_000)
+	require.NoError(t, seedDB.Create(&Option{
+		Key:   legacyAccessTokenRetireAtKey,
+		Value: strconv.FormatInt(storedDeadline, 10),
+	}).Error)
+	seedSQLDB, err := seedDB.DB()
+	require.NoError(t, err)
+	require.NoError(t, seedSQLDB.Close())
+
+	require.NoError(t, InitDB())
+	assert.Equal(t, storedDeadline, LegacyAccessTokenRetireAt())
+	assert.False(t, LegacyAccessTokensRetired(storedDeadline-1))
+}
+
+func TestInitDBSlaveStartsWhenLegacyAccessTokenOptionIsUnavailable(t *testing.T) {
+	useInitDBStartupTestDatabase(t, false)
+	require.NoError(t, InitDB())
+	assert.False(t, DB.Migrator().HasTable(&Option{}), "a slave must not run master schema migrations")
+	assert.Zero(t, LegacyAccessTokenRetireAt(), "an unreadable deadline keeps legacy tokens rejected")
+	assert.True(t, LegacyAccessTokensRetired(time.Now().Unix()))
 }
 
 func TestValidateAccessTokenStopsAtLegacyDeadline(t *testing.T) {
@@ -679,6 +739,61 @@ func TestValidateAuthSessionWithTxChecksAccessTokenIdentity(t *testing.T) {
 			}
 			assert.ErrorIs(t, txErr, ErrUserSessionInactive)
 			assert.ErrorIs(t, plainErr, ErrUserSessionInactive)
+		})
+	}
+}
+
+func TestExactAccountEmailLookup(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector = sqlite.Open(":memory:")
+			emailType := "varchar(80)"
+			switch dialect {
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(dsn)
+				emailType += " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1) // Keep the temporary users table on one connection.
+			previous := DB
+			DB = db
+			t.Cleanup(func() { DB = previous; assert.NoError(t, sqlDB.Close()) })
+			require.NoError(t, db.Exec("CREATE TEMPORARY TABLE users (id integer primary key, username varchar(20), email "+emailType+", password varchar(256), status integer, deleted_at timestamp null)").Error)
+			password := "test-lookup-password"
+			hash, err := common.HashAccountPassword(password)
+			require.NoError(t, err)
+			const domain = "@" + "example.test"
+			address := "cafe" + domain
+			for i, local := range []string{"café", "cafè"} {
+				require.NoError(t, db.Exec("INSERT INTO users (id, email) VALUES (?, ?)", i+1, local+domain).Error)
+			}
+			lookup := User{Email: address}
+			require.ErrorIs(t, lookup.FillUserByEmail(), ErrEmailNotFound)
+			require.NoError(t, db.Exec("INSERT INTO users (id, username, email, password, status) VALUES (3, ?, ?, ?, ?)", "member", address, hash, common.UserStatusEnabled).Error)
+			require.NoError(t, lookup.FillUserByEmail())
+			assert.Equal(t, 3, lookup.Id)
+			for _, identifier := range []string{"member", "CAFE" + domain} {
+				login := User{Username: identifier, Password: password}
+				require.NoError(t, login.ValidateAndFill())
+				assert.Equal(t, 3, login.Id)
+			}
+			require.NoError(t, db.Exec("INSERT INTO users (id, email) VALUES (4, ?)", address).Error)
+			require.ErrorIs(t, lookup.FillUserByEmail(), ErrEmailAmbiguous)
+			login := User{Username: address, Password: password}
+			require.ErrorIs(t, login.ValidateAndFill(), ErrInvalidCredentials)
 		})
 	}
 }

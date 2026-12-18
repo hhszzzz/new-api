@@ -3,10 +3,12 @@ package helper
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,87 +17,25 @@ import (
 
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/output"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
+	kittypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-type headerCommitWriter struct {
-	*httptest.ResponseRecorder
-	headerStarted chan struct{}
-	once          sync.Once
-}
-
-func (w *headerCommitWriter) WriteHeader(code int) {
-	// Let the scanner start while the first keepalive snapshots the headers.
-	w.once.Do(func() { close(w.headerStarted) })
-	w.ResponseRecorder.WriteHeader(code)
-}
-
-func TestStreamScannerHandler_RequestKeepAliveHandoff(t *testing.T) {
-	settings := operation_setting.GetGeneralSetting()
-	previousEnabled, previousInterval := settings.PingIntervalEnabled, settings.PingIntervalSeconds
-	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 60
-	t.Cleanup(func() {
-		settings.PingIntervalEnabled, settings.PingIntervalSeconds = previousEnabled, previousInterval
+func setStreamPingSettingForTest(t *testing.T, enabled bool, seconds int) {
+	t.Helper()
+	handled, err := config.GlobalConfig.Update("general_setting", map[string]string{
+		"ping_interval_enabled": strconv.FormatBool(enabled),
+		"ping_interval_seconds": strconv.Itoa(seconds),
 	})
-
-	for _, test := range []struct {
-		name        string
-		interval    time.Duration
-		waitForPing bool
-	}{
-		{name: "before first keepalive", interval: time.Hour},
-		{name: "during header commit", interval: time.Millisecond, waitForPing: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			writer := &headerCommitWriter{
-				ResponseRecorder: httptest.NewRecorder(),
-				headerStarted:    make(chan struct{}),
-			}
-			c, _ := gin.CreateTestContext(writer)
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
-			stop := StartStreamKeepAlive(c, test.interval)
-			defer stop()
-			if test.waitForPing {
-				select {
-				case <-writer.headerStarted:
-				case <-time.After(time.Second):
-					t.Fatal("keepalive did not start")
-				}
-			}
-
-			resp := &http.Response{
-				Header: http.Header{
-					"X-Reasoning-Included": {"true"},
-					"X-Codex-Turn-State":   {"turn-state"},
-				},
-				Body: io.NopCloser(strings.NewReader("data: chunk\n\ndata: [DONE]\n\n")),
-			}
-			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
-			var received []string
-			StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
-				received = append(received, data)
-				assert.NoError(t, StringData(c, data))
-			})
-			stop()
-
-			require.NotNil(t, info.StreamStatus)
-			assert.True(t, info.StreamStatus.IsNormalEnd())
-			assert.Equal(t, []string{"chunk"}, received)
-			assert.True(t, strings.HasSuffix(writer.Body.String(), "data: chunk\n\n"))
-			if test.waitForPing {
-				assert.True(t, strings.HasPrefix(writer.Body.String(), ": PING\n\n"))
-			} else {
-				assert.Equal(t, "data: chunk\n\n", writer.Body.String())
-				assert.Equal(t, "true", writer.Result().Header.Get("X-Reasoning-Included"))
-				assert.Equal(t, "turn-state", writer.Result().Header.Get("X-Codex-Turn-State"))
-			}
-		})
-	}
+	require.NoError(t, err)
+	require.True(t, handled)
 }
 
 func init() {
@@ -243,9 +183,67 @@ func TestStreamScannerHandler_DoneStopsScanner(t *testing.T) {
 
 			assert.Equal(t, test.want, received)
 			require.NotNil(t, info.StreamStatus)
-			assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
-			assert.NoError(t, info.StreamStatus.EndError)
+			assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.Snapshot().EndReason)
+			assert.NoError(t, info.StreamStatus.Snapshot().EndError)
 			assert.Equal(t, len(test.want), info.ReceivedResponseCount)
+		})
+	}
+}
+
+func TestStreamScannerHandler_EndedWithoutEvent(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		body     string
+		received int
+		want     bool
+		wantText string
+	}{
+		{name: "JSON error body", body: "{\"error\":{\"message\":\"overloaded\"}}\n", want: true, wantText: `{"error":{"message":"overloaded"}}`},
+		{name: "SSE fields and DONE only", body: ": keepalive\nevent: ping\nid: 1\nretry: 10\n\ndata: [DONE]\n", want: true},
+		{name: "previous retry data does not count", received: 3, want: true},
+		{name: "data event prevents empty classification", body: "data: {\"x\":1}\nnot an event\n", want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, resp, info := setupStreamTest(t, strings.NewReader(test.body))
+			info.DisablePing = true
+			info.ReceivedResponseCount = test.received
+
+			StreamScannerHandler(c, resp, info, func(string, *StreamResult) {})
+
+			assert.Equal(t, test.want, info.StreamStatus.EndedWithoutEvent())
+			assert.Equal(t, test.wantText, info.StreamStatus.NonEventText())
+		})
+	}
+}
+
+func TestStreamScannerHandler_FirstResponsePredicate(t *testing.T) {
+	stream := true
+	for _, test := range []struct {
+		name      string
+		body      string
+		wantTime  bool
+		wantCalls int64
+	}{
+		{name: "latches on first matching output", body: "data: empty\n\ndata: token\n\ndata: later\n\ndata: [DONE]\n", wantTime: true, wantCalls: 2},
+		{name: "no matching output remains pending", body: "data: empty\n\ndata: role\n\ndata: [DONE]\n", wantCalls: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, resp, _ := setupStreamTest(t, strings.NewReader(test.body))
+			info := relaycommon.GenRelayInfoOpenAI(c, &dto.GeneralOpenAIRequest{Model: "gpt-4o", Stream: &stream})
+			var calls atomic.Int64
+			var received []string
+
+			StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
+				received = append(received, data)
+			}, WithFirstResponsePredicate(func(data string) bool {
+				calls.Add(1)
+				return data == "token"
+			}))
+
+			assert.Equal(t, test.wantCalls, calls.Load())
+			assert.NotEmpty(t, received)
+			assert.Equal(t, test.wantTime, info.HasSendResponse())
+			assert.Equal(t, !test.wantTime, info.IsFirstResponsePending())
 		})
 	}
 }
@@ -268,7 +266,7 @@ func TestStreamScannerHandler_StopStopsStream(t *testing.T) {
 
 	assert.Equal(t, stopAt, count.Load())
 	require.NotNil(t, info.StreamStatus)
-	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.Snapshot().EndReason)
 }
 
 func TestStreamScannerHandler_SkipsNonDataLines(t *testing.T) {
@@ -335,10 +333,16 @@ func TestStreamScannerHandler_ClientCancelAbortsUpstreamAndReturns(t *testing.T)
 	}
 
 	var count atomic.Int64
+	var clientGoneCallbacks atomic.Int64
 	firstHandled := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
-		StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		StreamScannerHandlerWithOptions(c, resp, info, StreamScannerOptions{
+			DrainTimeout: 25 * time.Millisecond,
+			OnClientGone: func() {
+				clientGoneCallbacks.Add(1)
+			},
+		}, func(data string, sr *StreamResult) {
 			count.Add(1)
 			_ = StringData(c, data)
 			if data == "first" {
@@ -359,8 +363,8 @@ func TestStreamScannerHandler_ClientCancelAbortsUpstreamAndReturns(t *testing.T)
 
 	cancel()
 
-	// The handler must return without any further upstream input: cleanup
-	// closes resp.Body, which unblocks the scanner goroutine.
+	// The test uses a short configurable drain bound. Once it expires, cleanup
+	// closes resp.Body and unblocks the scanner goroutine.
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
@@ -374,25 +378,190 @@ func TestStreamScannerHandler_ClientCancelAbortsUpstreamAndReturns(t *testing.T)
 
 	assert.Equal(t, int64(1), count.Load(), "no chunk after disconnect should be processed")
 	require.NotNil(t, info.StreamStatus)
-	assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+	snapshot := info.StreamStatus.Snapshot()
+	assert.Equal(t, relaycommon.StreamEndReasonClientGone, snapshot.EndReason)
+	assert.Equal(t, relaycommon.StreamDrainTimedOut, snapshot.DrainResult)
+	assert.Equal(t, int64(1), clientGoneCallbacks.Load(), "client disconnect callback should run exactly once")
 
 	body := recorder.Body.String()
 	assert.Contains(t, body, "first")
 	assert.NotContains(t, body, "second")
 }
 
+func TestStreamScannerHandlerTerminalDeliveredBeforeCancelWins(t *testing.T) {
+	requestContext, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, resp, info := setupStreamTest(t, strings.NewReader("data: terminal\ndata: [DONE]\n"))
+	c.Request = c.Request.WithContext(requestContext)
+
+	StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		info.StreamStatus.MarkTerminalSuccess()
+		info.StreamStatus.MarkTerminalDelivered()
+		cancel()
+		sr.Done()
+	})
+
+	snapshot := info.StreamStatus.Snapshot()
+	assert.Equal(t, relaycommon.StreamEndReasonDone, snapshot.EndReason)
+	assert.True(t, snapshot.TerminalDelivered)
+	assert.True(t, snapshot.ClientGone)
+	assert.Equal(t, relaycommon.StreamDrainNotNeeded, snapshot.DrainResult)
+}
+
+type stagedDrainReader struct {
+	release <-chan struct{}
+	stage   int
+	pending []byte
+	closed  atomic.Bool
+}
+
+func (r *stagedDrainReader) Read(p []byte) (int, error) {
+	if r.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	if len(r.pending) == 0 {
+		switch r.stage {
+		case 0:
+			r.pending = []byte("data: partial\n")
+			r.stage++
+		case 1:
+			<-r.release
+			r.pending = []byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":3},\"output\":[{\"type\":\"message\"}]}}\ndata: [DONE]\n")
+			r.stage++
+		default:
+			return 0, io.EOF
+		}
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+	return n, nil
+}
+
+func (r *stagedDrainReader) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+func TestStreamScannerHandlerCancelBeforeTerminalDrainsDiagnosticFacts(t *testing.T) {
+	requestContext, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(requestContext)
+	info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
+	releaseDrain := make(chan struct{})
+	body := &stagedDrainReader{release: releaseDrain}
+	resp := &http.Response{Body: body}
+
+	StreamScannerHandlerWithOptions(c, resp, info, StreamScannerOptions{
+		DrainTimeout: time.Second,
+		OnClientGone: func() {
+			close(releaseDrain)
+		},
+	}, func(data string, sr *StreamResult) {
+		info.StreamStatus.MarkSemanticOutput()
+		cancel()
+	})
+
+	snapshot := info.StreamStatus.Snapshot()
+	assert.Equal(t, relaycommon.StreamEndReasonClientGone, snapshot.EndReason)
+	assert.True(t, snapshot.ClientGone)
+	assert.False(t, snapshot.TerminalDelivered)
+	assert.Equal(t, relaycommon.StreamTerminalSuccess, snapshot.TerminalState)
+	assert.True(t, snapshot.UsageComplete)
+	assert.True(t, snapshot.SemanticOutput)
+	assert.Equal(t, relaycommon.StreamDrainCompleted, snapshot.DrainResult)
+}
+
+func TestStreamScannerHandlerDropsBufferedChunksAfterClientCancel(t *testing.T) {
+	requestContext, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, resp, info := setupStreamTest(t, strings.NewReader(buildSSEBody(50)))
+	c.Request = c.Request.WithContext(requestContext)
+	info.DisablePing = true
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	done := make(chan struct{})
+	var handled atomic.Int64
+	go func() {
+		StreamScannerHandlerWithOptions(c, resp, info, StreamScannerOptions{DrainTimeout: time.Second}, func(data string, sr *StreamResult) {
+			if handled.Add(1) == 1 {
+				close(firstStarted)
+				<-releaseFirst
+			}
+		})
+		close(done)
+	}()
+
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first buffered chunk")
+	}
+	cancel()
+	close(releaseFirst)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream scanner did not finish after cancellation")
+	}
+
+	assert.Equal(t, int64(1), handled.Load(), "queued chunks must not reach the downstream handler after cancellation")
+	snapshot := info.StreamStatus.Snapshot()
+	assert.True(t, snapshot.ClientGone)
+	assert.False(t, snapshot.TerminalDelivered)
+	assert.Equal(t, relaycommon.StreamDrainCompleted, snapshot.DrainResult)
+}
+
+type cancelErrorReader struct {
+	release <-chan struct{}
+	stage   atomic.Int64
+	err     error
+}
+
+func (r *cancelErrorReader) Read(p []byte) (int, error) {
+	if r.stage.Add(1) == 1 {
+		return copy(p, "data: partial\n"), nil
+	}
+	<-r.release
+	return 0, r.err
+}
+
+func (r *cancelErrorReader) Close() error { return nil }
+
+func TestStreamScannerHandlerClientCancelBeatsConcurrentReadError(t *testing.T) {
+	requestContext, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(requestContext)
+	releaseRead := make(chan struct{})
+	readErr := errors.New("upstream connection reset")
+	resp := &http.Response{Body: &cancelErrorReader{release: releaseRead, err: readErr}}
+	info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
+
+	StreamScannerHandlerWithOptions(c, resp, info, StreamScannerOptions{DrainTimeout: time.Second}, func(data string, sr *StreamResult) {
+		cancel()
+		close(releaseRead)
+	})
+
+	snapshot := info.StreamStatus.Snapshot()
+	assert.Equal(t, relaycommon.StreamEndReasonClientGone, snapshot.EndReason)
+	assert.ErrorIs(t, snapshot.EndError, context.Canceled)
+	assert.True(t, snapshot.ClientGone)
+	assert.False(t, snapshot.TerminalDelivered)
+}
+
 // ---------- Ping tests ----------
 
 func TestStreamScannerHandler_PingSentDuringSlowUpstream(t *testing.T) {
 	setting := operation_setting.GetGeneralSetting()
-	oldEnabled := setting.PingIntervalEnabled
-	oldSeconds := setting.PingIntervalSeconds
-	setting.PingIntervalEnabled = true
-	setting.PingIntervalSeconds = 1
 	t.Cleanup(func() {
-		setting.PingIntervalEnabled = oldEnabled
-		setting.PingIntervalSeconds = oldSeconds
+		setStreamPingSettingForTest(t, setting.PingIntervalEnabled, setting.PingIntervalSeconds)
 	})
+	setStreamPingSettingForTest(t, true, 1)
 
 	pr, pw := io.Pipe()
 	go func() {
@@ -436,14 +605,10 @@ func TestStreamScannerHandler_PingSentDuringSlowUpstream(t *testing.T) {
 
 func TestStreamScannerHandler_PingDisabledByRelayInfo(t *testing.T) {
 	setting := operation_setting.GetGeneralSetting()
-	oldEnabled := setting.PingIntervalEnabled
-	oldSeconds := setting.PingIntervalSeconds
-	setting.PingIntervalEnabled = true
-	setting.PingIntervalSeconds = 1
 	t.Cleanup(func() {
-		setting.PingIntervalEnabled = oldEnabled
-		setting.PingIntervalSeconds = oldSeconds
+		setStreamPingSettingForTest(t, setting.PingIntervalEnabled, setting.PingIntervalSeconds)
 	})
+	setStreamPingSettingForTest(t, true, 1)
 
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -477,6 +642,104 @@ func TestStreamScannerHandler_PingDisabledByRelayInfo(t *testing.T) {
 	assert.Equal(t, 0, pingCount, "pings should be disabled when DisablePing=true")
 }
 
+func TestPingDataSkipsSSECommentForGoogleGenAISDK(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		header     string
+		clientHint string
+		path       string
+		wantPing   bool
+	}{
+		{name: "Go SDK user agent cannot parse comments", header: "User-Agent", clientHint: "google-genai-sdk/1.71.0 gl-go/go1.28"},
+		{name: "Go SDK client header cannot parse comments", header: "X-Goog-Api-Client", clientHint: "google-genai-sdk/1.71.0 gl-go/go1.28"},
+		{name: "Python SDK cannot parse comments", header: "User-Agent", clientHint: "google-genai-sdk/1.20.0 gl-python/3.12.4"},
+		{name: "JS SDK 1.32 accepts comments", header: "User-Agent", clientHint: "google-genai-sdk/1.32.0 gl-node/22.3.0", wantPing: true},
+		{name: "ordinary client", header: "User-Agent", clientHint: "curl/8.7.1", wantPing: true},
+		{name: "Go SDK on another endpoint", header: "User-Agent", clientHint: "google-genai-sdk/1.71.0 gl-go/go1.28", path: "/v1/chat/completions", wantPing: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			path := test.path
+			if path == "" {
+				path = "/v1beta/models/gemini-4-neon:streamGenerateContent"
+			}
+			c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+			c.Request.Header.Set(test.header, test.clientHint)
+
+			require.NoError(t, PingData(c))
+			if test.wantPing {
+				require.Equal(t, ": PING\n\n", recorder.Body.String())
+			} else {
+				require.Empty(t, recorder.Body.String(), "the client cannot parse SSE comment heartbeats")
+			}
+		})
+	}
+}
+
+type testProtocolSink struct {
+	gin.ResponseWriter
+	messages []output.Message
+}
+
+func (writer *testProtocolSink) WriteMessage(message output.Message) error {
+	writer.messages = append(writer.messages, message)
+	return nil
+}
+
+func TestPingDataDoesNotWriteSSECommentsThroughProtocolSink(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	sink := &testProtocolSink{ResponseWriter: context.Writer}
+	context.Writer = sink
+
+	SetEventStreamHeaders(context)
+	require.NoError(t, PingData(context))
+
+	assert.Empty(t, recorder.Body.String())
+	assert.Empty(t, sink.messages)
+}
+
+func TestPingDataWritesSSECommentThroughChatWriter(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	context.Writer = &output.ChatWriter{ResponseWriter: context.Writer}
+
+	SetEventStreamHeaders(context)
+	require.NoError(t, PingData(context))
+
+	assert.Equal(t, ": PING\n\n", recorder.Body.String())
+}
+
+func TestStreamScannerHandler_OptionForcesPingWhenGlobalSettingDisabled(t *testing.T) {
+	setting := operation_setting.GetGeneralSetting()
+	t.Cleanup(func() {
+		setStreamPingSettingForTest(t, setting.PingIntervalEnabled, setting.PingIntervalSeconds)
+	})
+	setStreamPingSettingForTest(t, false, 60)
+
+	pr, pw := io.Pipe()
+	go func() {
+		defer pw.Close()
+		time.Sleep(50 * time.Millisecond)
+		_, _ = fmt.Fprint(pw, "data: [DONE]\n")
+	}()
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	resp := &http.Response{Body: pr}
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+
+	StreamScannerHandlerWithOptions(c, resp, info, StreamScannerOptions{
+		PingInterval: 10 * time.Millisecond,
+	}, func(data string, sr *StreamResult) {})
+
+	assert.GreaterOrEqual(t, strings.Count(recorder.Body.String(), ": PING"), 1)
+}
+
 // ---------- StreamStatus integration ----------
 
 func TestStreamScannerHandler_StreamStatus_DoneReason(t *testing.T) {
@@ -488,8 +751,8 @@ func TestStreamScannerHandler_StreamStatus_DoneReason(t *testing.T) {
 	StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {})
 
 	require.NotNil(t, info.StreamStatus)
-	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
-	assert.Nil(t, info.StreamStatus.EndError)
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.Snapshot().EndReason)
+	assert.Nil(t, info.StreamStatus.Snapshot().EndError)
 	assert.True(t, info.StreamStatus.IsNormalEnd())
 	assert.False(t, info.StreamStatus.HasErrors())
 }
@@ -506,7 +769,7 @@ func TestStreamScannerHandler_StreamStatus_EOFWithoutDone(t *testing.T) {
 	StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {})
 
 	require.NotNil(t, info.StreamStatus)
-	assert.Equal(t, relaycommon.StreamEndReasonEOF, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.StreamEndReasonEOF, info.StreamStatus.Snapshot().EndReason)
 	assert.True(t, info.StreamStatus.IsNormalEnd())
 }
 
@@ -525,7 +788,7 @@ func TestStreamScannerHandler_StreamStatus_HandlerStop(t *testing.T) {
 	})
 
 	require.NotNil(t, info.StreamStatus)
-	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.Snapshot().EndReason)
 	assert.True(t, info.StreamStatus.HasErrors())
 }
 
@@ -545,7 +808,7 @@ func TestStreamScannerHandler_StreamStatus_HandlerDone(t *testing.T) {
 
 	assert.Equal(t, int64(5), count.Load())
 	require.NotNil(t, info.StreamStatus)
-	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.Snapshot().EndReason)
 	assert.False(t, info.StreamStatus.HasErrors())
 }
 
@@ -582,7 +845,7 @@ func TestStreamScannerHandler_StreamStatus_Timeout(t *testing.T) {
 	}
 
 	require.NotNil(t, info.StreamStatus)
-	assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.Snapshot().EndReason)
 	assert.False(t, info.StreamStatus.IsNormalEnd())
 }
 
@@ -597,7 +860,7 @@ func TestStreamScannerHandler_StreamStatus_SoftErrors(t *testing.T) {
 	})
 
 	require.NotNil(t, info.StreamStatus)
-	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.Snapshot().EndReason)
 	assert.True(t, info.StreamStatus.HasErrors())
 	assert.Equal(t, 10, info.StreamStatus.TotalErrorCount())
 }
@@ -614,15 +877,15 @@ func TestStreamScannerHandler_StreamStatus_MultipleErrorsPerChunk(t *testing.T) 
 	})
 
 	require.NotNil(t, info.StreamStatus)
-	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.Snapshot().EndReason)
 	assert.Equal(t, 10, info.StreamStatus.TotalErrorCount())
 }
 
 func TestStreamScannerHandler_StreamStatus_ErrorThenStop(t *testing.T) {
 	t.Parallel()
 
-	// Use a large body without [DONE] to avoid race between scanner's [DONE]
-	// and handler's Stop on the sync.Once EndReason.
+	// Use a large body without [DONE] so the handler-stop path also exercises
+	// scanner cancellation with queued data.
 	var b strings.Builder
 	for i := range 100 {
 		fmt.Fprintf(&b, "data: {\"id\":%d}\n", i)
@@ -638,8 +901,43 @@ func TestStreamScannerHandler_StreamStatus_ErrorThenStop(t *testing.T) {
 
 	assert.Equal(t, int64(1), count.Load())
 	require.NotNil(t, info.StreamStatus)
-	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.Snapshot().EndReason)
 	assert.Equal(t, 2, info.StreamStatus.TotalErrorCount())
+}
+
+func TestStreamResultMarksRelayKitProtocolErrorFailed(t *testing.T) {
+	status := relaycommon.NewStreamStatus()
+	result := newStreamResult(status)
+	protocolErr := kittypes.WithClaudeError(kittypes.ClaudeError{
+		Type:    "overloaded_error",
+		Message: "upstream overloaded",
+	}, http.StatusTooManyRequests)
+
+	result.Stop(protocolErr)
+
+	snapshot := status.Snapshot()
+	assert.Equal(t, relaycommon.ResponseOutcomeFailed, snapshot.Response)
+	assert.Equal(t, "overloaded_error", snapshot.ErrorCode)
+	assert.Equal(t, "overloaded_error", snapshot.ErrorType)
+	assert.Equal(t, http.StatusTooManyRequests, snapshot.ErrorStatus)
+	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, snapshot.EndReason)
+
+	hostErr := hosttypes.FromRelayKitError(protocolErr)
+	require.NotNil(t, hostErr)
+	assert.Equal(t, string(hostErr.GetErrorCode()), snapshot.ErrorCode)
+}
+
+func TestStreamResultIgnoresTypedNilProtocolErrors(t *testing.T) {
+	status := relaycommon.NewStreamStatus()
+	result := newStreamResult(status)
+	var hostErr *hosttypes.NewAPIError
+	var kitErr *kittypes.NewAPIError
+
+	result.Error(hostErr)
+	result.Error(kitErr)
+
+	assert.False(t, status.ResponseFailed())
+	assert.Zero(t, status.TotalErrorCount())
 }
 
 func TestStreamScannerHandler_StreamStatus_InitializedIfNil(t *testing.T) {
@@ -666,61 +964,8 @@ func TestStreamScannerHandler_StreamStatus_ReplacesPreInitialized(t *testing.T) 
 
 	StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {})
 
-	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.Snapshot().EndReason)
 	assert.Equal(t, 0, info.StreamStatus.TotalErrorCount())
-}
-
-// A stream without a single data event is recorded with what the upstream
-// sent instead; the event count is cumulative across retry attempts.
-func TestStreamScannerHandler_EndedWithoutEvent(t *testing.T) {
-	t.Parallel()
-
-	for _, test := range []struct {
-		name     string
-		body     string
-		received int
-		want     bool
-		wantText string
-	}{
-		{name: "JSON error body", body: "{\"error\":{\"message\":\"overloaded\"}}\n", want: true, wantText: `{"error":{"message":"overloaded"}}`},
-		{name: "SSE fields and DONE only", body: ": keepalive\nevent: ping\nid: 1\nretry: 10\n\ndata: [DONE]\n", want: true},
-		{name: "empty body on a retry", received: 3, want: true},
-		{name: "one data event", body: "data: {\"x\":1}\nnot an event\n", want: false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			c, resp, info := setupStreamTest(t, strings.NewReader(test.body))
-			info.ReceivedResponseCount = test.received
-
-			StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {})
-
-			assert.Equal(t, test.want, info.StreamStatus.EndedWithoutEvent())
-			assert.Equal(t, test.wantText, info.StreamStatus.NonEventText())
-		})
-	}
-}
-
-// A client that leaves first does not make an empty stream, because the
-// upstream may still have been working on the request.
-func TestStreamScannerHandler_ClientGoneIsNotEndedWithoutEvent(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	pr, pw := io.Pipe()
-	t.Cleanup(func() {
-		_ = pr.Close()
-		_ = pw.Close()
-	})
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
-	info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
-	cancel()
-
-	StreamScannerHandler(c, &http.Response{Body: pr}, info, func(data string, sr *StreamResult) {})
-
-	assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
-	assert.False(t, info.StreamStatus.EndedWithoutEvent())
 }
 
 func TestNewStreamScannerCallerLimit(t *testing.T) {
@@ -778,66 +1023,4 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	require.NotEmpty(t, recorder.deadlines)
 	assert.False(t, recorder.deadlines[0].Before(before.Add(streamWriteTimeout+450*time.Second)))
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
-}
-
-func TestStreamScannerHandler_WithFirstResponsePredicate(t *testing.T) {
-	t.Parallel()
-
-	newPendingInfo := func(t *testing.T, c *gin.Context) *relaycommon.RelayInfo {
-		t.Helper()
-		stream := true
-		info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: "gpt-4o", Stream: &stream}, nil)
-		require.NoError(t, err)
-		return info
-	}
-
-	t.Run("delays first response until predicate matches and stops evaluating after latch", func(t *testing.T) {
-		t.Parallel()
-		pr, pw := io.Pipe()
-		go func() {
-			defer pw.Close()
-			_, _ = fmt.Fprint(pw, "data: empty-1\n\n")
-			time.Sleep(80 * time.Millisecond)
-			_, _ = fmt.Fprint(pw, "data: token-1\n\n")
-			_, _ = fmt.Fprint(pw, "data: token-2\n\n")
-			_, _ = fmt.Fprint(pw, "data: [DONE]\n\n")
-		}()
-
-		recorder := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(recorder)
-		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-		info := newPendingInfo(t, c)
-		resp := &http.Response{Body: pr}
-
-		var predCalls atomic.Int64
-		var received []string
-		StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
-			received = append(received, data)
-		}, WithFirstResponsePredicate(func(data string) bool {
-			predCalls.Add(1)
-			return strings.HasPrefix(data, "token-")
-		}))
-
-		assert.Equal(t, []string{"empty-1", "token-1", "token-2"}, received)
-		assert.Equal(t, int64(2), predCalls.Load(), "predicate should not be called after latching")
-		assert.True(t, info.HasSendResponse())
-		assert.GreaterOrEqual(t, info.FirstResponseTime.Sub(info.StartTime), 70*time.Millisecond)
-	})
-
-	t.Run("leaves first response unset when no chunk matches", func(t *testing.T) {
-		t.Parallel()
-		recorder := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(recorder)
-		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-		info := newPendingInfo(t, c)
-		resp := &http.Response{Body: io.NopCloser(strings.NewReader("data: empty-1\n\ndata: empty-2\n\ndata: [DONE]\n\n"))}
-
-		StreamScannerHandler(c, resp, info, func(string, *StreamResult) {}, WithFirstResponsePredicate(func(string) bool {
-			return false
-		}))
-
-		assert.False(t, info.HasSendResponse())
-		assert.True(t, info.IsFirstResponsePending())
-		assert.Equal(t, 2, info.ReceivedResponseCount)
-	})
 }

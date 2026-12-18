@@ -93,6 +93,7 @@ export function ServerLogFiles() {
   }, [])
 
   useEffect(() => {
+    // eslint-disable-next-line react/set-state-in-effect -- Fetching server log metadata synchronizes the view with an external API.
     fetchServerLogInfo()
   }, [fetchServerLogInfo])
 

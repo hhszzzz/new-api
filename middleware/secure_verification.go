@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -40,39 +41,36 @@ func SecureVerificationRequired() gin.HandlerFunc {
 func RequireSecurityProof(c *gin.Context, operation service.VerificationOperation) *model.AuthFlowAuthorization {
 	identity, ok := GetStepUpIdentity(c)
 	if !ok {
-		securityProofError(c, "SECURITY_PROOF_INVALID", "Security verification is no longer valid. Please verify again.")
+		securityProofError(c, "SECURITY_PROOF_INVALID", i18n.T(c, i18n.MsgSecurityProofInvalid))
 		return nil
 	}
 	raw := strings.TrimSpace(c.GetHeader("X-Security-Proof"))
 	if raw == "" {
-		securityProofError(c, "SECURITY_PROOF_REQUIRED", "Additional verification required")
+		securityProofError(c, "SECURITY_PROOF_REQUIRED", i18n.T(c, i18n.MsgSecurityProofRequired))
 		return nil
 	}
 	authorization, err := service.ConsumeOperationProof(raw, identity, operation)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrAuthTokenExpired):
-			securityProofError(c, "SECURITY_PROOF_EXPIRED", "Security verification has expired. Please verify again.")
+			securityProofError(c, "SECURITY_PROOF_EXPIRED", i18n.T(c, i18n.MsgSecurityProofExpired))
 		case errors.Is(err, service.ErrProofScope):
-			securityProofError(c, "SECURITY_PROOF_SCOPE_MISMATCH", "Verification does not match this action.")
-		case errors.Is(err, service.ErrVerificationContextInvalid):
-			c.Set("security_error_code", "SECURITY_CONTEXT_INVALID")
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"success": false, "code": "SECURITY_CONTEXT_INVALID", "message": service.ErrVerificationContextInvalid.Error()})
+			securityProofError(c, "SECURITY_PROOF_SCOPE_MISMATCH", i18n.T(c, i18n.MsgSecurityProofScopeMismatch))
 		case errors.Is(err, service.ErrVerificationUnavailable):
 			securityProofError(c, "SECURITY_METHOD_UNAVAILABLE", service.ErrVerificationUnavailable.Error())
 		case errors.Is(err, service.ErrProofMethod):
-			securityProofError(c, "SECURITY_PROOF_METHOD_MISMATCH", "This verification method is not allowed for this action.")
+			securityProofError(c, "SECURITY_PROOF_METHOD_MISMATCH", i18n.T(c, i18n.MsgSecurityProofMethodMismatch))
 		case errors.Is(err, service.ErrProofConsumed):
-			securityProofError(c, "SECURITY_PROOF_CONSUMED", "This verification has already been used. Please verify again.")
+			securityProofError(c, "SECURITY_PROOF_CONSUMED", i18n.T(c, i18n.MsgSecurityProofConsumed))
 		case errors.Is(err, service.ErrProofContext):
-			securityProofError(c, "SECURITY_PROOF_CONTEXT_MISMATCH", "Verification does not match this action's details. Please verify again.")
+			securityProofError(c, "SECURITY_PROOF_CONTEXT_MISMATCH", i18n.T(c, i18n.MsgSecurityProofContextMismatch))
 		case errors.Is(err, service.ErrVerificationForbidden):
 			securityProofError(c, "SECURITY_ACTION_FORBIDDEN", service.ErrVerificationForbidden.Error())
 		case errors.Is(err, service.ErrAuthTokenInvalid), errors.Is(err, service.ErrLoginSessionInvalid), errors.Is(err, service.ErrLoginSessionRevoked), errors.Is(err, model.ErrUserSessionInactive):
-			securityProofError(c, "SECURITY_PROOF_INVALID", "Security verification is no longer valid. Please verify again.")
+			securityProofError(c, "SECURITY_PROOF_INVALID", i18n.T(c, i18n.MsgSecurityProofInvalid))
 		default:
 			_ = c.Error(err)
-			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"success": false, "code": "AUTH_INTERNAL_ERROR", "message": "Please try again later."})
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"success": false, "code": "AUTH_INTERNAL_ERROR", "message": i18n.T(c, i18n.MsgRetryLater)})
 		}
 		return nil
 	}

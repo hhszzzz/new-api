@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -18,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,7 +60,7 @@ func TestPrepareResponsesRequestDeepSeekEffectiveReasoning(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, "deepseek-flash")
 			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeDeepSeek)
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, endpoint)
-			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough})
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, hostdto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough})
 			if tc.override != "" {
 				ops := []any{map[string]any{"path": "reasoning.effort", "mode": "set", "value": tc.override}, map[string]any{"path": "vendor_extension", "mode": "set", "value": "preserved"}}
 				if tc.replaceInput {
@@ -114,12 +116,14 @@ func TestPrepareResponsesRequestEgressReadsTheFinalizedBody(t *testing.T) {
 	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
 	settings.PassThroughRequestEnabled = false
 	require.NoError(t, i18n.Init())
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
 	plugin, err := jsplugin.DefaultRegistry.Register(finalizedEgressPlugin, jsplugin.Options{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: `[{"id":"fe","name":"Finalized","plugin":"rp-finalized-egress","enabled":true,"global":true}]`}))
 	t.Cleanup(func() {
-		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previousInstances)}))
 	})
 
 	raw := `{"model":"deepseek-flash","reasoning":{"effort":"high"},"input":[{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"}]}`
@@ -130,7 +134,7 @@ func TestPrepareResponsesRequestEgressReadsTheFinalizedBody(t *testing.T) {
 	common.SetContextKey(c, constant.ContextKeyOriginalModel, "deepseek-flash")
 	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeDeepSeek)
 	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.deepseek.com")
-	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{})
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, hostdto.ChannelSettings{})
 	_, _, apiErr := requestplugin.Ingress(c, types.RelayFormatOpenAIResponses)
 	require.Nil(t, apiErr)
 	var req dto.OpenAIResponsesRequest
@@ -141,5 +145,5 @@ func TestPrepareResponsesRequestEgressReadsTheFinalizedBody(t *testing.T) {
 		t.Cleanup(func() { _ = closer.Close() })
 	}
 	require.NotNil(t, apiErr, "egress must read the reasoning item the finalizer added")
-	assert.Equal(t, types.ErrorCodeRequestRejected, apiErr.GetErrorCode())
+	assert.Equal(t, hosttypes.ErrorCodeRequestRejected, apiErr.GetErrorCode())
 }

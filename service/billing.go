@@ -3,12 +3,12 @@ package service
 import (
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -19,32 +19,30 @@ const (
 
 // PreConsumeBilling 根据用户计费偏好创建 BillingSession 并执行预扣费。
 // 会话存储在 relayInfo.Billing 上，供后续 Settle / Refund 使用。
-// 会话已存在时（任务重试换到另一个渠道）把预扣补到 preConsumedQuota，
-// 和首次预扣一样必须由余额覆盖。
-func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycommon.RelayInfo) *hosttypes.NewAPIError {
 	if relayInfo != nil && relayInfo.QuotaClamp != nil {
-		return types.NewErrorWithStatusCode(
+		return hosttypes.NewErrorWithStatusCode(
 			relayInfo.QuotaClamp,
-			types.ErrorCodeModelPriceError,
+			hosttypes.ErrorCodeModelPriceError,
 			http.StatusBadRequest,
-			types.ErrOptionWithSkipRetry(),
+			hosttypes.ErrOptionWithSkipRetry(),
 		)
 	}
 	if preConsumedQuota < 0 {
-		return types.NewErrorWithStatusCode(
+		return hosttypes.NewErrorWithStatusCode(
 			fmt.Errorf("pre-consume quota cannot be negative: %d", preConsumedQuota),
-			types.ErrorCodeModelPriceError,
+			hosttypes.ErrorCodeModelPriceError,
 			http.StatusBadRequest,
-			types.ErrOptionWithSkipRetry(),
+			hosttypes.ErrOptionWithSkipRetry(),
 		)
 	}
 	if relayInfo != nil && relayInfo.Billing != nil {
 		if err := relayInfo.Billing.ReserveBeforeSubmit(preConsumedQuota); err != nil {
-			var apiErr *types.NewAPIError
+			var apiErr *hosttypes.NewAPIError
 			if errors.As(err, &apiErr) {
 				return apiErr
 			}
-			return types.NewErrorWithStatusCode(err, types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+			return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeInsufficientUserQuota, http.StatusForbidden, hosttypes.ErrOptionWithSkipRetry())
 		}
 		return nil
 	}

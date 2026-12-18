@@ -2,14 +2,13 @@ package model
 
 import (
 	"fmt"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	filterdto "github.com/QuantumNous/new-api/dto"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,16 +20,16 @@ import (
 func TestChannelValidateSettingsRejectsInvalidHTTPTransport(t *testing.T) {
 	tests := []struct {
 		name    string
-		setting dto.ChannelSettings
+		setting hostdto.ChannelSettings
 		wantErr string
 	}{
 		{
 			name:    "auto with shards is valid",
-			setting: dto.ChannelSettings{HTTPProtocol: "auto", HTTP2ConnectionShards: 4},
+			setting: hostdto.ChannelSettings{HTTPProtocol: "auto", HTTP2ConnectionShards: 4},
 		},
 		{
 			name:    "http1 with shards greater than one rejected",
-			setting: dto.ChannelSettings{HTTPProtocol: "http1", HTTP2ConnectionShards: 2},
+			setting: hostdto.ChannelSettings{HTTPProtocol: "http1", HTTP2ConnectionShards: 2},
 			wantErr: "http2_connection_shards",
 		},
 	}
@@ -50,8 +49,56 @@ func TestChannelValidateSettingsRejectsInvalidHTTPTransport(t *testing.T) {
 	}
 }
 
+func TestChannelValidateSettingsValidatesSensitivePromptReplacements(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings hostdto.ChannelOtherSettings
+		wantErr  string
+	}{
+		{
+			name: "literal and regex replacements are valid",
+			settings: hostdto.ChannelOtherSettings{
+				SensitiveWordsReplace: map[string]string{"Claude Code": "Claude"},
+				SensitivePatternsReplace: []hostdto.SensitivePromptPatternReplacement{
+					{Pattern: `(?i)secret-(\d+)`, Replacement: "token-$1"},
+				},
+			},
+		},
+		{
+			name: "empty literal source is rejected",
+			settings: hostdto.ChannelOtherSettings{
+				SensitiveWordsReplace: map[string]string{"": "replacement"},
+			},
+			wantErr: "empty source",
+		},
+		{
+			name: "invalid regex is rejected",
+			settings: hostdto.ChannelOtherSettings{
+				SensitivePatternsReplace: []hostdto.SensitivePromptPatternReplacement{
+					{Pattern: "(", Replacement: ""},
+				},
+			},
+			wantErr: "pattern is invalid",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			channel := &Channel{}
+			channel.SetOtherSettings(tt.settings)
+			err := channel.ValidateSettings()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
 func TestAdvancedCustomChannelRequiresModelListRouteOnlyWhenUpdateChecksEnabled(t *testing.T) {
-	inferenceRoute := dto.AdvancedCustomRoute{
+	inferenceRoute := hostdto.AdvancedCustomRoute{
 		IncomingPath: "/v1/chat/completions",
 		UpstreamPath: "/v1/chat/completions",
 		Converter:    "none",
@@ -60,27 +107,27 @@ func TestAdvancedCustomChannelRequiresModelListRouteOnlyWhenUpdateChecksEnabled(
 	tests := []struct {
 		name          string
 		checksEnabled bool
-		routes        []dto.AdvancedCustomRoute
+		routes        []hostdto.AdvancedCustomRoute
 		wantErr       string
 	}{
 		{
 			name:   "legacy channel without discovery route remains valid",
-			routes: []dto.AdvancedCustomRoute{inferenceRoute},
+			routes: []hostdto.AdvancedCustomRoute{inferenceRoute},
 		},
 		{
 			name:          "enabled checks require discovery route",
 			checksEnabled: true,
-			routes:        []dto.AdvancedCustomRoute{inferenceRoute},
-			wantErr:       dto.AdvancedCustomModelListPath,
+			routes:        []hostdto.AdvancedCustomRoute{inferenceRoute},
+			wantErr:       hostdto.AdvancedCustomModelListPath,
 		},
 		{
 			name:          "enabled checks accept discovery route",
 			checksEnabled: true,
-			routes: []dto.AdvancedCustomRoute{
+			routes: []hostdto.AdvancedCustomRoute{
 				inferenceRoute,
 				{
-					IncomingPath: dto.AdvancedCustomModelListPath,
-					UpstreamPath: dto.AdvancedCustomModelListPath,
+					IncomingPath: hostdto.AdvancedCustomModelListPath,
+					UpstreamPath: hostdto.AdvancedCustomModelListPath,
 					Converter:    "none",
 				},
 			},
@@ -90,9 +137,9 @@ func TestAdvancedCustomChannelRequiresModelListRouteOnlyWhenUpdateChecksEnabled(
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			channel := &Channel{Type: constant.ChannelTypeAdvancedCustom}
-			channel.SetOtherSettings(dto.ChannelOtherSettings{
+			channel.SetOtherSettings(hostdto.ChannelOtherSettings{
 				UpstreamModelUpdateCheckEnabled: tt.checksEnabled,
-				AdvancedCustom: &dto.AdvancedCustomConfig{
+				AdvancedCustom: &hostdto.AdvancedCustomConfig{
 					Routes: tt.routes,
 				},
 			})
@@ -161,7 +208,21 @@ func TestInferencePresetSettingsAndDatabaseRoundTrip(t *testing.T) {
 						defaults.Routes[0].UpstreamPath = "/changed-locally"
 						assert.Equal(t, "/v1/chat/completions", loaded.GetOtherSettings().AdvancedCustom.Routes[0].UpstreamPath)
 					}
-					settings := dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/chat/completions", UpstreamPath: "/custom/chat", Models: []string{"allowed"}, Auth: &dto.AdvancedCustomRouteAuth{Type: "none"}}}}}
+					soupAfterMs := 0
+					settings := hostdto.ChannelOtherSettings{
+						AdmissionControl: &hostdto.ChannelAdmissionControl{
+							WaitTimeoutMs:       45_000,
+							HeartbeatIntervalMs: 5_000,
+							MaxWaitingTotal:     30,
+							MaxWaitingPerUser:   6,
+							SoupMode:            hostdto.ChannelAdmissionSoupModeRatio,
+							SoupAfterMs:         &soupAfterMs,
+							SoupIntervalMs:      15_000,
+							SoupRatioPercent:    25,
+							RetryAfterSeconds:   30,
+						},
+						AdvancedCustom: &hostdto.AdvancedCustomConfig{Routes: []hostdto.AdvancedCustomRoute{{IncomingPath: "/v1/chat/completions", UpstreamPath: "/custom/chat", Models: []string{"allowed"}, Auth: &hostdto.AdvancedCustomRouteAuth{Type: "none"}}}},
+					}
 					channel.SetOtherSettings(settings)
 					require.NoError(t, channel.ValidateSettings())
 					require.NoError(t, table.Save(channel).Error)
@@ -169,6 +230,12 @@ func TestInferencePresetSettingsAndDatabaseRoundTrip(t *testing.T) {
 						var loaded Channel
 						require.NoError(t, table.First(&loaded, channel.Id).Error)
 						actual := loaded.GetOtherSettings().AdvancedCustom
+						admission := loaded.GetOtherSettings().AdmissionControl
+						require.NotNil(t, admission)
+						require.NotNil(t, admission.SoupAfterMs)
+						assert.Equal(t, 45_000, admission.WaitTimeoutMs)
+						assert.Equal(t, hostdto.ChannelAdmissionSoupModeRatio, admission.SoupMode)
+						assert.Zero(t, *admission.SoupAfterMs)
 						require.Equal(t, common.GetAdvancedCustomPreset(channelType), actual, "named channels must ignore editable advanced_custom overrides")
 						assert.Equal(t, channel.OtherSettings, loaded.OtherSettings)
 						for _, tc := range []struct {
@@ -180,10 +247,10 @@ func TestInferencePresetSettingsAndDatabaseRoundTrip(t *testing.T) {
 							{"/v1/messages", "allowed", true},
 							{"/v1/images/generations", "allowed", false},
 						} {
-							ok, _ := ChannelSatisfiesFilters(&loaded, tc.model, []filterdto.ChannelFilter{{Kind: filterdto.FilterRequestPath, RequestPath: tc.path}})
+							ok, _ := ChannelSatisfiesFilters(&loaded, tc.model, []hostdto.ChannelFilter{{Kind: hostdto.FilterRequestPath, RequestPath: tc.path}})
 							assert.Equal(t, tc.allowed, ok)
 						}
-						endpoints := getPricingEndpointTypesForAbility(AbilityWithChannel{ChannelType: channelType, Ability: Ability{Model: "allowed", ChannelId: loaded.Id}}, map[int]*dto.AdvancedCustomConfig{loaded.Id: actual})
+						endpoints := getPricingEndpointTypesForAbility(AbilityWithChannel{ChannelType: channelType, Ability: Ability{Model: "allowed", ChannelId: loaded.Id}}, map[int]*hostdto.AdvancedCustomConfig{loaded.Id: actual})
 						expectedEndpoints := []constant.EndpointType{constant.EndpointTypeOpenAI, constant.EndpointTypeOpenAIResponse, constant.EndpointTypeAnthropic, constant.EndpointTypeEmbeddings}
 						if channelType == constant.ChannelTypeSGLang {
 							expectedEndpoints = append(expectedEndpoints, constant.EndpointTypeJinaRerank)

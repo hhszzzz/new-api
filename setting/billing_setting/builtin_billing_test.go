@@ -25,6 +25,7 @@ func TestGPT6AstraBuiltinBilling(t *testing.T) {
 	savedOptions := common.OptionMap
 	t.Cleanup(func() {
 		*settings, common.OptionMap = saved, savedOptions
+		settings.PublishConfig()
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
 	})
@@ -104,6 +105,7 @@ func TestGPT6AstraBuiltinBilling(t *testing.T) {
 			if tc.expr != "" {
 				settings.BillingExpr["gpt-6-astra"] = tc.expr
 			}
+			settings.PublishConfig()
 			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(tc.ratios))
 			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(tc.prices))
 			assert.Equal(t, tc.wantMode, billing_setting.GetBillingMode("gpt-6-astra"))
@@ -120,12 +122,14 @@ func TestImageModelBuiltinPricesAndOverrides(t *testing.T) {
 	savedRatios, savedPrices := ratio_setting.ModelRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
 	t.Cleanup(func() {
 		*settings = saved
+		settings.PublishConfig()
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
 	})
 	for _, name := range []string{"gpt-image-2", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare"} {
 		t.Run(name, func(t *testing.T) {
 			*settings = billing_setting.BillingSetting{BillingMode: map[string]string{}, BillingExpr: map[string]string{}}
+			settings.PublishConfig()
 			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{}`))
 			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
 			expression, ok := billing_setting.GetBillingExpr(name)
@@ -146,6 +150,7 @@ func TestImageModelBuiltinPricesAndOverrides(t *testing.T) {
 			assert.Equal(t, "ratio", billing_setting.GetBillingMode(name))
 			settings.BillingMode[name] = "tiered_expr"
 			settings.BillingExpr[name] = `tier("custom", p * 7)`
+			settings.PublishConfig()
 			actual, ok := billing_setting.GetBillingExpr(name)
 			require.True(t, ok)
 			assert.Equal(t, settings.BillingExpr[name], actual)

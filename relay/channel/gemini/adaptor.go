@@ -3,6 +3,7 @@ package gemini
 import (
 	"errors"
 	"fmt"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
 	"slices"
@@ -159,11 +160,13 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	info.UpstreamModelName = normalizeGeminiModelID(info.UpstreamModelName)
 
 	version := model_setting.GetGeminiVersionSetting(info.UpstreamModelName)
 
 	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
-		return fmt.Sprintf("%s/%s/models/%s:predict", info.ChannelBaseUrl, version, info.UpstreamModelName), nil
+		endpoint := fmt.Sprintf("/%s/models/%s:predict", version, info.UpstreamModelName)
+		return resolveGeminiNativeURL(info.ChannelBaseUrl, endpoint), nil
 	}
 
 	if strings.HasPrefix(info.UpstreamModelName, "text-embedding") ||
@@ -173,7 +176,8 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		if info.IsGeminiBatchEmbedding {
 			action = "batchEmbedContents"
 		}
-		return fmt.Sprintf("%s/%s/models/%s:%s", info.ChannelBaseUrl, version, info.UpstreamModelName, action), nil
+		endpoint := fmt.Sprintf("/%s/models/%s:%s", version, info.UpstreamModelName, action)
+		return resolveGeminiNativeURL(info.ChannelBaseUrl, endpoint), nil
 	}
 
 	action := "generateContent"
@@ -183,7 +187,8 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			info.DisablePing = true
 		}
 	}
-	return fmt.Sprintf("%s/%s/models/%s:%s", info.ChannelBaseUrl, version, info.UpstreamModelName, action), nil
+	endpoint := fmt.Sprintf("/%s/models/%s:%s", version, info.UpstreamModelName, action)
+	return resolveGeminiNativeURL(info.ChannelBaseUrl, endpoint), nil
 }
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
@@ -218,11 +223,11 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 		_, isPart := item.(map[string]any)
 		return isPart
 	}) {
-		return nil, types.NewErrorWithStatusCode(
+		return nil, hosttypes.NewErrorWithStatusCode(
 			errors.New("gemini embedding models accept only plain text input; images, videos and other content parts are not supported"),
-			types.ErrorCodeInvalidRequest,
+			hosttypes.ErrorCodeInvalidRequest,
 			http.StatusBadRequest,
-			types.ErrOptionWithSkipRetry(),
+			hosttypes.ErrOptionWithSkipRetry(),
 		)
 	}
 
@@ -277,11 +282,11 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	return geminiRequest, nil
 }
 
-func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
-	return channel.DoApiRequest(a, c, info, requestBody)
+func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*channel.TransportResult, error) {
+	return channel.HTTPResult(channel.DoApiRequest(a, c, info, requestBody))
 }
 
-func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
+func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage dto.UsageResult, err *hosttypes.NewAPIError) {
 	if info.RelayMode == constant.RelayModeResponses {
 		if info.IsStream {
 			return GeminiResponsesStreamHandler(c, info, resp)
@@ -302,21 +307,23 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	}
 
 	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
-		return GeminiImageHandler(c, info, resp)
+		geminiUsage, relayErr := GeminiImageHandler(c, info, resp)
+		return geminiUsage, hosttypes.FromRelayKitError(relayErr)
 	}
 
 	// check if the model is an embedding model
 	if strings.HasPrefix(info.UpstreamModelName, "text-embedding") ||
 		strings.HasPrefix(info.UpstreamModelName, "embedding") ||
 		strings.HasPrefix(info.UpstreamModelName, "gemini-embedding") {
-		return GeminiEmbeddingHandler(c, info, resp)
+		geminiUsage, relayErr := GeminiEmbeddingHandler(c, info, resp)
+		return geminiUsage, hosttypes.FromRelayKitError(relayErr)
 	}
 
 	if info.IsStream {
 		return GeminiChatStreamHandler(c, info, resp)
-	} else {
-		return GeminiChatHandler(c, info, resp)
 	}
+	geminiUsage, relayErr := GeminiChatHandler(c, info, resp)
+	return geminiUsage, hosttypes.FromRelayKitError(relayErr)
 
 }
 

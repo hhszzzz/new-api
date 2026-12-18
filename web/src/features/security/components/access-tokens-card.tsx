@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { KeyRound, Plus } from 'lucide-react'
-import { useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -73,6 +73,7 @@ export function AccessTokensCard() {
     AccessToken | 'legacy' | null
   >(null)
   const [editTarget, setEditTarget] = useState<AccessToken | null>(null)
+  const [now, setNow] = useState<number>()
   // undefined shows every access record; a token ref opens the viewer on it.
   const [records, setRecords] = useState<{ tokenRef?: string } | null>(null)
   const catalog = access.catalog.data
@@ -89,7 +90,12 @@ export function AccessTokensCard() {
     [catalog]
   )
   const atLimit = !!list && !!catalog && list.items.length >= catalog.max_tokens
-  const now = Date.now()
+  useEffect(() => {
+    // eslint-disable-next-line react/set-state-in-effect -- Token expiry labels follow the external wall clock.
+    setNow(Date.now())
+    const interval = window.setInterval(() => setNow(Date.now()), 60_000)
+    return () => window.clearInterval(interval)
+  }, [])
 
   const confirmRevoke = async () => {
     const target = revokeTarget
@@ -186,7 +192,7 @@ export function AccessTokensCard() {
                   token={token}
                   resourceLabels={resourceLabels}
                   formatTime={formatTime}
-                  now={now}
+                  now={now ?? 0}
                   disabled={access.pending}
                   canEdit={!!catalog}
                   onEdit={setEditTarget}

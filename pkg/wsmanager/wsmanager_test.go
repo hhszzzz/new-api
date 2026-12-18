@@ -2,9 +2,8 @@ package wsmanager
 
 import (
 	"context"
-	"os"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,174 +14,146 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func resetRegistryForTest() {
+func resetRegistryForTest(t *testing.T) {
+	t.Helper()
 	mu.Lock()
-	defer mu.Unlock()
 	registry = map[int]map[uint64]*entry{}
 	nextID = 0
-}
-
-func TestCloseChannelClosesRegisteredConnectionsOnce(t *testing.T) {
-	resetRegistryForTest()
-
-	var mu sync.Mutex
-	calls := 0
-	Register(10, KindRealtime, func(reason string) {
+	mu.Unlock()
+	t.Cleanup(func() {
 		mu.Lock()
-		defer mu.Unlock()
-		require.Equal(t, "test reason", reason, "close callback should receive the provided reason")
-		calls++
+		registry = map[int]map[uint64]*entry{}
+		mu.Unlock()
 	})
-	Register(10, KindResponses, func(reason string) {
-		mu.Lock()
-		defer mu.Unlock()
-		calls++
-	})
-
-	require.Equal(t, 2, CloseChannel(10, "test reason"), "CloseChannel should close every registered connection for the channel")
-	require.Equal(t, 0, CloseChannel(10, "test reason"), "CloseChannel should not close already removed connections")
-
-	mu.Lock()
-	defer mu.Unlock()
-	assert.Equal(t, 2, calls, "all registered close callbacks should be called once")
 }
 
-func TestCloseChannelDoesNotCloseOtherChannels(t *testing.T) {
-	resetRegistryForTest()
+func TestCloseChannelsFiltersIDsAndUsesDefaultReason(t *testing.T) {
+	resetRegistryForTest(t)
 
-	calls := map[int]int{}
-	Register(10, KindRealtime, func(reason string) {
-		calls[10]++
-	})
-	Register(20, KindRealtime, func(reason string) {
-		calls[20]++
-	})
+	reasons := make(chan string, 2)
+	Register(10, KindRealtime, func(reason string) { reasons <- reason })
+	Register(10, KindResponses, func(reason string) { reasons <- reason })
+	otherCalls := 0
+	Register(20, KindRealtime, func(string) { otherCalls++ })
 
-	require.Equal(t, 1, CloseChannel(10, "test"), "CloseChannel should only close the requested channel")
-	assert.Equal(t, 1, calls[10], "requested channel callback should run")
-	assert.Equal(t, 0, calls[20], "other channel callback should not run")
+	assert.Equal(t, 2, CloseChannels([]int{0, 10, 10, -1}, ""))
+	assert.Equal(t, defaultCloseReason, <-reasons)
+	assert.Equal(t, defaultCloseReason, <-reasons)
+	assert.Equal(t, 0, otherCalls)
+	assert.Equal(t, 0, CloseChannel(10, "again"))
+	assert.Equal(t, 1, CloseChannel(20, "cleanup"))
 }
 
-func TestUnregisterPreventsClose(t *testing.T) {
-	resetRegistryForTest()
+func TestRegisterAndUnregisterAreIdempotent(t *testing.T) {
+	resetRegistryForTest(t)
 
-	calls := 0
-	unregister := Register(10, KindRealtime, func(reason string) {
-		calls++
-	})
+	var calls atomic.Int32
+	unregister := Register(10, KindRealtime, func(string) { calls.Add(1) })
+	unregister()
 	unregister()
 
-	require.Equal(t, 0, CloseChannel(10, "test"), "unregistered connections should not be closed")
-	assert.Equal(t, 0, calls, "unregistered close callback should not run")
-}
-
-func TestRegisteredCloseIsIdempotent(t *testing.T) {
-	resetRegistryForTest()
-
-	calls := 0
-	Register(10, KindRealtime, func(reason string) {
-		calls++
+	assert.Equal(t, 0, CloseChannel(10, "test"))
+	assert.Equal(t, int32(0), calls.Load())
+	assert.NotPanics(t, func() {
+		Register(0, KindRealtime, nil)()
 	})
-
-	mu.Lock()
-	var registered *entry
-	for _, e := range registry[10] {
-		registered = e
-	}
-	mu.Unlock()
-	require.NotNil(t, registered, "registered entry should exist")
-
-	registered.close("test")
-	registered.close("test")
-	assert.Equal(t, 1, calls, "registered close callback should be idempotent")
 }
 
-func TestPublishCloseChannelsNoopsWhenRedisDisabled(t *testing.T) {
-	resetRegistryForTest()
+func TestConcurrentCloseAndUnregisterInvokeCallbackAtMostOnce(t *testing.T) {
+	resetRegistryForTest(t)
 
-	oldEnabled := common.RedisEnabled
-	oldRDB := common.RDB
-	common.RedisEnabled = false
-	common.RDB = nil
-	defer func() {
-		common.RedisEnabled = oldEnabled
-		common.RDB = oldRDB
-	}()
-
-	require.NoError(t, PublishCloseChannels(context.Background(), []int{10}, "test"), "publishing should no-op without Redis")
-}
-
-func TestRedisChannelCloseEventsStayWithinDatabase(t *testing.T) {
-	resetRegistryForTest()
-	previousEnabled, previousClient := common.RedisEnabled, common.RDB
-	t.Cleanup(func() {
-		common.RedisEnabled, common.RDB = previousEnabled, previousClient
-		resetRegistryForTest()
-	})
-	address := os.Getenv("TEST_WS_MANAGER_REDIS_ADDR")
-	if address == "" {
-		address = miniredis.RunT(t).Addr()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	t.Cleanup(cancel)
-	localPublisher := redis.NewClient(&redis.Options{Addr: address, DB: 0})
-	localSubscriber := redis.NewClient(&redis.Options{Addr: address, DB: 0})
-	otherPublisher := redis.NewClient(&redis.Options{Addr: address, DB: 1})
-	for _, client := range []*redis.Client{localPublisher, localSubscriber, otherPublisher} {
-		require.NoError(t, client.Ping(ctx).Err())
-		t.Cleanup(func() { require.NoError(t, client.Close()) })
-	}
-	if os.Getenv("TEST_WS_MANAGER_REDIS_ADDR") != "" {
-		info, err := localPublisher.Info(ctx, "server").Result()
-		require.NoError(t, err)
-		for line := range strings.SplitSeq(info, "\r\n") {
-			if strings.HasPrefix(line, "redis_version:") {
-				t.Log(line)
-			}
-		}
-	}
-	pubsub := localSubscriber.Subscribe(ctx, channelCloseTopic(localSubscriber.Options().DB))
-	t.Cleanup(func() { require.NoError(t, pubsub.Close()) })
-	_, err := pubsub.Receive(ctx)
-	require.NoError(t, err, "wait for subscription acknowledgement before publishing")
-	otherPubsub := otherPublisher.Subscribe(ctx, channelCloseTopic(otherPublisher.Options().DB))
-	t.Cleanup(func() { require.NoError(t, otherPubsub.Close()) })
-	_, err = otherPubsub.Receive(ctx)
-	require.NoError(t, err)
-
-	closed := make(chan int, 2)
-	Register(10, KindRealtime, func(string) { closed <- 10 })
-	Register(20, KindResponses, func(string) { closed <- 20 })
-	done := make(chan struct{})
+	var calls atomic.Int32
+	unregister := Register(10, KindResponses, func(string) { calls.Add(1) })
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
 	go func() {
-		defer close(done)
-		receiveChannelCloseEvents(ctx, pubsub.Channel(), "receiving-node")
+		defer wg.Done()
+		<-start
+		unregister()
 	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		CloseChannel(10, "test")
+	}()
+	close(start)
+	wg.Wait()
+
+	assert.LessOrEqual(t, calls.Load(), int32(1))
+	assert.Equal(t, 0, CloseChannel(10, "again"))
+}
+
+func TestPublishCloseChannelsNoopsWithoutRedisClient(t *testing.T) {
+	resetRegistryForTest(t)
+
+	previousEnabled := common.RedisEnabled
+	previousRDB := common.RDB
+	common.RedisEnabled = true
+	common.RDB = nil
+	t.Cleanup(func() {
+		common.RedisEnabled = previousEnabled
+		common.RDB = previousRDB
+	})
+
+	require.NoError(t, PublishCloseChannels(context.Background(), []int{10}, "test"))
+}
+
+func TestSubscriberClosesRemoteEventsAndStopsOnCancellation(t *testing.T) {
+	resetRegistryForTest(t)
+
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	previousEnabled := common.RedisEnabled
+	previousRDB := common.RDB
+	common.RedisEnabled = true
+	common.RDB = client
+	subscriberOnce = sync.Once{}
+	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
 		cancel()
-		<-done
+		require.NoError(t, client.Close())
+		common.RedisEnabled = previousEnabled
+		common.RDB = previousRDB
+		subscriberOnce = sync.Once{}
 	})
 
-	common.RedisEnabled, common.RDB = true, otherPublisher
-	require.NoError(t, PublishCloseChannels(ctx, []int{10}, "other database"))
-	otherEvent, err := otherPubsub.ReceiveMessage(ctx)
-	require.NoError(t, err)
-	var event closeEvent
-	require.NoError(t, common.Unmarshal([]byte(otherEvent.Payload), &event))
-	assert.Equal(t, []int{10}, event.ChannelIDs)
-	assert.Equal(t, "other database", event.Reason)
-	// The old global topic must not affect a namespaced receiver either.
-	require.NoError(t, localPublisher.Publish(ctx, redisChannel, otherEvent.Payload).Err())
+	closed := make(chan string, 1)
+	Register(30, KindResponses, func(reason string) { closed <- reason })
+	StartSubscriber(ctx)
+	require.Eventually(t, func() bool {
+		return server.PubSubNumSub(channelCloseTopic(client.Options().DB))[channelCloseTopic(client.Options().DB)] == 1
+	}, time.Second, 10*time.Millisecond)
 
-	common.RDB = localPublisher
-	require.NoError(t, PublishCloseChannels(ctx, []int{20}, "same database"))
+	sameOriginPayload, err := common.Marshal(closeEvent{
+		ChannelIDs: []int{30},
+		Reason:     "same origin",
+		Origin:     getOriginID(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, client.Publish(context.Background(), channelCloseTopic(client.Options().DB), sameOriginPayload).Err())
 	select {
-	case channelID := <-closed:
-		assert.Equal(t, 20, channelID, "only the same-database broadcast may close a local connection")
-	case <-ctx.Done():
-		t.Fatal("same-database broadcast did not close its connection")
+	case reason := <-closed:
+		t.Fatalf("same-origin event unexpectedly closed connection: %s", reason)
+	case <-time.After(100 * time.Millisecond):
 	}
-	// Redis processes the preceding publications before this successful one,
-	// so the retained registration proves isolation without sleeps or polling.
-	assert.Equal(t, 1, CloseChannel(10, "test cleanup"))
+
+	remotePayload, err := common.Marshal(closeEvent{
+		ChannelIDs: []int{30},
+		Reason:     "remote disable",
+		Origin:     "remote-node",
+	})
+	require.NoError(t, err)
+	require.NoError(t, client.Publish(context.Background(), channelCloseTopic(client.Options().DB), remotePayload).Err())
+	select {
+	case reason := <-closed:
+		assert.Equal(t, "remote disable", reason)
+	case <-time.After(time.Second):
+		t.Fatal("remote close event was not delivered")
+	}
+
+	cancel()
+	require.Eventually(t, func() bool {
+		return server.PubSubNumSub(channelCloseTopic(client.Options().DB))[channelCloseTopic(client.Options().DB)] == 0
+	}, time.Second, 10*time.Millisecond)
 }

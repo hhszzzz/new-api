@@ -15,12 +15,14 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -29,7 +31,7 @@ import (
 
 func TestAdaptorUsesExactRouteAndQueryAuth(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/messages",
@@ -87,7 +89,7 @@ func TestAdaptorMasksDialedHostsInDialFailure(t *testing.T) {
 		{name: "channel proxy host", proxy: "http://egress.private.invalid:8080", hidden: "egress.private.invalid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+			info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 				Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/realtime", UpstreamPath: "http://localhost:" + upstreamURL.Port() + "/v1/realtime", Converter: relayconvert.ConverterNone}},
 			})
 			info.RelayMode = relayconstant.RelayModeRealtime
@@ -99,7 +101,7 @@ func TestAdaptorMasksDialedHostsInDialFailure(t *testing.T) {
 
 			_, err := (&Adaptor{}).DoRequest(c, info, nil)
 
-			var apiErr *types.NewAPIError
+			var apiErr *hosttypes.NewAPIError
 			require.ErrorAs(t, err, &apiErr)
 			require.Contains(t, apiErr.Error(), tc.hidden)
 			message := apiErr.ToOpenAIError(common.UpstreamAddresses(c)...).Message
@@ -112,7 +114,7 @@ func TestAdaptorMasksDialedHostsInDialFailure(t *testing.T) {
 
 func TestAdaptorJoinsUpstreamPathWithChannelBaseURL(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -142,7 +144,7 @@ func TestAdaptorJoinsUpstreamPathWithChannelBaseURL(t *testing.T) {
 
 func TestAdaptorReturnsErrorWhenUpstreamPathNeedsMissingBaseURL(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -160,7 +162,7 @@ func TestAdaptorReturnsErrorWhenUpstreamPathNeedsMissingBaseURL(t *testing.T) {
 
 func TestAdaptorSetupRequestHeaderUsesDefaultBearerAuth(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -178,7 +180,7 @@ func TestAdaptorSetupRequestHeaderUsesDefaultBearerAuth(t *testing.T) {
 
 func TestAdaptorSetupRequestHeaderUsesConfiguredHeaderAuth(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -202,7 +204,7 @@ func TestAdaptorSetupRequestHeaderUsesConfiguredHeaderAuth(t *testing.T) {
 
 func TestAdaptorSetupRequestHeaderAddsClaudeDefaultHeaders(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/messages",
@@ -227,7 +229,7 @@ func TestAdaptorSetupRequestHeaderAddsClaudeDefaultHeaders(t *testing.T) {
 
 func TestAdaptorReturnsErrorWhenNoRouteMatchesPath(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/messages",
@@ -245,7 +247,7 @@ func TestAdaptorReturnsErrorWhenNoRouteMatchesPath(t *testing.T) {
 
 func TestAdaptorReplacesModelPlaceholderInRouteURL(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -273,7 +275,7 @@ func TestAdaptorReplacesModelPlaceholderInRouteURL(t *testing.T) {
 
 func TestAdaptorSwitchesGeminiGenerateContentURLForStream(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -322,7 +324,7 @@ func TestAdaptorMatchesGeminiIncomingPathTemplate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			adaptor := &Adaptor{}
-			info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+			info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 				Routes: []dto.AdvancedCustomRoute{
 					{
 						IncomingPath: "/v1beta/models/{model}:generateContent",
@@ -345,7 +347,7 @@ func TestAdaptorMatchesGeminiIncomingPathTemplate(t *testing.T) {
 
 func TestAdaptorBuildModelListRequestUsesConfiguredRouteAuth(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/models",
@@ -374,7 +376,7 @@ func TestAdaptorBuildModelListRequestUsesConfiguredRouteAuth(t *testing.T) {
 
 func TestAdaptorBuildModelListRequestUsesConfiguredQueryAuth(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/models",
@@ -422,7 +424,7 @@ func TestAdaptorBuildModelListRequestDefaultAndNoAuth(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+			info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 				Routes: []dto.AdvancedCustomRoute{
 					{
 						IncomingPath: dto.AdvancedCustomModelListPath,
@@ -443,7 +445,7 @@ func TestAdaptorBuildModelListRequestDefaultAndNoAuth(t *testing.T) {
 
 func TestAdaptorBuildModelListRequestDoesNotReuseRelayRoute(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -467,7 +469,7 @@ func TestAdaptorBuildModelListRequestDoesNotReuseRelayRoute(t *testing.T) {
 }
 
 func TestAdaptorBuildModelListRequestRequiresConfiguredRoute(t *testing.T) {
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -482,7 +484,7 @@ func TestAdaptorBuildModelListRequestRequiresConfiguredRoute(t *testing.T) {
 }
 
 func TestAdaptorBuildBalanceRequestUsesConfiguredRoute(t *testing.T) {
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: dto.AdvancedCustomModelListPath,
@@ -512,7 +514,7 @@ func TestAdaptorBuildBalanceRequestUsesConfiguredRoute(t *testing.T) {
 }
 
 func TestAdaptorBuildBalanceRequestRequiresConfiguredRoute(t *testing.T) {
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{{
 			IncomingPath: dto.AdvancedCustomModelListPath,
 			UpstreamPath: "/provider/models",
@@ -526,7 +528,7 @@ func TestAdaptorBuildBalanceRequestRequiresConfiguredRoute(t *testing.T) {
 
 func TestAdaptorConvertsResponsesRequestToOpenAIChatUpstream(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/responses",
@@ -585,7 +587,7 @@ func TestAdaptorSelectsDuplicateResponsesRoutesByModel(t *testing.T) {
 	}
 
 	chatAdaptor := &Adaptor{}
-	chatInfo := advancedCustomRelayInfo(config)
+	chatInfo := advancedCustomRelayInfo(t, config)
 	chatInfo.RelayFormat = types.RelayFormatOpenAIResponses
 	chatInfo.RelayMode = relayconstant.RelayModeResponses
 	chatInfo.RequestURLPath = "/v1/responses"
@@ -600,7 +602,7 @@ func TestAdaptorSelectsDuplicateResponsesRoutesByModel(t *testing.T) {
 	require.True(t, ok)
 
 	geminiAdaptor := &Adaptor{}
-	geminiInfo := advancedCustomRelayInfo(config)
+	geminiInfo := advancedCustomRelayInfo(t, config)
 	geminiInfo.RelayFormat = types.RelayFormatOpenAIResponses
 	geminiInfo.RelayMode = relayconstant.RelayModeResponses
 	geminiInfo.RequestURLPath = "/v1/responses"
@@ -625,7 +627,7 @@ func TestAdaptorSelectsDuplicateResponsesRoutesByModel(t *testing.T) {
 
 func TestAdaptorResponsesToGeminiUsesResponsesBridge(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/responses",
@@ -688,7 +690,7 @@ func TestAdaptorResponsesToGeminiAddsThoughtSignatureForFunctionCallHistory(t *t
 	})
 
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/responses",
@@ -762,7 +764,7 @@ func TestAdaptorResponsesToClaudeMessages(t *testing.T) {
 		},
 	}
 	responsesInfo := func(stream bool) *relaycommon.RelayInfo {
-		info := advancedCustomRelayInfo(config)
+		info := advancedCustomRelayInfo(t, config)
 		info.RelayFormat = types.RelayFormatOpenAIResponses
 		info.RelayMode = relayconstant.RelayModeResponses
 		info.RequestURLPath = "/v1/responses"
@@ -843,7 +845,7 @@ func TestAdaptorResponsesToClaudeMessages(t *testing.T) {
 
 func TestAdaptorConvertsOpenAIChatRequestToResponsesUpstream(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -870,7 +872,7 @@ func TestAdaptorConvertsOpenAIChatRequestToResponsesUpstream(t *testing.T) {
 
 func TestAdaptorConvertsOpenAIChatRequestToClaudeUpstream(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -898,7 +900,7 @@ func TestAdaptorConvertsOpenAIChatRequestToClaudeUpstream(t *testing.T) {
 
 func TestAdaptorConvertsOpenAIChatRequestToGeminiUpstream(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/chat/completions",
@@ -926,7 +928,7 @@ func TestAdaptorConvertsOpenAIChatRequestToGeminiUpstream(t *testing.T) {
 
 func TestAdaptorConvertsClaudeRequestToOpenAIChatUpstream(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1/messages",
@@ -956,7 +958,7 @@ func TestAdaptorConvertsClaudeRequestToOpenAIChatUpstream(t *testing.T) {
 
 func TestAdaptorConvertsGeminiRequestToOpenAIChatUpstream(t *testing.T) {
 	adaptor := &Adaptor{}
-	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
+	info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{
 		Routes: []dto.AdvancedCustomRoute{
 			{
 				IncomingPath: "/v1beta/models/{model}:generateContent",
@@ -1103,7 +1105,7 @@ func TestAdaptorCrossProtocolChatUpstreamRequestsStreamUsage(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			adaptor := &Adaptor{}
-			info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{tt.route}})
+			info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{tt.route}})
 			info.RelayFormat = tt.relayFormat
 			info.RelayMode = tt.relayMode
 			info.RequestURLPath = tt.requestPath
@@ -1181,7 +1183,7 @@ func TestAdaptorConvertsClaudeAndGeminiRequestsToResponsesUpstream(t *testing.T)
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s stream=%v", tt.name, stream), func(t *testing.T) {
 				adaptor := &Adaptor{}
-				info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{tt.route}})
+				info := advancedCustomRelayInfo(t, &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{tt.route}})
 				info.RelayFormat = tt.relayFormat
 				info.RequestURLPath = tt.requestPath
 				info.IsStream = stream
@@ -1218,7 +1220,12 @@ func TestAdaptorConvertsClaudeAndGeminiRequestsToResponsesUpstream(t *testing.T)
 	}
 }
 
-func advancedCustomRelayInfo(config *dto.AdvancedCustomConfig) *relaycommon.RelayInfo {
+func advancedCustomRelayInfo(t *testing.T, config *dto.AdvancedCustomConfig) *relaycommon.RelayInfo {
+	t.Helper()
+	rawConfig, err := common.Marshal(config)
+	require.NoError(t, err)
+	var hostConfig hostdto.AdvancedCustomConfig
+	require.NoError(t, common.Unmarshal(rawConfig, &hostConfig))
 	return &relaycommon.RelayInfo{
 		RelayFormat:     types.RelayFormatOpenAI,
 		RelayMode:       relayconstant.RelayModeChatCompletions,
@@ -1229,8 +1236,8 @@ func advancedCustomRelayInfo(config *dto.AdvancedCustomConfig) *relaycommon.Rela
 			ChannelBaseUrl:    "https://fallback.example",
 			ChannelType:       constant.ChannelTypeAdvancedCustom,
 			UpstreamModelName: "gpt-test",
-			ChannelOtherSettings: dto.ChannelOtherSettings{
-				AdvancedCustom: config,
+			ChannelOtherSettings: hostdto.ChannelOtherSettings{
+				AdvancedCustom: &hostConfig,
 			},
 		},
 	}

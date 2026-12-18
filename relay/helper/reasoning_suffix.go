@@ -10,7 +10,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/setting/model_setting"
 	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/gin-gonic/gin"
 )
@@ -29,8 +28,7 @@ func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outb
 	if info == nil {
 		return nil
 	}
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled ||
-		info.ChannelMeta != nil && info.ChannelSetting.PassThroughBodyEnabled {
+	if info.ShouldPassThroughBody() {
 		return nil
 	}
 
@@ -57,6 +55,12 @@ func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outb
 	}
 
 	selected := originParsed
+	// The radar-chosen tier replaces whatever the client selected, including an
+	// explicit @effort:/@thinking: modifier. A channel-mapped model name carries
+	// the channel author's own tier and still wins below.
+	if decision := info.RadarAutoEffort; decision != nil && decision.Applied {
+		selected, diagnostics = overlayRadarAutoEffort(selected, decision, diagnostics)
+	}
 	if upstream != origin {
 		selected, diagnostics = overlayMappedModelModifiers(selected, upstreamParsed, diagnostics)
 	}
@@ -107,7 +111,8 @@ func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outb
 			diagnostics = append(diagnostics, modelModifierDiagnostic(
 				"model_modifier_overrode_request",
 				"temperature",
-				fmt.Sprintf("model temperature modifier overrides request temperature %v", current),
+				"model temperature modifier overrides request temperature {{value}}",
+				map[string]string{"value": fmt.Sprint(current)},
 			))
 		}
 	}
@@ -116,7 +121,8 @@ func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outb
 			diagnostics = append(diagnostics, modelModifierDiagnostic(
 				"model_modifier_overrode_request",
 				"topp",
-				fmt.Sprintf("model topp modifier overrides request top_p %v", current),
+				"model topp modifier overrides request top_p {{value}}",
+				map[string]string{"value": fmt.Sprint(current)},
 			))
 		}
 	}
@@ -180,6 +186,24 @@ func parseRequestModelName(name string, opts *convmeta.Options) (parsedModelModi
 		parsed.hasThinking = true
 	}
 	return parsed, nil
+}
+
+func overlayRadarAutoEffort(origin parsedModelModifiers, decision *relaycommon.RadarAutoEffortDecision, diagnostics []types.ConversionDiagnostic) (parsedModelModifiers, []types.ConversionDiagnostic) {
+	origin.hasThinking = true
+	origin.intent = radarEffortIntent(decision.To)
+	diagnostics = append(diagnostics, types.ConversionDiagnostic{
+		Code:     "radar_auto_effort_applied",
+		Path:     "model.radar_auto_effort",
+		Severity: types.ConversionDiagnosticWarning,
+	}.WithMessage(
+		`radar auto-effort replaced reasoning effort "{{from}}" with "{{to}}" (policy {{policy}})`,
+		map[string]string{
+			"from":   string(decision.From),
+			"to":     string(decision.To),
+			"policy": decision.Policy,
+		},
+	))
+	return origin, diagnostics
 }
 
 func overlayMappedModelModifiers(origin parsedModelModifiers, mapped parsedModelModifiers, diagnostics []types.ConversionDiagnostic) (parsedModelModifiers, []types.ConversionDiagnostic) {

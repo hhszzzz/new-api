@@ -16,7 +16,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,15 +36,20 @@ type batchPollingAdaptor struct {
 	taskPollingFetchAdaptor
 	batchCalls int
 	batchIDs   []string
+	batchKeys  map[string][]string
 	results    map[string]*BatchTaskResult
 }
 
 func (a *batchPollingAdaptor) FetchMode() string { return "batch" }
-func (a *batchPollingAdaptor) FetchBatchTasks(_ string, _ string, tasks []*model.Task, _ string) (*http.Response, error) {
+func (a *batchPollingAdaptor) FetchBatchTasks(_ string, key string, tasks []*model.Task, _ string) (*http.Response, error) {
 	a.batchCalls++
 	a.batchIDs = a.batchIDs[:0]
+	if a.batchKeys == nil {
+		a.batchKeys = make(map[string][]string)
+	}
 	for _, task := range tasks {
 		a.batchIDs = append(a.batchIDs, task.GetUpstreamTaskID())
+		a.batchKeys[key] = append(a.batchKeys[key], task.GetUpstreamTaskID())
 	}
 	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader([]byte(`{}`)))}, nil
 }
@@ -199,7 +203,7 @@ func seedTaskPollingChannel(t *testing.T, id int, disableSleep bool) {
 		Status: common.ChannelStatusEnabled,
 	}
 	if disableSleep {
-		ch.SetOtherSettings(dto.ChannelOtherSettings{DisableTaskPollingSleep: true})
+		ch.SetOtherSettings(taskdto.ChannelOtherSettings{DisableTaskPollingSleep: true})
 	}
 	require.NoError(t, model.DB.Create(ch).Error)
 }
@@ -254,13 +258,51 @@ func TestUpdateVideoTasksDefaultSleepWaitsBetweenTasks(t *testing.T) {
 	assert.Equal(t, 1, adaptor.fetchCount())
 }
 
+func TestBatchPollingKeepsTasksWithTheirSubmittingGatewayKey(t *testing.T) {
+	truncate(t)
+	const channelID = 113
+	baseURL := "https://gateway.example"
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Id: channelID, Type: constant.ChannelTypeNewAPI, Name: "gateway",
+		Key: "current-key", Status: common.ChannelStatusEnabled, BaseURL: &baseURL,
+	}).Error)
+	tasks := make(map[string]*model.Task)
+	var taskIDs []string
+	for _, tc := range []struct{ id, key string }{
+		{"a1", "submit-key-a"}, {"a2", "submit-key-a"},
+		{"b", "submit-key-b"}, {"legacy", ""},
+	} {
+		task := seedPollingTask(t, channelID, "public-"+tc.id, "upstream-"+tc.id)
+		task.PrivateData.Key = tc.key
+		require.NoError(t, model.DB.Model(task).Update("private_data", task.PrivateData).Error)
+		var persisted model.Task
+		require.NoError(t, model.DB.First(&persisted, task.ID).Error)
+		tasks[persisted.GetUpstreamTaskID()] = &persisted
+		taskIDs = append(taskIDs, persisted.GetUpstreamTaskID())
+	}
+	adaptor := &batchPollingAdaptor{}
+	require.NoError(t, UpdateBatchTasks(context.Background(), adaptor, map[int][]string{channelID: taskIDs}, tasks))
+	assert.Equal(t, 3, adaptor.batchCalls)
+	assert.Equal(t, map[string][]string{
+		"submit-key-a": {"upstream-a1", "upstream-a2"},
+		"submit-key-b": {"upstream-b"},
+		"current-key":  {"upstream-legacy"},
+	}, adaptor.batchKeys)
+	for _, task := range tasks {
+		var persisted model.Task
+		require.NoError(t, model.DB.First(&persisted, task.ID).Error)
+		assert.EqualValues(t, model.TaskStatusInProgress, persisted.Status)
+		assert.Equal(t, task.PrivateData.Key, persisted.PrivateData.Key)
+	}
+}
+
 func TestPollingPassesExecutingChannelTypeToAdaptor(t *testing.T) {
 	truncate(t)
 	const channelID = 112
 	baseURL := "https://gateway.example"
 	gateway := &model.Channel{Id: channelID, Type: constant.ChannelTypeNewAPI, Name: "gateway", Key: "sk-gateway", Status: common.ChannelStatusEnabled, BaseURL: &baseURL}
 	gateway.HeaderOverride = common.GetPointer(`{"X-API-Key":"{api_key}"}`)
-	gateway.SetOtherSettings(dto.ChannelOtherSettings{DisableTaskPollingSleep: true})
+	gateway.SetOtherSettings(taskdto.ChannelOtherSettings{DisableTaskPollingSleep: true})
 	require.NoError(t, model.DB.Create(gateway).Error)
 	task := seedPollingTask(t, channelID, "task_gateway", "upstream_gateway")
 	taskChannels := map[int][]string{channelID: {task.GetUpstreamTaskID()}}
@@ -563,10 +605,13 @@ func TestUpdateVideoTasksSlowChannelDoesNotBlockOtherChannels(t *testing.T) {
 	slowTask := seedPollingTask(t, slowChannelID, "task_public_slow", "upstream_slow_1")
 	fastFirst := seedPollingTask(t, fastChannelID, "task_public_fast_1", "upstream_fast_parallel_1")
 	fastSecond := seedPollingTask(t, fastChannelID, "task_public_fast_2", "upstream_fast_parallel_2")
+	slowUpstreamTaskID := slowTask.GetUpstreamTaskID()
+	fastFirstUpstreamTaskID := fastFirst.GetUpstreamTaskID()
+	fastSecondUpstreamTaskID := fastSecond.GetUpstreamTaskID()
 
 	adaptor := &taskPollingFetchAdaptor{
 		fetched:      make(chan string, 4),
-		blockTaskID:  slowTask.GetUpstreamTaskID(),
+		blockTaskID:  slowUpstreamTaskID,
 		blockStarted: make(chan struct{}),
 		releaseBlock: make(chan struct{}),
 	}
@@ -585,16 +630,16 @@ func TestUpdateVideoTasksSlowChannelDoesNotBlockOtherChannels(t *testing.T) {
 	gopool.Go(func() {
 		errCh <- UpdateVideoTasks(context.Background(), constant.TaskPlatform("kling"), map[int][]string{
 			slowChannelID: {
-				slowTask.GetUpstreamTaskID(),
+				slowUpstreamTaskID,
 			},
 			fastChannelID: {
-				fastFirst.GetUpstreamTaskID(),
-				fastSecond.GetUpstreamTaskID(),
+				fastFirstUpstreamTaskID,
+				fastSecondUpstreamTaskID,
 			},
 		}, map[string]*model.Task{
-			slowTask.GetUpstreamTaskID():   slowTask,
-			fastFirst.GetUpstreamTaskID():  fastFirst,
-			fastSecond.GetUpstreamTaskID(): fastSecond,
+			slowUpstreamTaskID:       slowTask,
+			fastFirstUpstreamTaskID:  fastFirst,
+			fastSecondUpstreamTaskID: fastSecond,
 		})
 	})
 
@@ -607,16 +652,16 @@ func TestUpdateVideoTasksSlowChannelDoesNotBlockOtherChannels(t *testing.T) {
 	require.Eventually(t, func() bool {
 		fetchedTaskIDs := adaptor.fetchedTaskIDs()
 		return len(fetchedTaskIDs) == 2 &&
-			fetchedTaskIDs[0] == fastFirst.GetUpstreamTaskID() &&
-			fetchedTaskIDs[1] == fastSecond.GetUpstreamTaskID()
+			fetchedTaskIDs[0] == fastFirstUpstreamTaskID &&
+			fetchedTaskIDs[1] == fastSecondUpstreamTaskID
 	}, 500*time.Millisecond, 10*time.Millisecond)
 
 	releaseBlockedTask()
 	require.NoError(t, <-errCh)
 	assert.ElementsMatch(t, []string{
-		slowTask.GetUpstreamTaskID(),
-		fastFirst.GetUpstreamTaskID(),
-		fastSecond.GetUpstreamTaskID(),
+		slowUpstreamTaskID,
+		fastFirstUpstreamTaskID,
+		fastSecondUpstreamTaskID,
 	}, adaptor.fetchedTaskIDs())
 }
 
@@ -706,10 +751,10 @@ func TestUpdateSunoTasksStalePollsRefundExactlyOnce(t *testing.T) {
 
 	require.NoError(t, updateBatchTasks(context.Background(), adaptor, channelID, []string{upstreamTaskID}, map[string]*model.Task{
 		upstreamTaskID: &firstPollTask,
-	}))
+	}, ""))
 	require.NoError(t, updateBatchTasks(context.Background(), adaptor, channelID, []string{upstreamTaskID}, map[string]*model.Task{
 		upstreamTaskID: &staleSecondPollTask,
-	}))
+	}, ""))
 
 	var reloaded model.Task
 	require.NoError(t, model.DB.First(&reloaded, task.ID).Error)
@@ -1226,4 +1271,73 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 	sweepTimedOutTasks(context.Background())
 	sweepTimedOutTasks(context.Background())
 	assert.Equal(t, []string{"report_once:SUCCESS", "fails:FAILURE", "times_out:FAILURE"}, reported)
+}
+
+func TestFailTasksWithoutChannelUsesCASAndSettlesBeforeReporting(t *testing.T) {
+	truncate(t)
+	const userID, tokenID, reservedQuota = 521, 521, 1_000
+	seedUser(t, userID, 9_000)
+	seedToken(t, tokenID, userID, "sk-channel-missing-report", 6_000)
+	task := makeTask(userID, 0, reservedQuota, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "channel_missing"
+	task.PrivateData.RequestPlugins = &model.TaskRequestPlugins{Instances: []string{"report"}}
+	require.NoError(t, model.DB.Create(task).Error)
+	stale := new(model.Task)
+	require.NoError(t, model.DB.First(stale, task.ID).Error)
+
+	var reports int
+	reportedQuota := -1
+	previous := ReportTaskFunc
+	ReportTaskFunc = func(reported *model.Task) {
+		reports++
+		reportedQuota = reported.Quota
+		assert.Equal(t, string(model.TaskStatusFailure), string(reported.Status))
+		assert.NotZero(t, reported.FinishTime)
+	}
+	t.Cleanup(func() { ReportTaskFunc = previous })
+
+	const reason = "channel unavailable"
+	require.NoError(t, failTasksWithoutChannel(t.Context(), []*model.Task{task}, reason))
+	require.Equal(t, 1, reports)
+	assert.Zero(t, reportedQuota, "the report runs after a successful refund")
+	assert.Equal(t, 10_000, getUserQuota(t, userID))
+	assert.Equal(t, 7_000, getTokenRemainQuota(t, tokenID))
+
+	// A second poller holding the pre-failure row loses its status CAS and
+	// cannot refund or report the same task again.
+	require.NoError(t, failTasksWithoutChannel(t.Context(), []*model.Task{stale}, reason))
+	assert.Equal(t, 1, reports)
+	assert.Equal(t, int64(1), countLogs(t))
+	var persisted model.Task
+	require.NoError(t, model.DB.First(&persisted, task.ID).Error)
+	assert.EqualValues(t, model.TaskStatusFailure, persisted.Status)
+	assert.Equal(t, reason, persisted.FailReason)
+	assert.Zero(t, persisted.Quota)
+}
+
+func TestFailTasksWithoutChannelDoesNotRefundLegacyTask(t *testing.T) {
+	truncate(t)
+	const userID, initialQuota, taskQuota = 522, 9_000, 700
+	seedUser(t, userID, initialQuota)
+	task := makeTask(userID, 0, taskQuota, 0, BillingSourceWallet, 0)
+	task.TaskID = "legacy_channel_missing"
+	task.SubmitTime = model.TaskRefundLegacyCutoff - 1
+	require.NoError(t, model.DB.Create(task).Error)
+
+	previous := ReportTaskFunc
+	ReportTaskFunc = func(reported *model.Task) {
+		assert.Equal(t, model.TaskStatusFailure, reported.Status)
+		assert.Zero(t, reported.Quota, "clear the stored amount so a later retry cannot refund it")
+	}
+	t.Cleanup(func() { ReportTaskFunc = previous })
+
+	require.NoError(t, failTasksWithoutChannel(t.Context(), []*model.Task{task}, "channel unavailable"))
+
+	var persisted model.Task
+	require.NoError(t, model.DB.First(&persisted, task.ID).Error)
+	assert.EqualValues(t, model.TaskStatusFailure, persisted.Status)
+	assert.Zero(t, persisted.Quota)
+	assert.Contains(t, persisted.FailReason, "without an automatic refund")
+	assert.Equal(t, initialQuota, getUserQuota(t, userID))
+	assert.Zero(t, countLogs(t))
 }

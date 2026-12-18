@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -15,26 +17,96 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/group_rate_limit_setting"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
-const oauthAuthFlowTTL = 10 * time.Minute
+const (
+	oauthAuthFlowTTL          = 10 * time.Minute
+	oauthBrowserFlowCookie    = "__Host-newapi_oauth_flow"
+	maxRegistrationCodeLength = 128
+)
 
 type oauthStateRequest struct {
-	Provider string          `json:"provider"`
-	Intent   string          `json:"intent"`
-	Aff      string          `json:"aff,omitempty"`
-	Scope    string          `json:"scope,omitempty"`
-	Context  json.RawMessage `json:"context,omitempty"`
+	Provider         string          `json:"provider"`
+	Intent           string          `json:"intent"`
+	Aff              string          `json:"aff,omitempty"`
+	RegistrationCode string          `json:"registration_code,omitempty"`
+	Scope            string          `json:"scope,omitempty"`
+	Context          json.RawMessage `json:"context,omitempty"`
 }
 
 type oauthFlowPayload struct {
-	AffiliateCode   string                         `json:"affiliate_code,omitempty"`
-	Verification    *service.OAuthVerificationFlow `json:"verification,omitempty"`
-	Telegram        *oauth.TelegramOAuthFlow       `json:"telegram,omitempty"`
-	SessionIdentity *service.AuthIdentity          `json:"session_identity,omitempty"`
-	Authorization   *model.AuthFlowAuthorization   `json:"authorization,omitempty"`
+	AffiliateCode          string                         `json:"affiliate_code,omitempty"`
+	RegistrationCodeDigest string                         `json:"registration_code_digest,omitempty"`
+	Verification           *service.OAuthVerificationFlow `json:"verification,omitempty"`
+	Telegram               *oauth.TelegramOAuthFlow       `json:"telegram,omitempty"`
+	SessionIdentity        *service.AuthIdentity          `json:"session_identity,omitempty"`
+	Authorization          *model.AuthFlowAuthorization   `json:"authorization,omitempty"`
+}
+
+// ensureOAuthBrowserFlowCookie gives anonymous login and registration flows a
+// browser binding that survives the provider's top-level OAuth redirect. The
+// __Host- prefix, Secure, and Path=/ prevent sibling hosts from planting a
+// matching cookie in browsers that enforce the prefix rules.
+func ensureOAuthBrowserFlowCookie(c *gin.Context) (string, error) {
+	cookies := make([]*http.Cookie, 0, 1)
+	for _, cookie := range c.Request.Cookies() {
+		if cookie.Name == oauthBrowserFlowCookie {
+			cookies = append(cookies, cookie)
+		}
+	}
+	if len(cookies) > 1 {
+		return "", model.ErrAuthFlowInvalid
+	}
+	value := ""
+	if len(cookies) == 1 {
+		decoded, err := base64.RawURLEncoding.DecodeString(cookies[0].Value)
+		if err == nil && len(decoded) == model.AuthFlowTokenBytes {
+			value = cookies[0].Value
+		}
+	}
+	if value == "" {
+		random := make([]byte, model.AuthFlowTokenBytes)
+		if _, err := rand.Read(random); err != nil {
+			return "", err
+		}
+		value = base64.RawURLEncoding.EncodeToString(random)
+	}
+	expiresAt := time.Now().Add(oauthAuthFlowTTL)
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oauthBrowserFlowCookie,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   int(oauthAuthFlowTTL / time.Second),
+		Expires:  expiresAt,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	return value, nil
+}
+
+func readOAuthBrowserFlowCookie(c *gin.Context) (string, bool) {
+	cookies := make([]*http.Cookie, 0, 1)
+	for _, cookie := range c.Request.Cookies() {
+		if cookie.Name == oauthBrowserFlowCookie {
+			cookies = append(cookies, cookie)
+		}
+	}
+	if len(cookies) != 1 {
+		return "", false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(cookies[0].Value)
+	if err != nil || len(decoded) != model.AuthFlowTokenBytes {
+		return "", false
+	}
+	return cookies[0].Value, true
+}
+
+func oauthBrowserFlowSessionID(cookieValue string) string {
+	return common.GenerateHMACWithKey([]byte(common.SessionSecret), "oauth-browser-flow-v1:"+cookieValue)
 }
 
 // providerParams returns the params of messages that name the OAuth provider.
@@ -52,10 +124,12 @@ func GenerateOAuthCode(c *gin.Context) {
 	request.Provider = strings.TrimSpace(request.Provider)
 	request.Intent = strings.TrimSpace(request.Intent)
 	request.Aff = strings.TrimSpace(request.Aff)
+	request.RegistrationCode = strings.TrimSpace(request.RegistrationCode)
 	if oauth.GetProvider(request.Provider) == nil ||
-		(request.Intent != model.AuthFlowIntentLogin && request.Intent != model.AuthFlowIntentBind && request.Intent != model.AuthFlowIntentVerify) ||
+		(request.Intent != model.AuthFlowIntentLogin && request.Intent != model.AuthFlowIntentRegister && request.Intent != model.AuthFlowIntentBind && request.Intent != model.AuthFlowIntentVerify) ||
 		len(request.Aff) > 32 ||
-		(request.Intent != model.AuthFlowIntentLogin && request.Aff != "") ||
+		(request.Intent != model.AuthFlowIntentLogin && request.Intent != model.AuthFlowIntentRegister && request.Aff != "") ||
+		(request.Intent != model.AuthFlowIntentRegister && request.RegistrationCode != "") || len(request.RegistrationCode) > maxRegistrationCodeLength ||
 		(request.Intent != model.AuthFlowIntentVerify && (request.Scope != "" || len(request.Context) != 0)) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
@@ -63,6 +137,9 @@ func GenerateOAuthCode(c *gin.Context) {
 	userID := 0
 	sessionID := ""
 	flowPayload := oauthFlowPayload{AffiliateCode: request.Aff}
+	if request.RegistrationCode != "" {
+		flowPayload.RegistrationCodeDigest = model.RedemptionCodeDigest(request.RegistrationCode)
+	}
 	bindingStarted := false
 	if request.Provider == "telegram" {
 		telegramFlow, err := oauth.NewTelegramOAuthFlow()
@@ -75,7 +152,7 @@ func GenerateOAuthCode(c *gin.Context) {
 	if request.Intent == model.AuthFlowIntentBind || request.Intent == model.AuthFlowIntentVerify {
 		identity, ok := middleware.GetSessionAuthIdentity(c)
 		if !ok {
-			writeAccountStatusError(c, http.StatusUnauthorized, "Sign in to bind an account")
+			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgOAuthBindRequiresLogin)})
 			return
 		}
 		userID = identity.UserID
@@ -110,6 +187,13 @@ func GenerateOAuthCode(c *gin.Context) {
 			}
 			flowPayload.Verification = verification
 		}
+	} else {
+		cookieValue, err := ensureOAuthBrowserFlowCookie(c)
+		if err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+		sessionID = oauthBrowserFlowSessionID(cookieValue)
 	}
 	payload, err := common.Marshal(flowPayload)
 	if err != nil {
@@ -161,11 +245,21 @@ func HandleOAuth(c *gin.Context) {
 		writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
 		return
 	}
+	if pendingFlow.Intent == model.AuthFlowIntentLogin || pendingFlow.Intent == model.AuthFlowIntentRegister {
+		cookieValue, ok := readOAuthBrowserFlowCookie(c)
+		if !ok || pendingFlow.SessionId == "" || pendingFlow.SessionId != oauthBrowserFlowSessionID(cookieValue) {
+			writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
+			return
+		}
+	}
 
 	consumeMatch := model.AuthFlowMatch{
 		Purpose:  model.AuthFlowPurposeOAuth,
 		Provider: providerName,
 		Intent:   pendingFlow.Intent,
+	}
+	if pendingFlow.Intent == model.AuthFlowIntentLogin || pendingFlow.Intent == model.AuthFlowIntentRegister {
+		consumeMatch.SessionId = pendingFlow.SessionId
 	}
 	bindSucceeded, notificationFailed := false, false
 	if pendingFlow.Intent == model.AuthFlowIntentBind {
@@ -198,7 +292,7 @@ func HandleOAuth(c *gin.Context) {
 				return
 			}
 		}
-	} else if pendingFlow.Intent != model.AuthFlowIntentLogin {
+	} else if pendingFlow.Intent != model.AuthFlowIntentLogin && pendingFlow.Intent != model.AuthFlowIntentRegister {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
@@ -214,7 +308,7 @@ func HandleOAuth(c *gin.Context) {
 			writeSecurityOperationError(c, model.ErrAuthFlowInvalid)
 			return
 		}
-		if pendingFlow.Intent != model.AuthFlowIntentLogin {
+		if pendingFlow.Intent == model.AuthFlowIntentBind || pendingFlow.Intent == model.AuthFlowIntentVerify {
 			identity, _ := middleware.GetSessionAuthIdentity(c)
 			if telegramPayload.SessionIdentity == nil || *telegramPayload.SessionIdentity != identity {
 				writeSecurityOperationError(c, model.ErrAuthFlowInvalid)
@@ -282,7 +376,7 @@ func HandleOAuth(c *gin.Context) {
 	}
 
 	switch flow.Intent {
-	case model.AuthFlowIntentLogin:
+	case model.AuthFlowIntentLogin, model.AuthFlowIntentRegister:
 		handleOAuthLogin(c, provider, oauthUser, token, flow)
 	case model.AuthFlowIntentVerify:
 		handleOAuthVerification(c, providerName, oauthUser, flow)
@@ -312,8 +406,17 @@ func handleOAuthLogin(c *gin.Context, provider oauth.Provider, oauthUser *oauth.
 		writeSecurityOperationError(c, err)
 		return
 	}
-	user, migration, err := findOrCreateOAuthUser(c, provider, oauthUser, token, payload.AffiliateCode)
+	user, migration, err := findOrCreateOAuthUser(c, provider, oauthUser, token, payload.AffiliateCode, payload.RegistrationCodeDigest)
 	if err != nil {
+		registrationCodesRequired := false
+		if rateLimitSettings := group_rate_limit_setting.GetSettingSnapshot(); rateLimitSettings != nil {
+			registrationCodesRequired = rateLimitSettings.RegistrationCodeRequired
+		}
+		_, emailTaken := err.(*OAuthEmailAlreadyTakenError)
+		if registrationCodesRequired && (emailTaken || errors.Is(err, model.ErrEmailAlreadyTaken)) {
+			common.ApiErrorT(c, "Registration failed, please try again")
+			return
+		}
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
 			common.ApiErrorT(c, "Email address is already in use")
 			return
@@ -328,6 +431,10 @@ func handleOAuthLogin(c *gin.Context, provider oauth.Provider, oauthUser *oauth.
 		case *OAuthLegacyBindingNotConfirmedError:
 			common.ApiErrorT(c, "This {{provider}} account cannot be linked to an existing account automatically, please sign in or register another way and then link {{provider}} in account settings", providerParams(provider.GetName()))
 		default:
+			if errors.Is(err, model.ErrRegistrationCodeInvalid) {
+				common.ApiErrorT(c, "Registration failed, please try again")
+				return
+			}
 			writeSecurityOperationError(c, err)
 		}
 		return
@@ -396,7 +503,11 @@ func handleOAuthBind(c *gin.Context, providerName string, provider oauth.Provide
 // findOrCreateOAuthUser finds the existing user or creates a new one. For a
 // legacy GitHub binding that still waits for the login verification, it also
 // returns the rewrite to carry into the challenge.
-func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *oauth.OAuthUser, token *oauth.OAuthToken, affiliateCode string) (*model.User, *service.LegacyGitHubMigration, error) {
+func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *oauth.OAuthUser, token *oauth.OAuthToken, affiliateCode string, registrationCodeDigests ...string) (*model.User, *service.LegacyGitHubMigration, error) {
+	registrationCodeDigest := ""
+	if len(registrationCodeDigests) > 0 {
+		registrationCodeDigest = registrationCodeDigests[0]
+	}
 	user := &model.User{}
 	if provider.ProviderUserIDColumn() == "telegram_id" {
 		err := provider.FillUserByProviderID(user, oauthUser.ProviderUserID)
@@ -479,15 +590,22 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 	if !common.RegisterEnabled {
 		return nil, nil, &OAuthRegistrationDisabledError{}
 	}
+	registrationCodesRequired := false
+	if rateLimitSettings := group_rate_limit_setting.GetSettingSnapshot(); rateLimitSettings != nil {
+		registrationCodesRequired = rateLimitSettings.RegistrationCodeRequired
+	}
+	registrationEmailTaken := false
 
 	// Set up new user
 	user.Username = provider.GetProviderPrefix() + strconv.Itoa(model.GetMaxUserId()+1)
 
 	if oauthUser.Username != "" {
-		if exists, err := model.CheckUserExistOrDeleted(oauthUser.Username, ""); err == nil && !exists {
-			// 防止索引退化
-			if len(oauthUser.Username) <= model.UserNameMaxLength {
-				user.Username = oauthUser.Username
+		if !registrationCodesRequired {
+			if exists, err := model.CheckUserExistOrDeleted(oauthUser.Username, ""); err == nil && !exists {
+				// 防止索引退化
+				if len(oauthUser.Username) <= model.UserNameMaxLength {
+					user.Username = oauthUser.Username
+				}
 			}
 		}
 	}
@@ -503,9 +621,23 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 		user.Email = model.NormalizeEmail(oauthUser.Email)
 		if err := model.EnsureEmailAvailable(user.Email, 0); err != nil {
 			if errors.Is(err, model.ErrEmailAlreadyTaken) {
-				return nil, nil, &OAuthEmailAlreadyTakenError{}
+				if registrationCodesRequired {
+					registrationEmailTaken = true
+				} else {
+					return nil, nil, &OAuthEmailAlreadyTakenError{}
+				}
+			} else {
+				return nil, nil, err
 			}
+		}
+	}
+	if registrationCodesRequired {
+		registrationCodeUsable, err := model.IsRegistrationCodeUsable(registrationCodeDigest)
+		if err != nil {
 			return nil, nil, err
+		}
+		if registrationEmailTaken || !registrationCodeUsable {
+			return nil, nil, model.ErrRegistrationCodeInvalid
 		}
 	}
 	user.Role = common.RoleCommonUser
@@ -523,7 +655,11 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 		// Custom provider: create user and binding in a transaction
 		err := model.DB.Transaction(func(tx *gorm.DB) error {
 			// Create user
-			if err := user.InsertWithTx(tx, inviterId); err != nil {
+			if registrationCodesRequired {
+				if err := user.InsertWithRegistrationCodeTx(tx, registrationCodeDigest, inviterId); err != nil {
+					return err
+				}
+			} else if err := user.InsertWithTx(tx, inviterId); err != nil {
 				return err
 			}
 
@@ -549,7 +685,11 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 		// Built-in provider: create user and update provider ID in a transaction
 		err := model.DB.Transaction(func(tx *gorm.DB) error {
 			// Create user
-			if err := user.InsertWithTx(tx, inviterId); err != nil {
+			if registrationCodesRequired {
+				if err := user.InsertWithRegistrationCodeTx(tx, registrationCodeDigest, inviterId); err != nil {
+					return err
+				}
+			} else if err := user.InsertWithTx(tx, inviterId); err != nil {
 				return err
 			}
 
@@ -622,7 +762,11 @@ func handleOAuthError(c *gin.Context, err error) {
 	case *oauth.OAuthError:
 		common.ApiError(c, e.Message)
 	case *oauth.AccessDeniedError:
-		common.ApiErrorMsg(c, e.Message)
+		if e.Default {
+			common.ApiErrorI18n(c, i18n.MsgOAuthAccessDenied)
+		} else {
+			common.ApiErrorMsg(c, e.Message)
+		}
 	case *oauth.TrustLevelError:
 		common.ApiErrorT(c, "Linux DO trust level does not meet the minimum required by administrator")
 	default:

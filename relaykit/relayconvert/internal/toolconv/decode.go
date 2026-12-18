@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	sharedbridge "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/bridge"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
@@ -220,7 +221,7 @@ func extractOpenAIResponsesRequest(request any) (any, Set, error) {
 	set.Definitions = append(set.Definitions, additionalDefinitions...)
 	set.Diagnostics = append(set.Diagnostics, additionalDiagnostics...)
 	// Flattened namespace names can collide with other tools.
-	seenNames := make(map[string]struct{}, len(set.Definitions))
+	seenNames := make(map[string]Definition, len(set.Definitions))
 	seenNamespaces := make(map[string]struct{})
 	definitions := set.Definitions[:0]
 	for _, definition := range set.Definitions {
@@ -230,18 +231,25 @@ func extractOpenAIResponsesRequest(request any) (any, Set, error) {
 				fmt.Sprintf("tools in namespace %q are sent as functions named %q", definition.Namespace, convmeta.NamespacedToolName(definition.Namespace, "<name>"))))
 		}
 		name := definition.Name
-		_, duplicate := seenNames[name]
+		previous, duplicate := seenNames[name]
+		if name != "" && duplicate && previous.Namespace == definition.Namespace &&
+			previous.Kind == KindFunction && definition.Kind == KindFunction {
+			continue
+		}
 		if definition.Namespace != "" && name != "" && duplicate {
 			set.Diagnostics = append(set.Diagnostics, semanticLoss("tools", "namespaced_tool_dropped",
-				fmt.Sprintf("tool %q from namespace %q shares its flattened name with another tool and was omitted", name, definition.Namespace)))
+				fmt.Sprintf("tool %q from namespace %q conflicts after Chat name encoding as %q", name, definition.Namespace, name)))
 			continue
 		}
 		if name != "" {
-			seenNames[name] = struct{}{}
+			seenNames[name] = definition
 		}
 		definitions = append(definitions, definition)
 	}
 	set.Definitions = definitions
+	if set.Choice != nil && set.Choice.Mode == ChoiceNamed && !responsesChoiceIsDeclared(set.Choice, set.Definitions) {
+		return nil, Set{}, fmt.Errorf("Responses tool_choice references undeclared tool %q", set.Choice.Name)
+	}
 
 	clone := *source
 	clone.Tools = nil
@@ -278,7 +286,12 @@ func extractOpenAIResponsesAdditionalTools(input json.RawMessage) (json.RawMessa
 			Type  string            `json:"type"`
 			Tools []json.RawMessage `json:"tools"`
 		}
-		if err := kitutil.Unmarshal(rawItem, &item); err != nil || strings.TrimSpace(item.Type) != "additional_tools" {
+		if err := kitutil.Unmarshal(rawItem, &item); err != nil {
+			filtered = append(filtered, rawItem)
+			continue
+		}
+		itemType := strings.TrimSpace(item.Type)
+		if itemType != "additional_tools" && itemType != "tool_search_output" {
 			filtered = append(filtered, rawItem)
 			continue
 		}
@@ -289,11 +302,18 @@ func extractOpenAIResponsesAdditionalTools(input json.RawMessage) (json.RawMessa
 			}
 			definitions = append(definitions, decoded...)
 		}
-		diagnostics = append(diagnostics, presentationLoss(fmt.Sprintf("input[%d]", index), "additional_tools_flattened",
-			"additional_tools items are sent as top-level tools; their position in the input is not preserved"))
+		if itemType == "additional_tools" {
+			diagnostics = append(diagnostics, presentationLoss(fmt.Sprintf("input[%d]", index), "additional_tools_flattened",
+				"additional_tools items are sent as top-level tools; their position in the input is not preserved"))
+		} else {
+			filtered = append(filtered, rawItem)
+		}
+	}
+	if len(diagnostics) == 0 && len(definitions) == 0 {
+		return input, nil, nil, nil
 	}
 	if len(diagnostics) == 0 {
-		return input, nil, nil, nil
+		return input, definitions, nil, nil
 	}
 	encoded, err := kitutil.Marshal(filtered)
 	if err != nil {
@@ -306,11 +326,27 @@ func extractOpenAIResponsesAdditionalTools(input json.RawMessage) (json.RawMessa
 // tool expands into its member tools, each renamed with
 // convmeta.NamespacedToolName and described with the namespace description.
 func decodeOpenAIResponsesDefinitions(raw json.RawMessage) ([]Definition, error) {
+	if kitutil.GetJsonType(raw) == "string" {
+		var name string
+		if err := kitutil.Unmarshal(raw, &name); err != nil {
+			return nil, err
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, fmt.Errorf("custom tool name cannot be empty")
+		}
+		var err error
+		raw, err = kitutil.Marshal(map[string]any{"type": "custom", "name": name})
+		if err != nil {
+			return nil, err
+		}
+	}
 	var namespace struct {
-		Type        string           `json:"type"`
-		Name        string           `json:"name"`
-		Description string           `json:"description"`
-		Tools       []map[string]any `json:"tools"`
+		Type        string            `json:"type"`
+		Name        string            `json:"name"`
+		Description string            `json:"description"`
+		Tools       []json.RawMessage `json:"tools"`
+		Children    []json.RawMessage `json:"children"`
 	}
 	if err := kitutil.Unmarshal(raw, &namespace); err != nil || strings.TrimSpace(namespace.Type) != "namespace" {
 		definition, err := decodeOpenAIResponsesDefinition(raw)
@@ -323,8 +359,31 @@ func decodeOpenAIResponsesDefinitions(raw json.RawMessage) ([]Definition, error)
 	if namespaceName == "" {
 		return nil, fmt.Errorf("namespace tool requires name")
 	}
-	definitions := make([]Definition, 0, len(namespace.Tools))
-	for index, tool := range namespace.Tools {
+	children := namespace.Tools
+	if len(children) == 0 {
+		children = namespace.Children
+	}
+	if len(children) == 0 {
+		return nil, fmt.Errorf("namespace tool %q has no child tools", namespaceName)
+	}
+	definitions := make([]Definition, 0, len(children))
+	for index, rawTool := range children {
+		var tool map[string]any
+		if kitutil.GetJsonType(rawTool) == "string" {
+			var name string
+			if err := kitutil.Unmarshal(rawTool, &name); err != nil {
+				return nil, fmt.Errorf("namespace %q tools[%d]: %w", namespaceName, index, err)
+			}
+			tool = map[string]any{"type": "custom", "name": strings.TrimSpace(name)}
+			if strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("namespace %q tools[%d] custom tool name cannot be empty", namespaceName, index)
+			}
+		} else if err := kitutil.Unmarshal(rawTool, &tool); err != nil || tool == nil {
+			if err == nil {
+				err = fmt.Errorf("tool must be an object")
+			}
+			return nil, fmt.Errorf("namespace %q tools[%d]: %w", namespaceName, index, err)
+		}
 		name := strings.TrimSpace(kitutil.Interface2String(tool["name"]))
 		if name != "" {
 			tool["name"] = convmeta.NamespacedToolName(namespaceName, name)
@@ -351,6 +410,30 @@ func decodeOpenAIResponsesDefinitions(raw json.RawMessage) ([]Definition, error)
 		definitions = append(definitions, definition)
 	}
 	return definitions, nil
+}
+
+func responsesChoiceIsDeclared(choice *Choice, definitions []Definition) bool {
+	if choice == nil {
+		return true
+	}
+	for _, definition := range definitions {
+		name := definition.Name
+		kind := definition.Kind
+		if definition.Function != nil {
+			name = definition.Function.Name
+			kind = KindFunction
+		}
+		if definition.Identity != nil && definition.Identity.UpstreamName != "" {
+			name = definition.Identity.UpstreamName
+			if choice.Kind == KindFunction {
+				kind = KindFunction
+			}
+		}
+		if kind == choice.Kind && name == choice.Name {
+			return true
+		}
+	}
+	return false
 }
 
 func extractClaudeRequest(request any) (any, Set, error) {
@@ -454,17 +537,70 @@ func decodeOpenAIResponsesDefinition(raw json.RawMessage) (Definition, error) {
 	}
 	toolType := strings.TrimSpace(kitutil.Interface2String(tool["type"]))
 	if toolType == "function" {
+		function := tool
+		if nested, ok := tool["function"].(map[string]any); ok {
+			function = nested
+		}
+		name := strings.TrimSpace(kitutil.Interface2String(function["name"]))
+		if name == "" {
+			name = strings.TrimSpace(kitutil.Interface2String(tool["name"]))
+		}
+		description := kitutil.Interface2String(function["description"])
+		if strings.TrimSpace(description) == "" {
+			description = kitutil.Interface2String(tool["description"])
+		}
+		parameters := kitutil.ObjectMember(raw, "parameters")
+		if nested, ok := tool["function"].(map[string]any); ok {
+			if value, exists := nested["parameters"]; exists {
+				var err error
+				parameters, err = kitutil.Marshal(value)
+				if err != nil {
+					return Definition{}, err
+				}
+			}
+		}
+		strict := boolPointer(function, "strict")
+		if strict == nil {
+			strict = boolPointer(tool, "strict")
+		}
 		return Definition{
 			Kind:      KindFunction,
 			Execution: ExecutionClient,
-			Name:      strings.TrimSpace(kitutil.Interface2String(tool["name"])),
+			Name:      name,
 			Raw:       cloneRaw(raw),
 			Function: &Function{
-				Name:        strings.TrimSpace(kitutil.Interface2String(tool["name"])),
-				Description: kitutil.Interface2String(tool["description"]),
-				Parameters:  kitutil.ObjectMember(raw, "parameters"),
-				Strict:      boolPointer(tool, "strict"),
+				Name:        name,
+				Description: description,
+				Parameters:  parameters,
+				Strict:      strict,
 			},
+		}, nil
+	}
+	clientTool := toolType == "freeform" || toolType == "local_shell" ||
+		toolType == "tool_search" && strings.TrimSpace(kitutil.Interface2String(tool["execution"])) != "server"
+	if clientTool {
+		toolState := sharedbridge.NewToolState()
+		functions, err := ResponsesToolToChatFunctions(tool, "", toolState)
+		if err != nil {
+			return Definition{}, err
+		}
+		if len(functions) == 0 {
+			return Definition{}, fmt.Errorf("tool_search declaration produced no function")
+		}
+		function := functions[0].Function
+		identity, _ := toolState.ResolveUpstream(function.Name)
+		return Definition{
+			Identity:  &identity,
+			Kind:      KindFunction,
+			Execution: ExecutionClient,
+			Name:      function.Name,
+			Function: &Function{
+				Name:        function.Name,
+				Description: function.Description,
+				Parameters:  function.Parameters,
+				Strict:      function.Strict,
+			},
+			Raw: cloneRaw(raw),
 		}, nil
 	}
 	if isOpenAIResponsesWebSearchType(toolType) {
@@ -561,6 +697,29 @@ func decodeClaudeDefinition(raw json.RawMessage) (Definition, error) {
 		}, nil
 	}
 	if toolType == "" {
+		parameters := kitutil.ObjectMember(raw, "input_schema")
+		if len(parameters) == 0 || kitutil.GetJsonType(parameters) == "object" {
+			var schema map[string]any
+			if len(parameters) > 0 {
+				if err := kitutil.Unmarshal(parameters, &schema); err != nil {
+					return Definition{}, fmt.Errorf("invalid Claude input_schema: %w", err)
+				}
+			}
+			if schema == nil {
+				schema = make(map[string]any)
+			}
+			if _, exists := schema["type"]; !exists {
+				schema["type"] = "object"
+			}
+			if _, exists := schema["properties"]; !exists {
+				schema["properties"] = map[string]any{}
+			}
+			var err error
+			parameters, err = kitutil.Marshal(schema)
+			if err != nil {
+				return Definition{}, fmt.Errorf("encode Claude input_schema: %w", err)
+			}
+		}
 		return Definition{
 			Kind:      KindFunction,
 			Execution: ExecutionClient,
@@ -569,7 +728,7 @@ func decodeClaudeDefinition(raw json.RawMessage) (Definition, error) {
 			Function: &Function{
 				Name:        strings.TrimSpace(kitutil.Interface2String(tool["name"])),
 				Description: kitutil.Interface2String(tool["description"]),
-				Parameters:  kitutil.ObjectMember(raw, "input_schema"),
+				Parameters:  parameters,
 				Strict:      boolPointer(tool, "strict"),
 			},
 		}, nil
@@ -864,6 +1023,9 @@ func decodeClaudeChoice(value any, definitions []Definition) (*Choice, error) {
 		if matches > 1 {
 			return nil, fmt.Errorf("Claude tool_choice name %q is ambiguous across %d definitions", name, matches)
 		}
+		if matches == 0 {
+			return nil, fmt.Errorf("Claude tool_choice references undeclared tool %q", name)
+		}
 		decoded = &Choice{Mode: ChoiceNamed, Kind: kind, Name: name}
 	default:
 		decoded = &Choice{Mode: ChoiceOpaque}
@@ -1097,7 +1259,7 @@ func extractOpenAIResponsesHostedHistory(input json.RawMessage) (json.RawMessage
 
 func isResponsesHostedHistoryType(itemType string) bool {
 	switch strings.TrimSpace(itemType) {
-	case "web_search_call", "file_search_call", "code_interpreter_call", "computer_call", "computer_call_output", "image_generation_call", "local_shell_call", "local_shell_call_output", "apply_patch_call", "apply_patch_call_output", "mcp_call", "mcp_list_tools", "mcp_approval_request", "mcp_approval_response":
+	case "web_search_call", "file_search_call", "code_interpreter_call", "computer_call", "computer_call_output", "image_generation_call", "apply_patch_call", "apply_patch_call_output", "mcp_call", "mcp_list_tools", "mcp_approval_request", "mcp_approval_response":
 		return true
 	default:
 		return false

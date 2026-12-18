@@ -38,11 +38,16 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	if event.Response != nil {
 		a.info.ObserveResponseModel(event.Response.Model)
 	}
+	if strings.HasPrefix(event.Type, "response.") && event.Type != "response.error" {
+		a.info.StreamStatus.MarkResponseAccepted()
+	}
 	a.started = true
 	ObserveResponsesOutcome(a.info, event)
 	switch event.Type {
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		var responseStatus string
 		if event.Response != nil {
+			_ = common.Unmarshal(event.Response.Status, &responseStatus)
 			ApplyResponsesUsage(a.usage, event.Response.Usage)
 			if a.outputText.Len() == 0 {
 				// Some upstreams carry the output only on the terminal event.
@@ -58,7 +63,7 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		// Images that completed before any terminal, failed ones included,
 		// were delivered and stay billable; Observe still skips unfinished
 		// image items.
-		if event.Response != nil {
+		if event.Response != nil && event.Type != "response.incomplete" && responseStatus != "incomplete" {
 			for i := range event.Response.Output {
 				a.imageCounter.Observe(&event.Response.Output[i], &i)
 			}
@@ -128,7 +133,10 @@ func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesSt
 	}
 	switch {
 	case event.Type == "error" || event.Type == "response.failed" || event.Type == "response.error" || responseStatus == "failed":
-		code, errorType := event.Code, ""
+		code, errorType := "", ""
+		if event.Code != nil {
+			code = fmt.Sprint(event.Code)
+		}
 		if event.Response != nil {
 			if oaiErr := event.Response.GetOpenAIError(); oaiErr != nil {
 				if oaiErr.Code != nil {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	sharedchat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/chat"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
@@ -75,6 +76,10 @@ type ClaudeConvertInfo struct {
 
 	ToolCallBaseIndex      int
 	ToolCallMaxIndexOffset int
+	ToolCallNextIndex      int
+	ToolCallStartedCount   int
+	UsedToolCallIDs        map[string]struct{}
+	ThinkTagSplitter       sharedchat.ThinkTagSplitter
 	ToolCalls              []*ClaudeStreamToolCall
 	ToolCallByIndex        map[int]*ClaudeStreamToolCall
 	ToolCallByID           map[string]*ClaudeStreamToolCall
@@ -84,6 +89,8 @@ type ClaudeConvertInfo struct {
 // as a Claude tool_use content block. Chat tool indexes and Claude content
 // block indexes are separate domains, so the mapping must remain explicit.
 type ClaudeStreamToolCall struct {
+	ChatIndex        int
+	SourceID         string
 	BlockIndex       int
 	ID               string
 	Name             string

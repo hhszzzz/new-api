@@ -133,20 +133,44 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 
 	// 从原始任务推导模型名称
 	if info.OriginModelName == "" {
-		if originTask.Properties.OriginModelName != "" {
-			info.OriginModelName = originTask.Properties.OriginModelName
-		} else if originTask.Properties.UpstreamModelName != "" {
-			info.OriginModelName = originTask.Properties.UpstreamModelName
-		} else {
-			var taskData map[string]any
-			_ = common.Unmarshal(originTask.Data, &taskData)
-			if m, ok := taskData["model"].(string); ok && m != "" {
-				info.OriginModelName = m
+		originModelName, err := resolveTrustedOriginModelName(originTask.Properties)
+		if err != nil {
+			return service.TaskErrorWrapperLocal(err, "task_origin_model_unavailable", http.StatusBadRequest)
+		}
+		info.OriginModelName = originModelName
+	}
+
+	if originTask.PrivateData.ModelRouteSnapshotVersion > 0 {
+		info.OriginRouteSnapshotVersion = originTask.PrivateData.ModelRouteSnapshotVersion
+		info.UserModelRouteId = 0
+		info.RouteTargetModelName = ""
+		info.RouteExecutionGroup = ""
+		clearOriginRouteContext(c)
+		if originTask.PrivateData.UserModelRouteId > 0 {
+			targetModel := strings.TrimSpace(originTask.PrivateData.RouteTargetModelName)
+			executionGroup := strings.TrimSpace(originTask.PrivateData.RouteExecutionGroup)
+			if targetModel == "" || executionGroup == "" || originTask.ChannelId <= 0 {
+				return service.TaskErrorWrapperLocal(errors.New("task route snapshot is incomplete"), "task_origin_route_unavailable", http.StatusBadRequest)
 			}
+			info.UserModelRouteId = originTask.PrivateData.UserModelRouteId
+			info.RouteTargetModelName = targetModel
+			info.RouteExecutionGroup = executionGroup
+			common.SetContextKey(c, constant.ContextKeyUserModelRouteId, info.UserModelRouteId)
+			common.SetContextKey(c, constant.ContextKeyUserModelRouteTarget, targetModel)
+			common.SetContextKey(c, constant.ContextKeyUserModelRouteGroup, executionGroup)
+			common.SetContextKey(c, constant.ContextKeyUserModelRouteGroups, []string{executionGroup})
+			common.SetContextKey(c, constant.ContextKeyUserModelRouteChannel, []int{originTask.ChannelId})
+			if common.GetContextKeyString(c, constant.ContextKeyUsingGroup) == "auto" {
+				common.SetContextKey(c, constant.ContextKeyAutoGroup, executionGroup)
+			}
+		} else if strings.TrimSpace(originTask.PrivateData.RouteTargetModelName) != "" ||
+			strings.TrimSpace(originTask.PrivateData.RouteExecutionGroup) != "" {
+			return service.TaskErrorWrapperLocal(errors.New("task route snapshot is inconsistent"), "task_origin_route_unavailable", http.StatusBadRequest)
 		}
 	}
 
-	// 锁定到原始任务的渠道（重试时复用同一渠道，轮换 key）
+	// 锁定到原始任务的渠道（重试时复用同一渠道，轮换 key）。具体的
+	// 上下文初始化由控制器在路由校验后完成，避免在这里绕过用户渠道池。
 	ch, err := model.GetChannelById(originTask.ChannelId, true)
 	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "channel_not_found", http.StatusBadRequest)
@@ -155,22 +179,6 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "task_channel_disable", http.StatusBadRequest)
 	}
 	info.LockedChannel = ch
-
-	if originTask.ChannelId != info.ChannelId {
-		key, _, newAPIError := ch.GetNextEnabledKey()
-		if newAPIError != nil {
-			return service.TaskErrorWrapper(newAPIError, "channel_no_available_key", newAPIError.StatusCode, common.UpstreamAddresses(c)...)
-		}
-		common.SetContextKey(c, constant.ContextKeyChannelKey, key)
-		common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
-		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, ch.GetBaseURL())
-		common.SetContextKey(c, constant.ContextKeyChannelId, originTask.ChannelId)
-
-		info.ChannelBaseUrl = ch.GetBaseURL()
-		info.ChannelId = originTask.ChannelId
-		info.ChannelType = ch.Type
-		info.ApiKey = key
-	}
 
 	// 提取 remix 参数（时长、分辨率 → OtherRatios）
 	if info.Action == constant.TaskActionRemix {
@@ -204,45 +212,34 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	return nil
 }
 
+func clearOriginRouteContext(c *gin.Context) {
+	if c == nil || c.Keys == nil {
+		return
+	}
+	for _, key := range []constant.ContextKey{
+		constant.ContextKeyUserModelRouteId,
+		constant.ContextKeyUserModelRouteTarget,
+		constant.ContextKeyUserModelRouteGroup,
+		constant.ContextKeyUserModelRouteGroups,
+		constant.ContextKeyUserModelRouteChannel,
+		constant.ContextKeyAutoGroup,
+	} {
+		delete(c.Keys, string(key))
+	}
+}
+
+func resolveTrustedOriginModelName(properties model.Properties) (string, error) {
+	if strings.TrimSpace(properties.OriginModelName) == "" {
+		return "", errors.New("origin task does not contain a trusted original model")
+	}
+	return properties.OriginModelName, nil
+}
+
 // ApplyChannelPin copies plugin-declared origin-task facts from the prepare
 // context onto RelayInfo and, when the resolved pin retries on the same
 // channel, writes LockedChannel. ResolveOriginTask is unchanged.
 func ApplyChannelPin(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
-	if info == nil {
-		return nil
-	}
-	if info.TaskRelayInfo == nil {
-		info.TaskRelayInfo = &relaycommon.TaskRelayInfo{}
-	}
-	if tasks, ok := common.GetContextKeyType[[]*model.Task](c, constant.ContextKeyOriginTasks); ok {
-		refs := make([]relaycommon.OriginTaskRef, 0, len(tasks))
-		for _, task := range tasks {
-			if task == nil {
-				continue
-			}
-			refs = append(refs, relaycommon.OriginTaskRef{
-				TaskID:         task.TaskID,
-				UpstreamTaskID: task.GetUpstreamTaskID(),
-				Action:         task.Action,
-				Status:         string(task.Status),
-				Data:           append([]byte(nil), task.Data...),
-			})
-		}
-		info.OriginTasks = refs
-	}
-	pin, found, _ := service.GetChannelConstraints(c).ResolvedPin()
-	if !found || pin.RetryMode != dto.PinRetrySameChannel {
-		return nil
-	}
-	ch, err := model.CacheGetChannel(pin.ChannelId)
-	if err != nil {
-		return service.TaskErrorWrapperLocal(err, "origin_task_channel_disabled", http.StatusBadRequest)
-	}
-	if ch.Status != common.ChannelStatusEnabled {
-		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "origin_task_channel_disabled", http.StatusBadRequest)
-	}
-	info.LockedChannel = ch
-	return nil
+	return service.ApplyTaskChannelPin(c, info)
 }
 
 // ApplyOriginTaskAffinity is the compatibility name for ApplyChannelPin.
@@ -255,7 +252,10 @@ func ApplyOriginTaskAffinity(c *gin.Context, info *relaycommon.RelayInfo) *dto.T
 // 估算计费(EstimateBilling) → 计算价格 → 预扣费（重试时补足差额）→
 // 构建/发送/解析上游请求 → 提交后计费调整(AdjustBillingOnSubmit)。
 // 共享控制器编排负责未落库退款、最终额度预留、落库和结算。
-func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitResult, *dto.TaskError) {
+func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (result *TaskSubmitResult, taskErr *dto.TaskError) {
+	defer func() {
+		taskErr = sanitizeTaskErrorForPublic(c, taskErr, info)
+	}()
 	info.InitChannelMeta(c)
 
 	// The attempt's late request plugins see the client body before it is
@@ -265,6 +265,10 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	} else if changed {
 		if taskErr := middleware.RefreshTaskPluginRequest(c); taskErr != nil {
 			return nil, taskErr
+		}
+		if auditErr := service.ReinspectTaskPromptAfterRequestProcessing(c, string(info.RelayFormat), info.OriginModelName); auditErr != nil {
+			service.RecordRelayErrorLog(c, info.ChannelId, auditErr, info)
+			return nil, requestplugin.TaskError(auditErr)
 		}
 	}
 
@@ -369,10 +373,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 			return nil, service.TaskErrorWrapper(runErr, "model_price_error", http.StatusBadRequest, common.UpstreamAddresses(c)...)
 		}
 		groupRatioInfo := helper.HandleGroupRatio(c, info)
-		quota, clamp := common.QuotaRoundChecked(cost * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
+		quotaPerUnit := common.GetQuotaPerUnit()
+		quota, clamp := common.QuotaRoundChecked(cost * quotaPerUnit * groupRatioInfo.GroupRatio)
 		noteTaskQuotaClamp(info, clamp)
 		priceData = types.PriceData{Quota: quota, QuotaToPreConsume: quota, GroupRatioInfo: groupRatioInfo}
-		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: billing_setting.BillingModeTieredExpr, ModelName: modelName, ExprString: exprStr, ExprHash: billingexpr.ExprHashString(exprStr), GroupRatio: groupRatioInfo.GroupRatio, EstimatedQuotaBeforeGroup: cost * common.QuotaPerUnit, EstimatedQuotaAfterGroup: quota, EstimatedTier: trace.MatchedTier, QuotaPerUnit: common.QuotaPerUnit, ExprVersion: billingexpr.ExprVersion(exprStr), TaskUsageBilling: true, UsageFacts: facts}
+		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: billing_setting.BillingModeTieredExpr, ModelName: modelName, ExprString: exprStr, ExprHash: billingexpr.ExprHashString(exprStr), GroupRatio: groupRatioInfo.GroupRatio, EstimatedQuotaBeforeGroup: cost * quotaPerUnit, EstimatedQuotaAfterGroup: quota, EstimatedTier: trace.MatchedTier, QuotaPerUnit: quotaPerUnit, ExprVersion: billingexpr.ExprVersion(exprStr), TaskUsageBilling: true, UsageFacts: facts}
 	} else {
 		priceData, err = helper.ModelPriceHelperPerCall(c, info)
 		if err == nil && relaysModel && !priceData.UsePrice {
@@ -430,7 +435,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// reservation of a stopped attempt is refunded.
 	requestBody, apiErr := requestplugin.TaskEgress(c, info, requestBody)
 	if apiErr != nil {
-		return nil, requestplugin.TaskError(apiErr)
+		taskErr := requestplugin.TaskError(apiErr)
+		if !requestplugin.Stopped(taskErr) {
+			service.RecordRelayErrorLog(c, info.ChannelId, apiErr, info)
+		}
+		return nil, taskErr
 	}
 
 	// 9. 发送请求
@@ -507,6 +516,35 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}, nil
 }
 
+func sanitizeTaskErrorForPublic(c *gin.Context, taskErr *dto.TaskError, info *relaycommon.RelayInfo) *dto.TaskError {
+	if taskErr == nil || info == nil {
+		return taskErr
+	}
+
+	taskErr.Message = taskcommon.RedactModelRoutingText(taskErr.Message, info.OriginModelName, info.RouteTargetModelName, info.UpstreamModelName)
+	lowerMessage := strings.ToLower(taskErr.Message)
+	if strings.Contains(lowerMessage, "post") || strings.Contains(lowerMessage, "dial") || strings.Contains(lowerMessage, "http") {
+		taskErr.Message = common.MaskSensitiveInfo(taskErr.Message, common.UpstreamAddresses(c)...)
+	}
+	taskErr.Code = taskcommon.RedactModelRoutingText(taskErr.Code, info.OriginModelName, info.RouteTargetModelName, info.UpstreamModelName)
+	if taskErr.Data == nil {
+		return taskErr
+	}
+
+	data, err := common.Marshal(taskErr.Data)
+	if err != nil {
+		taskErr.Data = nil
+		return taskErr
+	}
+	sanitizedData, err := taskcommon.SanitizePublicTaskErrorData(data, info.OriginModelName, info.RouteTargetModelName, info.UpstreamModelName)
+	if err != nil {
+		taskErr.Data = nil
+		return taskErr
+	}
+	taskErr.Data = json.RawMessage(common.MaskSensitiveInfo(string(sanitizedData), common.UpstreamAddresses(c)...))
+	return taskErr
+}
+
 // recalcQuotaFromRatios 根据 adjustedRatios 重新计算 quota。
 // 公式: baseQuota × ∏(ratio) — 其中 baseQuota 是不含 OtherRatios 的基础额度。
 func recalcQuotaFromRatios(info *relaycommon.RelayInfo, ratios map[string]float64) (int, bool) {
@@ -536,13 +574,25 @@ func noteTaskQuotaClamp(info *relaycommon.RelayInfo, clamp *common.QuotaClamp) {
 }
 
 var fetchRespBuilders = map[int]func(c *gin.Context) (respBody []byte, taskResp *dto.TaskError){
+	relayconstant.RelayModeSunoFetch:      sunoFetchRespBodyBuilder,
+	relayconstant.RelayModeSunoFetchByID:  sunoFetchByIDRespBodyBuilder,
 	relayconstant.RelayModeVideoFetchByID: videoFetchByIDRespBodyBuilder,
 }
+
+type TaskDtoAudience uint8
+
+const (
+	// TaskDtoAudiencePublic is used by user-facing and API-token task queries.
+	// Model routing is an administrative detail and is removed from this view.
+	TaskDtoAudiencePublic TaskDtoAudience = iota
+	// TaskDtoAudienceAdmin is reserved for administrator/root management views.
+	TaskDtoAudienceAdmin
+)
 
 func RelayTaskFetch(c *gin.Context, relayMode int) (taskResp *dto.TaskError) {
 	respBuilder, ok := fetchRespBuilders[relayMode]
 	if !ok {
-		taskResp = service.TaskErrorWrapperLocal(errors.New("invalid_relay_mode"), "invalid_relay_mode", http.StatusBadRequest)
+		return service.TaskErrorWrapperLocal(errors.New("invalid_relay_mode"), "invalid_relay_mode", http.StatusBadRequest)
 	}
 
 	respBody, taskErr := respBuilder(c)
@@ -559,6 +609,58 @@ func RelayTaskFetch(c *gin.Context, relayMode int) (taskResp *dto.TaskError) {
 		taskResp = service.TaskErrorWrapper(err, "copy_response_body_failed", http.StatusInternalServerError)
 		return
 	}
+	return
+}
+
+func sunoFetchRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dto.TaskError) {
+	userId := c.GetInt("id")
+	var condition = struct {
+		IDs    []any  `json:"ids"`
+		Action string `json:"action"`
+	}{}
+	err := c.BindJSON(&condition)
+	if err != nil {
+		taskResp = service.TaskErrorWrapper(err, "invalid_request", http.StatusBadRequest)
+		return
+	}
+	var tasks []any
+	if len(condition.IDs) > 0 {
+		taskModels, err := model.GetByTaskIds(userId, condition.IDs)
+		if err != nil {
+			taskResp = service.TaskErrorWrapper(err, "get_tasks_failed", http.StatusInternalServerError)
+			return
+		}
+		for _, task := range taskModels {
+			tasks = append(tasks, TaskModel2Dto(task, TaskDtoAudiencePublic))
+		}
+	} else {
+		tasks = make([]any, 0)
+	}
+	respBody, err = common.Marshal(dto.TaskResponse[[]any]{
+		Code: "success",
+		Data: tasks,
+	})
+	return
+}
+
+func sunoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dto.TaskError) {
+	taskId := c.Param("id")
+	userId := c.GetInt("id")
+
+	originTask, exist, err := model.GetByTaskId(userId, taskId)
+	if err != nil {
+		taskResp = service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
+		return
+	}
+	if !exist {
+		taskResp = service.TaskErrorWrapperLocal(errors.New("task_not_exist"), "task_not_exist", http.StatusBadRequest)
+		return
+	}
+
+	respBody, err = common.Marshal(dto.TaskResponse[any]{
+		Code: "success",
+		Data: TaskModel2Dto(originTask, TaskDtoAudiencePublic),
+	})
 	return
 }
 
@@ -600,7 +702,16 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 				taskResp = service.TaskErrorWrapper(err, "convert_to_openai_video_failed", http.StatusInternalServerError)
 				return
 			}
-			respBody = openAIVideoData
+			respBody, err = taskcommon.SanitizePublicTaskData(
+				openAIVideoData,
+				originTask.Properties.OriginModelName,
+				originTask.PrivateData.RouteTargetModelName,
+				originTask.Properties.UpstreamModelName,
+			)
+			if err != nil {
+				taskResp = service.TaskErrorWrapper(err, "sanitize_openai_video_failed", http.StatusInternalServerError)
+				return
+			}
 			return
 		}
 		taskResp = service.TaskErrorWrapperLocal(fmt.Errorf("not_implemented:%s", originTask.Platform), "not_implemented", http.StatusNotImplemented)
@@ -610,7 +721,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 	// 通用 TaskDto 格式
 	respBody, err = common.Marshal(dto.TaskResponse[any]{
 		Code: "success",
-		Data: TaskModel2Dto(originTask),
+		Data: TaskModel2Dto(originTask, TaskDtoAudiencePublic),
 	})
 	if err != nil {
 		taskResp = service.TaskErrorWrapper(err, "marshal_response_failed", http.StatusInternalServerError)
@@ -707,7 +818,12 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		"metadata": nil,
 		"status":   mapTaskStatusToSimple(task.Status),
 		"task_id":  task.TaskID,
-		"url":      task.GetResultURL(),
+		"url": taskcommon.RedactModelRoutingText(
+			task.GetResultURL(),
+			task.Properties.OriginModelName,
+			task.PrivateData.RouteTargetModelName,
+			task.Properties.UpstreamModelName,
+		),
 	}
 	respBody, _ := common.Marshal(dto.TaskResponse[any]{
 		Code: "success",
@@ -755,7 +871,38 @@ func mapTaskStatusToSimple(status model.TaskStatus) string {
 	}
 }
 
-func TaskModel2Dto(task *model.Task) *dto.TaskDto {
+func TaskModel2Dto(task *model.Task, audience TaskDtoAudience) *dto.TaskDto {
+	properties := task.Properties
+	taskData := task.Data
+	failReason := task.FailReason
+	resultURL := task.GetResultURL()
+	if audience != TaskDtoAudienceAdmin {
+		properties.UpstreamModelName = ""
+		properties.Input = taskcommon.RedactModelRoutingText(properties.Input, properties.OriginModelName, task.PrivateData.RouteTargetModelName, task.Properties.UpstreamModelName)
+		failReason = common.PublicErrorText(taskcommon.RedactModelRoutingText(failReason, properties.OriginModelName, task.PrivateData.RouteTargetModelName, task.Properties.UpstreamModelName))
+		resultURL = common.PublicErrorText(taskcommon.RedactModelRoutingText(resultURL, properties.OriginModelName, task.PrivateData.RouteTargetModelName, task.Properties.UpstreamModelName))
+
+		maskTaskErrorData := task.Status == model.TaskStatusFailure
+		if !maskTaskErrorData && len(task.Data) > 0 {
+			var envelope struct {
+				Error json.RawMessage `json:"error"`
+			}
+			if common.Unmarshal(task.Data, &envelope) == nil && common.GetJsonType(envelope.Error) != "null" && len(envelope.Error) > 0 {
+				maskTaskErrorData = true
+			}
+		}
+		sanitizeTaskData := taskcommon.SanitizePublicTaskData
+		if maskTaskErrorData {
+			sanitizeTaskData = taskcommon.SanitizePublicTaskErrorData
+		}
+		sanitizedTaskData, err := sanitizeTaskData(task.Data, properties.OriginModelName, task.PrivateData.RouteTargetModelName, task.Properties.UpstreamModelName)
+		if err != nil {
+			taskData = nil
+		} else {
+			taskData = sanitizedTaskData
+		}
+	}
+
 	return &dto.TaskDto{
 		ID:         task.ID,
 		CreatedAt:  task.CreatedAt,
@@ -768,14 +915,14 @@ func TaskModel2Dto(task *model.Task) *dto.TaskDto {
 		Quota:      task.Quota,
 		Action:     constant.NormalizeTaskAction(task.Action),
 		Status:     string(task.Status),
-		FailReason: task.PublicFailReason(),
-		ResultURL:  task.GetResultURL(),
+		FailReason: failReason,
+		ResultURL:  resultURL,
 		SubmitTime: task.SubmitTime,
 		StartTime:  task.StartTime,
 		FinishTime: task.FinishTime,
 		Progress:   task.Progress,
-		Properties: task.Properties,
+		Properties: properties,
 		Username:   task.Username,
-		Data:       task.PublicData(),
+		Data:       taskData,
 	}
 }

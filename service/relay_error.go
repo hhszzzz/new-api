@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -8,8 +9,8 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
@@ -21,12 +22,20 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if err == nil {
 		return PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}
 	}
+	if quotaReasonAppliesToChannel(c) {
+		return PolicyDecision{Action: "stop", Reason: "quota_cooldown", Source: "upstream"}
+	}
 	if ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		source := RequestPolicy(c).SessionModeSource
 		if source == "" {
 			source = "session_rule"
 		}
 		return PolicyDecision{Action: "stop", Reason: "strict_session", Source: source}
+	}
+	if c != nil {
+		if _, pinned := c.Get("specific_channel_id"); pinned {
+			return PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}
+		}
 	}
 	if GetChannelConstraints(c).SuppressesRetry() {
 		return PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}
@@ -64,15 +73,20 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	if err == nil {
 		return
 	}
-	upstreamURLs := common.UpstreamAddresses(c)
-	logger.LogError(c, common.LogText("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.MaskSensitiveErrorWithStatusCode(upstreamURLs...))))
-	if ShouldDisableChannel(err) && channelError.AutoBan {
-		reason := err.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
+	maskedError := common.MaskSensitiveInfo(err.MaskSensitiveErrorWithStatusCode(), common.UpstreamAddresses(c)...)
+	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(maskedError)))
+	quotaCooldown := ApplyQuotaCooldown(c, channelError, err, relayInfo)
+	if !quotaCooldown && err.GetErrorCode() != types.ErrorCodeClientDisconnected && ShouldDisableChannel(err) && channelError.AutoBan {
+		reason := maskedError
+		group, modelName := "", ""
+		if c != nil {
+			group = c.GetString("group")
+			modelName = c.GetString("original_model")
+		}
 		gopool.Go(func() {
-			DisableChannel(channelError, reason)
+			DisableChannelOrModel(channelError, group, modelName, reason)
 		})
 	}
-
 	RecordRelayErrorLog(c, channelError.ChannelId, err, relayInfo)
 }
 
@@ -80,10 +94,9 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 // error logs are on, and always for a stream the upstream ended without
 // output. channelId is 0 for a request that reached no channel.
 func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
-	// A stream the upstream ended without output leaves no consume log once
-	// it is refunded, so it is logged even with error logs off.
-	emptyFailure := relayInfo != nil && relayInfo.StreamStatus.EndedWithoutEvent()
-	if (!constant.ErrorLogEnabled && !emptyFailure) || !types.IsRecordErrorLog(err) {
+	// Empty stream failures have their reservation refunded and otherwise lack a consume log.
+	emptyFailure := c != nil && relayInfo != nil && relayInfo.StreamStatus != nil && relayInfo.StreamStatus.EndedWithoutEvent()
+	if (!constant.ErrorLogEnabled && !emptyFailure) || !types.IsRecordErrorLog(err) || c == nil {
 		return
 	}
 	userId := c.GetInt("id")
@@ -102,6 +115,7 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 		other.SetPublic("empty_failure", true)
 	}
 	AppendRelayLogAdminInfo(c, relayInfo, other)
+	AppendPromptAuditAdminInfo(c, other)
 	appendRequestPluginRecord(relayInfo, other)
 	AppendResponseModelLogInfo(relayInfo, other)
 	AppendTaskPluginContextAuditInfo(c, other)
@@ -110,5 +124,6 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 		startTime = time.Now()
 	}
 	useTimeSeconds := int(time.Since(startTime).Seconds())
-	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
+	maskedError := common.MaskSensitiveInfo(err.MaskSensitiveErrorWithStatusCode(), common.UpstreamAddresses(c)...)
+	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, maskedError, tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
 }

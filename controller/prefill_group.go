@@ -4,6 +4,7 @@ import (
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -28,7 +29,7 @@ func CreatePrefillGroup(c *gin.Context) {
 		return
 	}
 	if g.Name == "" || g.Type == "" {
-		common.ApiErrorT(c, "Group name and type cannot be empty")
+		common.ApiErrorI18n(c, i18n.MsgGroupNameTypeEmpty)
 		return
 	}
 	// 创建前检查名称
@@ -36,7 +37,7 @@ func CreatePrefillGroup(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	} else if dup {
-		common.ApiErrorT(c, "Group name already exists")
+		common.ApiErrorI18n(c, i18n.MsgGroupNameExists)
 		return
 	}
 
@@ -55,7 +56,7 @@ func UpdatePrefillGroup(c *gin.Context) {
 		return
 	}
 	if g.Id == 0 {
-		common.ApiErrorT(c, "Missing group ID")
+		common.ApiErrorI18n(c, i18n.MsgGroupIdMissing)
 		return
 	}
 	// 名称冲突检查
@@ -63,7 +64,7 @@ func UpdatePrefillGroup(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	} else if dup {
-		common.ApiErrorT(c, "Group name already exists")
+		common.ApiErrorI18n(c, i18n.MsgGroupNameExists)
 		return
 	}
 
@@ -79,7 +80,7 @@ func DeletePrefillGroup(c *gin.Context) {
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorI18n(c, i18n.MsgInvalidId)
 		return
 	}
 	if err := model.DeletePrefillGroupByID(id); err != nil {

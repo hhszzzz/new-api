@@ -3,6 +3,7 @@ package relay
 import (
 	"cmp"
 	"errors"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -45,6 +46,21 @@ func (*imageReservation) NeedsRefund() bool          { return false }
 
 func (s *imageReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
 
+func TestConvertRequestErrorPreservesRequestPluginDecision(t *testing.T) {
+	for _, tc := range []struct {
+		code   hosttypes.ErrorCode
+		status int
+	}{
+		{code: hosttypes.ErrorCodeRequestRejected, status: http.StatusBadRequest},
+		{code: hosttypes.ErrorCodeRequestPluginFailed, status: http.StatusServiceUnavailable},
+	} {
+		apiErr := hosttypes.NewErrorWithStatusCode(errors.New("request plugin stopped the request"), tc.code, tc.status)
+		converted := newConvertRequestFailedError(nil, nil, apiErr)
+		assert.Equal(t, tc.code, converted.GetErrorCode())
+		assert.Equal(t, tc.status, converted.StatusCode)
+	}
+}
+
 func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 	service.InitHttpClient()
 	previous := common.GetDiskCacheConfig()
@@ -64,9 +80,9 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 		model, member string
 	}{
 		{name: "top-level count", body: `{"model":"gpt-image-2","n":2,"parameters":{}}`, count: 2},
-		{name: "vendor count from the client body", body: `{"model":"flux","prompt":"cat","batch_size":4}`, count: 4,
+		{name: "vendor count from the client body", body: `{"model":"flux","prompt":"cat","batch_size":1}`, count: 1,
 			channelType: constant.ChannelTypeSiliconFlow, model: "flux", member: "batch_size"},
-		{name: "vendor count channel override", body: `{"model":"flux","prompt":"cat","n":1}`, override: 3, count: 3,
+		{name: "vendor count channel override is rejected", body: `{"model":"flux","prompt":"cat","n":1}`, override: 3, status: http.StatusBadRequest,
 			channelType: constant.ChannelTypeSiliconFlow, model: "flux", member: "batch_size"},
 		{name: "nested vendor count channel override", body: `{"model":"imagen-4.0-generate-001","prompt":"cat","n":1}`, override: 3, count: 3,
 			channelType: constant.ChannelTypeGemini, model: "imagen-4.0-generate-001", member: "parameters.sampleCount"},
@@ -83,7 +99,7 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 		{name: "pass-through duplicate quantity uses last value", body: `{"model":"gpt-image-2","n":1,"n":2}`, count: 2, passThrough: true},
 		{name: "pass-through zero quantity", body: `{"model":"gpt-image-2","n":0}`, count: 1, passThrough: true},
 		{name: "pass-through file quantity revalidated", body: `{"model":"gpt-image-2","n":1}`, storedBody: `{"model":"gpt-image-2","n":129}`, passThrough: true, status: http.StatusBadRequest},
-		{name: "pass-through vendor count", body: `{"model":"flux","prompt":"cat","batch_size":3}`, count: 3, passThrough: true,
+		{name: "pass-through vendor count", body: `{"model":"flux","prompt":"cat","batch_size":1}`, count: 1, passThrough: true,
 			channelType: constant.ChannelTypeSiliconFlow, model: "flux", member: "batch_size"},
 		{name: "pass-through file vendor count revalidated", body: `{"model":"flux","prompt":"cat","batch_size":1}`, storedBody: `{"model":"flux","prompt":"cat","batch_size":129}`, passThrough: true, status: http.StatusBadRequest,
 			channelType: constant.ChannelTypeSiliconFlow, model: "flux", member: "batch_size"},
@@ -112,7 +128,7 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
 			common.SetContextKey(c, constant.ContextKeyChannelKey, "fixture-key")
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, model)
-			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.passThrough})
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, hostdto.ChannelSettings{PassThroughBodyEnabled: tc.passThrough})
 			if tc.override != nil {
 				common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{"operations": []any{map[string]any{"path": member, "mode": "set", "value": tc.override}}})
 			}
@@ -137,7 +153,7 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 			}
 			if tc.tiered {
 				expr := `tier("image", fixed(0.04)) * image_count`
-				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), GroupRatio: 1, QuotaPerUnit: common.QuotaPerUnit, EstimatedImageCount: common.GetPointer(1)}
+				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), GroupRatio: 1, QuotaPerUnit: common.GetQuotaPerUnit(), EstimatedImageCount: common.GetPointer(1)}
 				info.BillingRequestInput = &billingexpr.RequestInput{Body: []byte(tc.body), ImageCount: common.GetPointer(1)}
 				info.PriceData.UsePrice = false
 			}
@@ -161,6 +177,8 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 				assert.False(t, ojson.GetBytes(body, member).Exists(), string(body))
 			case tc.passThrough:
 				assert.Equal(t, tc.body, string(body))
+			case tc.channelType == constant.ChannelTypeSiliconFlow:
+				assert.False(t, ojson.GetBytes(body, "batch_size").Exists(), string(body))
 			default:
 				assert.Equal(t, int64(tc.count), ojson.GetBytes(body, member).Int())
 			}
@@ -184,7 +202,7 @@ func TestOptInSafeToolLossRejectedAsBadRequestWithAdminDiagnostics(t *testing.T)
 		OriginModelName: "gpt-4o",
 		ChannelMeta: &relaycommon.ChannelMeta{
 			UpstreamModelName: "gpt-4o",
-			ChannelOtherSettings: dto.ChannelOtherSettings{
+			ChannelOtherSettings: hostdto.ChannelOtherSettings{
 				ToolLossPolicy: string(types.ConversionLossPolicySafe),
 			},
 		},
@@ -199,18 +217,17 @@ func TestOptInSafeToolLossRejectedAsBadRequestWithAdminDiagnostics(t *testing.T)
 		Tools: tools,
 	}
 
-	result, convErr := service.ConvertRequest(c, info, types.RelayFormatOpenAI, req)
+	_, convErr := service.ConvertRequest(c, info, types.RelayFormatOpenAI, req)
 	require.Error(t, convErr)
 	var loss *types.ConversionLossError
 	require.ErrorAs(t, convErr, &loss)
 	require.NotEmpty(t, loss.Diagnostics)
-	require.NotNil(t, result)
 
 	apiErr := newConvertRequestFailedError(c, info, convErr)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
-	assert.Equal(t, types.ErrorCodeConvertRequestFailed, apiErr.GetErrorCode())
-	assert.True(t, types.IsSkipRetryError(apiErr))
+	assert.Equal(t, hosttypes.ErrorCodeConvertRequestFailed, apiErr.GetErrorCode())
+	assert.True(t, hosttypes.IsSkipRetryError(apiErr))
 
 	diagnostics := info.ConversionDiagnostics()
 	require.NotEmpty(t, diagnostics)
@@ -242,8 +259,8 @@ func TestUnknownModelModifierIsBadRequestWithoutRetry(t *testing.T) {
 	apiErr := newConvertRequestFailedError(c, info, err)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
-	assert.Equal(t, types.ErrorCodeConvertRequestFailed, apiErr.GetErrorCode())
-	assert.True(t, types.IsSkipRetryError(apiErr))
+	assert.Equal(t, hosttypes.ErrorCodeConvertRequestFailed, apiErr.GetErrorCode())
+	assert.True(t, hosttypes.IsSkipRetryError(apiErr))
 }
 
 func hasHostDiagnosticCode(diagnostics []types.ConversionDiagnostic, code string) bool {
@@ -363,8 +380,8 @@ func TestImageHelperKeepsAdaptorClassifiedConvertError(t *testing.T) {
 
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
-	assert.Equal(t, types.ErrorCodeInvalidRequest, apiErr.GetErrorCode())
-	assert.True(t, types.IsSkipRetryError(apiErr), "other channels must not be asked to serve the same name")
+	assert.Equal(t, hosttypes.ErrorCodeInvalidRequest, apiErr.GetErrorCode())
+	assert.True(t, hosttypes.IsSkipRetryError(apiErr), "other channels must not be asked to serve the same name")
 	assert.Contains(t, apiErr.Error(), "not served by the alibaba task plugin")
 }
 
@@ -378,10 +395,10 @@ func TestImageHelperLocalFailuresAreRequestErrors(t *testing.T) {
 		name        string
 		channelType int
 		override    map[string]any
-		code        types.ErrorCode
+		code        hosttypes.ErrorCode
 		status      int
 	}{
-		{name: "adaptor conversion failure", channelType: constant.ChannelTypeAnthropic, code: types.ErrorCodeConvertRequestFailed, status: http.StatusInternalServerError},
+		{name: "adaptor conversion failure", channelType: constant.ChannelTypeAnthropic, code: hosttypes.ErrorCodeConvertRequestFailed, status: http.StatusInternalServerError},
 		{
 			name:        "override condition meets a request value of another type",
 			channelType: constant.ChannelTypeOpenAI,
@@ -389,7 +406,7 @@ func TestImageHelperLocalFailuresAreRequestErrors(t *testing.T) {
 				"path": "size", "mode": "set", "value": "1024x1024",
 				"conditions": []any{map[string]any{"path": "quality", "mode": "gt", "value": 1}},
 			}}},
-			code:   types.ErrorCodeInvalidRequest,
+			code:   hosttypes.ErrorCodeInvalidRequest,
 			status: http.StatusBadRequest,
 		},
 	} {
@@ -416,8 +433,8 @@ func TestImageHelperLocalFailuresAreRequestErrors(t *testing.T) {
 			require.NotNil(t, apiErr)
 			assert.Equal(t, tc.code, apiErr.GetErrorCode())
 			assert.Equal(t, tc.status, apiErr.StatusCode)
-			assert.False(t, types.IsChannelError(apiErr))
-			assert.True(t, types.IsSkipRetryError(apiErr), "the same request fails the same way on every channel")
+			assert.False(t, hosttypes.IsChannelError(apiErr))
+			assert.True(t, hosttypes.IsSkipRetryError(apiErr), "the same request fails the same way on every channel")
 			assert.Equal(t, "local", service.RelayErrorSource(apiErr))
 		})
 	}

@@ -223,6 +223,27 @@ describe('pricing synchronization', () => {
     expect(screen.getByText(custom)).toBeVisible()
   })
 
+  it('localizes well-known tier labels in synchronized prices', () => {
+    render(
+      <TableFixture
+        prices={{
+          labeled: {
+            current: {},
+            upstreams: {
+              upstream: {
+                billing_mode: 'tiered_expr',
+                billing_expr:
+                  'len <= 128000 ? tier("base", p * 2 + c * 8 + cr * 0.2) : tier("standard", p * 4 + c * 12 + cr * 0.4)',
+              },
+            },
+          },
+        }}
+      />
+    )
+    expect(screen.getByText('Standard')).toBeVisible()
+    expect(screen.queryByText('standard')).not.toBeInTheDocument()
+  })
+
   it('shows an explicit zero price only in the tier that defines it', () => {
     const parsed = getSyncExpressionPricing(
       'len <= 100 ? tier("short", p * 2 + c * 8 + cr * 0) : tier("long", p * 4 + c * 12)',
@@ -276,7 +297,6 @@ describe('pricing synchronization', () => {
       expect(getSyncExpressionPricing(source, (key) => key)).toBeNull()
     }
   )
-
   it('shows a mobile comparison list and preserves source-wide selection', async () => {
     const original = window.matchMedia
     vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
@@ -1251,15 +1271,13 @@ it('disables both batch shortcuts when the configured exchange rate becomes inva
     })
   )
   await act(async () =>
-    useSystemConfigStore
-      .getState()
-      .setConfig({
-        currency: {
-          ...DEFAULT_CURRENCY_CONFIG,
-          quotaDisplayType: 'CNY',
-          usdExchangeRate: 0,
-        },
-      })
+    useSystemConfigStore.getState().setConfig({
+      currency: {
+        ...DEFAULT_CURRENCY_CONFIG,
+        quotaDisplayType: 'CNY',
+        usdExchangeRate: 0,
+      },
+    })
   )
   expect(
     screen.getByRole('button', { name: /Multiply by exchange rate/ })
