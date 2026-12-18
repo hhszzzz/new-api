@@ -52,10 +52,6 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 		return nil, true
 	}
 
-	modelName := ""
-	if modelRequest != nil {
-		modelName = modelRequest.Model
-	}
 	var (
 		snapshot           relaydto.PromptAuditSnapshot
 		isStream           bool
