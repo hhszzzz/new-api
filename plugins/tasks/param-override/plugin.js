@@ -3,8 +3,8 @@ export const meta = {
   key: "param-override",
   name: { en: "Global parameter override", zh: "全局参数覆盖" },
   description: {
-    en: "Applies parameter override rules to all requests or to chosen groups, with the same syntax as a channel's parameter override. To change a single channel, use that channel's own parameter override; on the same parameter, the channel's setting wins",
-    zh: "对全部请求或指定分组应用参数覆盖规则，语法与渠道的参数覆盖相同。只修改单个渠道时，请使用该渠道自己的参数覆盖；同一参数以渠道的设置为准",
+    en: "Applies global or group parameter rules before channel overrides",
+    zh: "在渠道覆盖前应用全局或分组参数规则",
   },
   version: "1.0.0",
   author: { name: "QuantumNous" },
@@ -15,7 +15,10 @@ export const meta = {
         type: "object",
         format: "json",
         title: { en: "Parameter override", zh: "参数覆盖" },
-        description: { en: "Same syntax as the channel parameter override", zh: "语法与渠道参数覆盖相同" },
+        description: {
+          en: "Same syntax as the channel parameter override",
+          zh: "语法与渠道参数覆盖相同",
+        },
         default: {},
         examples: [
           {
@@ -27,7 +30,11 @@ export const meta = {
                 conditions: [{ path: "model", mode: "prefix", value: "gpt-" }],
               },
               { path: "metadata", mode: "delete" },
-              { path: "X-Request-Source", mode: "set_header", value: "new-api" },
+              {
+                path: "X-Request-Source",
+                mode: "set_header",
+                value: "new-api",
+              },
             ],
           },
         ],
@@ -41,7 +48,12 @@ export const meta = {
       format: "openai",
       body: {
         model: "gpt-4o-mini",
-        messages: [{ role: "user", content: "Explain what an API rate limit is in two sentences." }],
+        messages: [
+          {
+            role: "user",
+            content: "Explain what an API rate limit is in two sentences.",
+          },
+        ],
       },
     },
     {
@@ -128,7 +140,10 @@ export function outbound(ctx, req) {
     // An override's own error code may use any spelling; the result code
     // may not.
     const code = String(result.reject.code || "").toLowerCase();
-    const rejected = { action: "reject", code: REJECT_CODE.test(code) ? code : "param_override_rejected" };
+    const rejected = {
+      action: "reject",
+      code: REJECT_CODE.test(code) ? code : "param_override_rejected",
+    };
     if (result.reject.message) rejected.message = String(result.reject.message).slice(0, 256);
     return rejected;
   }
