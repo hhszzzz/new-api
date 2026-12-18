@@ -174,6 +174,7 @@ var channelOperationalFields = map[string]struct{}{
 // channel edit endpoint must ignore even if a client sends them.
 var channelReadOnlyFields = map[string]struct{}{
 	"created_time":         {},
+	"disable_reasons":      {},
 	"test_time":            {},
 	"response_time":        {},
 	"balance":              {},
