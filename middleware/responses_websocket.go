@@ -78,7 +78,7 @@ func PrepareResponsesWebSocketRequest(c *gin.Context, modelName string, requestB
 func NewResponsesWebSocketRetryParam(c *gin.Context, modelName string) *service.RetryParam {
 	selectionModel := routeSelectionModel(c, modelName)
 	selectionGroup := routeSelectionGroup(c, common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
-	baseFilter := BuildChannelCandidateFilter(c, selectionModel)
+	baseFilter := BuildChannelCandidateFilter(c, selectionModel, selectionGroup)
 	return &service.RetryParam{
 		Ctx:               c,
 		TokenGroup:        selectionGroup,
@@ -94,6 +94,12 @@ func NewResponsesWebSocketRetryParam(c *gin.Context, modelName string) *service.
 				return model.ChannelCandidateIncompatible
 			}
 			return model.ChannelCandidateNative
+		},
+		ClientGroupFilter: func(candidateGroup string) bool {
+			return RequestPluginGroupAllowsClient(c, candidateGroup, selectionModel, "")
+		},
+		ClientChannelFilter: func(candidateGroup string, channel *model.Channel) bool {
+			return RequestPluginChannelAllowsClient(c, channel, candidateGroup, selectionModel, "")
 		},
 		Retry: common.GetPointer(0),
 	}
@@ -190,9 +196,15 @@ func NewResponsesBridgeRetryParam(c *gin.Context, modelName string) *service.Ret
 		RequestPath:         c.Request.URL.Path,
 		AllowedChannelIds:   routeSelectionChannelIds(c),
 		AllowedGroups:       routeSelectionExecutionGroups(c),
-		CandidateFilter:     BuildChannelCandidateFilter(c, selectionModel),
-		CandidateClassifier: BuildChannelCandidateClassifier(c, selectionModel),
-		Retry:               common.GetPointer(0),
+		CandidateFilter:     BuildChannelCandidateFilter(c, selectionModel, selectionGroup),
+		CandidateClassifier: BuildChannelCandidateClassifier(c, selectionModel, selectionGroup),
+		ClientGroupFilter: func(candidateGroup string) bool {
+			return RequestPluginGroupAllowsClient(c, candidateGroup, selectionModel, "")
+		},
+		ClientChannelFilter: func(candidateGroup string, channel *model.Channel) bool {
+			return RequestPluginChannelAllowsClient(c, channel, candidateGroup, selectionModel, "")
+		},
+		Retry: common.GetPointer(0),
 	}
 }
 

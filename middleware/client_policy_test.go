@@ -221,6 +221,27 @@ func TestNativeClientPolicyPluginControlsLegacyPolicyByInstanceScope(t *testing.
 	assert.True(t, BuildChannelCandidateFilter(disabled, "gpt-5.5", "team")(channel), "a disabled managed plugin does not leave its old enforcement path active")
 	assert.True(t, RequestPluginGroupAllowsClient(disabled, "team", "gpt-5.5", ""))
 	assert.True(t, RequestPluginChannelAllowsClient(disabled, channel, "team", "gpt-5.5", ""))
+
+	websocketChannel := &model.Channel{Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Models: "gpt-5.5", OtherSettings: string(encodedSettings)}
+	websocketChannel.SetSetting(hostdto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	websocketContext := newContext("team")
+	websocketContext.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	websocketRetry := NewResponsesWebSocketRetryParam(websocketContext, "gpt-5.5")
+	assert.True(t, websocketRetry.AllowsChannelInGroup("team", websocketChannel), "native WebSocket selection honors disabled client-policy instances")
+	bridgeRetry := NewResponsesBridgeRetryParam(websocketContext, "gpt-5.5")
+	assert.True(t, bridgeRetry.AllowsChannelInGroup("team", websocketChannel), "bridged WebSocket selection honors disabled client-policy instances")
+
+	loadInstances(request_plugin_setting.Instances{{
+		ID: "client-policy-channel-off", Name: "Disabled channel policy", Plugin: "client-policy", Enabled: false,
+		Groups: []string{}, Models: []string{"gpt-5.5"}, Config: []byte(`{}`),
+	}})
+	websocketChannel.SetSetting(hostdto.ChannelSettings{ResponsesWebSocketEnabled: true, RequestPlugins: []string{"client-policy-channel-off"}})
+	channelContext := newContext("other")
+	channelContext.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	websocketRetry = NewResponsesWebSocketRetryParam(channelContext, "gpt-5.5")
+	assert.True(t, websocketRetry.AllowsChannelInGroup("other", websocketChannel), "native WebSocket selection honors disabled channel-bound client-policy instances")
+	bridgeRetry = NewResponsesBridgeRetryParam(channelContext, "gpt-5.5")
+	assert.True(t, bridgeRetry.AllowsChannelInGroup("other", websocketChannel), "bridged WebSocket selection honors disabled channel-bound client-policy instances")
 }
 
 func TestPromptPolicyPluginUsesInstanceGroupModelAndStageScopes(t *testing.T) {
