@@ -67,7 +67,8 @@ type responsesWSE2EBillingSnapshot struct {
 
 func TestResponsesWebSocketEndToEndReuseBillingAndChannelDisable(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.Log{}, &model.PromptAudit{}))
+	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.Log{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 
 	previousMemoryCache := common.MemoryCacheEnabled
 	previousBatchUpdate := common.BatchUpdateEnabled
@@ -391,7 +392,8 @@ func TestResponsesWebSocketRecordingPreservesDeliveryAndInterruptedOutput(t *tes
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			db := setupModelListControllerTestDB(t)
-			require.NoError(t, db.AutoMigrate(&model.Token{}, &model.Log{}, &model.PromptAudit{}))
+			require.NoError(t, db.AutoMigrate(&model.Token{}, &model.Log{}))
+			require.NoError(t, model.MigratePromptAuditStorage(db))
 			originalAudit := prompt_audit_setting.GetSetting()
 			originalModelRatios, originalGroupRatios := ratio_setting.ModelRatio2JSONString(), ratio_setting.GroupRatio2JSONString()
 			originalCache, originalBatch, originalLog := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled
@@ -505,7 +507,9 @@ func TestResponsesWebSocketRecordingPreservesDeliveryAndInterruptedOutput(t *tes
 			}, time.Second, time.Millisecond)
 			assert.Equal(t, model.PromptAuditStatusStored, rows[0].Status)
 			assert.Empty(t, rows[0].Decision)
-			assert.Contains(t, string(rows[0].ScanPayload), "recorded answer")
+			loaded, err := model.GetPromptAudit(rows[0].ID)
+			require.NoError(t, err)
+			assert.Contains(t, string(loaded.ScanPayload), "recorded answer")
 			assert.Equal(t, "resp_recorded", rows[0].GenerationID)
 			assert.Equal(t, !test.admin && !test.interrupted && !test.limited, rows[0].CoverageComplete)
 			delivery := "delivered"

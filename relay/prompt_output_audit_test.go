@@ -221,6 +221,7 @@ func TestPromptAuditTextRelayRecordsWithoutEnforcement(t *testing.T) {
 	service.InitHttpClient()
 	db := setupRelayChannelDB(t)
 	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}, &model.User{}, &model.Token{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	original := prompt_audit_setting.GetSetting()
 	originalLogConsume, originalBatchUpdate := common.LogConsumeEnabled, common.BatchUpdateEnabled
 	t.Cleanup(func() {
@@ -306,15 +307,17 @@ func TestPromptAuditTextRelayRecordsWithoutEnforcement(t *testing.T) {
 			assert.Equal(t, model.PromptAuditStatusStored, rows[0].Status)
 			assert.Empty(t, rows[0].Decision)
 			assert.Equal(t, "delivered", rows[0].DeliveryStatus)
+			loaded, err := model.GetPromptAudit(rows[0].ID)
+			require.NoError(t, err)
 			if test.fullRetention {
 				var payload struct {
 					Output string `json:"output"`
 				}
-				require.NoError(t, common.Unmarshal(rows[0].ScanPayload, &payload))
+				require.NoError(t, common.Unmarshal(loaded.ScanPayload, &payload))
 				assert.Equal(t, fullReply, payload.Output)
-				assert.False(t, rows[0].ScanPayloadTruncated)
+				assert.False(t, loaded.ScanPayloadTruncated)
 			} else {
-				assert.Contains(t, string(rows[0].ScanPayload), "recorded answer")
+				assert.Contains(t, string(loaded.ScanPayload), "recorded answer")
 			}
 		})
 	}
@@ -323,6 +326,7 @@ func TestPromptAuditTextRelayRecordsWithoutEnforcement(t *testing.T) {
 func TestPromptAuditRecordsInterruptedOutputWithAuditingOff(t *testing.T) {
 	db := setupRelayChannelDB(t)
 	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	original := prompt_audit_setting.GetSetting()
 	t.Cleanup(func() { original.PublishConfig() })
 	configured := original
@@ -343,7 +347,9 @@ func TestPromptAuditRecordsInterruptedOutputWithAuditingOff(t *testing.T) {
 	assert.Empty(t, rows[0].Decision)
 	assert.False(t, rows[0].CoverageComplete)
 	assert.Equal(t, "delivered_incomplete", rows[0].DeliveryStatus)
-	assert.Contains(t, string(rows[0].ScanPayload), "partial answer")
+	loaded, err := model.GetPromptAudit(rows[0].ID)
+	require.NoError(t, err)
+	assert.Contains(t, string(loaded.ScanPayload), "partial answer")
 }
 
 func TestPromptAuditBlockingOutputRecordsIncompleteUpstreamResponse(t *testing.T) {
@@ -351,6 +357,7 @@ func TestPromptAuditBlockingOutputRecordsIncompleteUpstreamResponse(t *testing.T
 	service.InitHttpClient()
 	db := setupRelayChannelDB(t)
 	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}, &model.User{}, &model.Token{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	original := prompt_audit_setting.GetSetting()
 	originalLogConsume, originalBatchUpdate := common.LogConsumeEnabled, common.BatchUpdateEnabled
 	t.Cleanup(func() {
@@ -396,7 +403,9 @@ func TestPromptAuditBlockingOutputRecordsIncompleteUpstreamResponse(t *testing.T
 	assert.Equal(t, "upstream_incomplete", audit.ErrorCode)
 	assert.Equal(t, "not_delivered", audit.DeliveryStatus)
 	assert.False(t, audit.CoverageComplete)
-	assert.Contains(t, string(audit.ScanPayload), "partial ")
+	loaded, err := model.GetPromptAudit(audit.ID)
+	require.NoError(t, err)
+	assert.Contains(t, string(loaded.ScanPayload), "partial ")
 }
 
 func TestPromptAuditWebSocketRecordingTruncatesAtAValidTextBoundary(t *testing.T) {

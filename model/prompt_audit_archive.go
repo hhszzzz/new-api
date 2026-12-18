@@ -33,10 +33,12 @@ type PromptAuditStorageState struct {
 	// progress. StatsScanAfter is the last audit id already counted, StatsScanLimit
 	// is the id the pass started from, and StatsScanBacklog accumulates the pending
 	// count between maintenance invocations.
-	StatsPass        LongText
-	StatsScanAfter   int64
-	StatsScanLimit   int64
-	StatsScanBacklog int64
+	StatsPass                LongText
+	StatsScanAfter           int64
+	StatsScanLimit           int64
+	StatsScanBacklog         int64
+	ContentRefCountsMigrated bool
+	ContentRefMigrationAfter string
 }
 
 type PromptAuditArchive struct {
@@ -217,7 +219,6 @@ func WritePromptAuditArchive(tx *gorm.DB, writer io.Writer, sourceID, day string
 	for _, item := range verifiedArchives {
 		verified[item.ID] = true
 	}
-	var related []int64
 	var after int64
 	for {
 		var rows []PromptAudit
@@ -254,31 +255,7 @@ func WritePromptAuditArchive(tx *gorm.DB, writer io.Writer, sourceID, day string
 				return archive, err
 			}
 			records[audit.ID] = true
-			if audit.RelatedInputID > 0 {
-				related = append(related, audit.RelatedInputID)
-			}
 		}
-	}
-	for _, id := range related {
-		if records[id] {
-			continue
-		}
-		var input PromptAudit
-		if err := tx.Where("id = ?", id).First(&input).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				// Explicitly deleted request metadata must not block the remaining
-				// reply's archive. Its work view still carries every context reference.
-				continue
-			}
-			return archive, err
-		}
-		if input.ContentManifest == "" {
-			return archive, errors.New("related request has not been migrated")
-		}
-		if err := writePromptAuditArchiveRecord(pack, input, &manifest, hashes); err != nil {
-			return archive, err
-		}
-		records[id] = true
 	}
 	keys := make([]string, 0, len(hashes))
 	for hash := range hashes {
@@ -599,6 +576,9 @@ func ImportPromptAuditArchive(db *gorm.DB, reader io.Reader, restore bool) (Prom
 						return err
 					}
 					current = audit
+					if err := applyPromptAuditContentRefDelta(tx, "", false, string(current.ContentManifest), false); err != nil {
+						return err
+					}
 				} else if err != nil {
 					return err
 				}
@@ -608,9 +588,9 @@ func ImportPromptAuditArchive(db *gorm.DB, reader io.Reader, restore bool) (Prom
 						return err
 					}
 					current.ContentManifest = record.Manifest
-				}
-				if err := syncPromptAuditContentRefs(tx, &current); err != nil {
-					return err
+					if err := applyPromptAuditContentRefDelta(tx, "", false, string(current.ContentManifest), false); err != nil {
+						return err
+					}
 				}
 			} else {
 				var current PromptAuditImportedRecord
@@ -743,8 +723,7 @@ func CleanupPromptAuditSharedContent(db *gorm.DB, now int64, batchSize int) (int
 	cutoff := now - 7*24*60*60
 	limit := min(max(batchSize, 1), 500)
 	var candidates []PromptAudit
-	dependencies := db.Model(&PromptAudit{}).Select("related_input_id").Where("related_input_id > 0 AND (status IN ? OR completed_at >= ?)", promptAuditActiveStatuses(), cutoff)
-	if err := db.Where("content_manifest IS NOT NULL AND content_manifest <> '' AND COALESCE(content_evicted, false) = ? AND status IN ? AND completed_at > 0 AND completed_at < ? AND archived_digest <> ''", false, promptAuditTerminalStatuses(), cutoff).Where("id NOT IN (?)", dependencies).Order("id asc").Limit(limit).Find(&candidates).Error; err != nil {
+	if err := db.Omit("full_prompt", "scan_payload", "content_snapshot").Where("content_manifest IS NOT NULL AND content_manifest <> '' AND COALESCE(content_evicted, false) = ? AND status IN ? AND completed_at > 0 AND completed_at < ? AND archived_digest <> ''", false, promptAuditTerminalStatuses(), cutoff).Order("id asc").Limit(limit).Find(&candidates).Error; err != nil {
 		return 0, err
 	}
 	var purged int64
@@ -771,52 +750,14 @@ func CleanupPromptAuditSharedContent(db *gorm.DB, now int64, batchSize int) (int
 			if verified != 1 {
 				return nil
 			}
-			var dependent PromptAudit
-			dependencyErr := lockForUpdate(tx).Select("id").Where("related_input_id = ? AND (status IN ? OR completed_at >= ?)", audit.ID, promptAuditActiveStatuses(), cutoff).First(&dependent).Error
-			if dependencyErr != nil && !errors.Is(dependencyErr, gorm.ErrRecordNotFound) {
-				return dependencyErr
-			}
-			if dependencyErr == nil {
-				return nil
-			}
-			var manifest promptAuditContentManifest
-			if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest); err != nil {
+			hashes, err := releasePromptAuditContent(tx, &audit)
+			if err != nil {
 				return err
 			}
-			// Writers acquire the same hash locks before installing active references.
-			hashes := promptAuditManifestRefs(manifest)
-			if len(hashes) > 0 {
-				var blobs []PromptAuditContent
-				if err := lockForUpdate(tx).Select("hash").Where("hash IN ?", hashes).Order("hash asc").Find(&blobs).Error; err != nil {
-					return err
-				}
-				if len(blobs) != len(hashes) {
-					return errors.New("prompt audit content row is missing")
-				}
-				if err := tx.Where("audit_id = ? AND hash IN ?", audit.ID, hashes).Delete(&PromptAuditContentRef{}).Error; err != nil {
-					return err
-				}
-				var referenced []string
-				if err := tx.Model(&PromptAuditContentRef{}).Where("hash IN ?", hashes).Distinct("hash").Pluck("hash", &referenced).Error; err != nil {
-					return err
-				}
-				used := make(map[string]struct{}, len(referenced))
-				for _, hash := range referenced {
-					used[hash] = struct{}{}
-				}
-				orphaned := make([]string, 0, len(hashes))
-				for _, hash := range hashes {
-					if _, ok := used[hash]; !ok {
-						orphaned = append(orphaned, hash)
-					}
-				}
-				if len(orphaned) > 0 {
-					if err := tx.Model(&PromptAuditContent{}).Where("hash IN ?", orphaned).Updates(map[string]any{"data": nil, "stored_bytes": int64(0)}).Error; err != nil {
-						return err
-					}
-				}
-			}
 			if err := tx.Model(&PromptAudit{}).Where("id = ?", audit.ID).UpdateColumn("content_evicted", true).Error; err != nil {
+				return err
+			}
+			if err := clearUnreferencedPromptAuditContent(tx, hashes); err != nil {
 				return err
 			}
 			purged++
@@ -829,73 +770,99 @@ func CleanupPromptAuditSharedContent(db *gorm.DB, now int64, batchSize int) (int
 	if err := cleanupPromptAuditImportCache(db, now); err != nil {
 		return purged, err
 	}
-	// Orphan collection scans every reference row, so it runs once after the
-	// caller has purged its batches rather than on each one.
 	return purged, nil
 }
 
-// CleanupPromptAuditOrphanContent collects references whose audit is gone and
-// clears blocks that no reference protects. The reference delete is bounded to a
-// page of audit ids so a large reference table can be swept across invocations
-// instead of being rolled back with the whole statement. It returns the number of
-// rows changed; a zero result means the sweep for this page is complete.
-func CleanupPromptAuditOrphanContent(db *gorm.DB, batchSize int) (int64, error) {
+func CleanupPromptAuditLocalContent(db *gorm.DB, cutoff int64, batchSize int) (int64, error) {
+	if cutoff <= 0 {
+		return 0, nil
+	}
 	limit := min(max(batchSize, 1), 500)
-	eventExists := db.Model(&PromptAudit{}).Select("1").Where(clause.Eq{
-		Column: clause.Column{Table: db.NamingStrategy.TableName("PromptAudit"), Name: "id"},
-		Value:  clause.Column{Table: db.NamingStrategy.TableName("PromptAuditContentRef"), Name: "audit_id"},
-	})
-	var auditIDs []int64
-	if err := db.Model(&PromptAuditContentRef{}).Where("NOT EXISTS (?)", eventExists).Distinct("audit_id").Order("audit_id asc").Limit(limit).Pluck("audit_id", &auditIDs).Error; err != nil {
+	var candidates []PromptAudit
+	if err := db.Omit("full_prompt", "scan_payload", "content_snapshot").Where("content_manifest IS NOT NULL AND content_manifest <> '' AND COALESCE(content_evicted, false) = ? AND status IN ? AND completed_at > 0 AND completed_at < ?", false, promptAuditTerminalStatuses(), cutoff).Order("id asc").Limit(limit).Find(&candidates).Error; err != nil {
 		return 0, err
 	}
-	changed := int64(0)
-	if len(auditIDs) > 0 {
-		result := db.Where("audit_id IN ?", auditIDs).Delete(&PromptAuditContentRef{})
-		if result.Error != nil {
-			return 0, result.Error
+	var purged int64
+	for _, candidate := range candidates {
+		err := db.Transaction(func(tx *gorm.DB) error {
+			var audit PromptAudit
+			if err := lockForUpdate(tx).Where("id = ?", candidate.ID).First(&audit).Error; err != nil {
+				return err
+			}
+			if audit.ContentEvicted || !slices.Contains(promptAuditTerminalStatuses(), audit.Status) || audit.CompletedAt <= 0 || audit.CompletedAt >= cutoff {
+				return nil
+			}
+			hashes, err := releasePromptAuditContent(tx, &audit)
+			if err != nil {
+				return err
+			}
+			if err := tx.Model(&PromptAudit{}).Where("id = ?", audit.ID).UpdateColumn("content_evicted", true).Error; err != nil {
+				return err
+			}
+			if err := clearUnreferencedPromptAuditContent(tx, hashes); err != nil {
+				return err
+			}
+			purged++
+			return nil
+		})
+		if err != nil {
+			return purged, err
 		}
-		changed = result.RowsAffected
 	}
-	// A block can have millions of repeated references. An indexed existence
-	// check stops at the first one instead of materializing every hash.
-	activeReferenceExists := db.Model(&PromptAuditContentRef{}).Select("1").Where(clause.Eq{
-		Column: clause.Column{Table: db.NamingStrategy.TableName("PromptAuditContentRef"), Name: "hash"},
-		Value:  clause.Column{Table: db.NamingStrategy.TableName("PromptAuditContent"), Name: "hash"},
-	})
-	var hashes []string
-	if err := db.Model(&PromptAuditContent{}).Where("data IS NOT NULL AND NOT EXISTS (?)", activeReferenceExists).Order("hash asc").Limit(limit).Pluck("hash", &hashes).Error; err != nil {
-		return changed, err
+	// Legacy rows that predate manifests still use inline columns.
+	result := db.Model(&PromptAudit{}).Where("(content_manifest IS NULL OR content_manifest = '') AND status IN ? AND completed_at > 0 AND completed_at < ? AND (full_prompt IS NOT NULL OR content_snapshot IS NOT NULL OR scan_payload IS NOT NULL)", promptAuditTerminalStatuses(), cutoff).
+		Updates(map[string]any{"full_prompt": nil, "content_snapshot": nil, "scan_payload": nil, "updated_at": common.GetTimestamp()})
+	return purged + result.RowsAffected, result.Error
+}
+
+func releasePromptAuditContent(tx *gorm.DB, audit *PromptAudit) ([]string, error) {
+	var manifest promptAuditContentManifest
+	if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest); err != nil {
+		return nil, err
 	}
-	if len(hashes) == 0 {
-		return changed, nil
-	}
-	err := db.Transaction(func(tx *gorm.DB) error {
+	hashes := promptAuditManifestRefs(manifest)
+	if len(hashes) > 0 {
 		var blobs []PromptAuditContent
 		if err := lockForUpdate(tx).Select("hash").Where("hash IN ?", hashes).Order("hash asc").Find(&blobs).Error; err != nil {
-			return err
+			return nil, err
 		}
 		if len(blobs) != len(hashes) {
-			return errors.New("prompt audit content row is missing")
+			return nil, errors.New("prompt audit content row is missing")
 		}
-		var referenced []string
-		if err := tx.Model(&PromptAuditContentRef{}).Where("hash IN ?", hashes).Distinct("hash").Pluck("hash", &referenced).Error; err != nil {
+	}
+	if err := applyPromptAuditContentRefDelta(tx, string(audit.ContentManifest), false, string(audit.ContentManifest), true); err != nil {
+		return nil, err
+	}
+	return hashes, nil
+}
+
+func clearUnreferencedPromptAuditContent(tx *gorm.DB, hashes []string) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	return tx.Model(&PromptAuditContent{}).Where("hash IN ? AND ref_count <= 0", hashes).Updates(map[string]any{"data": nil, "stored_bytes": int64(0)}).Error
+}
+
+// CleanupPromptAuditOrphanContent clears content blocks with no live event references.
+func CleanupPromptAuditOrphanContent(db *gorm.DB, batchSize int) (int64, error) {
+	limit := min(max(batchSize, 1), 500)
+	var hashes []string
+	if err := db.Model(&PromptAuditContent{}).Where("data IS NOT NULL AND ref_count <= 0").Order("hash asc").Limit(limit).Pluck("hash", &hashes).Error; err != nil {
+		return 0, err
+	}
+	if len(hashes) == 0 {
+		return 0, nil
+	}
+	var changed int64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var blobs []PromptAuditContent
+		if err := lockForUpdate(tx).Select("hash").Where("hash IN ? AND ref_count <= 0", hashes).Order("hash asc").Find(&blobs).Error; err != nil {
 			return err
 		}
-		used := make(map[string]struct{}, len(referenced))
-		for _, hash := range referenced {
-			used[hash] = struct{}{}
-		}
-		orphaned := make([]string, 0, len(hashes))
-		for _, hash := range hashes {
-			if _, ok := used[hash]; !ok {
-				orphaned = append(orphaned, hash)
-			}
-		}
-		if len(orphaned) == 0 {
+		if len(blobs) == 0 {
 			return nil
 		}
-		result := tx.Model(&PromptAuditContent{}).Where("hash IN ?", orphaned).Updates(map[string]any{"data": nil, "stored_bytes": int64(0)})
+		result := tx.Model(&PromptAuditContent{}).Where("hash IN ? AND ref_count <= 0", hashes).Updates(map[string]any{"data": nil, "stored_bytes": int64(0)})
 		changed += result.RowsAffected
 		return result.Error
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})

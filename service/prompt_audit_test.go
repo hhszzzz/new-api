@@ -53,6 +53,36 @@ func TestPromptAuditHistoricalExportCannotExcludeBackupBodies(t *testing.T) {
 	assert.NoFileExists(t, directory+"/day.tar.zst")
 }
 
+func TestPromptAuditStorageMigrationCLIEnablesOnFreshDatabase(t *testing.T) {
+	previousSQLitePath, previousDatabaseType := common.SQLitePath, common.MainDatabaseType()
+	t.Cleanup(func() {
+		common.SQLitePath = previousSQLitePath
+		common.SetMainDatabaseType(previousDatabaseType)
+	})
+	directory := t.TempDir()
+	databasePath := directory + "/prompt-audit.db"
+	t.Setenv("SQL_DSN", "")
+	t.Setenv("SQLITE_PATH", databasePath)
+	var stdout, stderr bytes.Buffer
+	status := RunPromptAuditStorageCLI([]string{"migrate", "--batch", "10", "--enable"}, &stdout, &stderr)
+	require.Equal(t, 0, status, stderr.String())
+
+	db, err := gorm.Open(sqlite.Open(databasePath), &gorm.Config{})
+	require.NoError(t, err)
+	var options []model.Option
+	require.NoError(t, db.Where("key IN ?", []string{"prompt_audit.shared_content_enabled", "prompt_audit.retention_days", "prompt_audit.full_prompt_max_runes"}).Order("key").Find(&options).Error)
+	require.Len(t, options, 3)
+	values := make(map[string]string, len(options))
+	for _, option := range options {
+		values[option.Key] = option.Value
+	}
+	assert.Equal(t, map[string]string{
+		"prompt_audit.shared_content_enabled": "true",
+		"prompt_audit.retention_days":         "7",
+		"prompt_audit.full_prompt_max_runes":  "0",
+	}, values)
+}
+
 func TestPromptAuditProbeBlockingAndExemptions(t *testing.T) {
 	withPromptWordlistTestDB(t)
 	require.NoError(t, i18n.Init())
@@ -564,7 +594,9 @@ func TestPromptAuditRecordsRequestsWithoutInspection(t *testing.T) {
 	assert.Equal(t, "stored", stored.InspectionType)
 	assert.Empty(t, stored.Decision)
 	assert.Empty(t, stored.Action)
-	assert.Equal(t, "store this question", string(stored.FullPrompt))
+	loaded, err := model.GetPromptAudit(stored.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "store this question", string(loaded.FullPrompt))
 	assert.Contains(t, stored.RedactedPreview, "store this question")
 	assert.NotZero(t, stored.CompletedAt)
 	_, claimed, err := model.ClaimPromptAudit("worker", 100, 200)
@@ -637,7 +669,9 @@ func TestPromptAuditDeferredStorageWaitsForAdmission(t *testing.T) {
 	require.NoError(t, model.DB.Order("id desc").First(&audit).Error)
 	assert.Equal(t, model.PromptAuditStatusStored, audit.Status)
 	assert.Equal(t, "stored", audit.InspectionType)
-	assert.Contains(t, string(audit.FullPrompt), "store this question")
+	loaded, err := model.GetPromptAudit(audit.ID)
+	require.NoError(t, err)
+	assert.Contains(t, string(loaded.FullPrompt), "store this question")
 	assert.NotEmpty(t, audit.SessionKey)
 	assert.NotEmpty(t, audit.GroupKey)
 	assert.NotZero(t, audit.CompletedAt)
@@ -678,8 +712,10 @@ func TestPromptAuditDeferredStorageKeepsTheProcessedPrompt(t *testing.T) {
 
 	var audit model.PromptAudit
 	require.NoError(t, model.DB.Order("id desc").First(&audit).Error)
-	assert.Contains(t, string(audit.FullPrompt), "after processing")
-	assert.NotContains(t, string(audit.FullPrompt), "before processing")
+	loaded, err := model.GetPromptAudit(audit.ID)
+	require.NoError(t, err)
+	assert.Contains(t, string(loaded.FullPrompt), "after processing")
+	assert.NotContains(t, string(loaded.FullPrompt), "before processing")
 	assert.Equal(t, "request_processing", audit.Stage)
 }
 
@@ -762,7 +798,9 @@ func TestPromptAuditReinspectionBlocksChangedRequestPluginPrompt(t *testing.T) {
 	assert.True(t, results[1].Blocked)
 	var audit model.PromptAudit
 	require.NoError(t, model.DB.Where("stage = ?", "request_processing").First(&audit).Error)
-	assert.Contains(t, string(audit.FullPrompt), "blocked-marker")
+	loaded, err := model.GetPromptAudit(audit.ID)
+	require.NoError(t, err)
+	assert.Contains(t, string(loaded.FullPrompt), "blocked-marker")
 }
 
 func TestReinspectOutboundTaskPromptFailsClosedWhenEnforcedBodyCannotBeParsed(t *testing.T) {
@@ -1019,6 +1057,7 @@ func TestPromptAuditFullRetentionPreservesLargeRecords(t *testing.T) {
 	withPromptWordlistTestDB(t)
 	db := model.DB
 	configured := prompt_audit_setting.GetSetting()
+	configured.SharedContentEnabled = false
 	configured.Mode = prompt_audit_setting.ModeOff
 	configured.OutputMode = prompt_audit_setting.ModeOff
 	configured.RecordAll = true
@@ -1059,11 +1098,18 @@ func TestPromptAuditFullRetentionPreservesLargeRecords(t *testing.T) {
 			}
 			var saved model.PromptAudit
 			require.NoError(t, db.Order("id desc").First(&saved).Error)
-			assert.True(t, output == string(saved.FullPrompt), "output records retain the complete reply alone")
-			assert.True(t, bytes.Equal(payload, saved.ScanPayload), "retained payload must match complete captured content")
+			assert.Empty(t, saved.FullPrompt, "full content is stored in shared content blocks")
+			assert.Empty(t, saved.ScanPayload)
 			assert.False(t, saved.FullPromptTruncated)
 			assert.False(t, saved.ScanPayloadTruncated)
-			response := saved.ToResponse(true)
+			loaded, err := model.GetPromptAudit(saved.ID)
+			require.NoError(t, err)
+			assert.True(t, output == string(loaded.FullPrompt), "output records retain the complete reply alone")
+			var loadedPayload promptAuditPayload
+			require.NoError(t, common.Unmarshal(loaded.ScanPayload, &loadedPayload))
+			assert.Equal(t, output, loadedPayload.Output, "the output record retains the complete original reply")
+			assert.Empty(t, loadedPayload.Segments, "request context is read from the separate input record")
+			response := loaded.ToResponse(true)
 			require.NotNil(t, response.ScanPayload)
 			var visible promptAuditPayload
 			require.NoError(t, common.UnmarshalJsonStr(*response.ScanPayload, &visible))
@@ -1087,8 +1133,12 @@ func TestPromptAuditFullRetentionPreservesLargeRecords(t *testing.T) {
 			require.NoError(t, model.FinishPromptAudit(saved.ID, "full-retention-worker", model.PromptAuditCompletion{Decision: PromptAuditDecisionPass}))
 			completed, err := model.GetPromptAudit(saved.ID)
 			require.NoError(t, err)
-			assert.True(t, bytes.Equal(payload, completed.ScanPayload), "completion must preserve complete captured content")
-			assert.True(t, bytes.Equal(payload, completed.ContentSnapshot), "completion must preserve the complete snapshot")
+			require.NoError(t, model.LoadPromptAuditContent(db, completed, true))
+			var completedPayload, completedSnapshot promptAuditPayload
+			require.NoError(t, common.Unmarshal(completed.ScanPayload, &completedPayload))
+			require.NoError(t, common.Unmarshal(completed.ContentSnapshot, &completedSnapshot))
+			assert.Equal(t, output, completedPayload.Output, "completion must preserve the complete captured reply")
+			assert.Equal(t, output, completedSnapshot.Output, "completion must preserve the complete reply snapshot")
 			assert.False(t, completed.ScanPayloadTruncated)
 			response = completed.ToResponse(true)
 			require.NotNil(t, response.ScanPayload)
@@ -1112,6 +1162,10 @@ func TestPromptAuditFullRetentionPreservesLargeRecords(t *testing.T) {
 			request.Snapshot.Segments = []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: "normalized request"}}
 			if direction == PromptAuditDirectionOutput {
 				request.Output = "normalized reply"
+			} else {
+				require.NotNil(t, request.OriginalSnapshot)
+				assert.Equal(t, "original system rules", request.OriginalSnapshot.Segments[0].Text)
+				assert.True(t, prompt_audit_setting.GetSetting().SharedContentEnabled)
 			}
 			RecordPromptAuditStored(c, request)
 			var saved model.PromptAudit
@@ -1133,6 +1187,7 @@ func TestPromptAuditFullRetentionPreservesLargeRecords(t *testing.T) {
 	})
 	t.Run("configured_limit", func(t *testing.T) {
 		limit := 2048
+		configured.SharedContentEnabled = false
 		configured.FullPromptMaxRunes = &limit
 		configured.PublishConfig()
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -1145,17 +1200,16 @@ func TestPromptAuditFullRetentionPreservesLargeRecords(t *testing.T) {
 		})
 		var saved model.PromptAudit
 		require.NoError(t, db.Order("id desc").First(&saved).Error)
-		assert.Equal(t, limit, utf8.RuneCount(saved.FullPrompt))
-		assert.True(t, saved.FullPromptTruncated)
-		assert.True(t, saved.ScanPayloadTruncated)
+		loaded, err := model.GetPromptAudit(saved.ID)
+		require.NoError(t, err)
+		assert.Equal(t, output, string(loaded.FullPrompt), "complete output is retained in the archive body")
+		assert.True(t, loaded.FullPromptTruncated)
+		assert.True(t, loaded.ScanPayloadTruncated)
 		var payload promptAuditPayload
-		require.NoError(t, common.Unmarshal(saved.ScanPayload, &payload))
-		require.Len(t, payload.Segments, 1)
-		assert.NotEmpty(t, payload.Output)
-		assert.True(t, strings.HasPrefix(input, payload.Segments[0].Text))
-		assert.True(t, strings.HasPrefix(output, payload.Output))
-		assert.LessOrEqual(t, utf8.RuneCountInString(payload.Segments[0].Text), limit)
+		require.NoError(t, common.Unmarshal(loaded.ScanPayload, &payload))
+		require.Empty(t, payload.Segments, "output work view does not include request context")
 		assert.LessOrEqual(t, utf8.RuneCountInString(payload.Output), limit)
+		assert.True(t, strings.HasPrefix(output, payload.Output))
 	})
 }
 
@@ -1968,7 +2022,7 @@ func TestProcessNextPromptAuditCompletesWithoutRequeue(t *testing.T) {
 	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.LogDatabaseType())
 
@@ -2006,7 +2060,9 @@ func TestProcessNextPromptAuditCompletesWithoutRequeue(t *testing.T) {
 	require.NoError(t, db.First(&stored, audit.ID).Error)
 	assert.Equal(t, model.PromptAuditStatusDone, stored.Status)
 	assert.Equal(t, PromptAuditActionAllow, stored.WouldAction)
-	assert.Equal(t, "queued prompt", string(stored.ScanPayload))
+	loaded, err := model.GetPromptAudit(stored.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "queued prompt", string(loaded.ScanPayload))
 	assert.Equal(t, 1, stored.Attempts)
 	var count int64
 	require.NoError(t, db.Model(&model.PromptAudit{}).Count(&count).Error)
@@ -2031,7 +2087,9 @@ func TestProcessNextPromptAuditCompletesWithoutRequeue(t *testing.T) {
 	assert.Equal(t, "invalid_response", stored.ErrorCode)
 	assert.Equal(t, 1, stored.Attempts)
 	assert.Zero(t, stored.NextAttemptAt)
-	assert.Equal(t, "invalid output prompt", string(stored.ScanPayload))
+	loaded, err = model.GetPromptAudit(stored.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "invalid output prompt", string(loaded.ScanPayload))
 	require.NoError(t, db.Model(&model.PromptAudit{}).Count(&count).Error)
 	assert.EqualValues(t, 2, count)
 }
@@ -2050,7 +2108,8 @@ func TestCheckPromptAuditAsyncNeverBlocksMainRequest(t *testing.T) {
 	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}, &model.User{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.LogDatabaseType())
 	// The request carries no name in its context, so the row falls back to
@@ -2115,12 +2174,14 @@ func TestCheckPromptAuditAsyncNeverBlocksMainRequest(t *testing.T) {
 	assert.Equal(t, "/v1/responses", queuedResponse.RequestPath)
 	assert.Equal(t, "https://console.example.com", queuedResponse.Origin)
 	assert.Equal(t, "https://console.example.com/chat", queuedResponse.Referer)
+	loaded, err := model.GetPromptAudit(queued.ID)
+	require.NoError(t, err)
 	var queuedPayload promptAuditPayload
-	require.NoError(t, common.Unmarshal(queued.ScanPayload, &queuedPayload))
+	require.NoError(t, common.Unmarshal(loaded.ScanPayload, &queuedPayload))
 	require.Len(t, queuedPayload.Segments, 1)
 	assert.Equal(t, "dangerous prompt", queuedPayload.Segments[0].Text)
 	assert.Equal(t, PromptAuditDirectionInput, queuedPayload.Direction)
-	assert.Equal(t, queued.ScanPayload, queued.ContentSnapshot)
+	assert.Equal(t, loaded.ScanPayload, loaded.ContentSnapshot)
 	var policySnapshot promptAuditPolicySnapshot
 	require.NoError(t, common.UnmarshalJsonStr(queued.PolicySnapshot, &policySnapshot))
 	assert.Equal(t, 2, policySnapshot.Version)
@@ -2143,8 +2204,11 @@ func TestCheckPromptAuditAsyncNeverBlocksMainRequest(t *testing.T) {
 	assert.Equal(t, "audit-owner", queued.Username, "completion must not rewrite the captured client metadata")
 	assert.Equal(t, "192.0.2.1", queued.Ip)
 	assert.EqualValues(t, 1, guardCalls.Load(), "worker must use the queued non-secret endpoint snapshot")
-	assert.Equal(t, queued.ContentSnapshot, queued.ScanPayload)
-	assert.NotEmpty(t, queued.ContentSnapshot)
+	completed, err := model.GetPromptAudit(queued.ID)
+	require.NoError(t, err)
+	require.NoError(t, model.LoadPromptAuditContent(db, completed, true))
+	assert.Equal(t, completed.ContentSnapshot, completed.ScanPayload)
+	assert.NotEmpty(t, completed.ContentSnapshot)
 
 	require.NoError(t, db.Migrator().DropTable(&model.PromptAudit{}))
 	result, apiErr = CheckPromptAudit(c, PromptAuditRequest{
@@ -2177,7 +2241,8 @@ func TestPromptAuditBlockingKeepsScoresAndStoresSideConversation(t *testing.T) {
 	})
 	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}, &model.User{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.LogDatabaseType())
 	previousRedisEnabled, previousRedis := common.RedisEnabled, common.RDB
@@ -2257,7 +2322,7 @@ func TestPromptAuditQueuedCredentialsStayBoundToAuthorizedEndpoint(t *testing.T)
 	})
 	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.LogDatabaseType())
 

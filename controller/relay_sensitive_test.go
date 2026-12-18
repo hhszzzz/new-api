@@ -93,7 +93,8 @@ func setupSensitiveRelayAuditStore(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}, &model.Log{}))
+	require.NoError(t, db.AutoMigrate(&model.Log{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB, model.LOG_DB = db, db
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = previousDB, previousLogDB

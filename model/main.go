@@ -400,7 +400,6 @@ func migrateDB() error {
 		&SystemTaskLock{},
 		&PromptAudit{},
 		&PromptAuditContent{},
-		&PromptAuditContentRef{},
 		&PromptAuditImportedContent{},
 		&PromptAuditArchive{},
 		&PromptAuditArchiveImport{},
@@ -418,6 +417,9 @@ func migrateDB() error {
 		&UserAccessToken{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := MigratePromptAuditStorage(DB); err != nil {
 		return err
 	}
 	if err := MigrateRedemptionCodeMetadata(); err != nil {

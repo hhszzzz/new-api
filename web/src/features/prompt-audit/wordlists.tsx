@@ -297,12 +297,8 @@ function PromptWordlistsView(props: { layout: 'page' | 'dialog' }) {
   ]
   const dialogs = (
     <>
-      {importOpen && (
-        <WordlistImportDialog open onOpenChange={setImportOpen} />
-      )}
-      {manualOpen && (
-        <ManualWordlistDialog open onOpenChange={setManualOpen} />
-      )}
+      {importOpen && <WordlistImportDialog open onOpenChange={setImportOpen} />}
+      {manualOpen && <ManualWordlistDialog open onOpenChange={setManualOpen} />}
       {editing && (
         <WordlistImportDialog
           open
@@ -349,15 +345,17 @@ function PromptWordlistsView(props: { layout: 'page' | 'dialog' }) {
           />
         </SettingsControlGroup>
       )}
-      {props.layout === 'dialog' && configQuery.data?.data && !wordFilterEnabled && (
-        <Alert>
-          <AlertDescription>
-            {t(
-              'Wordlist filtering is currently disabled. Saved wordlists and scope assignments are preserved.'
-            )}
-          </AlertDescription>
-        </Alert>
-      )}
+      {props.layout === 'dialog' &&
+        configQuery.data?.data &&
+        !wordFilterEnabled && (
+          <Alert>
+            <AlertDescription>
+              {t(
+                'Wordlist filtering is currently disabled. Saved wordlists and scope assignments are preserved.'
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
       <p className='text-muted-foreground text-sm'>
         {t(
           'Manage sources without loading their entries. Disable a wordlist to stop all of its assignments; automatic updates pause while disabled.'

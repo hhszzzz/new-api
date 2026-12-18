@@ -18,6 +18,18 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func respondPromptAuditRead(c *gin.Context, data any, err error) {
+	if errors.Is(err, model.ErrPromptAuditNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, data)
+}
+
 func GetPromptAuditStorage(c *gin.Context) {
 	data, err := model.GetCachedPromptAuditStorageStats(model.DB)
 	if errors.Is(err, model.ErrPromptAuditStorageStatsUnavailable) {
@@ -60,12 +72,7 @@ func ListPromptAuditImportedEvents(c *gin.Context) {
 		common.ApiError(c, errors.New("invalid page size"))
 		return
 	}
-	anchor, err := strconv.ParseInt(c.DefaultQuery("anchor", "0"), 10, 64)
-	if err != nil || anchor < 0 {
-		common.ApiError(c, errors.New("invalid anchor"))
-		return
-	}
-	items, total, err := model.ListPromptAuditImportedEvents(model.DB, c.Param("source"), anchor, page, size)
+	items, total, err := model.ListPromptAuditImportedEvents(model.DB, c.Param("source"), page, size)
 	respondPromptAuditRead(c, gin.H{"items": items, "total": total, "page": page, "page_size": size}, err)
 }
 

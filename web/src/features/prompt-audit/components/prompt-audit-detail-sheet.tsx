@@ -71,7 +71,6 @@ type PromptAuditDetailSheetProps = {
   onOpenChange: (open: boolean) => void
   onDelete: (event: PromptAuditEvent) => void
   sourceID?: string
-  onViewRelated?: (id: number) => void
 }
 
 /** Reading groups inside the sheet; only evidence and identity need a frame. */
@@ -87,7 +86,6 @@ export function PromptAuditDetailSheet({
   onOpenChange,
   onDelete,
   sourceID,
-  onViewRelated,
 }: PromptAuditDetailSheetProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -96,14 +94,15 @@ export function PromptAuditDetailSheet({
     eventID: number | null
     context: boolean
     body: boolean
-  }>({ eventID: null, context: false, body: false })
+    request: boolean
+  }>({ eventID: null, context: false, body: false, request: false })
   const contextOpen =
     expandedStages.eventID === eventID && expandedStages.context
   const bodyOpen = expandedStages.eventID === eventID && expandedStages.body
   const setContextOpen = (open: boolean) => {
     setExpandedStages((current) => {
       if (current.eventID !== eventID) {
-        return { eventID, context: open, body: false }
+        return { eventID, context: open, body: false, request: false }
       }
       return { ...current, context: open }
     })
@@ -111,9 +110,19 @@ export function PromptAuditDetailSheet({
   const setBodyOpen = (open: boolean) => {
     setExpandedStages((current) => {
       if (current.eventID !== eventID) {
-        return { eventID, context: false, body: open }
+        return { eventID, context: false, body: open, request: false }
       }
       return { ...current, body: open }
+    })
+  }
+  const requestOpen =
+    expandedStages.eventID === eventID && expandedStages.request
+  const setRequestOpen = (open: boolean) => {
+    setExpandedStages((current) => {
+      if (current.eventID !== eventID) {
+        return { eventID, context: false, body: false, request: open }
+      }
+      return { ...current, request: open }
     })
   }
   const detailQuery = useQuery({
@@ -211,6 +220,30 @@ export function PromptAuditDetailSheet({
       return result.data
     },
   })
+  const requestQuery = useQuery({
+    queryKey: [
+      'prompt-audit',
+      sourceID ? 'imported-event' : 'event',
+      sourceID,
+      eventID,
+      'request',
+    ],
+    enabled:
+      eventID !== null &&
+      !!event?.raw_request_body_available &&
+      canViewFullPrompt &&
+      requestOpen,
+    gcTime: 0,
+    queryFn: async () => {
+      const result = sourceID
+        ? await getPromptAuditImportedEvent(sourceID, eventID ?? 0, 'request')
+        : await getPromptAudit(eventID ?? 0, 'request')
+      if (!result.success || !result.data) {
+        throw new Error(result.message || t('Failed to load audit details'))
+      }
+      return result.data
+    },
+  })
   const retryMutation = useMutation({
     mutationFn: async (id: number) => {
       const result = await retryPromptAudit(id)
@@ -250,7 +283,7 @@ export function PromptAuditDetailSheet({
   }
   if (event?.direction === 'output') {
     bodyDescription = t(
-      'The output body contains the complete model reply. Its request is available through the related request link.'
+      'The output body contains the complete model reply. The original request body is available below.'
     )
   }
   const prompt = canViewFullPrompt
@@ -401,21 +434,6 @@ export function PromptAuditDetailSheet({
                     <DetailRow label={t('Coverage')} value={t('Incomplete')} />
                   )}
                 </div>
-                {event.direction === 'output' &&
-                event.related_input_id &&
-                onViewRelated ? (
-                  <Button
-                    variant='outline'
-                    size='sm'
-                    onClick={() => {
-                      if (event.related_input_id) {
-                        onViewRelated(event.related_input_id)
-                      }
-                    }}
-                  >
-                    {t('View related request')}
-                  </Button>
-                ) : null}
                 {event.content_state === 'archived' ||
                 event.content_state === 'missing' ? (
                   <p className='text-muted-foreground text-sm'>
@@ -490,147 +508,200 @@ export function PromptAuditDetailSheet({
                   stored record submitted nothing: it is titled as the stored
                   snapshot it is, so the tabs are not read as inspected text. */}
               {canViewFullPrompt ? (
-                <section
-                  aria-label={
-                    stored ? t('Content snapshot') : t('Inspected content')
-                  }
-                  className='bg-background min-w-0 overflow-hidden rounded-xl border'
-                >
-                  <h3 className='px-4 pt-4 pb-1 text-sm font-medium'>
-                    {stored ? t('Content snapshot') : t('Inspected content')}
-                  </h3>
-                  <div className='min-w-0' aria-busy={contentQuery.isFetching}>
-                    {contentQuery.isPending && (
-                      <LoadingState
-                        size='sm'
-                        className='min-h-20'
-                        message={t('Loading audit details...')}
-                      />
-                    )}
-                    {contentQuery.isError && (
-                      <ErrorState
-                        className='min-h-24'
-                        description={contentQuery.error.message}
-                        onRetry={() => void contentQuery.refetch()}
-                      />
-                    )}
-                    {contentQuery.data && (
-                      <PromptAuditPayloadView
-                        key={`${eventID}-${userStage}`}
-                        payload={contentQuery.data.scan_payload}
-                        truncated={event.scan_payload_truncated}
-                        stored={stored}
-                        background={Boolean(
-                          event.request_kind &&
-                          event.request_kind !== 'prompt' &&
-                          event.request_kind !== 'step'
-                        )}
-                        preferOutput={event.direction === 'output'}
-                      />
-                    )}
-                  </div>
-                  {event.direction !== 'output' && (
-                    <div className='border-t px-3 py-1'>
-                      <CollapsibleDetailSection
-                        label={t('Conversation context')}
-                        variant='plain'
-                        open={contextOpen}
-                        onOpenChange={setContextOpen}
-                      >
-                        {contextQuery.isPending && (
-                          <LoadingState
-                            size='sm'
-                            className='min-h-20'
-                            message={t('Loading audit details...')}
-                          />
-                        )}
-                        {contextQuery.isError && (
-                          <ErrorState
-                            className='min-h-24'
-                            description={contextQuery.error.message}
-                            onRetry={() => void contextQuery.refetch()}
-                          />
-                        )}
-                        {contextQuery.data && (
-                          <PromptAuditPayloadView
-                            key={`${eventID}-context`}
-                            payload={contextQuery.data.scan_payload}
-                            truncated={event.scan_payload_truncated}
-                            stored={stored}
-                          />
-                        )}
-                      </CollapsibleDetailSection>
-                    </div>
-                  )}
-                  <div className='border-t px-3 py-1'>
-                    <CollapsibleDetailSection
-                      label={
-                        event.direction === 'output'
-                          ? t('Model reply')
-                          : t('Full prompt')
-                      }
-                      variant='plain'
-                      open={bodyOpen}
-                      onOpenChange={setBodyOpen}
-                      action={
-                        prompt && (
-                          <CopyButton
-                            value={prompt}
-                            variant='ghost'
-                            size='sm'
-                            tooltip={`${t('Copy')} · ${event.direction === 'output' ? t('Model reply') : t('Full prompt')}`}
-                          />
-                        )
-                      }
+                <>
+                  <section
+                    aria-label={
+                      stored ? t('Content snapshot') : t('Inspected content')
+                    }
+                    className='bg-background min-w-0 overflow-hidden rounded-xl border'
+                  >
+                    <h3 className='px-4 pt-4 pb-1 text-sm font-medium'>
+                      {stored ? t('Content snapshot') : t('Inspected content')}
+                    </h3>
+                    <div
+                      className='min-w-0'
+                      aria-busy={contentQuery.isFetching}
                     >
-                      {bodyQuery.isPending && (
+                      {contentQuery.isPending && (
                         <LoadingState
                           size='sm'
                           className='min-h-20'
                           message={t('Loading audit details...')}
                         />
                       )}
-                      {bodyQuery.isError && (
+                      {contentQuery.isError && (
                         <ErrorState
                           className='min-h-24'
-                          description={bodyQuery.error.message}
-                          onRetry={() => void bodyQuery.refetch()}
+                          description={contentQuery.error.message}
+                          onRetry={() => void contentQuery.refetch()}
                         />
                       )}
-                      {bodyQuery.data && (
-                        <>
-                          <pre
-                            tabIndex={0}
-                            className='focus-visible:ring-ring/50 bg-muted/30 max-h-80 overflow-y-auto overscroll-contain rounded-md p-3 font-mono text-sm leading-relaxed [overflow-wrap:anywhere] break-words whitespace-pre-wrap outline-none focus-visible:ring-2 focus-visible:ring-inset'
-                          >
-                            {prompt || t('No prompt text retained')}
-                          </pre>
-                          {event.full_prompt_truncated && (
-                            <p className='text-muted-foreground mt-2 text-xs'>
-                              {t(
-                                'Only the beginning of the request was stored; the rest was dropped by the retention limit.'
-                              )}
-                            </p>
+                      {contentQuery.data && (
+                        <PromptAuditPayloadView
+                          key={`${eventID}-${userStage}`}
+                          payload={contentQuery.data.scan_payload}
+                          truncated={event.scan_payload_truncated}
+                          stored={stored}
+                          background={Boolean(
+                            event.request_kind &&
+                            event.request_kind !== 'prompt' &&
+                            event.request_kind !== 'step'
                           )}
-                          <p className='text-muted-foreground mt-2 text-xs'>
-                            {bodyDescription}
-                          </p>
-                          {prompt && (
-                            <Button
+                          preferOutput={event.direction === 'output'}
+                        />
+                      )}
+                    </div>
+                    {event.direction !== 'output' && (
+                      <div className='border-t px-3 py-1'>
+                        <CollapsibleDetailSection
+                          label={t('Conversation context')}
+                          variant='plain'
+                          open={contextOpen}
+                          onOpenChange={setContextOpen}
+                        >
+                          {contextQuery.isPending && (
+                            <LoadingState
+                              size='sm'
+                              className='min-h-20'
+                              message={t('Loading audit details...')}
+                            />
+                          )}
+                          {contextQuery.isError && (
+                            <ErrorState
+                              className='min-h-24'
+                              description={contextQuery.error.message}
+                              onRetry={() => void contextQuery.refetch()}
+                            />
+                          )}
+                          {contextQuery.data && (
+                            <PromptAuditPayloadView
+                              key={`${eventID}-context`}
+                              payload={contextQuery.data.scan_payload}
+                              truncated={event.scan_payload_truncated}
+                              stored={stored}
+                            />
+                          )}
+                        </CollapsibleDetailSection>
+                      </div>
+                    )}
+                    <div className='border-t px-3 py-1'>
+                      <CollapsibleDetailSection
+                        label={
+                          event.direction === 'output'
+                            ? t('Model reply')
+                            : t('Full prompt')
+                        }
+                        variant='plain'
+                        open={bodyOpen}
+                        onOpenChange={setBodyOpen}
+                        action={
+                          prompt && (
+                            <CopyButton
+                              value={prompt}
                               variant='ghost'
                               size='sm'
-                              onClick={() =>
-                                downloadPromptAuditBody(bodyQuery.data)
-                              }
+                              tooltip={`${t('Copy')} · ${event.direction === 'output' ? t('Model reply') : t('Full prompt')}`}
+                            />
+                          )
+                        }
+                      >
+                        {bodyQuery.isPending && (
+                          <LoadingState
+                            size='sm'
+                            className='min-h-20'
+                            message={t('Loading audit details...')}
+                          />
+                        )}
+                        {bodyQuery.isError && (
+                          <ErrorState
+                            className='min-h-24'
+                            description={bodyQuery.error.message}
+                            onRetry={() => void bodyQuery.refetch()}
+                          />
+                        )}
+                        {bodyQuery.data && (
+                          <>
+                            <pre
+                              tabIndex={0}
+                              className='focus-visible:ring-ring/50 bg-muted/30 max-h-80 overflow-y-auto overscroll-contain rounded-md p-3 font-mono text-sm leading-relaxed [overflow-wrap:anywhere] break-words whitespace-pre-wrap outline-none focus-visible:ring-2 focus-visible:ring-inset'
                             >
-                              {t('Export body')}
-                            </Button>
+                              {prompt || t('No prompt text retained')}
+                            </pre>
+                            {event.full_prompt_truncated && (
+                              <p className='text-muted-foreground mt-2 text-xs'>
+                                {t(
+                                  'Only the beginning of the request was stored; the rest was dropped by the retention limit.'
+                                )}
+                              </p>
+                            )}
+                            <p className='text-muted-foreground mt-2 text-xs'>
+                              {bodyDescription}
+                            </p>
+                            {prompt && (
+                              <Button
+                                variant='ghost'
+                                size='sm'
+                                onClick={() =>
+                                  downloadPromptAuditBody(bodyQuery.data)
+                                }
+                              >
+                                {t('Export body')}
+                              </Button>
+                            )}
+                          </>
+                        )}
+                      </CollapsibleDetailSection>
+                    </div>
+                  </section>
+                  {event.raw_request_body_available && (
+                    <section
+                      aria-label={t('Original request body')}
+                      className='bg-background min-w-0 overflow-hidden rounded-xl border'
+                    >
+                      <div className='border-b px-3 py-1'>
+                        <CollapsibleDetailSection
+                          label={t('Original request body')}
+                          variant='plain'
+                          open={requestOpen}
+                          onOpenChange={setRequestOpen}
+                          action={
+                            requestQuery.data?.raw_request_body && (
+                              <CopyButton
+                                value={requestQuery.data.raw_request_body}
+                                variant='ghost'
+                                size='sm'
+                                tooltip={`${t('Copy')} · ${t('Original request body')}`}
+                              />
+                            )
+                          }
+                        >
+                          {requestQuery.isPending && requestOpen && (
+                            <LoadingState
+                              size='sm'
+                              className='min-h-20'
+                              message={t('Loading audit details...')}
+                            />
                           )}
-                        </>
-                      )}
-                    </CollapsibleDetailSection>
-                  </div>
-                </section>
+                          {requestQuery.isError && (
+                            <ErrorState
+                              className='min-h-24'
+                              description={requestQuery.error.message}
+                              onRetry={() => void requestQuery.refetch()}
+                            />
+                          )}
+                          {requestQuery.data?.raw_request_body && (
+                            <pre
+                              tabIndex={0}
+                              className='focus-visible:ring-ring/50 bg-muted/30 max-h-80 overflow-auto overscroll-contain rounded-md p-3 font-mono text-xs leading-relaxed [overflow-wrap:anywhere] break-words whitespace-pre-wrap outline-none focus-visible:ring-2 focus-visible:ring-inset'
+                            >
+                              {requestQuery.data.raw_request_body}
+                            </pre>
+                          )}
+                        </CollapsibleDetailSection>
+                      </div>
+                    </section>
+                  )}
+                </>
               ) : (
                 <section aria-label={t('Prompt')} className={sectionClassName}>
                   <div className='flex items-center justify-between gap-3'>

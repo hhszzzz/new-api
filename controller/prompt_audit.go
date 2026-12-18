@@ -86,7 +86,6 @@ type promptAuditConfigUpdate struct {
 
 type promptAuditFilterRequest struct {
 	IDs       []int64 `json:"ids"`
-	GroupIDs  []int64 `json:"group_ids"`
 	Status    string  `json:"status"`
 	Decision  string  `json:"decision"`
 	Category  string  `json:"category"`
@@ -108,6 +107,7 @@ type promptAuditFilterRequest struct {
 	RetiredUserID     any `json:"user_id"`
 	RetiredPromptHash any `json:"prompt_hash"`
 	RetiredEndpointID any `json:"endpoint_id"`
+	RetiredGroupIDs   any `json:"group_ids"`
 }
 
 func (request promptAuditFilterRequest) validate() error {
@@ -122,17 +122,12 @@ func (request promptAuditFilterRequest) validate() error {
 			return errors.New("invalid prompt audit ids")
 		}
 	}
-	for _, id := range request.GroupIDs {
-		if id <= 0 {
-			return errors.New("invalid prompt audit group ids")
-		}
-	}
 	return nil
 }
 
 // promptAuditRetiredFilters are the listing filters the records screen no longer
 // offers. Every prompt audit endpoint that takes a filter refuses them.
-var promptAuditRetiredFilters = []string{"user_id", "prompt_hash", "endpoint_id"}
+var promptAuditRetiredFilters = []string{"user_id", "prompt_hash", "endpoint_id", "group_id", "collapse_repeats"}
 
 func promptAuditRetiredFilterMessage(key string) string {
 	return fmt.Sprintf("the %s filter is no longer supported; reload the page", key)
@@ -581,83 +576,6 @@ func ListPromptAudits(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid prompt audit pagination"})
 		return
 	}
-	// A group id only exists in the collapsed listing, and only as the handle the
-	// collapsed row carries; while it is set the response is that one group's
-	// requests, capped at the newest ones, with total counting the whole group.
-	groupID := int64(0)
-	if values, exists := query["group_id"]; exists {
-		if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid prompt audit group id"})
-			return
-		}
-		var err error
-		groupID, err = strconv.ParseInt(values[0], 10, 64)
-		if err != nil || groupID <= 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid prompt audit group id"})
-			return
-		}
-	}
-	if groupID > 0 {
-		audits, total, err := model.ListPromptAuditGroupRows(filter, groupID)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		items := make([]model.PromptAuditResponse, 0, len(audits))
-		for _, audit := range audits {
-			items = append(items, audit.ToResponse(false))
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"success": true, "message": "",
-			"data": gin.H{"items": items, "total": total, "page": 1, "page_size": len(items)},
-		})
-		return
-	}
-	// Collapsing is a way of reading the listing, not a filter: it never reaches
-	// the statistics, preview or deletion paths.
-	collapseRepeats := false
-	if values, exists := query["collapse_repeats"]; exists {
-		if len(values) != 1 {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid prompt audit listing mode"})
-			return
-		}
-		parsed, err := strconv.ParseBool(values[0])
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid prompt audit listing mode"})
-			return
-		}
-		collapseRepeats = parsed
-	}
-	if collapseRepeats {
-		rows, groups, err := model.ListPromptAuditRepeats(filter, page, pageSize)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		items := make([]model.PromptAuditResponse, 0, len(rows))
-		for _, row := range rows {
-			item := row.Audit.ToResponse(false)
-			repeat := row.Repeat
-			// A merged row stands for every request in its group, so it reports the
-			// most severe decision the group holds rather than the verdict of the
-			// request that happens to represent it: a group whose first request
-			// passed must not read as a pass when a later one was blocked. A group of
-			// one keeps its only request's own verdict, and the action is never
-			// replaced — how many requests were refused stays in repeat.blocks and
-			// repeat.unavailable.
-			if repeat.Count > 1 {
-				item.Decision = repeat.WorstDecision
-			}
-			item.Repeat = &repeat
-			items = append(items, item)
-		}
-		// total counts groups; the requests behind them are the statistics total.
-		c.JSON(http.StatusOK, gin.H{
-			"success": true, "message": "",
-			"data": gin.H{"items": items, "total": groups, "page": page, "page_size": pageSize},
-		})
-		return
-	}
 	audits, total, err := model.ListPromptAudits(filter, page, pageSize)
 	if err != nil {
 		common.ApiError(c, err)
@@ -671,120 +589,6 @@ func ListPromptAudits(c *gin.Context) {
 		"success": true, "message": "",
 		"data": gin.H{"items": items, "total": total, "page": page, "page_size": pageSize},
 	})
-}
-
-type promptAuditReadRequest struct {
-	ID        int64
-	ContentID int64
-	Filter    model.PromptAuditFilter
-	Options   model.PromptAuditReadOptions
-}
-
-// A question read keeps the listing's filters, while a session index only reads
-// the selected time range. Reject other parameters rather than silently widening
-// what the caller thinks they are reading.
-func promptAuditReadRequestFromQuery(c *gin.Context, kind string) (promptAuditReadRequest, error) {
-	request := promptAuditReadRequest{Options: model.PromptAuditReadOptions{Page: 1, PageSize: 20}}
-	var err error
-	request.ID, err = strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil || request.ID <= 0 {
-		return request, errors.New("invalid prompt audit id")
-	}
-	filter, retired, filterErr := promptAuditFilterFromQuery(c)
-	if retired != "" {
-		return request, errors.New(promptAuditRetiredFilterMessage(retired))
-	}
-	if filterErr != nil {
-		return request, filterErr
-	}
-	request.Filter = filter
-	query := c.Request.URL.Query()
-	for key, values := range query {
-		if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
-			return request, errors.New("invalid prompt audit query parameter")
-		}
-		switch key {
-		case "page", "page_size", "max_id", "start_time", "end_time":
-		case "content_id":
-			if kind != "group-records" {
-				return request, errors.New("invalid prompt audit query parameter")
-			}
-		case "status", "decision", "category", "username", "group", "protocol", "model", "request_id", "direction", "detector":
-			if kind == "session-questions" {
-				return request, errors.New("invalid prompt audit query parameter")
-			}
-		default:
-			return request, errors.New("invalid prompt audit query parameter")
-		}
-	}
-	for key, target := range map[string]*int{"page": &request.Options.Page, "page_size": &request.Options.PageSize} {
-		if value, exists := query[key]; exists {
-			*target, err = strconv.Atoi(value[0])
-			if err != nil || *target < 1 {
-				return request, errors.New("invalid prompt audit pagination")
-			}
-		}
-	}
-	if request.Options.PageSize > 200 || request.Options.Page-1 > int(^uint(0)>>1)/request.Options.PageSize {
-		return request, errors.New("invalid prompt audit pagination")
-	}
-	for key, target := range map[string]*int64{
-		"max_id": &request.Options.MaxID, "content_id": &request.ContentID,
-		"start_time": &request.Filter.StartTime, "end_time": &request.Filter.EndTime,
-	} {
-		if value, exists := query[key]; exists {
-			*target, err = strconv.ParseInt(value[0], 10, 64)
-			if err != nil || *target < 0 || (key == "content_id" && *target == 0) {
-				return request, errors.New("invalid prompt audit query parameter")
-			}
-		}
-	}
-	if request.Filter.EndTime > 0 && request.Filter.StartTime > request.Filter.EndTime {
-		return request, errors.New("invalid prompt audit time range")
-	}
-	return request, nil
-}
-
-func respondPromptAuditRead(c *gin.Context, data any, err error) {
-	if errors.Is(err, model.ErrPromptAuditNotFound) {
-		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": err.Error()})
-		return
-	}
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	common.ApiSuccess(c, data)
-}
-
-func GetPromptAuditGroupContent(c *gin.Context) {
-	request, err := promptAuditReadRequestFromQuery(c, "group-content")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
-		return
-	}
-	result, err := model.ListPromptAuditGroupContent(request.Filter, request.ID, request.Options)
-	respondPromptAuditRead(c, result, err)
-}
-
-func GetPromptAuditGroupRecords(c *gin.Context) {
-	request, err := promptAuditReadRequestFromQuery(c, "group-records")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
-		return
-	}
-	result, err := model.ListPromptAuditGroupRecords(request.Filter, request.ID, request.ContentID, request.Options)
-	respondPromptAuditRead(c, result, err)
-}
-
-func GetPromptAuditSessionQuestions(c *gin.Context) {
-	request, err := promptAuditReadRequestFromQuery(c, "session-questions")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
-		return
-	}
-	result, err := model.ListPromptAuditSessionQuestions(request.ID, request.Filter.StartTime, request.Filter.EndTime, request.Options)
-	respondPromptAuditRead(c, result, err)
 }
 
 func GetPromptAudit(c *gin.Context) {
@@ -829,6 +633,10 @@ func GetPromptAudit(c *gin.Context) {
 		response = audit.ToResponse(canViewFull)
 	} else {
 		response = audit.ToResponse(false)
+		if canViewFull && stage == model.PromptAuditContentStageRequest && len(audit.RawRequestBody) > 0 {
+			body := string(audit.RawRequestBody)
+			response.RawRequestBody = &body
+		}
 		if canViewFull && len(audit.ScanPayload) > 0 {
 			payload := string(audit.ScanPayload)
 			response.ScanPayload = &payload
@@ -839,7 +647,7 @@ func GetPromptAudit(c *gin.Context) {
 
 func validPromptAuditContentStage(stage model.PromptAuditContentStage) bool {
 	switch stage {
-	case model.PromptAuditContentStageMetadata, model.PromptAuditContentStageUser, model.PromptAuditContentStageContext, model.PromptAuditContentStageOutput, model.PromptAuditContentStageBody:
+	case model.PromptAuditContentStageMetadata, model.PromptAuditContentStageUser, model.PromptAuditContentStageContext, model.PromptAuditContentStageOutput, model.PromptAuditContentStageRequest, model.PromptAuditContentStageBody:
 		return true
 	default:
 		return false
@@ -1147,6 +955,8 @@ func (request promptAuditFilterRequest) retiredFilter() string {
 		return "prompt_hash"
 	case request.RetiredEndpointID != nil:
 		return "endpoint_id"
+	case request.RetiredGroupIDs != nil:
+		return "group_ids"
 	default:
 		return ""
 	}
@@ -1154,7 +964,7 @@ func (request promptAuditFilterRequest) retiredFilter() string {
 
 func (request promptAuditFilterRequest) toModel() model.PromptAuditFilter {
 	return model.PromptAuditFilter{
-		IDs: append([]int64(nil), request.IDs...), GroupIDs: append([]int64(nil), request.GroupIDs...),
+		IDs:    append([]int64(nil), request.IDs...),
 		Status: strings.TrimSpace(request.Status), Decision: strings.TrimSpace(request.Decision),
 		Category: strings.TrimSpace(request.Category), Username: strings.TrimSpace(request.Username),
 		Group: strings.TrimSpace(request.Group), Protocol: strings.TrimSpace(request.Protocol),

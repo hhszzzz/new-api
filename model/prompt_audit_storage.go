@@ -78,7 +78,7 @@ func promptAuditStorageBaseStats(db *gorm.DB) (PromptAuditStorageStats, error) {
 		return stats, err
 	}
 	stats.RawBytes, stats.StoredBytes, stats.ContentBlocks = sizes.Raw, sizes.Stored, sizes.Count
-	if err := db.Model(&PromptAuditContentRef{}).Count(&stats.References).Error; err != nil {
+	if err := db.Model(&PromptAuditContent{}).Select("COALESCE(SUM(ref_count), 0)").Scan(&stats.References).Error; err != nil {
 		return stats, err
 	}
 	if err := db.Model(&PromptAuditContent{}).Where("data IS NOT NULL AND created_at >= ?", common.GetTimestamp()-86400).Select("COALESCE(SUM(stored_bytes), 0)").Scan(&stats.NewBytes24H).Error; err != nil {
@@ -364,6 +364,10 @@ func GetPromptAuditImportedEventStage(db *gorm.DB, source string, id int64, stag
 		return audit.ToResponse(true), nil
 	}
 	response := audit.ToResponse(false)
+	if stage == PromptAuditContentStageRequest && len(audit.RawRequestBody) > 0 {
+		body := string(audit.RawRequestBody)
+		response.RawRequestBody = &body
+	}
 	if len(audit.ScanPayload) > 0 {
 		value := string(audit.ScanPayload)
 		response.ScanPayload = &value
@@ -371,26 +375,8 @@ func GetPromptAuditImportedEventStage(db *gorm.DB, source string, id int64, stag
 	return response, nil
 }
 
-func ListPromptAuditImportedEvents(db *gorm.DB, source string, anchor int64, page, pageSize int) ([]PromptAuditResponse, int64, error) {
+func ListPromptAuditImportedEvents(db *gorm.DB, source string, page, pageSize int) ([]PromptAuditResponse, int64, error) {
 	query := db.Model(&PromptAuditImportedRecord{}).Where("source_id = ? AND expires_at > ?", source, common.GetTimestamp())
-	if anchor > 0 {
-		var record PromptAuditImportedRecord
-		if err := query.Where("audit_id = ?", anchor).First(&record).Error; err != nil {
-			return nil, 0, err
-		}
-		// Association is scoped to the original user and source database.
-		query = db.Model(&PromptAuditImportedRecord{}).Where("source_id = ? AND user_id = ? AND expires_at > ?", source, record.UserID, common.GetTimestamp())
-		switch {
-		case record.SessionKey != "":
-			query = query.Where("session_key = ?", record.SessionKey)
-		case record.RequestID != "":
-			query = query.Where("request_id = ?", record.RequestID)
-		case record.GenerationID != "":
-			query = query.Where("generation_id = ?", record.GenerationID)
-		default:
-			query = query.Where("audit_id = ?", anchor)
-		}
-	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -438,17 +424,6 @@ func PromptAuditArchivesNeededForExport(db *gorm.DB) ([]PromptAuditArchive, erro
 			if audit.ContentEvicted && audit.ArchivedBundleID != "" {
 				needed[audit.ArchivedBundleID] = true
 			}
-			if audit.RelatedInputID <= 0 {
-				continue
-			}
-			var input PromptAudit
-			err = db.Select("content_evicted", "archived_bundle_id").Where("id = ?", audit.RelatedInputID).First(&input).Error
-			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, err
-			}
-			if err == nil && input.ContentEvicted && input.ArchivedBundleID != "" {
-				needed[input.ArchivedBundleID] = true
-			}
 		}
 	}
 	ids := make([]string, 0, len(needed))
@@ -482,12 +457,32 @@ func MigratePromptAuditStorage(db *gorm.DB) error {
 	if err := ensurePromptAuditStorageTables(db); err != nil {
 		return err
 	}
-	indexName := db.NamingStrategy.IndexName(db.NamingStrategy.TableName("PromptAuditContentRef"), "active")
-	if db.Migrator().HasIndex(&PromptAuditContentRef{}, indexName) {
-		if err := db.Migrator().DropIndex(&PromptAuditContentRef{}, indexName); err != nil {
-			return fmt.Errorf("drop obsolete prompt audit active index: %w", err)
+	if _, err := PromptAuditStorageSource(db); err != nil {
+		return err
+	}
+	if err := MigratePromptAuditContentRefCounts(db, 500); err != nil {
+		return err
+	}
+	for _, item := range []struct {
+		model  any
+		table  string
+		fields []string
+	}{
+		{model: &PromptAudit{}, table: db.NamingStrategy.TableName("PromptAudit"), fields: []string{"related_input_id"}},
+	} {
+		for _, field := range item.fields {
+			indexName := db.NamingStrategy.IndexName(item.table, field)
+			if db.Migrator().HasIndex(item.model, indexName) {
+				if err := db.Migrator().DropIndex(item.model, indexName); err != nil {
+					return err
+				}
+			}
+			if db.Migrator().HasColumn(item.model, field) {
+				if err := db.Migrator().DropColumn(item.model, field); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	_, err := PromptAuditStorageSource(db)
-	return err
+	return nil
 }

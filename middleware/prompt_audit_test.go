@@ -20,7 +20,9 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -75,7 +77,7 @@ func TestPromptAuditHoldsTokenCountingToTheWordlistGate(t *testing.T) {
 	previousDB := model.DB
 	db, err := gorm.Open(sqlite.Open("file:prompt_audit_count_tokens?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 	previousConfig := prompt_audit_setting.GetSetting()
 	previousWords := setting.SensitiveWordsSnapshot()
@@ -146,7 +148,7 @@ func TestPromptAuditSensitiveWordsRunBeforeGuardAndChannelSelection(t *testing.T
 	previousDB := model.DB
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 	t.Cleanup(func() { model.DB = previousDB })
 	previousConfig := prompt_audit_setting.GetSetting()
@@ -210,7 +212,10 @@ func TestPromptAuditSensitiveWordsRunBeforeGuardAndChannelSelection(t *testing.T
 	require.NoError(t, db.First(&audit).Error)
 	assert.Equal(t, "wordlist", audit.InspectionType)
 	assert.Equal(t, "manual", audit.WordlistID)
-	assert.Equal(t, []byte("blocked_word"), audit.FullPrompt)
+	assert.Nil(t, audit.FullPrompt, "full prompt bytes are stored in the shared content table")
+	stored, err := model.GetPromptAudit(audit.ID)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("blocked_word"), stored.FullPrompt, "the normal read path reconstructs the full prompt")
 	assert.Nil(t, audit.ToResponse(false).FullPrompt)
 	assert.Equal(t, "wordlist-owner", audit.Username)
 	assert.Equal(t, "192.0.2.1", audit.Ip)
@@ -253,7 +258,7 @@ func TestPromptAuditBlockOccursBeforeChannelSelection(t *testing.T) {
 
 	db, err := gorm.Open(sqlite.Open("file:prompt_audit_middleware?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 
 	guard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -298,7 +303,7 @@ func TestPromptAuditUnavailableOccursBeforeChannelSelection(t *testing.T) {
 
 	db, err := gorm.Open(sqlite.Open("file:prompt_audit_unavailable_middleware?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 
 	guard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -347,7 +352,7 @@ func TestPromptAuditProbePhraseGateBlocksWithoutReachingGuard(t *testing.T) {
 
 	db, err := gorm.Open(sqlite.Open("file:prompt_audit_probe_middleware?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 
 	// The node is deliberately broken: reaching it would fail the request, which
@@ -415,15 +420,23 @@ func TestPromptAuditRecordsRequestsNoGateInspected(t *testing.T) {
 	previousDB := model.DB
 	db, err := gorm.Open(sqlite.Open("file:prompt_audit_record_all?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 	previousConfig := prompt_audit_setting.GetSetting()
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousMigrated, err := common.Marshal(request_plugin_setting.GetMigratedPluginKeys())
+	require.NoError(t, err)
 	previousWords := setting.SensitiveWordsSnapshot()
 	previousSensitiveEnabled := setting.CheckSensitiveEnabled
 	previousPromptSensitiveEnabled := setting.CheckSensitiveOnPromptEnabled
 	t.Cleanup(func() {
 		model.DB = previousDB
 		previousConfig.PublishConfig()
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			request_plugin_setting.InstancesOption:       string(previousInstances),
+			request_plugin_setting.LegacyMigrationOption: string(previousMigrated),
+		}))
 		setting.SensitiveWordsFromString(strings.Join(previousWords, "\n"))
 		setting.SetCheckSensitiveEnabled(previousSensitiveEnabled)
 		setting.SetCheckSensitiveOnPromptEnabled(previousPromptSensitiveEnabled)
@@ -454,6 +467,23 @@ func TestPromptAuditRecordsRequestsNoGateInspected(t *testing.T) {
 	setting.SensitiveWordsFromString("")
 	setting.SetCheckSensitiveEnabled(false)
 	setting.SetCheckSensitiveOnPromptEnabled(false)
+	// A migrated audit plugin with its instance deleted must not keep recording
+	// every request through the old host setting.
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       `[]`,
+		request_plugin_setting.LegacyMigrationOption: `["prompt-audit"]`,
+	}))
+	_, deleted, allowed := send("the deleted plugin must not store this prompt")
+	require.True(t, allowed)
+	service.CommitPromptAuditStored(deleted)
+	var afterDeletion int64
+	require.NoError(t, db.Model(&model.PromptAudit{}).Count(&afterDeletion).Error)
+	assert.Zero(t, afterDeletion)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		request_plugin_setting.InstancesOption:       `[]`,
+		request_plugin_setting.LegacyMigrationOption: `[]`,
+	}))
+
 	_, c, allowed := send("keep this question")
 	require.True(t, allowed)
 	var audits []model.PromptAudit
@@ -464,7 +494,10 @@ func TestPromptAuditRecordsRequestsNoGateInspected(t *testing.T) {
 	require.Len(t, audits, 1)
 	assert.Equal(t, model.PromptAuditStatusStored, audits[0].Status)
 	assert.Empty(t, audits[0].Decision)
-	assert.Contains(t, string(audits[0].FullPrompt), "keep this question")
+	stored, err := model.GetPromptAudit(audits[0].ID)
+	require.NoError(t, err)
+	assert.Contains(t, string(stored.FullPrompt), "keep this question")
+	assert.Equal(t, `{"model":"guard-model","messages":[{"role":"user","content":"keep this question"}]}`, string(stored.RawRequestBody))
 	service.CommitPromptAuditStored(c)
 	var committed int64
 	require.NoError(t, db.Model(&model.PromptAudit{}).Count(&committed).Error)
@@ -479,9 +512,9 @@ func TestPromptAuditRecordsRequestsNoGateInspected(t *testing.T) {
 	recorder, _, allowed := send("please handle blocked_word")
 	assert.False(t, allowed)
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
-	var stored int64
-	require.NoError(t, db.Model(&model.PromptAudit{}).Where("status = ?", model.PromptAuditStatusStored).Count(&stored).Error)
-	assert.EqualValues(t, 1, stored, "an inspected request is not stored a second time")
+	var storedCount int64
+	require.NoError(t, db.Model(&model.PromptAudit{}).Where("status = ?", model.PromptAuditStatusStored).Count(&storedCount).Error)
+	assert.EqualValues(t, 1, storedCount, "an inspected request is not stored a second time")
 }
 
 func TestPromptAuditInspectsAttachmentsAndImagesWithoutPersistingBase64(t *testing.T) {
@@ -489,7 +522,7 @@ func TestPromptAuditInspectsAttachmentsAndImagesWithoutPersistingBase64(t *testi
 	previousDB := model.DB
 	db, err := gorm.Open(sqlite.Open("file:prompt_audit_media_e2e?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 	previousConfig := prompt_audit_setting.GetSetting()
 	previousWords := setting.SensitiveWordsSnapshot()
@@ -545,7 +578,8 @@ func TestPromptAuditInspectsAttachmentsAndImagesWithoutPersistingBase64(t *testi
 	assert.False(t, allowed)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
-	// 2. Inline base64 image is sent to the moderation endpoint, blocked, and NEVER persisted into ScanPayload or FullPrompt.
+	// 2. Inline base64 image reaches moderation and the exact request is retained
+	// separately from the text-only inspection payload.
 	setting.SensitiveWordsFromString("")
 	setting.SetCheckSensitiveEnabled(false)
 	setting.SetCheckSensitiveOnPromptEnabled(false)
@@ -571,8 +605,11 @@ func TestPromptAuditInspectsAttachmentsAndImagesWithoutPersistingBase64(t *testi
 	require.Len(t, audits, 2)
 	imgAudit := audits[1]
 	assert.Equal(t, service.PromptAuditDecisionBlock, imgAudit.Decision)
-	assert.NotContains(t, string(imgAudit.ScanPayload), secretImgB64, "base64 image data must never be persisted into ScanPayload")
-	assert.NotContains(t, string(imgAudit.FullPrompt), secretImgB64, "base64 image data must never be persisted into FullPrompt")
+	fullImageAudit, err := model.GetPromptAudit(imgAudit.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, string(fullImageAudit.ScanPayload), secretImgB64, "inspection text does not duplicate inline image data")
+	assert.Contains(t, string(fullImageAudit.RawRequestBody), secretImgB64, "the original request keeps inline base64 for external archive")
+	assert.Equal(t, imgBody, string(fullImageAudit.RawRequestBody))
 }
 
 func TestPromptAuditFailsClosedWhenMediaCoverageIsIncomplete(t *testing.T) {
@@ -580,7 +617,7 @@ func TestPromptAuditFailsClosedWhenMediaCoverageIsIncomplete(t *testing.T) {
 	previousDB := model.DB
 	db, err := gorm.Open(sqlite.Open("file:prompt_audit_incomplete_media?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 	previousConfig := prompt_audit_setting.GetSetting()
 	previousSensitiveEnabled := setting.CheckSensitiveEnabled

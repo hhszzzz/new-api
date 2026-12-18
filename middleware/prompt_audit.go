@@ -51,6 +51,14 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 	if !supported {
 		return nil, true
 	}
+	rawRequestBody, bodyErr := capturePromptAuditRawRequestBody(c)
+	if bodyErr != nil && enforcing {
+		abortPromptAuditInputError(c, bodyErr, taskRequest)
+		return nil, false
+	}
+	if bodyErr == nil {
+		c.Set(service.PromptAuditRawRequestBodyContextKey, rawRequestBody)
+	}
 
 	var (
 		snapshot           relaydto.PromptAuditSnapshot
@@ -98,6 +106,7 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 
 	auditRequest := service.PromptAuditRequest{
 		Snapshot:           snapshot,
+		RawRequestBody:     rawRequestBody,
 		Protocol:           string(format),
 		Model:              modelName,
 		Stage:              "pre_distribution",
@@ -132,6 +141,26 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 	}
 	common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
 	return cleanup, true
+}
+
+func capturePromptAuditRawRequestBody(c *gin.Context) ([]byte, error) {
+	seeker, err := common.GetRequestBody(c)
+	if err != nil {
+		return nil, err
+	}
+	reader, ok := seeker.(io.Reader)
+	if !ok {
+		return nil, errors.New("request body storage is unreadable")
+	}
+	body, readErr := io.ReadAll(reader)
+	_, seekErr := seeker.Seek(0, io.SeekStart)
+	if readErr != nil {
+		return nil, errors.Join(readErr, seekErr)
+	}
+	if seekErr != nil {
+		return nil, seekErr
+	}
+	return body, nil
 }
 
 // ReinspectRelayPromptAfterRequestProcessing checks a relay body again only

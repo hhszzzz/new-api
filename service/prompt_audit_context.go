@@ -180,6 +180,13 @@ func (entry *promptAuditGroupEntry) recordSummary(fingerprint, key string, now t
 // Grouping is only presentation metadata. It never determines which content is
 // inspected or permits reusing a verdict for a different payload.
 func preparePromptAuditRequest(c *gin.Context, request PromptAuditRequest) PromptAuditRequest {
+	if len(request.RawRequestBody) == 0 && c != nil {
+		if raw, exists := c.Get(PromptAuditRawRequestBodyContextKey); exists {
+			if body, ok := raw.([]byte); ok {
+				request.RawRequestBody = body
+			}
+		}
+	}
 	if request.OriginalSnapshot == nil {
 		snapshot := request.Snapshot
 		snapshot.Segments = append([]dto.PromptAuditSegment(nil), snapshot.Segments...)
@@ -331,12 +338,13 @@ func preparePromptAuditRequest(c *gin.Context, request PromptAuditRequest) Promp
 
 func setPromptAuditInputContext(audit *model.PromptAudit, request PromptAuditRequest) {
 	audit.GroupKey, audit.SessionKey, audit.RequestKind = request.GroupKey, request.SessionKey, request.RequestKind
+	audit.RawRequestBody = request.RawRequestBody
 	snapshot, output := request.Snapshot, request.Output
 	if request.OriginalSnapshot != nil {
 		snapshot, output = *request.OriginalSnapshot, request.OriginalOutput
 	}
+	audit.RawPayload, _ = common.Marshal(promptAuditPayload{Version: 1, Direction: audit.Direction, CoverageComplete: audit.CoverageComplete, Segments: snapshot.OrderedSegments(), Output: output})
 	if prompt_audit_setting.GetSetting().SharedContentEnabled {
-		audit.RawPayload, _ = common.Marshal(promptAuditPayload{Version: 1, Direction: audit.Direction, CoverageComplete: audit.CoverageComplete, Segments: snapshot.OrderedSegments(), Output: output})
 		if audit.Direction != PromptAuditDirectionOutput {
 			originalText := promptAuditJoinedText(dto.PromptAuditSnapshot{Segments: snapshot.OrderedSegments()}, output)
 			setPromptAuditContent(audit, originalText, 0)

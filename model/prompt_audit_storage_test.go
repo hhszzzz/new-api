@@ -89,20 +89,53 @@ func TestPromptAuditSharedStorageMatrix(t *testing.T) {
 						// The released audit schema has every current event column except
 						// the six storage/reference columns introduced by this migration.
 						require.NoError(t, db.AutoMigrate(&PromptAudit{}))
-						for _, column := range []string{"archived_bundle_id", "related_input_id"} {
-							require.NoError(t, db.Migrator().DropIndex(&PromptAudit{}, db.NamingStrategy.IndexName(table, column)))
+						require.NoError(t, db.Migrator().DropColumn(&PromptAudit{}, "content_manifest"))
+						require.NoError(t, ensurePromptAuditStorageTables(db))
+						_, err := PromptAuditStorageSource(db)
+						require.NoError(t, err)
+						quote := "`"
+						if engine == "postgres" {
+							quote = `"`
 						}
-						for _, column := range []string{"content_manifest", "content_evicted", "archived_digest", "archived_at", "archived_bundle_id", "related_input_id"} {
-							require.NoError(t, db.Migrator().DropColumn(&PromptAudit{}, column))
+						quotedTable := quote + table + quote
+						require.NoError(t, db.Exec("ALTER TABLE "+quotedTable+" ADD COLUMN "+quote+"content_manifest"+quote+" TEXT").Error)
+						quotedRelatedColumn := quote + "related_input_id" + quote
+						indexName := db.NamingStrategy.IndexName(table, "related_input_id")
+						require.NoError(t, db.Exec("ALTER TABLE "+quotedTable+" ADD COLUMN "+quotedRelatedColumn+" BIGINT").Error)
+						require.NoError(t, db.Exec("CREATE INDEX "+quote+indexName+quote+" ON "+quotedTable+" ("+quotedRelatedColumn+")").Error)
+						for _, column := range []string{"archived_bundle_id", "related_input_id"} {
+							indexName := db.NamingStrategy.IndexName(table, column)
+							if db.Migrator().HasIndex(&PromptAudit{}, indexName) {
+								require.NoError(t, db.Migrator().DropIndex(&PromptAudit{}, indexName))
+							}
+						}
+						for _, column := range []string{"content_evicted", "archived_digest", "archived_at", "archived_bundle_id", "related_input_id"} {
+							if db.Migrator().HasColumn(&PromptAudit{}, column) {
+								require.NoError(t, db.Migrator().DropColumn(&PromptAudit{}, column))
+							}
 						}
 						legacy := promptAuditLegacyStorageRow{ID: 40, RequestID: "legacy", UserID: 7, Direction: "output", Status: "stored", FullPrompt: []byte("unverifiable mixed historical snapshot"), ScanPayload: []byte(`{"version":1,"direction":"output","segments":[{"role":"user","text":"old question"}],"output":"old reply"}`), CreatedAt: 1, CompletedAt: 2, DeliveryStatus: "delivered", ReviewCodes: `["historical-result"]`}
 						require.NoError(t, db.Table(table).Create(&legacy).Error)
+						sharedText := []byte("existing shared body")
+						compressed, err := encodePromptAuditContent(sharedText)
+						require.NoError(t, err)
+						sharedHash := promptAuditContentHash(sharedText)
+						require.NoError(t, db.Create(&PromptAuditContent{Hash: sharedHash, Data: compressed, RawBytes: int64(len(sharedText)), StoredBytes: int64(len(compressed))}).Error)
+						manifest, err := common.Marshal(promptAuditContentManifest{Version: 1, Raw: promptAuditStoredPayload{OpaqueRef: sharedHash}, Scan: promptAuditStoredPayload{OpaqueRef: sharedHash}})
+						require.NoError(t, err)
+						require.NoError(t, db.Table(table).Create(map[string]any{"id": int64(41), "status": PromptAuditStatusStored, "content_manifest": string(manifest)}).Error)
+						require.NoError(t, db.AutoMigrate(&PromptAuditContentRef{}))
+						require.NoError(t, db.Create(&PromptAuditContentRef{AuditID: 41, Hash: sharedHash, Active: true}).Error)
 					}
 					require.NoError(t, MigratePromptAuditStorage(db))
 					require.NoError(t, MigratePromptAuditStorage(db))
 					assert.False(t, db.Migrator().HasIndex(&PromptAuditContentRef{}, db.NamingStrategy.IndexName(db.NamingStrategy.TableName("PromptAuditContentRef"), "active")))
-					assert.True(t, db.Migrator().HasColumn(&PromptAuditContentRef{}, "active"))
+					assert.False(t, db.Migrator().HasTable(&PromptAuditContentRef{}), "event-to-content association table is removed after reference counts migrate")
 					if phase == "upgrade" {
+						var migratedBlob PromptAuditContent
+						require.NoError(t, db.First(&migratedBlob, "hash = ?", promptAuditContentHash([]byte("existing shared body"))).Error)
+						assert.EqualValues(t, 1, migratedBlob.RefCount)
+						assert.False(t, db.Migrator().HasColumn(&PromptAudit{}, "related_input_id"))
 						var rejected bytes.Buffer
 						_, err := WritePromptAuditArchive(db, &rejected, "unmigrated-source", "2026-10-09", 1, false)
 						assert.ErrorContains(t, err, "migrate legacy audit bodies")
@@ -237,20 +270,14 @@ func runPromptAuditOrphanCleanup(t *testing.T, db *gorm.DB) {
 	events := []PromptAudit{{Status: PromptAuditStatusStored}, {Status: PromptAuditStatusStored}, {Status: PromptAuditStatusStored}}
 	require.NoError(t, db.Create(&events).Error)
 	blobs := make([]PromptAuditContent, 0, 4)
-	for _, text := range []string{"referenced by two events", "referenced by one event", "reference to a deleted event", "no references"} {
+	for index, text := range []string{"referenced by two events", "referenced by one event", "reference to a deleted event", "no references"} {
 		encoded, err := encodePromptAuditContent([]byte(text))
 		require.NoError(t, err)
-		blobs = append(blobs, PromptAuditContent{Hash: promptAuditContentHash([]byte(text)), Data: encoded, RawBytes: int64(len(text)), StoredBytes: int64(len(encoded))})
+		refCounts := []int64{2, 1, 0, 0}
+		blobs = append(blobs, PromptAuditContent{Hash: promptAuditContentHash([]byte(text)), Data: encoded, RawBytes: int64(len(text)), StoredBytes: int64(len(encoded)), RefCount: refCounts[index]})
 	}
 	require.NoError(t, db.Create(&blobs).Error)
-	references := []PromptAuditContentRef{
-		{AuditID: events[0].ID, Hash: blobs[0].Hash, Active: true},
-		{AuditID: events[1].ID, Hash: blobs[0].Hash, Active: true},
-		{AuditID: events[2].ID, Hash: blobs[1].Hash, Active: false}, // Active is historical metadata; every row protects the body.
-		{AuditID: 1 << 60, Hash: blobs[2].Hash, Active: true},
-	}
-	require.NoError(t, db.Create(&references).Error)
-	// The sweep is paged; both pages must leave referenced bodies untouched.
+	// The sweep is paged and only clears content with no live manifest references.
 	changed, err := CleanupPromptAuditOrphanContent(db, 100)
 	require.NoError(t, err)
 	assert.Positive(t, changed)
@@ -268,9 +295,7 @@ func runPromptAuditOrphanCleanup(t *testing.T, db *gorm.DB) {
 			assert.Zero(t, stored.StoredBytes)
 		}
 	}
-	var orphanReferences, survivingEvents int64
-	require.NoError(t, db.Model(&PromptAuditContentRef{}).Where("audit_id = ?", int64(1<<60)).Count(&orphanReferences).Error)
-	assert.Zero(t, orphanReferences)
+	var survivingEvents int64
 	require.NoError(t, db.Model(&PromptAudit{}).Where("id IN ?", []int64{events[0].ID, events[1].ID, events[2].ID}).Count(&survivingEvents).Error)
 	assert.EqualValues(t, 3, survivingEvents, "body cleanup preserves event metadata")
 }
@@ -294,13 +319,23 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	now := common.GetTimestamp()
 	original := `{"version":1,"direction":"input","segments":[{"role":"system","text":"system rules"},{"role":"user","scope":"user","text":"original request","future_metadata":"kept"}],"coverage_complete":true}`
 	inspected := `{"version":1,"direction":"input","segments":[{"role":"user","scope":"user","text":"normalized request"}],"coverage_complete":true}`
-	input := &PromptAudit{RequestID: "linked", UserID: 7, Direction: "input", Status: PromptAuditStatusStored, SessionKey: "session", GroupKey: "question", RawPayload: []byte(original), ScanPayload: []byte(inspected), FullPrompt: []byte("system rules\n\noriginal request"), CreatedAt: now - 9*86400, CompletedAt: now - 9*86400}
+	requestBody := []byte(`{"model":"vision-model","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]}]}`)
+	input := &PromptAudit{RequestID: "linked", UserID: 7, Direction: "input", Status: PromptAuditStatusStored, SessionKey: "session", GroupKey: "question", RawRequestBody: requestBody, RawPayload: []byte(original), ScanPayload: []byte(inspected), FullPrompt: []byte("system rules\n\noriginal request"), CreatedAt: now - 9*86400, CompletedAt: now - 9*86400}
 	require.NoError(t, CreatePromptAudit(input))
 	inputView, err := GetPromptAudit(input.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "system rules\n\noriginal request", string(inputView.FullPrompt))
 	assert.Contains(t, string(inputView.ScanPayload), "normalized request")
 	assert.NotContains(t, string(inputView.ScanPayload), "system rules")
+	require.True(t, inputView.RawRequestBodyAvailable)
+	assert.Equal(t, requestBody, inputView.RawRequestBody)
+	metadata, err := GetPromptAuditStage(input.ID, PromptAuditContentStageMetadata)
+	require.NoError(t, err)
+	assert.True(t, metadata.ToResponse(false).RawRequestBodyAvailable, "metadata indicates the raw request can be fetched")
+	requestStage, err := GetPromptAuditStage(input.ID, PromptAuditContentStageRequest)
+	require.NoError(t, err)
+	assert.True(t, requestStage.RawRequestBodyAvailable)
+	assert.Equal(t, requestBody, requestStage.RawRequestBody)
 	multiTurnPayload := []byte(`{"version":1,"direction":"input","segments":[{"role":"user","scope":"user","user":true,"text":"earlier question"},{"role":"assistant","scope":"assistant","user":false,"text":"earlier answer"},{"scope":"user","user":true,"text":"current question"}]}`)
 	multiTurnBody := "earlier question\n\nearlier answer\n\ncurrent question"
 	multiTurn := &PromptAudit{
@@ -348,9 +383,9 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	outputPayload, err := common.Marshal(map[string]any{"version": 1, "direction": "output", "segments": []map[string]any{{"role": "user", "text": "actual inspected context"}}, "output": reply, "coverage_complete": true})
 	require.NoError(t, err)
 	outputScan := bytes.Replace(outputPayload, []byte(`"output":`+strconv.Quote(reply)), []byte(`"output":"normalized reply"`), 1)
-	output := &PromptAudit{RequestID: "linked", UserID: 7, Direction: "output", Status: PromptAuditStatusFailed, SessionKey: "session", RawPayload: outputPayload, ScanPayload: outputScan, FullPrompt: []byte(reply), PolicySnapshot: `{"version":2,"full_prompt_max_runes":0}`, MaxAttempts: 2, CreatedAt: now - 8*86400, CompletedAt: now - 8*86400}
+	output := &PromptAudit{RequestID: "linked", UserID: 7, Direction: "output", Status: PromptAuditStatusFailed, SessionKey: "session", RawRequestBody: requestBody, RawPayload: outputPayload, ScanPayload: outputScan, FullPrompt: []byte(reply), PolicySnapshot: `{"version":2,"full_prompt_max_runes":0}`, MaxAttempts: 2, CreatedAt: now - 8*86400, CompletedAt: now - 8*86400}
 	require.NoError(t, CreatePromptAudit(output))
-	assert.Equal(t, input.ID, output.RelatedInputID)
+	assert.Equal(t, input.SessionKey, output.SessionKey, "session hashes remain as per-event trace metadata")
 	var stored PromptAudit
 	require.NoError(t, db.First(&stored, output.ID).Error)
 	assert.Empty(t, stored.FullPrompt)
@@ -361,6 +396,8 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	response := shown.ToResponse(true)
 	require.NotNil(t, response.FullPrompt)
 	assert.True(t, *response.FullPrompt == reply, "complete reply must survive storage")
+	require.NotNil(t, response.RawRequestBody)
+	assert.Equal(t, string(requestBody), *response.RawRequestBody, "complete original request must survive storage with inline base64")
 	assert.NotContains(t, *response.ScanPayload, "actual inspected context")
 	assert.Contains(t, *response.ScanPayload, "normalized reply")
 	emptyReplyPayload := []byte(`{"version":1,"direction":"output","segments":[{"role":"user","text":"actual inspected context"}],"output":""}`)
@@ -395,18 +432,17 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	var duplicateCount int64
 	require.NoError(t, db.Model(&PromptAuditContent{}).Where("hash = ?", promptAuditContentHash([]byte("original request"))).Count(&duplicateCount).Error)
 	assert.EqualValues(t, 1, duplicateCount)
-	// The start is inclusive and the end exclusive. An earlier related request
-	// is carried along, while other requests outside the window stay separate.
+	// The start is inclusive and the end exclusive. Each event archives on its own
+	// while its own manifest keeps all of its content references.
 	window, windowBytes := archivePromptAuditFixture(t, db, "2026-10-07", PromptAuditArchiveWindow{CreatedFrom: output.CreatedAt, CreatedBefore: output.CreatedAt + 1})
-	assert.EqualValues(t, 3, window.RecordCount)
+	assert.EqualValues(t, 2, window.RecordCount)
 	_, err = ImportPromptAuditArchive(db, bytes.NewReader(windowBytes), false)
 	require.NoError(t, err)
 	windowReply, err := GetPromptAuditImportedEvent(db, window.SourceID, output.ID, true)
 	require.NoError(t, err)
 	assert.Equal(t, reply, *windowReply.FullPrompt)
-	windowInput, err := GetPromptAuditImportedEvent(db, window.SourceID, input.ID, true)
-	require.NoError(t, err)
-	assert.Equal(t, "system rules\n\noriginal request", *windowInput.FullPrompt)
+	_, err = GetPromptAuditImportedEvent(db, window.SourceID, input.ID, true)
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound, "an independently archived event does not pull in other request records")
 	_, err = GetPromptAuditImportedEvent(db, window.SourceID, conversation.ID, true)
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
 	before, err := GetPromptAuditStorageStats(db)
@@ -427,6 +463,9 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	verifiedStats, err := GetPromptAuditStorageStats(db)
 	require.NoError(t, err)
 	assert.Zero(t, verifiedStats.ArchiveBacklog, "archive bookkeeping must not become another audit change")
+	// A NULL legacy eviction marker is treated as a live local reference until
+	// the verified archive allows the row to be evicted.
+	require.NoError(t, db.Model(&PromptAudit{}).Where("id = ?", input.ID).UpdateColumn("content_evicted", nil).Error)
 	newer := &PromptAudit{RequestID: "recent", Direction: "input", Status: PromptAuditStatusStored, RawPayload: []byte(original), ScanPayload: []byte(original), FullPrompt: []byte("system rules\n\noriginal request"), CreatedAt: now + 8*86400, CompletedAt: now + 8*86400}
 	// The writer and GC share hash locks; either ordering must retain the new reference.
 	errorsCh = make(chan error, 2)
@@ -444,14 +483,10 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	require.NoError(t, err)
 	assert.Equal(t, "archived", missing.ContentState)
 	assert.Nil(t, missing.ToResponse(true).FullPrompt)
-	// Legacy rows may have a NULL eviction marker; cleanup must treat NULL as false.
-	require.NoError(t, db.Model(&PromptAudit{}).Where("id = ?", output.ID).UpdateColumn("content_evicted", nil).Error)
-	legacyPurged, err := CleanupPromptAuditSharedContent(db, now+16*86400, 100)
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, legacyPurged)
-	var legacyEvicted PromptAudit
-	require.NoError(t, db.First(&legacyEvicted, output.ID).Error)
-	assert.True(t, legacyEvicted.ContentEvicted)
+	var inputEviction PromptAudit
+	require.NoError(t, db.First(&inputEviction, input.ID).Error)
+	assert.True(t, inputEviction.ContentEvicted)
+	assert.True(t, inputEviction.ToResponse(false).RawRequestBodyAvailable, "shared eviction retains the request through its verified archive")
 	var originalCount int64
 	require.NoError(t, db.Model(&PromptAudit{}).Count(&originalCount).Error)
 	_, err = ImportPromptAuditArchive(db, bytes.NewReader(secondBytes), false)
@@ -474,9 +509,9 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	require.NoError(t, err)
 	assert.Equal(t, "delivery_failed", imported.DeliveryStatus, "older imports must not overwrite newer metadata")
 	assert.True(t, *imported.FullPrompt == reply)
-	_, total, err := ListPromptAuditImportedEvents(db, first.SourceID, output.ID, 1, 100)
+	_, total, err := ListPromptAuditImportedEvents(db, first.SourceID, 1, 100)
 	require.NoError(t, err)
-	assert.EqualValues(t, 2, total, "cross-day session contains input and output")
+	assert.EqualValues(t, first.RecordCount, total, "imported records are listed individually without session expansion")
 	var currentCount int64
 	require.NoError(t, db.Model(&PromptAudit{}).Count(&currentCount).Error)
 	assert.Equal(t, originalCount, currentCount, "viewing imports must not create audit events")
@@ -521,7 +556,7 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	require.NoError(t, CreatePromptAudit(late))
 	needed, err := PromptAuditArchivesNeededForExport(db)
 	require.NoError(t, err)
-	assert.NotEmpty(t, needed, "late output must fetch an evicted request's previous package")
+	assert.Empty(t, needed, "a standalone output event carries its own content and does not fetch a linked request package")
 	_, lateBytes := archivePromptAuditFixture(t, db, "2026-10-10")
 	_, err = ImportPromptAuditArchive(db, bytes.NewReader(lateBytes), false)
 	require.NoError(t, err)

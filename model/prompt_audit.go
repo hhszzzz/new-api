@@ -50,65 +50,67 @@ var (
 // client-supplied model name or an upstream response id would drop every row
 // carrying it.
 type PromptAudit struct {
-	InspectionType       string            `json:"inspection_type" gorm:"type:varchar(16);index"`
-	WordlistID           string            `json:"wordlist_id" gorm:"type:varchar(32);index"`
-	WordlistName         string            `json:"wordlist_name" gorm:"type:varchar(128)"`
-	WordlistVersion      string            `json:"wordlist_version" gorm:"type:varchar(64)"`
-	MatchedScope         string            `json:"matched_scope" gorm:"type:varchar(32)"`
-	InspectedScopes      string            `json:"-" gorm:"type:text"`
-	ID                   int64             `json:"id" gorm:"primaryKey"`
-	RequestID            string            `json:"request_id" gorm:"type:varchar(64);index"`
-	UserID               int               `json:"user_id" gorm:"index"`
-	TokenID              int               `json:"token_id" gorm:"index"`
-	TokenName            string            `json:"token_name" gorm:"type:varchar(255)"`
-	Username             string            `json:"username" gorm:"type:varchar(64);index"`
-	GroupName            string            `json:"group" gorm:"type:varchar(64);index"`
-	Protocol             string            `json:"protocol" gorm:"type:varchar(64);index"`
-	ModelName            string            `json:"model" gorm:"type:varchar(255);index"`
-	Stage                string            `json:"stage" gorm:"type:varchar(32)"`
-	Direction            string            `json:"direction" gorm:"type:varchar(16);index"`
-	GenerationID         string            `json:"generation_id" gorm:"type:varchar(128);index"`
-	DeliveryStatus       string            `json:"delivery_status" gorm:"type:varchar(32);index"`
-	CoverageComplete     bool              `json:"coverage_complete"`
-	ConfigVersion        string            `json:"config_version" gorm:"type:varchar(64);index"`
-	ExecutionMode        string            `json:"execution_mode" gorm:"type:varchar(32);index"`
-	Status               PromptAuditStatus `json:"status" gorm:"type:varchar(32);index"`
-	PromptHash           string            `json:"prompt_hash" gorm:"type:varchar(64);index"`
-	GroupKey             string            `json:"group_key" gorm:"type:varchar(64);index"`
-	SessionKey           string            `json:"session_key" gorm:"type:varchar(64);index"`
-	RequestKind          string            `json:"request_kind" gorm:"type:varchar(32);index"`
-	PromptLength         int               `json:"prompt_length"`
-	SegmentCount         int               `json:"segment_count"`
-	ChunkCount           int               `json:"chunk_count"`
-	FullPrompt           []byte            `json:"-"`
-	FullPromptTruncated  bool              `json:"full_prompt_truncated"`
-	RedactedPreview      string            `json:"redacted_preview" gorm:"type:varchar(512)"`
-	ScanPayload          []byte            `json:"-"`
-	ScanPayloadTruncated bool              `json:"scan_payload_truncated"`
-	ContentSnapshot      []byte            `json:"-"`
-	ContentManifest      LongText          `json:"-"`
-	ContentEvicted       bool              `json:"-" gorm:"index"`
-	ArchivedDigest       string            `json:"-" gorm:"type:varchar(64)"`
-	ArchivedAt           int64             `json:"-"`
-	ArchivedBundleID     string            `json:"-" gorm:"type:varchar(64);index"`
-	RelatedInputID       int64             `json:"related_input_id" gorm:"index"`
-	RawPayload           []byte            `json:"-" gorm:"-"`
-	ContentState         string            `json:"-" gorm:"-"`
-	LegacyContent        bool              `json:"-" gorm:"-"`
-	PolicyCategories     string            `json:"-" gorm:"type:text"`
-	PolicySnapshot       string            `json:"-" gorm:"type:text"`
-	Safety               string            `json:"safety" gorm:"type:varchar(32);index"`
-	Refusal              string            `json:"refusal" gorm:"type:varchar(16)"`
-	Decision             string            `json:"decision" gorm:"type:varchar(32);index"`
-	Action               string            `json:"action" gorm:"type:varchar(32);index"`
-	WouldAction          string            `json:"would_action" gorm:"type:varchar(32);index"`
-	Categories           string            `json:"-" gorm:"type:text"`
-	UnknownCategories    string            `json:"-" gorm:"type:text"`
-	EndpointID           string            `json:"endpoint_id" gorm:"type:varchar(128);index"`
-	EndpointModel        string            `json:"endpoint_model" gorm:"type:varchar(255)"`
-	ReviewStatus         string            `json:"review_status" gorm:"type:varchar(32);index"`
-	ReviewDecision       string            `json:"review_decision" gorm:"type:varchar(16)"`
-	ReviewCodes          string            `json:"-" gorm:"type:text"`
+	InspectionType          string            `json:"inspection_type" gorm:"type:varchar(16);index"`
+	WordlistID              string            `json:"wordlist_id" gorm:"type:varchar(32);index"`
+	WordlistName            string            `json:"wordlist_name" gorm:"type:varchar(128)"`
+	WordlistVersion         string            `json:"wordlist_version" gorm:"type:varchar(64)"`
+	MatchedScope            string            `json:"matched_scope" gorm:"type:varchar(32)"`
+	InspectedScopes         string            `json:"-" gorm:"type:text"`
+	ID                      int64             `json:"id" gorm:"primaryKey"`
+	RequestID               string            `json:"request_id" gorm:"type:varchar(64);index"`
+	UserID                  int               `json:"user_id" gorm:"index"`
+	TokenID                 int               `json:"token_id" gorm:"index"`
+	TokenName               string            `json:"token_name" gorm:"type:varchar(255)"`
+	Username                string            `json:"username" gorm:"type:varchar(64);index"`
+	GroupName               string            `json:"group" gorm:"type:varchar(64);index"`
+	Protocol                string            `json:"protocol" gorm:"type:varchar(64);index"`
+	ModelName               string            `json:"model" gorm:"type:varchar(255);index"`
+	Stage                   string            `json:"stage" gorm:"type:varchar(32)"`
+	Direction               string            `json:"direction" gorm:"type:varchar(16);index"`
+	GenerationID            string            `json:"generation_id" gorm:"type:varchar(128);index"`
+	DeliveryStatus          string            `json:"delivery_status" gorm:"type:varchar(32);index"`
+	CoverageComplete        bool              `json:"coverage_complete"`
+	ConfigVersion           string            `json:"config_version" gorm:"type:varchar(64);index"`
+	ExecutionMode           string            `json:"execution_mode" gorm:"type:varchar(32);index"`
+	Status                  PromptAuditStatus `json:"status" gorm:"type:varchar(32);index"`
+	PromptHash              string            `json:"prompt_hash" gorm:"type:varchar(64);index"`
+	GroupKey                string            `json:"group_key" gorm:"type:varchar(64);index"`
+	SessionKey              string            `json:"session_key" gorm:"type:varchar(64);index"`
+	RequestKind             string            `json:"request_kind" gorm:"type:varchar(32);index"`
+	PromptLength            int               `json:"prompt_length"`
+	SegmentCount            int               `json:"segment_count"`
+	ChunkCount              int               `json:"chunk_count"`
+	FullPrompt              []byte            `json:"-"`
+	FullPromptTruncated     bool              `json:"full_prompt_truncated"`
+	RedactedPreview         string            `json:"redacted_preview" gorm:"type:varchar(512)"`
+	ScanPayload             []byte            `json:"-"`
+	ScanPayloadTruncated    bool              `json:"scan_payload_truncated"`
+	ContentSnapshot         []byte            `json:"-"`
+	ContentManifest         LongText          `json:"-"`
+	ContentEvicted          bool              `json:"-" gorm:"index"`
+	ArchivedDigest          string            `json:"-" gorm:"type:varchar(64)"`
+	ArchivedAt              int64             `json:"-"`
+	ArchivedBundleID        string            `json:"-" gorm:"type:varchar(64);index"`
+	RawRequestBodyAvailable bool              `json:"-"`
+	RawRequestBody          []byte            `json:"-" gorm:"-"`
+	CompactContent          bool              `json:"-" gorm:"-"`
+	RawPayload              []byte            `json:"-" gorm:"-"`
+	ContentState            string            `json:"-" gorm:"-"`
+	LegacyContent           bool              `json:"-" gorm:"-"`
+	PolicyCategories        string            `json:"-" gorm:"type:text"`
+	PolicySnapshot          string            `json:"-" gorm:"type:text"`
+	Safety                  string            `json:"safety" gorm:"type:varchar(32);index"`
+	Refusal                 string            `json:"refusal" gorm:"type:varchar(16)"`
+	Decision                string            `json:"decision" gorm:"type:varchar(32);index"`
+	Action                  string            `json:"action" gorm:"type:varchar(32);index"`
+	WouldAction             string            `json:"would_action" gorm:"type:varchar(32);index"`
+	Categories              string            `json:"-" gorm:"type:text"`
+	UnknownCategories       string            `json:"-" gorm:"type:text"`
+	EndpointID              string            `json:"endpoint_id" gorm:"type:varchar(128);index"`
+	EndpointModel           string            `json:"endpoint_model" gorm:"type:varchar(255)"`
+	ReviewStatus            string            `json:"review_status" gorm:"type:varchar(32);index"`
+	ReviewDecision          string            `json:"review_decision" gorm:"type:varchar(16)"`
+	ReviewCodes             string            `json:"-" gorm:"type:text"`
 	// Scores holds the raw model probabilities a verdict was derived from, keyed
 	// by category. It is stored as JSON and is the record an operator retunes
 	// node thresholds against.
@@ -139,128 +141,85 @@ type PromptAudit struct {
 }
 
 type PromptAuditResponse struct {
-	InspectionType       string             `json:"inspection_type"`
-	WordlistID           string             `json:"wordlist_id"`
-	WordlistName         string             `json:"wordlist_name"`
-	WordlistVersion      string             `json:"wordlist_version"`
-	MatchedScope         string             `json:"matched_scope"`
-	InspectedScopes      []string           `json:"inspected_scopes"`
-	ID                   int64              `json:"id"`
-	RequestID            string             `json:"request_id"`
-	UserID               int                `json:"user_id"`
-	TokenID              int                `json:"token_id"`
-	TokenName            string             `json:"token_name"`
-	Username             string             `json:"username"`
-	GroupName            string             `json:"group"`
-	Protocol             string             `json:"protocol"`
-	ModelName            string             `json:"model"`
-	Stage                string             `json:"stage"`
-	Direction            string             `json:"direction"`
-	GenerationID         string             `json:"generation_id"`
-	DeliveryStatus       string             `json:"delivery_status"`
-	CoverageComplete     bool               `json:"coverage_complete"`
-	ConfigVersion        string             `json:"config_version"`
-	ExecutionMode        string             `json:"execution_mode"`
-	Status               PromptAuditStatus  `json:"status"`
-	PromptHash           string             `json:"prompt_hash"`
-	GroupKey             string             `json:"group_key"`
-	SessionKey           string             `json:"session_key"`
-	RequestKind          string             `json:"request_kind"`
-	PromptLength         int                `json:"prompt_length"`
-	SegmentCount         int                `json:"segment_count"`
-	ChunkCount           int                `json:"chunk_count"`
-	FullPrompt           *string            `json:"full_prompt,omitempty"`
-	FullPromptAvailable  bool               `json:"full_prompt_available"`
-	ContentState         string             `json:"content_state"`
-	LegacyContent        bool               `json:"legacy_content"`
-	RelatedInputID       int64              `json:"related_input_id"`
-	FullPromptTruncated  bool               `json:"full_prompt_truncated"`
-	ScanPayload          *string            `json:"scan_payload,omitempty"`
-	ScanPayloadTruncated bool               `json:"scan_payload_truncated"`
-	RedactedPreview      string             `json:"redacted_preview"`
-	Safety               string             `json:"safety"`
-	Refusal              string             `json:"refusal"`
-	Decision             string             `json:"decision"`
-	Action               string             `json:"action"`
-	WouldAction          string             `json:"would_action"`
-	Categories           []string           `json:"categories"`
-	UnknownCategories    []string           `json:"unknown_categories"`
-	EndpointID           string             `json:"endpoint_id"`
-	EndpointModel        string             `json:"endpoint_model"`
-	ReviewStatus         string             `json:"review_status"`
-	ReviewDecision       string             `json:"review_decision"`
-	ReviewCodes          []string           `json:"review_codes"`
-	Scores               map[string]float64 `json:"scores,omitempty"`
-	ReviewReason         string             `json:"review_reason"`
-	ReviewerEndpointID   string             `json:"reviewer_endpoint_id"`
-	HumanReview          string             `json:"human_review"`
-	HumanReviewReason    string             `json:"human_review_reason"`
-	ReviewedBy           int                `json:"reviewed_by"`
-	ReviewerName         string             `json:"reviewer_name"`
-	ReviewedAt           int64              `json:"reviewed_at"`
-	LatencyMS            int64              `json:"latency_ms"`
-	Attempts             int                `json:"attempts"`
-	MaxAttempts          int                `json:"max_attempts"`
-	NextAttemptAt        int64              `json:"next_attempt_at"`
-	ErrorCode            string             `json:"error_code"`
-	Ip                   string             `json:"ip"`
-	UserAgent            string             `json:"user_agent"`
-	Method               string             `json:"method"`
-	RequestPath          string             `json:"request_path"`
-	Origin               string             `json:"origin"`
-	Referer              string             `json:"referer"`
-	CreatedAt            int64              `json:"created_at"`
-	UpdatedAt            int64              `json:"updated_at"`
-	CompletedAt          int64              `json:"completed_at"`
-	Repeat               *PromptAuditRepeat `json:"repeat,omitempty"`
+	InspectionType          string             `json:"inspection_type"`
+	WordlistID              string             `json:"wordlist_id"`
+	WordlistName            string             `json:"wordlist_name"`
+	WordlistVersion         string             `json:"wordlist_version"`
+	MatchedScope            string             `json:"matched_scope"`
+	InspectedScopes         []string           `json:"inspected_scopes"`
+	ID                      int64              `json:"id"`
+	RequestID               string             `json:"request_id"`
+	UserID                  int                `json:"user_id"`
+	TokenID                 int                `json:"token_id"`
+	TokenName               string             `json:"token_name"`
+	Username                string             `json:"username"`
+	GroupName               string             `json:"group"`
+	Protocol                string             `json:"protocol"`
+	ModelName               string             `json:"model"`
+	Stage                   string             `json:"stage"`
+	Direction               string             `json:"direction"`
+	GenerationID            string             `json:"generation_id"`
+	DeliveryStatus          string             `json:"delivery_status"`
+	CoverageComplete        bool               `json:"coverage_complete"`
+	ConfigVersion           string             `json:"config_version"`
+	ExecutionMode           string             `json:"execution_mode"`
+	Status                  PromptAuditStatus  `json:"status"`
+	PromptHash              string             `json:"prompt_hash"`
+	GroupKey                string             `json:"group_key"`
+	SessionKey              string             `json:"session_key"`
+	RequestKind             string             `json:"request_kind"`
+	PromptLength            int                `json:"prompt_length"`
+	SegmentCount            int                `json:"segment_count"`
+	ChunkCount              int                `json:"chunk_count"`
+	FullPrompt              *string            `json:"full_prompt,omitempty"`
+	FullPromptAvailable     bool               `json:"full_prompt_available"`
+	RawRequestBody          *string            `json:"raw_request_body,omitempty"`
+	RawRequestBodyAvailable bool               `json:"raw_request_body_available"`
+	ContentState            string             `json:"content_state"`
+	LegacyContent           bool               `json:"legacy_content"`
+	FullPromptTruncated     bool               `json:"full_prompt_truncated"`
+	ScanPayload             *string            `json:"scan_payload,omitempty"`
+	ScanPayloadTruncated    bool               `json:"scan_payload_truncated"`
+	RedactedPreview         string             `json:"redacted_preview"`
+	Safety                  string             `json:"safety"`
+	Refusal                 string             `json:"refusal"`
+	Decision                string             `json:"decision"`
+	Action                  string             `json:"action"`
+	WouldAction             string             `json:"would_action"`
+	Categories              []string           `json:"categories"`
+	UnknownCategories       []string           `json:"unknown_categories"`
+	EndpointID              string             `json:"endpoint_id"`
+	EndpointModel           string             `json:"endpoint_model"`
+	ReviewStatus            string             `json:"review_status"`
+	ReviewDecision          string             `json:"review_decision"`
+	ReviewCodes             []string           `json:"review_codes"`
+	Scores                  map[string]float64 `json:"scores,omitempty"`
+	ReviewReason            string             `json:"review_reason"`
+	ReviewerEndpointID      string             `json:"reviewer_endpoint_id"`
+	HumanReview             string             `json:"human_review"`
+	HumanReviewReason       string             `json:"human_review_reason"`
+	ReviewedBy              int                `json:"reviewed_by"`
+	ReviewerName            string             `json:"reviewer_name"`
+	ReviewedAt              int64              `json:"reviewed_at"`
+	LatencyMS               int64              `json:"latency_ms"`
+	Attempts                int                `json:"attempts"`
+	MaxAttempts             int                `json:"max_attempts"`
+	NextAttemptAt           int64              `json:"next_attempt_at"`
+	ErrorCode               string             `json:"error_code"`
+	Ip                      string             `json:"ip"`
+	UserAgent               string             `json:"user_agent"`
+	Method                  string             `json:"method"`
+	RequestPath             string             `json:"request_path"`
+	Origin                  string             `json:"origin"`
+	Referer                 string             `json:"referer"`
+	CreatedAt               int64              `json:"created_at"`
+	UpdatedAt               int64              `json:"updated_at"`
+	CompletedAt             int64              `json:"completed_at"`
 }
 
-// PromptAuditRepeat describes the requests a collapsed row stands for. One
-// audited text is resent by every step of an agent run, so the listing can merge
-// those rows; the merged row must still report what the whole group decided,
-// which is why the worst decision and the two enforcement counts travel with it.
-//
-// WorstDecision is the most severe decision any request of the group recorded,
-// ranked block, unavailable, flag, then pending (an empty decision: a request
-// that has not been decided yet), then pass. It is read from the decision
-// column itself: an action cannot stand in for it, because async observation
-// stores a block decision with a mark action and a queued request with an allow
-// action. Blocks and Unavailable count the requests actually refused or left
-// without a verdict (their action), so an async-observed group can report a
-// block decision with no blocked request.
-type PromptAuditRepeat struct {
-	Count         int64  `json:"count"`
-	FirstAt       int64  `json:"first_at"`
-	LastAt        int64  `json:"last_at"`
-	WorstDecision string `json:"worst_decision"`
-	Blocks        int64  `json:"blocks"`
-	Unavailable   int64  `json:"unavailable"`
-	// OutcomeCounts partitions every request exactly once: active work first,
-	// then known decisions, failed work without a decision, and unknown results.
-	// Unlike Blocks and Unavailable, these are outcomes, not enforced actions.
-	OutcomeCounts map[string]int64 `json:"outcome_counts"`
-}
-
-// PromptAuditRepeatRow pairs a collapsed group's first request with its summary.
-// The first request is the representative: it is the one that carried the audited
-// text before later steps appended their context, so it is the row an operator
-// expects to read.
-type PromptAuditRepeatRow struct {
-	Audit  *PromptAudit
-	Repeat PromptAuditRepeat
-}
-
-// PromptAuditFilter mirrors the fields an operator can narrow a listing by. It
-// keeps no user id, node id or prompt hash filter: the records screen does not
-// offer them, and a request that still sends one is refused by the controller
-// rather than run with the filter silently dropped.
-//
-// GroupIDs names collapsed rows by their representative requests. Each stands
-// for every request its group holds within the other fields, so a merged row is
-// deleted as the whole group it shows rather than as its first request.
+// PromptAuditFilter mirrors the fields an operator can narrow a listing by.
 type PromptAuditFilter struct {
 	IDs       []int64
-	GroupIDs  []int64
 	Status    string
 	Decision  string
 	Category  string
@@ -274,9 +233,6 @@ type PromptAuditFilter struct {
 	StartTime int64
 	EndTime   int64
 	MaxID     int64
-
-	// groups holds the keys resolvePromptAuditGroups found for GroupIDs.
-	groups []promptAuditGroupKey
 }
 
 type PromptAuditStats struct {
@@ -337,6 +293,23 @@ func (audit *PromptAudit) BeforeCreate(_ *gorm.DB) error {
 }
 
 func (audit *PromptAudit) ToResponse(includeFullPrompt bool) PromptAuditResponse {
+	fullPromptAvailable := len(audit.FullPrompt) > 0
+	rawRequestBodyAvailable := audit.RawRequestBodyAvailable
+	if audit.ContentManifest != "" {
+		var manifest promptAuditContentManifest
+		if common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest) == nil {
+			if !fullPromptAvailable && !audit.ContentEvicted {
+				fullPromptAvailable = manifest.FullTextRef != "" || manifest.LegacyFullRef != "" ||
+					manifest.Raw.OpaqueRef != "" || manifest.Raw.OutputRef != "" || len(manifest.Raw.Segments) > 0 || audit.Direction == "output"
+			}
+			if !rawRequestBodyAvailable {
+				rawRequestBodyAvailable = manifest.RawRequestRef != ""
+			}
+		}
+	}
+	if audit.ContentEvicted && audit.ArchivedBundleID == "" {
+		rawRequestBodyAvailable = false
+	}
 	response := PromptAuditResponse{
 		InspectionType: audit.InspectionType, WordlistID: audit.WordlistID, WordlistName: audit.WordlistName,
 		WordlistVersion: audit.WordlistVersion, MatchedScope: audit.MatchedScope, InspectedScopes: decodePromptAuditStrings(audit.InspectedScopes),
@@ -349,9 +322,10 @@ func (audit *PromptAudit) ToResponse(includeFullPrompt bool) PromptAuditResponse
 		Status: audit.Status, PromptHash: audit.PromptHash, GroupKey: audit.GroupKey, SessionKey: audit.SessionKey,
 		RequestKind: audit.RequestKind, PromptLength: audit.PromptLength,
 		SegmentCount: audit.SegmentCount, ChunkCount: audit.ChunkCount,
-		FullPromptAvailable: len(audit.FullPrompt) > 0 || audit.ContentManifest != "" && !audit.ContentEvicted,
-		ContentState:        audit.ContentState, LegacyContent: audit.LegacyContent, RelatedInputID: audit.RelatedInputID,
-		FullPromptTruncated: audit.FullPromptTruncated, ScanPayloadTruncated: audit.ScanPayloadTruncated, RedactedPreview: audit.RedactedPreview,
+		FullPromptAvailable: fullPromptAvailable,
+		ContentState:        audit.ContentState, LegacyContent: audit.LegacyContent,
+		RawRequestBodyAvailable: rawRequestBodyAvailable,
+		FullPromptTruncated:     audit.FullPromptTruncated, ScanPayloadTruncated: audit.ScanPayloadTruncated, RedactedPreview: audit.RedactedPreview,
 		Safety: audit.Safety, Refusal: audit.Refusal, Decision: audit.Decision, Action: audit.Action, WouldAction: audit.WouldAction,
 		Categories:        decodePromptAuditStrings(audit.Categories),
 		UnknownCategories: decodePromptAuditStrings(audit.UnknownCategories),
@@ -398,6 +372,10 @@ func (audit *PromptAudit) ToResponse(includeFullPrompt bool) PromptAuditResponse
 		value := string(audit.FullPrompt)
 		response.FullPrompt = &value
 	}
+	if includeFullPrompt && len(audit.RawRequestBody) > 0 {
+		value := string(audit.RawRequestBody)
+		response.RawRequestBody = &value
+	}
 	if includeFullPrompt {
 		payload := audit.ContentSnapshot
 		if audit.ContentManifest != "" {
@@ -422,9 +400,6 @@ func CreatePromptAudit(audit *PromptAudit) error {
 	if DB == nil {
 		return errors.New("database is not initialized")
 	}
-	if !promptAuditStorageEnabled() {
-		return DB.Create(audit).Error
-	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		if err := persistPromptAuditContents(tx, audit); err != nil {
 			return err
@@ -432,7 +407,7 @@ func CreatePromptAudit(audit *PromptAudit) error {
 		if err := tx.Create(audit).Error; err != nil {
 			return err
 		}
-		return syncPromptAuditContentRefs(tx, audit)
+		return applyPromptAuditContentRefDelta(tx, "", false, string(audit.ContentManifest), false)
 	})
 }
 
@@ -519,14 +494,7 @@ func GetPromptAudit(id int64) (*PromptAudit, error) {
 		audit.ContentState = "archived"
 		audit.FullPrompt, audit.ScanPayload, audit.ContentSnapshot = nil, nil, nil
 	}
-	if audit.Direction == "output" && audit.RelatedInputID == 0 && audit.RequestID != "" {
-		var input PromptAudit
-		err := DB.Select("id").Where("request_id = ? AND user_id = ? AND direction = ?", audit.RequestID, audit.UserID, "input").Order("id asc").First(&input).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, err
-		}
-		audit.RelatedInputID = input.ID
-	}
+
 	return &audit, nil
 }
 
@@ -549,14 +517,7 @@ func GetPromptAuditStage(id int64, stage PromptAuditContentStage) (*PromptAudit,
 			audit.ContentState = "archived"
 		}
 	}
-	if audit.Direction == "output" && audit.RelatedInputID == 0 && audit.RequestID != "" {
-		var input PromptAudit
-		err := DB.Select("id").Where("request_id = ? AND user_id = ? AND direction = ?", audit.RequestID, audit.UserID, "input").Order("id asc").First(&input).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, err
-		}
-		audit.RelatedInputID = input.ID
-	}
+
 	return &audit, nil
 }
 
@@ -580,162 +541,6 @@ func ListPromptAudits(filter PromptAuditFilter, page, pageSize int) ([]*PromptAu
 		return nil, 0, err
 	}
 	return audits, total, nil
-}
-
-// promptAuditRepeatEmptyHashKey keeps rows whose prompt hash was never recorded
-// in groups of their own instead of merging every hashless row into one. The
-// CASE form is the portable one: concatenating a nullable column differs between
-// MySQL, PostgreSQL and SQLite.
-const promptAuditEffectiveGroupKey = "CASE WHEN group_key IS NOT NULL AND group_key <> '' THEN group_key ELSE COALESCE(prompt_hash, '') END"
-const promptAuditRepeatEmptyHashKey = "CASE WHEN (" + promptAuditEffectiveGroupKey + ") = '' THEN id ELSE 0 END"
-
-// promptAuditRepeatRowLimit bounds one group expansion. The largest group seen in
-// production held 61 requests.
-const promptAuditRepeatRowLimit = 200
-
-// promptAuditWorstDecisionRank ranks the decisions of a group so the merged row
-// can report the most severe one. A record with no verdict ranks above a pass,
-// including stored records whose old decision fields are ignored. Plain CASE
-// aggregates are the portable form; aggregate FILTER clauses are what diverge
-// across the three supported engines.
-const promptAuditWorstDecisionRank = "MAX(CASE WHEN status = 'stored' THEN 1 ELSE CASE decision WHEN 'block' THEN 4 WHEN 'unavailable' THEN 3 WHEN 'flag' THEN 2 WHEN 'pass' THEN 0 ELSE 1 END END)"
-
-// promptAuditDecisionsByRank reads promptAuditWorstDecisionRank back into the
-// decision it stands for; rank 1 has no verdict.
-var promptAuditDecisionsByRank = [...]string{0: "pass", 1: "", 2: "flag", 3: "unavailable", 4: "block"}
-
-// promptAuditListingOmittedColumns are the blobs a listing never reads:
-// ToResponse only needs to know whether a full prompt was retained.
-var promptAuditListingOmittedColumns = []string{"scan_payload", "content_snapshot", "policy_snapshot", "policy_categories"}
-
-func promptAuditRepeatGroupColumns() string {
-	return "user_id, " + promptAuditEffectiveGroupKey + ", " + promptAuditRepeatEmptyHashKey
-}
-
-// ListPromptAuditRepeats groups requests by user and question across models,
-// falling back to the prompt hash for legacy rows. It returns the collapsed rows
-// and group count within the filter's range. Groups are ordered by their newest
-// request; each row prefers the first main request, then continuation, then any request.
-func ListPromptAuditRepeats(filter PromptAuditFilter, page, pageSize int) ([]PromptAuditRepeatRow, int64, error) {
-	page = max(page, 1)
-	if pageSize < 1 {
-		pageSize = 20
-	}
-	pageSize = min(pageSize, 200)
-	if err := resolvePromptAuditGroups(&filter); err != nil {
-		return nil, 0, err
-	}
-
-	return listPromptAuditRepeatRows(applyPromptAuditFilter(DB.Model(&PromptAudit{}), filter), page, pageSize, false)
-}
-
-// Session questions share the full-set summaries and representatives with the
-// collapsed listing, but sort chronologically.
-func listPromptAuditRepeatRows(query *gorm.DB, page, pageSize int, sessionQuestions bool) ([]PromptAuditRepeatRow, int64, error) {
-	groupColumns := promptAuditRepeatGroupColumns()
-	// Counting groups through a derived table keeps one query per dialect: GORM's
-	// Count over a grouped query would count the rows inside the groups instead.
-	var total int64
-	groupQuery := query.Session(&gorm.Session{}).Select("MIN(id) AS id").Group(groupColumns)
-	if err := DB.Table("(?) AS prompt_audit_repeat_groups", groupQuery).Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-	if total == 0 || int64(page-1) > total/int64(pageSize) {
-		return []PromptAuditRepeatRow{}, total, nil
-	}
-
-	representative := "COALESCE(MIN(CASE WHEN request_kind IN ('prompt', 'step') THEN id END), " +
-		"MIN(CASE WHEN request_kind IN ('continuation', 'continuation:unresolved') THEN id END), MIN(id))"
-	order := "MAX(id) DESC"
-	if sessionQuestions {
-		order = "MIN(created_at) ASC, " + representative + " ASC"
-	}
-	rows := make([]promptAuditRepeatAggregate, 0, pageSize)
-	if err := query.Session(&gorm.Session{}).
-		Select(representative + " AS id, " + promptAuditRepeatSelect()).
-		Group(groupColumns).Order(order).
-		Limit(pageSize).Offset((page - 1) * pageSize).
-		Scan(&rows).Error; err != nil {
-		return nil, 0, err
-	}
-	if len(rows) == 0 {
-		return []PromptAuditRepeatRow{}, total, nil
-	}
-	ids := make([]int64, 0, len(rows))
-	for _, row := range rows {
-		ids = append(ids, row.ID)
-	}
-	var audits []*PromptAudit
-	if err := DB.Omit(promptAuditListingOmittedColumns...).Where("id IN ?", ids).Find(&audits).Error; err != nil {
-		return nil, 0, err
-	}
-	byID := make(map[int64]*PromptAudit, len(audits))
-	for _, audit := range audits {
-		byID[audit.ID] = audit
-	}
-	collapsed := make([]PromptAuditRepeatRow, 0, len(rows))
-	for _, row := range rows {
-		audit, ok := byID[row.ID]
-		if !ok {
-			continue
-		}
-		collapsed = append(collapsed, PromptAuditRepeatRow{Audit: audit, Repeat: row.summary()})
-	}
-	return collapsed, total, nil
-}
-
-// ListPromptAuditGroupRows returns the requests behind one collapsed row, newest
-// first and capped at promptAuditRepeatRowLimit, together with how many the group
-// holds in all, so a capped expansion can say what it left out. The
-// representative id identifies the group, so the caller never has to know the
-// group key; the same filter is applied again, which keeps the expansion and the
-// collapsed count on one definition. A representative that no longer exists
-// expands to nothing.
-func ListPromptAuditGroupRows(filter PromptAuditFilter, representativeID int64) ([]*PromptAudit, int64, error) {
-	filter.GroupIDs = []int64{representativeID}
-	if err := resolvePromptAuditGroups(&filter); err != nil {
-		return nil, 0, err
-	}
-	if len(filter.groups) == 0 {
-		return []*PromptAudit{}, 0, nil
-	}
-	var total int64
-	if err := applyPromptAuditFilter(DB.Model(&PromptAudit{}), filter).Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-	var audits []*PromptAudit
-	if err := applyPromptAuditFilter(DB.Model(&PromptAudit{}), filter).Omit(promptAuditListingOmittedColumns...).
-		Order("id desc").Limit(promptAuditRepeatRowLimit).Find(&audits).Error; err != nil {
-		return nil, 0, err
-	}
-	return audits, total, nil
-}
-
-// promptAuditGroupKey is what a collapsed row stands for: every request one user
-// sent for one question across models. A request whose hash was never
-// recorded stands alone, so its own id is its key.
-type promptAuditGroupKey struct {
-	ID         int64
-	UserID     int
-	PromptHash string
-	GroupKey   string
-}
-
-// resolvePromptAuditGroups looks up the representatives filter.GroupIDs names.
-// A representative that no longer exists names no group; applyPromptAuditFilter
-// then matches nothing for it rather than widening to every row.
-func resolvePromptAuditGroups(filter *PromptAuditFilter) error {
-	filter.groups = nil
-	if len(filter.GroupIDs) == 0 {
-		return nil
-	}
-	var keys []promptAuditGroupKey
-	if err := DB.Model(&PromptAudit{}).Select("id, user_id, prompt_hash, group_key").
-		Where("id IN ?", filter.GroupIDs).Scan(&keys).Error; err != nil {
-		return err
-	}
-	filter.groups = keys
-	return nil
 }
 
 func GetPromptAuditStats(filter PromptAuditFilter, categories []string) (PromptAuditStats, error) {
@@ -1032,9 +837,6 @@ func RetryPromptAudit(id int64, maxAttempts int) error {
 }
 
 func PreviewPromptAuditDelete(filter PromptAuditFilter) (eligible, active, maxID int64, err error) {
-	if err = resolvePromptAuditGroups(&filter); err != nil {
-		return
-	}
 	filtered := func() *gorm.DB {
 		return applyPromptAuditFilter(DB.Model(&PromptAudit{}), filter)
 	}
@@ -1061,23 +863,67 @@ func DeletePromptAudits(filter PromptAuditFilter, expectedCount, maxID int64) (i
 		return 0, errors.New("prompt audit deletion confirmation is invalid")
 	}
 	filter.MaxID = maxID
-	if err := resolvePromptAuditGroups(&filter); err != nil {
-		return 0, err
-	}
-	var count int64
-	if err := applyPromptAuditFilter(DB.Model(&PromptAudit{}), filter).
-		Where("status IN ?", promptAuditTerminalStatuses()).Count(&count).Error; err != nil {
-		return 0, err
-	}
-	if count != expectedCount {
-		return 0, ErrPromptAuditDeleteChanged
-	}
-	if count == 0 {
-		return 0, nil
-	}
-	result := applyPromptAuditFilter(DB.Model(&PromptAudit{}), filter).
-		Where("status IN ?", promptAuditTerminalStatuses()).Delete(&PromptAudit{})
-	return result.RowsAffected, result.Error
+	var deleted int64
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		eligible := func(query *gorm.DB) *gorm.DB {
+			return applyPromptAuditFilter(query, filter).Where("status IN ?", promptAuditTerminalStatuses())
+		}
+		var count int64
+		if err := eligible(tx.Model(&PromptAudit{})).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != expectedCount {
+			return ErrPromptAuditDeleteChanged
+		}
+		if count == 0 {
+			return nil
+		}
+		var after int64
+		for {
+			var candidates []PromptAudit
+			query := eligible(tx.Model(&PromptAudit{}).Select("id")).Where("id > ?", after)
+			if err := query.Order("id asc").Limit(200).Find(&candidates).Error; err != nil {
+				return err
+			}
+			if len(candidates) == 0 {
+				break
+			}
+			ids := make([]int64, 0, len(candidates))
+			for _, candidate := range candidates {
+				after = candidate.ID
+				var current PromptAudit
+				err := eligible(lockForUpdate(tx).Select("id", "content_manifest", "content_evicted")).Where("id = ?", candidate.ID).Take(&current).Error
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if current.ContentManifest != "" && !current.ContentEvicted {
+					if err := applyPromptAuditContentRefDelta(tx, string(current.ContentManifest), false, "", false); err != nil {
+						return err
+					}
+				}
+				ids = append(ids, current.ID)
+			}
+			if len(ids) == 0 {
+				continue
+			}
+			if deleted+int64(len(ids)) > expectedCount {
+				return ErrPromptAuditDeleteChanged
+			}
+			result := tx.Where("id IN ?", ids).Delete(&PromptAudit{})
+			if result.Error != nil {
+				return result.Error
+			}
+			deleted += result.RowsAffected
+		}
+		if deleted != expectedCount {
+			return ErrPromptAuditDeleteChanged
+		}
+		return nil
+	})
+	return deleted, err
 }
 
 func CleanupPromptAuditPromptsBefore(cutoff int64, batchSize int) (int64, error) {
@@ -1096,34 +942,12 @@ func CleanupPromptAuditPromptsBeforeOn(db *gorm.DB, cutoff int64, batchSize int)
 	if shared {
 		return CleanupPromptAuditSharedContent(db, common.GetTimestamp(), batchSize)
 	}
-	if cutoff <= 0 {
-		return 0, nil
-	}
-	if batchSize < 1 {
-		batchSize = 500
-	}
-	var ids []int64
-	if err := db.Model(&PromptAudit{}).
-		Where("status IN ? AND completed_at > 0 AND completed_at < ? AND (full_prompt IS NOT NULL OR content_snapshot IS NOT NULL OR scan_payload IS NOT NULL)", promptAuditTerminalStatuses(), cutoff).
-		Order("id asc").Limit(batchSize).Pluck("id", &ids).Error; err != nil {
-		return 0, err
-	}
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	result := db.Model(&PromptAudit{}).
-		Where("id IN ? AND status IN ? AND completed_at > 0 AND completed_at < ?", ids, promptAuditTerminalStatuses(), cutoff).
-		Updates(map[string]any{"full_prompt": []byte(nil), "content_snapshot": []byte(nil), "scan_payload": []byte(nil), "updated_at": common.GetTimestamp()})
-	return result.RowsAffected, result.Error
+	return CleanupPromptAuditLocalContent(db, cutoff, batchSize)
 }
 
 func applyPromptAuditFilter(query *gorm.DB, filter PromptAuditFilter) *gorm.DB {
 	if len(filter.IDs) > 0 {
 		query = query.Where("id IN ?", filter.IDs)
-	}
-	if len(filter.GroupIDs) > 0 {
-		sql, args := promptAuditGroupCondition(filter.groups)
-		query = query.Where(sql, args...)
 	}
 	if filter.MaxID > 0 {
 		query = query.Where("id <= ?", filter.MaxID)
@@ -1178,30 +1002,6 @@ func applyPromptAuditFilter(query *gorm.DB, filter PromptAuditFilter) *gorm.DB {
 		query = query.Where("created_at <= ?", filter.EndTime)
 	}
 	return query
-}
-
-// promptAuditGroupCondition matches the requests the given groups hold. With no
-// group left to match — every representative is gone — it matches nothing,
-// never everything.
-func promptAuditGroupCondition(groups []promptAuditGroupKey) (string, []any) {
-	var sql strings.Builder
-	sql.WriteString("(1 = 0")
-	args := make([]any, 0, len(groups)*3)
-	for _, group := range groups {
-		key := group.GroupKey
-		if key == "" {
-			key = group.PromptHash
-		}
-		if key == "" {
-			sql.WriteString(" OR id = ?")
-			args = append(args, group.ID)
-			continue
-		}
-		sql.WriteString(" OR (user_id = ? AND (" + promptAuditEffectiveGroupKey + ") = ?)")
-		args = append(args, group.UserID, key)
-	}
-	sql.WriteString(")")
-	return sql.String(), args
 }
 
 func ReviewPromptAudit(id int64, reviewerID int, reviewerName, status, reason string) error {

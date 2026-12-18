@@ -80,6 +80,9 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		if err == nil && *enable {
+			err = db.AutoMigrate(&model.Option{})
+		}
+		if err == nil && *enable {
 			err = db.Transaction(func(tx *gorm.DB) error {
 				for _, option := range []model.Option{{Key: "prompt_audit.shared_content_enabled", Value: "true"}, {Key: "prompt_audit.retention_days", Value: "7"}, {Key: "prompt_audit.full_prompt_max_runes", Value: "0"}} {
 					if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "key"}}, DoUpdates: clause.AssignmentColumns([]string{"value"})}).Create(&option).Error; err != nil {

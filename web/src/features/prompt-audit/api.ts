@@ -30,9 +30,6 @@ import type {
   PromptAuditDeleteFilter,
   PromptAuditDeletePreview,
   PromptAuditEvent,
-  PromptAuditGroupContent,
-  PromptAuditGroupParams,
-  PromptAuditSessionQuestions,
   PromptAuditListData,
   PromptAuditStats,
   PromptAuditScope,
@@ -246,6 +243,7 @@ export type PromptAuditContentStage =
   | 'user'
   | 'context'
   | 'output'
+  | 'request'
   | 'body'
 
 export async function getPromptAudit(
@@ -320,14 +318,13 @@ export async function getPromptAuditImportJob(id: string) {
 export async function listPromptAuditImportedEvents(
   source: string,
   page: number,
-  pageSize: number,
-  anchor?: number
+  pageSize: number
 ) {
   return requirePromptAuditData(
     (
       await api.get<ApiResponse<PromptAuditListData>>(
         `/api/prompt-audit/imports/${encodeURIComponent(source)}/events`,
-        { params: { page, page_size: pageSize, anchor } }
+        { params: { page, page_size: pageSize } }
       )
     ).data
   )
@@ -344,31 +341,6 @@ export async function getPromptAuditImportedEvent(
       { params: { stage } }
     )
   ).data
-}
-
-export async function getPromptAuditGroupContent(
-  id: number,
-  params: PromptAuditGroupParams
-) {
-  const response = await api.get<ApiResponse<PromptAuditGroupContent>>(
-    `/api/prompt-audit/events/${id}/group-content`,
-    { params }
-  )
-  return response.data
-}
-
-export async function getPromptAuditSessionQuestions(
-  id: number,
-  params: Pick<
-    PromptAuditGroupParams,
-    'start_time' | 'end_time' | 'page' | 'page_size' | 'max_id'
-  >
-) {
-  const response = await api.get<ApiResponse<PromptAuditSessionQuestions>>(
-    `/api/prompt-audit/events/${id}/session-questions`,
-    { params }
-  )
-  return response.data
 }
 
 export async function getPromptAuditStats(

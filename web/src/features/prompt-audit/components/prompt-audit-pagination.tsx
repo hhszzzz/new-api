@@ -21,8 +21,8 @@ import type { OnChangeFn, PaginationState } from '@tanstack/react-table'
 import { DataTablePagination, useDataTable } from '@/components/data-table'
 import { useMediaQuery } from '@/hooks'
 
-/** All three question readers use server totals, not the number of loaded rows. */
-export function PromptAuditGroupPagination(props: {
+/** The imported-record reader pages by its server total, not loaded row count. */
+export function PromptAuditPagination(props: {
   total: number
   pagination: PaginationState
   onChange: OnChangeFn<PaginationState>

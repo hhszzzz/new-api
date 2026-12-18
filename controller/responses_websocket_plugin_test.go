@@ -232,7 +232,7 @@ export function reply(ctx, res) {
 		}
 		_ = upstream.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_stop","status":"completed","output":[{"type":"message","id":"msg_stop","role":"assistant","content":[{"type":"output_text","text":"say stopword now"}]}],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}`))
 	})
-	require.NoError(t, model.DB.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(model.DB))
 	t.Cleanup(func() {
 		require.NoError(t, model.DB.Where("user_id = ?", fixture.user.Id).Delete(&model.PromptAudit{}).Error)
 	})

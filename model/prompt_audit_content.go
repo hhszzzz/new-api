@@ -29,6 +29,7 @@ const (
 	PromptAuditContentStageUser     PromptAuditContentStage = "user"
 	PromptAuditContentStageContext  PromptAuditContentStage = "context"
 	PromptAuditContentStageOutput   PromptAuditContentStage = "output"
+	PromptAuditContentStageRequest  PromptAuditContentStage = "request"
 	PromptAuditContentStageBody     PromptAuditContentStage = "body"
 )
 
@@ -39,6 +40,7 @@ type PromptAuditContent struct {
 	Data        []byte `json:"-"`
 	RawBytes    int64  `json:"raw_bytes"`
 	StoredBytes int64  `json:"stored_bytes"`
+	RefCount    int64  `json:"-"`
 	CreatedAt   int64  `gorm:"index" json:"created_at"`
 }
 
@@ -75,6 +77,7 @@ type promptAuditContentManifest struct {
 	Snapshot      *promptAuditStoredPayload `json:"snapshot,omitempty"`
 	FullTextRef   string                    `json:"full_text_ref,omitempty"`
 	LegacyFullRef string                    `json:"legacy_full_ref,omitempty"`
+	RawRequestRef string                    `json:"raw_request_ref,omitempty"`
 }
 
 var promptAuditContentEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
@@ -203,28 +206,26 @@ func persistPromptAuditContents(tx *gorm.DB, audit *PromptAudit) error {
 		}
 		manifest.Snapshot = &snapshot
 	}
+	if len(audit.RawRequestBody) > 0 {
+		manifest.RawRequestRef = promptAuditContentHash(audit.RawRequestBody)
+		blobs[manifest.RawRequestRef] = bytes.Clone(audit.RawRequestBody)
+	}
 	joined, output, valid := promptAuditPayloadText(rawPayload)
 	if audit.Direction == "output" && valid {
 		// The raw view of an output contains only the reply. Request blocks stay
 		// referenced by the work view and, independently, by the input event.
+		legacyFullText := bytes.Clone(audit.FullPrompt)
 		manifest.Raw.Segments = nil
 		if manifest.Raw.OutputRef == "" {
 			manifest.Raw.OutputRef = promptAuditContentHash([]byte(output))
 			blobs[manifest.Raw.OutputRef] = []byte(output)
 		}
-		if len(audit.RawPayload) == 0 && len(audit.FullPrompt) > 0 && string(audit.FullPrompt) != joined && string(audit.FullPrompt) != output {
-			manifest.LegacyFullRef = promptAuditContentHash(audit.FullPrompt)
-			blobs[manifest.LegacyFullRef] = audit.FullPrompt
+		if len(legacyFullText) > 0 && string(legacyFullText) != joined && string(legacyFullText) != output {
+			manifest.LegacyFullRef = promptAuditContentHash(legacyFullText)
+			blobs[manifest.LegacyFullRef] = legacyFullText
 		}
+		audit.FullPrompt = []byte(output)
 		audit.PromptLength = utf8.RuneCountInString(output)
-		if audit.RelatedInputID == 0 && audit.RequestID != "" {
-			var input PromptAudit
-			queryErr := lockForUpdate(tx).Select("id").Where("request_id = ? AND user_id = ? AND direction = ?", audit.RequestID, audit.UserID, "input").Order("id asc").First(&input).Error
-			if queryErr != nil && !errors.Is(queryErr, gorm.ErrRecordNotFound) {
-				return queryErr
-			}
-			audit.RelatedInputID = input.ID
-		}
 	} else if audit.Direction == "output" && !valid && len(audit.FullPrompt) > 0 {
 		manifest.LegacyFullRef = promptAuditContentHash(audit.FullPrompt)
 		blobs[manifest.LegacyFullRef] = audit.FullPrompt
@@ -288,7 +289,9 @@ func persistPromptAuditContents(tx *gorm.DB, audit *PromptAudit) error {
 	}
 	audit.ContentManifest = LongText(encoded)
 	audit.ContentEvicted = false
+	audit.RawRequestBodyAvailable = manifest.RawRequestRef != ""
 	audit.FullPrompt, audit.ScanPayload, audit.ContentSnapshot = nil, nil, nil
+	audit.RawRequestBody, audit.RawPayload = nil, nil
 	return nil
 }
 
@@ -306,7 +309,7 @@ func promptAuditManifestRefs(manifest promptAuditContentManifest) []string {
 		}
 		refs[manifest.Snapshot.OutputRef], refs[manifest.Snapshot.OpaqueRef] = true, true
 	}
-	refs[manifest.FullTextRef], refs[manifest.LegacyFullRef] = true, true
+	refs[manifest.FullTextRef], refs[manifest.LegacyFullRef], refs[manifest.RawRequestRef] = true, true, true
 	delete(refs, "")
 	hashes := make([]string, 0, len(refs))
 	for hash := range refs {
@@ -316,27 +319,145 @@ func promptAuditManifestRefs(manifest promptAuditContentManifest) []string {
 	return hashes
 }
 
-func syncPromptAuditContentRefs(tx *gorm.DB, audit *PromptAudit) error {
-	var manifest promptAuditContentManifest
-	if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest); err != nil {
-		return err
+func applyPromptAuditContentRefDelta(tx *gorm.DB, oldManifest string, oldEvicted bool, newManifest string, newEvicted bool) error {
+	var oldContent, newContent promptAuditContentManifest
+	if oldManifest != "" {
+		if err := common.UnmarshalJsonStr(oldManifest, &oldContent); err != nil {
+			return err
+		}
 	}
-	if err := tx.Where("audit_id = ?", audit.ID).Delete(&PromptAuditContentRef{}).Error; err != nil {
-		return err
+	if newManifest != "" {
+		if err := common.UnmarshalJsonStr(newManifest, &newContent); err != nil {
+			return err
+		}
 	}
-	// The event manifest retains historical references. This table indexes only
-	// references that still protect a local body from collection.
-	if audit.ContentEvicted {
-		return nil
+	oldRefs, newRefs := map[string]bool{}, map[string]bool{}
+	if oldManifest != "" && !oldEvicted {
+		for _, hash := range promptAuditManifestRefs(oldContent) {
+			oldRefs[hash] = true
+		}
 	}
-	refs := make([]PromptAuditContentRef, 0)
-	for _, hash := range promptAuditManifestRefs(manifest) {
-		refs = append(refs, PromptAuditContentRef{AuditID: audit.ID, Hash: hash, Active: !audit.ContentEvicted})
+	if newManifest != "" && !newEvicted {
+		for _, hash := range promptAuditManifestRefs(newContent) {
+			newRefs[hash] = true
+		}
 	}
-	if len(refs) == 0 {
-		return nil
+	for _, hash := range promptAuditManifestRefs(oldContent) {
+		if !oldRefs[hash] {
+			continue
+		}
+		if newRefs[hash] {
+			continue
+		}
+		result := tx.Model(&PromptAuditContent{}).Where("hash = ? AND ref_count > 0", hash).UpdateColumn("ref_count", gorm.Expr("ref_count - 1"))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return errors.New("prompt audit content reference count is inconsistent")
+		}
 	}
-	return tx.CreateInBatches(&refs, 100).Error
+	for _, hash := range promptAuditManifestRefs(newContent) {
+		if !newRefs[hash] {
+			continue
+		}
+		if oldRefs[hash] {
+			continue
+		}
+		result := tx.Model(&PromptAuditContent{}).Where("hash = ?", hash).UpdateColumn("ref_count", gorm.Expr("ref_count + 1"))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return errors.New("prompt audit content object is missing")
+		}
+	}
+	return nil
+}
+
+func MigratePromptAuditContentRefCounts(db *gorm.DB, batchSize int) error {
+	if db == nil {
+		return errors.New("prompt audit database is unavailable")
+	}
+	if batchSize < 1 {
+		batchSize = 500
+	}
+	if !db.Migrator().HasTable(&PromptAuditContentRef{}) {
+		return db.Model(&PromptAuditStorageState{}).Where("id = ?", 1).Updates(map[string]any{"content_ref_counts_migrated": true, "content_ref_migration_after": ""}).Error
+	}
+	for {
+		var state PromptAuditStorageState
+		if err := db.Where("id = ?", 1).First(&state).Error; err != nil {
+			return err
+		}
+		if state.ContentRefCountsMigrated {
+			return db.Migrator().DropTable(&PromptAuditContentRef{})
+		}
+		var objects []PromptAuditContent
+		if err := db.Select("hash").Where("hash > ?", state.ContentRefMigrationAfter).Order("hash asc").Limit(batchSize).Find(&objects).Error; err != nil {
+			return err
+		}
+		hashes := make([]string, 0, len(objects))
+		for _, object := range objects {
+			hashes = append(hashes, object.Hash)
+		}
+		type countRow struct {
+			Hash  string
+			Count int64
+		}
+		var counts []countRow
+		if len(hashes) > 0 {
+			if err := db.Model(&PromptAuditContentRef{}).Select("hash, COUNT(*) AS count").Where("active = ? AND hash IN ?", true, hashes).Group("hash").Scan(&counts).Error; err != nil {
+				return err
+			}
+		}
+		byHash := make(map[string]int64, len(counts))
+		for _, row := range counts {
+			byHash[row.Hash] = row.Count
+		}
+		next := state.ContentRefMigrationAfter
+		if len(objects) > 0 {
+			next = objects[len(objects)-1].Hash
+		}
+		err := db.Transaction(func(tx *gorm.DB) error {
+			var locked PromptAuditStorageState
+			if err := lockForUpdate(tx).Where("id = ?", 1).First(&locked).Error; err != nil {
+				return err
+			}
+			if locked.ContentRefCountsMigrated || locked.ContentRefMigrationAfter != state.ContentRefMigrationAfter {
+				return nil
+			}
+			for _, hash := range hashes {
+				if count := byHash[hash]; count > 0 {
+					result := tx.Model(&PromptAuditContent{}).Where("hash = ?", hash).UpdateColumn("ref_count", gorm.Expr("ref_count + ?", count))
+					if result.Error != nil {
+						return result.Error
+					}
+					if result.RowsAffected != 1 {
+						return errors.New("prompt audit content object is missing during reference migration")
+					}
+				}
+			}
+			updates := map[string]any{"content_ref_migration_after": next}
+			if len(objects) == 0 {
+				updates["content_ref_counts_migrated"] = true
+				updates["content_ref_migration_after"] = ""
+			}
+			return tx.Model(&PromptAuditStorageState{}).Where("id = ?", 1).Updates(updates).Error
+		})
+		if err != nil {
+			return err
+		}
+		if len(objects) == 0 {
+			var migrated PromptAuditStorageState
+			if err := db.Select("content_ref_counts_migrated").Where("id = ?", 1).First(&migrated).Error; err != nil {
+				return err
+			}
+			if migrated.ContentRefCountsMigrated {
+				return db.Migrator().DropTable(&PromptAuditContentRef{})
+			}
+		}
+	}
 }
 
 func readPromptAuditContent(tx *gorm.DB, hash string, cache map[string][]byte, allowImported bool) ([]byte, error) {
@@ -608,6 +729,22 @@ func filterLegacyPromptAuditPayloadStage(payload []byte, requestKind string, sta
 }
 
 func LoadPromptAuditContentStage(tx *gorm.DB, audit *PromptAudit, stage PromptAuditContentStage) error {
+	if stage == PromptAuditContentStageRequest {
+		if audit.ContentManifest == "" {
+			return nil
+		}
+		var manifest promptAuditContentManifest
+		if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest); err != nil {
+			return err
+		}
+		audit.RawRequestBodyAvailable = manifest.RawRequestRef != ""
+		if manifest.RawRequestRef == "" {
+			return nil
+		}
+		body, err := readPromptAuditContent(tx, manifest.RawRequestRef, make(map[string][]byte), true)
+		audit.RawRequestBody = body
+		return err
+	}
 	if stage == PromptAuditContentStageBody {
 		return LoadPromptAuditContent(tx, audit, false)
 	}
@@ -653,6 +790,7 @@ func LoadPromptAuditContent(tx *gorm.DB, audit *PromptAudit, work bool) error {
 	if manifest.Version != 1 {
 		return errors.New("unsupported prompt audit content version")
 	}
+	audit.RawRequestBodyAvailable = manifest.RawRequestRef != ""
 	cache := make(map[string][]byte)
 	raw, err := loadPromptAuditPayload(tx, manifest.Raw, cache, audit.Direction != "output", !work)
 	if err != nil {
@@ -670,6 +808,7 @@ func LoadPromptAuditContent(tx *gorm.DB, audit *PromptAudit, work bool) error {
 		joined = string(text)
 	}
 	audit.FullPrompt = []byte(joined)
+	audit.RawPayload = bytes.Clone(raw)
 	audit.ContentSnapshot = raw
 	if work {
 		audit.ScanPayload, err = loadPromptAuditPayload(tx, manifest.Scan, cache, true, false)
@@ -686,6 +825,12 @@ func LoadPromptAuditContent(tx *gorm.DB, audit *PromptAudit, work bool) error {
 		}
 	} else {
 		audit.ScanPayload, err = loadPromptAuditPayload(tx, manifest.Scan, cache, audit.Direction != "output", true)
+		if err != nil {
+			return err
+		}
+	}
+	if manifest.RawRequestRef != "" {
+		audit.RawRequestBody, err = readPromptAuditContent(tx, manifest.RawRequestRef, cache, !work)
 		if err != nil {
 			return err
 		}
@@ -708,8 +853,9 @@ func retainedPromptAuditContentUpdates(tx *gorm.DB, audit *PromptAudit, payload 
 	if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest); err != nil {
 		return nil, err
 	}
+	oldManifest, oldEvicted := string(audit.ContentManifest), audit.ContentEvicted
 	copy := *audit
-	copy.RawPayload, copy.FullPrompt = nil, nil
+	copy.FullPrompt = nil
 	copy.ScanPayload, copy.ContentSnapshot = payload, payload
 	if err := persistPromptAuditContents(tx, &copy); err != nil {
 		return nil, err
@@ -724,7 +870,7 @@ func retainedPromptAuditContentUpdates(tx *gorm.DB, audit *PromptAudit, payload 
 		return nil, err
 	}
 	audit.ContentManifest = LongText(data)
-	if err := syncPromptAuditContentRefs(tx, audit); err != nil {
+	if err := applyPromptAuditContentRefDelta(tx, oldManifest, oldEvicted, string(data), false); err != nil {
 		return nil, err
 	}
 	return map[string]any{"content_manifest": string(data), "scan_payload": nil, "content_snapshot": nil, "scan_payload_truncated": truncated, "archived_digest": ""}, nil
@@ -753,10 +899,10 @@ func BackfillPromptAuditContents(db *gorm.DB, batchSize int) (int64, error) {
 			if current.Direction == "output" {
 				current.RedactedPreview = ""
 			}
-			if err := tx.Model(&PromptAudit{}).Where("id = ?", current.ID).Updates(map[string]any{"content_manifest": current.ContentManifest, "related_input_id": current.RelatedInputID, "prompt_length": current.PromptLength, "redacted_preview": current.RedactedPreview, "full_prompt": nil, "scan_payload": nil, "content_snapshot": nil, "archived_digest": ""}).Error; err != nil {
+			if err := tx.Model(&PromptAudit{}).Where("id = ?", current.ID).Updates(map[string]any{"content_manifest": current.ContentManifest, "raw_request_body_available": current.RawRequestBodyAvailable, "prompt_length": current.PromptLength, "redacted_preview": current.RedactedPreview, "full_prompt": nil, "scan_payload": nil, "content_snapshot": nil, "archived_digest": ""}).Error; err != nil {
 				return err
 			}
-			if err := syncPromptAuditContentRefs(tx, &current); err != nil {
+			if err := applyPromptAuditContentRefDelta(tx, "", false, string(current.ContentManifest), false); err != nil {
 				return err
 			}
 			migrated++
@@ -804,7 +950,7 @@ func promptAuditReplyResponse(audit *PromptAudit, response *PromptAuditResponse)
 }
 
 func ensurePromptAuditStorageTables(db *gorm.DB) error {
-	return db.AutoMigrate(&PromptAuditContent{}, &PromptAuditContentRef{}, &PromptAuditImportedContent{}, &PromptAuditArchive{}, &PromptAuditArchiveImport{}, &PromptAuditImportedRecord{}, &PromptAuditStorageState{})
+	return db.AutoMigrate(&PromptAuditContent{}, &PromptAuditImportedContent{}, &PromptAuditArchive{}, &PromptAuditArchiveImport{}, &PromptAuditImportedRecord{}, &PromptAuditStorageState{})
 }
 
 func promptAuditStorageEnabled() bool { return prompt_audit_setting.GetSetting().SharedContentEnabled }

@@ -173,67 +173,6 @@ export type PromptAuditConfigUpdate = Omit<
   endpoints: PromptAuditEndpointUpdate[]
 }
 
-export interface PromptAuditRepeat {
-  count: number
-  first_at: number
-  last_at: number
-  /**
-   * The worst decision any request of the group reached. Empty while a request
-   * is still pending and nothing worse was decided.
-   */
-  worst_decision: PromptAuditDecision
-  /** Actual actions, not verdict counts. */
-  blocks: number
-  unavailable: number
-  /** Mutually exclusive outcomes for the complete filtered group. */
-  outcome_counts?: Record<string, number>
-}
-
-export type PromptAuditRequestFilters = Omit<
-  PromptAuditDeleteFilter,
-  'ids' | 'group_ids'
->
-
-export interface PromptAuditGroupTarget {
-  id: number
-  filters: PromptAuditRequestFilters
-  scope: 'filtered' | 'session'
-  /** Reuse the database-wide boundary when navigating the session index. */
-  maxID?: number
-}
-
-export interface PromptAuditGroupParams extends PromptAuditRequestFilters {
-  page: number
-  page_size: number
-  max_id?: number
-}
-
-export interface PromptAuditContentVersion {
-  id: number
-  kind: string
-  direction: string
-  count: number
-  first_at: number
-  last_at: number
-  redacted_preview: string
-}
-
-export interface PromptAuditPage<T> {
-  items: T[]
-  total: number
-  page: number
-  page_size: number
-  max_id: number
-}
-
-export interface PromptAuditGroupContent extends PromptAuditPage<PromptAuditContentVersion> {
-  summary: PromptAuditRepeat
-}
-
-export interface PromptAuditSessionQuestions extends PromptAuditPage<PromptAuditEvent> {
-  has_session: boolean
-}
-
 export interface PromptAuditEvent {
   inspection_type?:
     | 'wordlist'
@@ -277,9 +216,10 @@ export interface PromptAuditEvent {
   chunk_count: number
   full_prompt?: string
   full_prompt_available: boolean
+  raw_request_body?: string
+  raw_request_body_available?: boolean
   content_state?: 'hot' | 'archived' | 'imported' | 'missing'
   legacy_content?: boolean
-  related_input_id?: number
   full_prompt_truncated: boolean
   redacted_preview: string
   safety: string
@@ -320,11 +260,6 @@ export interface PromptAuditEvent {
   created_at: number
   updated_at: number
   completed_at: number
-  /**
-   * Present only in the collapsed listing: the requests this row stands for,
-   * and what the whole group decided. Absent on a single event.
-   */
-  repeat?: PromptAuditRepeat
 }
 
 export interface PromptAuditFilters {
@@ -344,11 +279,6 @@ export interface PromptAuditFilters {
 
 export interface PromptAuditListData {
   items: PromptAuditEvent[]
-  /**
-   * Rows matching the filters: groups in the collapsed listing, and every
-   * request of the group when one group is expanded, which can exceed the
-   * requests returned.
-   */
   total: number
   page: number
   page_size: number
@@ -364,11 +294,6 @@ export interface PromptAuditStats {
 
 export interface PromptAuditDeleteFilter {
   ids?: number[]
-  /**
-   * Rows of the collapsed listing; each stands for every request of its group
-   * that the other filters match.
-   */
-  group_ids?: number[]
   status?: string
   decision?: string
   category?: string

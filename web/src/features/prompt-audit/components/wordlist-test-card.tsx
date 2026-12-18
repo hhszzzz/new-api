@@ -66,7 +66,9 @@ export function WordlistTestCard(props: { embedded?: boolean } = {}) {
 
   const controls = (
     <>
-      <div className={props.embedded ? 'grid gap-3 sm:grid-cols-2' : 'space-y-3'}>
+      <div
+        className={props.embedded ? 'grid gap-3 sm:grid-cols-2' : 'space-y-3'}
+      >
         <div className='space-y-1.5'>
           <Label htmlFor='prompt-audit-test-direction'>
             {t('Audit stage')}

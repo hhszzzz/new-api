@@ -41,9 +41,9 @@ import { StoredPromptLimitField } from './stored-prompt-limit-field'
 // it out. That is what keeps the grid's inputs free of a value they cannot show
 // and sends controls for optional fields to the group's footer instead.
 type NumericConfigKey = {
-  [K in keyof PromptAuditConfigUpdate]-?: PromptAuditConfigUpdate[K] extends number
-    ? K
-    : never
+  [
+    K in keyof PromptAuditConfigUpdate
+  ]-?: PromptAuditConfigUpdate[K] extends number ? K : never
 }[keyof PromptAuditConfigUpdate]
 
 type AdvancedNumericFieldSpec = {
@@ -258,9 +258,7 @@ export function AdvancedLimitsSection({
                     value={spec.display ? spec.display(stored) : stored}
                     min={spec.min}
                     max={
-                      typeof spec.max === 'number'
-                        ? spec.max
-                        : spec.max(config)
+                      typeof spec.max === 'number' ? spec.max : spec.max(config)
                     }
                     description={spec.description}
                     onChange={(next) =>

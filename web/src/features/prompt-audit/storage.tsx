@@ -52,8 +52,8 @@ import {
 } from './api'
 import { ArchiveImportDialog } from './components/archive-import-dialog'
 import { PromptAuditDetailSheet } from './components/prompt-audit-detail-sheet'
-import { PromptAuditGroupPagination } from './components/prompt-audit-group-pagination'
 import { PromptAuditNavigation } from './components/prompt-audit-navigation'
+import { PromptAuditPagination } from './components/prompt-audit-pagination'
 import { promptAuditOutcome } from './lib'
 import type {
   PromptAuditArchive,
@@ -80,7 +80,6 @@ export function PromptAuditStorage() {
   const [importOpen, setImportOpen] = useState(false)
   const [job, setJob] = useState<PromptAuditImportJob | null>(null)
   const [selection, setSelection] = useState('')
-  const [anchor, setAnchor] = useState<number | undefined>()
   const [detailID, setDetailID] = useState<number | null>(null)
   const [pagination, setPagination] = useState<PaginationState>({
     pageIndex: 0,
@@ -130,14 +129,13 @@ export function PromptAuditStorage() {
   ]
   const source = sources.includes(selection) ? selection : (sources[0] ?? '')
   const records = useQuery({
-    queryKey: ['prompt-audit', 'imported-events', source, anchor, pagination],
+    queryKey: ['prompt-audit', 'imported-events', source, pagination],
     enabled: source !== '',
     queryFn: () =>
       listPromptAuditImportedEvents(
         source,
         pagination.pageIndex + 1,
-        pagination.pageSize,
-        anchor
+        pagination.pageSize
       ),
   })
   const archiveColumns: StaticDataTableColumn<PromptAuditArchive>[] = [
@@ -232,25 +230,9 @@ export function PromptAuditStorage() {
       id: 'actions',
       header: t('Actions'),
       cell: (row) => (
-        <div className='flex gap-2'>
-          <Button
-            variant='outline'
-            size='sm'
-            onClick={() => setDetailID(row.id)}
-          >
-            {t('View')}
-          </Button>
-          <Button
-            variant='ghost'
-            size='sm'
-            onClick={() => {
-              setAnchor(row.id)
-              setPagination((value) => ({ ...value, pageIndex: 0 }))
-            }}
-          >
-            {t('Related records')}
-          </Button>
-        </div>
+        <Button variant='outline' size='sm' onClick={() => setDetailID(row.id)}>
+          {t('View')}
+        </Button>
       ),
     },
   ]
@@ -426,7 +408,6 @@ export function PromptAuditStorage() {
                   value={source}
                   onChange={(event) => {
                     setSelection(event.target.value)
-                    setAnchor(undefined)
                     setPagination((value) => ({ ...value, pageIndex: 0 }))
                   }}
                 >
@@ -436,17 +417,6 @@ export function PromptAuditStorage() {
                     </NativeSelectOption>
                   ))}
                 </NativeSelect>
-                {anchor && (
-                  <Button
-                    variant='ghost'
-                    onClick={() => {
-                      setAnchor(undefined)
-                      setPagination((value) => ({ ...value, pageIndex: 0 }))
-                    }}
-                  >
-                    {t('All imported records')}
-                  </Button>
-                )}
               </div>
             )}
             {records.isFetching && source && <LoadingState />}
@@ -463,7 +433,7 @@ export function PromptAuditStorage() {
                   data={records.data.items}
                   getRowKey={(row) => row.id}
                 />
-                <PromptAuditGroupPagination
+                <PromptAuditPagination
                   total={records.data.total}
                   pagination={pagination}
                   onChange={setPagination}
@@ -488,7 +458,6 @@ export function PromptAuditStorage() {
           onOpenChange={(open) => {
             if (!open) setDetailID(null)
           }}
-          onViewRelated={setDetailID}
           onDelete={() => {}}
         />
       </SectionPageLayout.Content>

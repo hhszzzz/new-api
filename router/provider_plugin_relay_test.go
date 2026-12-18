@@ -2333,7 +2333,7 @@ export function reply(ctx, res) {
 func TestPromptLogStoresTheBodySentAfterRequestProcessing(t *testing.T) {
 	harness := newRelayHarness(t)
 	preserveRequestPluginInstances(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(model.DB))
 	original := prompt_audit_setting.GetSetting()
 	t.Cleanup(original.PublishConfig)
 	configured := original
@@ -2356,13 +2356,18 @@ func TestPromptLogStoresTheBodySentAfterRequestProcessing(t *testing.T) {
 	var rows []model.PromptAudit
 	require.NoError(t, model.DB.Order("id asc").Find(&rows).Error)
 	require.Len(t, rows, 2)
+	inputAudit, err := model.GetPromptAudit(rows[0].ID)
+	require.NoError(t, err)
+	outputAudit, err := model.GetPromptAudit(rows[1].ID)
+	require.NoError(t, err)
 	assert.Equal(t, model.PromptAuditStatusStored, rows[0].Status)
 	assert.Equal(t, service.PromptAuditDirectionInput, rows[0].Direction)
-	assert.Contains(t, string(rows[0].FullPrompt), "final content")
-	assert.NotContains(t, string(rows[0].FullPrompt)+rows[0].RedactedPreview, "hello there")
+	assert.Contains(t, string(inputAudit.FullPrompt), "final content")
+	assert.NotContains(t, string(inputAudit.FullPrompt)+rows[0].RedactedPreview, "hello there")
 	assert.Equal(t, service.PromptAuditDirectionOutput, rows[1].Direction)
-	assert.Contains(t, string(rows[1].ScanPayload), "final content")
-	assert.NotContains(t, string(rows[1].ScanPayload), "hello there")
+	assert.NotContains(t, string(outputAudit.ScanPayload), "hello there")
+	assert.NotContains(t, string(outputAudit.ScanPayload), "final content", "output work views contain only the generated reply")
+	assert.Contains(t, string(outputAudit.FullPrompt), "hi")
 
 	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "rp-audit-egress", name: "Stop", version: "1.0.0", author: {name: "Test"}};
 export function egress() { return {action: "reject", code: "stop.egress", message: "Stopped before dispatch"}; }`)
@@ -2379,7 +2384,7 @@ export function egress() { return {action: "reject", code: "stop.egress", messag
 
 func TestPromptAuditRechecksBodiesInProviderPluginChain(t *testing.T) {
 	harness := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.PromptAudit{}))
+	require.NoError(t, model.MigratePromptAuditStorage(model.DB))
 
 	originalAudit := prompt_audit_setting.GetSetting()
 	t.Cleanup(originalAudit.PublishConfig)

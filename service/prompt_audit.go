@@ -159,6 +159,7 @@ type PromptAuditRequest struct {
 	// as previous_response_id, whose incomplete coverage has different semantics.
 	MediaCoverageIncomplete bool
 	Output                  string
+	RawRequestBody          []byte
 	Wordlist                *PromptWordlistMatch
 	Stream                  bool
 	RawFullText             string
@@ -449,6 +450,7 @@ func PromptAuditChannelExempt(c *gin.Context) bool {
 
 const promptAuditPendingStoredKey = "prompt_audit_pending_stored"
 const promptAuditSnapshotBaselineKey = "prompt_audit_snapshot_baseline"
+const PromptAuditRawRequestBodyContextKey = "prompt_audit_raw_request_body"
 
 func setPromptAuditSnapshotBaseline(c *gin.Context, snapshot dto.PromptAuditSnapshot) {
 	if c == nil {
@@ -458,8 +460,8 @@ func setPromptAuditSnapshotBaseline(c *gin.Context, snapshot dto.PromptAuditSnap
 	c.Set(promptAuditSnapshotBaselineKey, snapshot)
 }
 
-// PromptAuditSnapshotChanged reports whether a request-processing stage changed
-// the text the prompt auditor saw before the stage ran.
+// PromptAuditSnapshotChanged reports whether request processing changed the
+// text the prompt auditor saw before the stage ran.
 func PromptAuditSnapshotChanged(c *gin.Context, snapshot dto.PromptAuditSnapshot) bool {
 	if c == nil {
 		return false
@@ -608,7 +610,8 @@ func RecordPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
 		GenerationID: request.GenerationID, DeliveryStatus: request.DeliveryStatus,
 		ConfigVersion: setting.ConfigVersion, ExecutionMode: prompt_audit_setting.ModeOff, Status: model.PromptAuditStatusStored,
 		PromptHash: hex.EncodeToString(digest[:]), PromptLength: utf8.RuneCountInString(fullText),
-		SegmentCount: len(request.Snapshot.Segments), CompletedAt: common.GetTimestamp(),
+		RawRequestBody: request.RawRequestBody,
+		SegmentCount:   len(request.Snapshot.Segments), CompletedAt: common.GetTimestamp(),
 	}
 	applyPromptAuditRequestContext(audit, c)
 	setPromptAuditContent(audit, fullText, setting.FullPromptRetentionLimit())
@@ -2792,8 +2795,9 @@ func newPromptAuditRecord(c *gin.Context, request PromptAuditRequest, setting pr
 		Stage: normalizedPromptAuditStage(request.Stage), ConfigVersion: setting.ConfigVersion,
 		Direction: result.Direction, GenerationID: strings.TrimSpace(request.GenerationID), DeliveryStatus: result.DeliveryStatus,
 		CoverageComplete: result.CoverageComplete, ExecutionMode: result.Mode, Status: status, PromptHash: result.InputSHA256,
-		Action:       result.ActualAction,
-		PromptLength: result.InputChars, SegmentCount: result.SegmentCount, ChunkCount: result.ChunkCount,
+		Action:         result.ActualAction,
+		RawRequestBody: request.RawRequestBody,
+		PromptLength:   result.InputChars, SegmentCount: result.SegmentCount, ChunkCount: result.ChunkCount,
 		PolicyCategories: string(policyCategories),
 		MaxAttempts:      setting.MaxAttempts,
 	}

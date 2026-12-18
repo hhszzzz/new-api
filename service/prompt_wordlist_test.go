@@ -120,7 +120,8 @@ func withPromptWordlistTestDB(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.PromptWordlist{}, &model.PromptAudit{}, &model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.PromptWordlist{}, &model.Option{}))
+	require.NoError(t, model.MigratePromptAuditStorage(db))
 	model.DB = db
 	common.OptionMap = make(map[string]string)
 	setting.SensitiveWordsFromString("")
@@ -487,11 +488,15 @@ func TestPromptAuditModelAndAsyncPayloadContainOnlySelectedSources(t *testing.T)
 	require.NotZero(t, result.AuditID)
 	audit, err := model.GetPromptAudit(result.AuditID)
 	require.NoError(t, err)
+	require.NoError(t, model.LoadPromptAuditContent(model.DB, audit, false))
+	var originalPayload promptAuditPayload
+	require.NoError(t, common.Unmarshal(audit.RawPayload, &originalPayload))
+	assert.Len(t, originalPayload.Segments, 3, "the archival source keeps the original request independently of selected scan sources")
 	var queuedPayload promptAuditPayload
 	require.NoError(t, common.Unmarshal(audit.ScanPayload, &queuedPayload))
 	require.Len(t, queuedPayload.Segments, 1)
 	assert.Equal(t, "selected system instruction", queuedPayload.Segments[0].Text)
-	assert.NotContains(t, string(audit.FullPrompt), "unselected")
+	assert.Equal(t, "selected system instruction", string(audit.FullPrompt), "the human-readable full-prompt field follows the inspected source policy")
 	assert.Len(t, sent, 1)
 }
 

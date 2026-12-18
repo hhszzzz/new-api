@@ -18,14 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import {
   keepPreviousData,
-  useQueries,
   useQuery,
   useQueryClient,
-  type UseQueryResult,
 } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
-  ExpandedState,
   OnChangeFn,
   PaginationState,
   RowSelectionState,
@@ -44,7 +41,6 @@ import {
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
-import { createServerError } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
@@ -56,32 +52,18 @@ import { usePromptAuditColumns } from './components/prompt-audit-columns'
 import { PromptAuditDeleteDialog } from './components/prompt-audit-delete-dialog'
 import { PromptAuditDetailSheet } from './components/prompt-audit-detail-sheet'
 import { PromptAuditFilterBar } from './components/prompt-audit-filter-bar'
-import { PromptAuditGroupDetailSheet } from './components/prompt-audit-group-detail-sheet'
 import { PromptAuditNavigation } from './components/prompt-audit-navigation'
 import {
   getDefaultPromptAuditFilters,
-  isMergedPromptAuditRow,
   promptAuditDeleteFilter,
   promptAuditFilterParams,
-  promptAuditGroupFilters,
-  promptAuditRowID,
-  readPromptAuditCollapseRepeats,
   validatePromptAuditFilters,
-  writePromptAuditCollapseRepeats,
 } from './lib'
 import type {
   PromptAuditDeleteFilter,
   PromptAuditEvent,
   PromptAuditFilters,
-  PromptAuditGroupTarget,
-  PromptAuditListData,
 } from './types'
-
-/**
- * The rows the records table renders. A collapsed row holds the requests it
- * merged once the operator expands it; the API never nests them.
- */
-type PromptAuditListRow = PromptAuditEvent & { children?: PromptAuditEvent[] }
 
 export function PromptAuditRecords() {
   const { t } = useTranslation()
@@ -115,23 +97,14 @@ export function PromptAuditRecords() {
     pageSize: 20,
   })
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
-  const [collapseRepeats, setCollapseRepeats] = useState(
-    readPromptAuditCollapseRepeats
-  )
-  const [expanded, setExpanded] = useState<ExpandedState>({})
   const [detailID, setDetailID] = useState<number | null>(null)
-  const [groupTarget, setGroupTarget] = useState<PromptAuditGroupTarget | null>(
-    null
-  )
   const [deleteFilter, setDeleteFilter] =
     useState<PromptAuditDeleteFilter | null>(null)
 
   const filterParams = useMemo(
-    () => promptAuditFilterParams(filters, { collapseRepeats }),
-    [filters, collapseRepeats]
+    () => promptAuditFilterParams(filters),
+    [filters]
   )
-  // Collapsing changes how the listing reads, not which requests match, so the
-  // statistics are asked for with the filters alone and survive the switch.
   const statsParams = useMemo(() => promptAuditFilterParams(filters), [filters])
   const listQuery = useQuery({
     queryKey: [
@@ -178,112 +151,18 @@ export function PromptAuditRecords() {
     staleTime: 5 * 60 * 1000,
   })
 
-  // A collapsed row mentions how many requests it merged but carries none of
-  // them, so a group is fetched once the operator expands its row. Only the
-  // merged rows this page lists are asked for: a group that was deleted,
-  // filtered out or paged away stops being fetched along with its row.
-  const expandedGroupIDs = useMemo(() => {
-    // An ExpandedState is either a per-row record or the "everything" flag, and
-    // this table only ever produces the record.
-    if (!collapseRepeats || expanded === true) return []
-    return (listQuery.data?.items ?? [])
-      .filter(
-        (item) => isMergedPromptAuditRow(item) && expanded[String(item.id)]
-      )
-      .map((item) => item.id)
-  }, [collapseRepeats, expanded, listQuery.data])
-  // Query-core structurally shares what this returns between renders, which
-  // only works on plain objects and arrays: kept to those, the rows and the
-  // loading list change only when a group actually does.
-  const combineGroups = useCallback(
-    (results: UseQueryResult<PromptAuditListData>[]) => {
-      const rows: Record<number, PromptAuditEvent[]> = {}
-      const totals: Record<number, number> = {}
-      const loadingIDs: number[] = []
-      const errorIDs: number[] = []
-      expandedGroupIDs.forEach((groupID, index) => {
-        const result = results[index]
-        if (result?.data) {
-          rows[groupID] = result.data.items
-          totals[groupID] = result.data.total
-        }
-        if (result?.isFetching) loadingIDs.push(groupID)
-        if (result?.isError && !result.isFetching) errorIDs.push(groupID)
-      })
-      return { rows, totals, loadingIDs, errorIDs }
-    },
-    [expandedGroupIDs]
+  const events = useMemo<PromptAuditEvent[]>(
+    () => listQuery.data?.items ?? [],
+    [listQuery.data]
   )
-  const groups = useQueries({
-    queries: expandedGroupIDs.map((groupID) => {
-      const params = promptAuditFilterParams(filters, {
-        collapseRepeats: true,
-        groupID,
-      })
-      return {
-        // Under the listing's prefix, so a refresh reloads the group as well.
-        queryKey: ['prompt-audit', 'events', 'group', params],
-        queryFn: async () => {
-          const result = await listPromptAudits(params)
-          if (!result.success || !result.data) {
-            throw createServerError(result, t('Failed to load prompt logs'))
-          }
-          return result.data
-        },
-      }
-    }),
-    combine: combineGroups,
-  })
-  const retryGroup = useCallback(
-    (groupID: number) => {
-      const params = promptAuditFilterParams(filters, {
-        collapseRepeats: true,
-        groupID,
-      })
-      void queryClient.invalidateQueries({
-        queryKey: ['prompt-audit', 'events', 'group', params],
-        exact: true,
-      })
-    },
-    [filters, queryClient]
-  )
-
-  const events = useMemo<PromptAuditListRow[]>(() => {
-    const items = listQuery.data?.items ?? []
-    if (!collapseRepeats) return items
-    return items.map((item) => {
-      const children = groups.rows[item.id]
-      return children ? { ...item, children } : item
-    })
-  }, [listQuery.data, collapseRepeats, groups.rows])
   const total = listQuery.data?.total ?? 0
-  const openGroup = useCallback(
-    (id: number) => {
-      setDetailID(null)
-      setGroupTarget({
-        id,
-        scope: 'filtered',
-        filters: promptAuditGroupFilters(filters),
-      })
-    },
-    [filters]
-  )
   const columns = usePromptAuditColumns({
     canDelete,
     onOpen: setDetailID,
-    onOpenGroup: openGroup,
-    collapsed: collapseRepeats,
-    loadingGroupIDs: groups.loadingIDs,
-    errorGroupIDs: groups.errorIDs,
-    groupTotals: groups.totals,
-    onRetryGroup: retryGroup,
   })
-  // Expanded rows belong to the page that listed them, so paging closes them
-  // rather than reopening them whenever those rows are listed again.
   const changePagination = useCallback<OnChangeFn<PaginationState>>(
     (updater) => {
       setPagination(updater)
-      setExpanded({})
     },
     []
   )
@@ -299,20 +178,10 @@ export function PromptAuditRecords() {
     tableStateStorageKey: 'prompt-audit-records',
     pagination,
     rowSelection,
-    expanded,
     onPaginationChange: changePagination,
     onRowSelectionChange: setRowSelection,
-    onExpandedChange: setExpanded,
-    getRowId: promptAuditRowID,
-    getSubRows: (row: PromptAuditListRow) => row.children,
-    // A merged row receives the requests it counted only once it is expanded,
-    // so whether it can be opened cannot be read off the data the table was
-    // handed and the row has to say so itself.
-    getRowCanExpand: (row) => isMergedPromptAuditRow(row.original),
-    withExpandedRowModel: true,
-    // Only the collapsed rows stand for a group; their children are single
-    // requests the operator can open or delete one at a time.
-    enableRowSelection: (row) => canDelete && row.depth === 0,
+    getRowId: (row) => String(row.id),
+    enableRowSelection: canDelete,
     enableSorting: false,
     manualFiltering: true,
     manualPagination: true,
@@ -342,10 +211,8 @@ export function PromptAuditRecords() {
     }
     setFilters({ ...draftFilters })
     setDetailID(null)
-    setGroupTarget(null)
     setPagination((current) => ({ ...current, pageIndex: 0 }))
     setRowSelection({})
-    setExpanded({})
     // Searching is also how an operator asks for the newest rows, and the same
     // filters keep the same query key: without this the listing would answer
     // from what it already held. A changed filter is a query of its own and
@@ -359,25 +226,11 @@ export function PromptAuditRecords() {
     setDraftFilters(defaults)
     setFilters(defaults)
     setDetailID(null)
-    setGroupTarget(null)
     setPagination((current) => ({ ...current, pageIndex: 0 }))
     setRowSelection({})
-    setExpanded({})
     void queryClient.invalidateQueries({ queryKey: ['prompt-audit', 'events'] })
     void queryClient.invalidateQueries({ queryKey: ['prompt-audit', 'stats'] })
   }, [queryClient])
-  // Collapsing changes what a row is, so the expanded rows of the previous
-  // listing cannot survive it.
-  const toggleCollapseRepeats = useCallback(() => {
-    const next = !collapseRepeats
-    setCollapseRepeats(next)
-    setDetailID(null)
-    setGroupTarget(null)
-    writePromptAuditCollapseRepeats(next)
-    setExpanded({})
-    setPagination((current) => ({ ...current, pageIndex: 0 }))
-    setRowSelection({})
-  }, [collapseRepeats])
   // Deletion always names what it removes: one record from the detail sheet, or
   // the rows the operator ticked. There is deliberately no "everything matching
   // the filters" path, which is why the header has no such button either.
@@ -387,13 +240,9 @@ export function PromptAuditRecords() {
         setDeleteFilter({ ids: [event.id] })
         return
       }
-      setDeleteFilter(
-        promptAuditDeleteFilter(filters, selectedIDs, {
-          groups: collapseRepeats,
-        })
-      )
+      setDeleteFilter(promptAuditDeleteFilter(filters, selectedIDs))
     },
-    [collapseRepeats, filters, selectedIDs]
+    [filters, selectedIDs]
   )
 
   return (
@@ -459,49 +308,19 @@ export function PromptAuditRecords() {
                     statsError={statsQuery.isError && !statsQuery.isFetching}
                     onRetryStats={() => void statsQuery.refetch()}
                     searchLoading={listQuery.isFetching}
-                    collapsed={collapseRepeats}
-                    groupTotal={total}
-                    onToggleCollapse={toggleCollapseRepeats}
                     onChange={setFilter}
                     onSearch={applyFilters}
                     onReset={resetFilters}
                   />
                 }
-                getRowClassName={(row, { isMobile }) => {
-                  const classes: string[] = []
-                  // A request revealed inside a merged row is drawn as part of
-                  // the run the group forms: the row anchors the rule its time
-                  // cell drops through the column, and leaves the room that rule
-                  // and its dot take before the timestamp. The marks stay hidden
-                  // in the cell, because only a table row can carry a rule down
-                  // a column — a card holds one request and has no column to
-                  // cross.
-                  if (!isMobile && row.depth > 0) {
-                    classes.push(
-                      'relative',
-                      '[&_td_.prompt-audit-timeline]:block',
-                      '[&_td_.prompt-audit-timeline-text]:pl-3'
-                    )
+                getRowClassName={(row) => {
+                  if (row.original.decision === 'block') {
+                    return 'bg-rose-50/35 dark:bg-rose-950/15'
                   }
-                  const repeat =
-                    collapseRepeats &&
-                    row.depth === 0 &&
-                    isMergedPromptAuditRow(row.original)
-                      ? row.original.repeat
-                      : undefined
-                  const hasBlock = repeat
-                    ? (repeat.outcome_counts?.block ?? 0) > 0 ||
-                      repeat.blocks > 0
-                    : row.original.decision === 'block'
-                  const hasFlag = repeat
-                    ? (repeat.outcome_counts?.flag ?? 0) > 0
-                    : row.original.decision === 'flag'
-                  if (hasBlock) {
-                    classes.push('bg-rose-50/35 dark:bg-rose-950/15')
-                  } else if (hasFlag) {
-                    classes.push('bg-amber-50/35 dark:bg-amber-950/15')
+                  if (row.original.decision === 'flag') {
+                    return 'bg-amber-50/35 dark:bg-amber-950/15'
                   }
-                  return classes.join(' ') || undefined
+                  return undefined
                 }}
               />
             </div>
@@ -509,25 +328,14 @@ export function PromptAuditRecords() {
         </SectionPageLayout.Content>
       </SectionPageLayout>
 
-      {groupTarget && (
-        <PromptAuditGroupDetailSheet
-          key={JSON.stringify(groupTarget)}
-          target={groupTarget}
-          canViewFullPrompt={canViewFullPrompt}
-          onOpenChange={(open) => !open && setGroupTarget(null)}
-          onOpenRecord={setDetailID}
-        />
-      )}
       <PromptAuditDetailSheet
         eventID={detailID}
-        onViewRelated={setDetailID}
         canViewFullPrompt={canViewFullPrompt}
         canManage={canManage}
         canDelete={canDelete}
         onOpenChange={(open) => !open && setDetailID(null)}
         onDelete={(event) => {
           setDetailID(null)
-          setGroupTarget(null)
           openDelete(event)
         }}
       />
@@ -538,18 +346,6 @@ export function PromptAuditRecords() {
         onDeleted={() => {
           setRowSelection({})
           setDetailID(null)
-          setGroupTarget(null)
-          queryClient.removeQueries({
-            queryKey: ['prompt-audit', 'group-detail'],
-          })
-          // The deletion can take an expanded group with it. Its row closes,
-          // and its cached requests are dropped before the refresh, which
-          // reaches every query still mounted and would otherwise ask the
-          // server again for a group that no longer exists.
-          setExpanded({})
-          queryClient.removeQueries({
-            queryKey: ['prompt-audit', 'events', 'group'],
-          })
           void queryClient.invalidateQueries({ queryKey: ['prompt-audit'] })
         }}
       />

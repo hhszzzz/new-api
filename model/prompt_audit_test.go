@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"reflect"
@@ -34,7 +35,8 @@ func withPromptAuditTestDB(t *testing.T) *gorm.DB {
 	require.NoError(t, err)
 	// The username filter reaches into the users table for rows written before
 	// the name was snapshotted.
-	require.NoError(t, db.AutoMigrate(&PromptAudit{}, &User{}))
+	require.NoError(t, db.AutoMigrate(&User{}))
+	require.NoError(t, MigratePromptAuditStorage(db))
 	DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.LogDatabaseType())
 	t.Cleanup(func() {
@@ -57,6 +59,7 @@ func TestPromptAuditQueueLeaseRetryAndTerminalCleanup(t *testing.T) {
 		PolicyCategories: `["jailbreak"]`, MaxAttempts: 3,
 	}
 	audit.ScanPayload = append([]byte(nil), audit.ContentSnapshot...)
+	expectedPayload := bytes.Clone(audit.ScanPayload)
 	require.NoError(t, CreatePromptAudit(audit))
 
 	claimed, ok, err := ClaimPromptAudit("node-a", 100, 200)
@@ -71,8 +74,8 @@ func TestPromptAuditQueueLeaseRetryAndTerminalCleanup(t *testing.T) {
 	assert.False(t, ok)
 
 	require.NoError(t, FailPromptAudit(audit.ID, "node-a", "endpoint_timeout", 110, false))
-	var retry PromptAudit
-	require.NoError(t, db.First(&retry, audit.ID).Error)
+	retry, err := GetPromptAudit(audit.ID)
+	require.NoError(t, err)
 	assert.Equal(t, PromptAuditStatusRetry, retry.Status)
 	assert.Equal(t, int64(110), retry.NextAttemptAt)
 	assert.NotEmpty(t, retry.ScanPayload)
@@ -83,10 +86,10 @@ func TestPromptAuditQueueLeaseRetryAndTerminalCleanup(t *testing.T) {
 	assert.Equal(t, 2, reclaimed.Attempts)
 	require.NoError(t, FailPromptAudit(audit.ID, "node-b", "invalid_response", 0, true))
 
-	var failed PromptAudit
-	require.NoError(t, db.First(&failed, audit.ID).Error)
+	failed, err := GetPromptAudit(audit.ID)
+	require.NoError(t, err)
 	assert.Equal(t, PromptAuditStatusFailed, failed.Status)
-	assert.Equal(t, audit.ScanPayload, failed.ScanPayload)
+	assert.JSONEq(t, string(expectedPayload), string(failed.ScanPayload))
 	assert.NotZero(t, failed.CompletedAt)
 
 	require.NoError(t, db.Model(&PromptAudit{}).Where("id = ?", audit.ID).Updates(map[string]any{
@@ -95,10 +98,10 @@ func TestPromptAuditQueueLeaseRetryAndTerminalCleanup(t *testing.T) {
 		"endpoint_id": "old-node", "latency_ms": int64(99), "chunk_count": 2,
 	}).Error)
 	require.NoError(t, RetryPromptAudit(audit.ID, 4))
-	var retried PromptAudit
-	require.NoError(t, db.First(&retried, audit.ID).Error)
+	retried, err := GetPromptAudit(audit.ID)
+	require.NoError(t, err)
 	assert.Equal(t, PromptAuditStatusQueued, retried.Status)
-	assert.Equal(t, audit.ContentSnapshot, retried.ScanPayload)
+	assert.JSONEq(t, string(expectedPayload), string(retried.ScanPayload))
 	assert.Zero(t, retried.Attempts)
 	assert.Equal(t, 4, retried.MaxAttempts)
 	assert.Empty(t, retried.Safety)
@@ -181,13 +184,10 @@ func runPromptAuditStoredRecords(t *testing.T, db *gorm.DB) {
 	assert.EqualValues(t, 1, total)
 	require.Len(t, modelRows, 1)
 	assert.Equal(t, legacy.ID, modelRows[0].ID)
-	rows, total, err := ListPromptAuditRepeats(PromptAuditFilter{Status: "stored"}, 1, 20)
+	rows, total, err := ListPromptAudits(PromptAuditFilter{Status: "stored"}, 1, 20)
 	require.NoError(t, err)
-	assert.EqualValues(t, 1, total)
-	require.Len(t, rows, 1)
-	assert.Equal(t, map[string]int64{"stored": 3}, rows[0].Repeat.OutcomeCounts)
-	assert.Empty(t, rows[0].Repeat.WorstDecision)
-	assert.Zero(t, rows[0].Repeat.Blocks)
+	assert.EqualValues(t, 3, total)
+	require.Len(t, rows, 3, "repeated requests stay visible independently")
 	stats, err := GetPromptAuditStats(PromptAuditFilter{Status: "stored"}, nil)
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, stats.Total)
@@ -222,7 +222,7 @@ func runPromptAuditFullRetentionRecords(t *testing.T, db *gorm.DB) {
 
 	stored, err := GetPromptAudit(row.ID)
 	require.NoError(t, err)
-	assert.Equal(t, text+"\n\n完整模型回复", string(stored.FullPrompt))
+	assert.Equal(t, "完整模型回复", string(stored.FullPrompt), "an output event exposes only its complete model reply")
 	response := stored.ToResponse(true)
 	require.NotNil(t, response.ScanPayload)
 	var visible struct {
@@ -261,10 +261,12 @@ func runPromptAuditTerminalPayloadRetention(t *testing.T, db *gorm.DB) {
 					ScanPayload: payload, ContentSnapshot: snapshot, ScanPayloadTruncated: truncated, PolicySnapshot: retention.policy,
 				}
 				require.NoError(t, CreatePromptAudit(row))
-				assert.Equal(t, payload, row.ScanPayload, "queued work must remain complete")
-				response := row.ToResponse(true)
+				queued, err := GetPromptAudit(row.ID)
+				require.NoError(t, err)
+				assert.JSONEq(t, string(payload), string(queued.ScanPayload), "queued work must remain complete in compact storage")
+				response := queued.ToResponse(true)
 				require.NotNil(t, response.ScanPayload)
-				assert.Equal(t, string(snapshot), *response.ScanPayload, "details expose retained content while the worker keeps complete input")
+				assert.JSONEq(t, string(queued.ScanPayload), *response.ScanPayload, "details expose the stored structured content")
 				switch terminal {
 				case "finish":
 					require.NoError(t, FinishPromptAudit(row.ID, terminal, PromptAuditCompletion{Decision: "pass"}))
@@ -289,7 +291,7 @@ func runPromptAuditTerminalPayloadRetention(t *testing.T, db *gorm.DB) {
 				assert.Equal(t, output, decoded.Output)
 				assert.True(t, utf8.Valid(stored.ScanPayload))
 				if retention.limit == 0 {
-					assert.Equal(t, payload, stored.ScanPayload)
+					assert.JSONEq(t, string(payload), string(stored.ScanPayload))
 				} else {
 					assert.LessOrEqual(t, utf8.RuneCountInString(decoded.Segments[0].Text), retention.limit)
 					assert.LessOrEqual(t, utf8.RuneCountInString(decoded.Output), retention.limit)
@@ -306,7 +308,7 @@ func runPromptAuditTerminalPayloadRetention(t *testing.T, db *gorm.DB) {
 						require.NoError(t, err)
 						require.True(t, ok)
 						require.Equal(t, row.ID, claimed.ID)
-						assert.Equal(t, payload, claimed.ScanPayload)
+						assert.JSONEq(t, string(payload), string(claimed.ScanPayload))
 						require.NoError(t, FinishPromptAudit(row.ID, "manual-retry", PromptAuditCompletion{Decision: "pass"}))
 					}
 				}
@@ -320,6 +322,7 @@ func runPromptAuditTerminalPayloadRetention(t *testing.T, db *gorm.DB) {
 	var rows []PromptAudit
 	require.NoError(t, db.Find(&rows).Error)
 	for _, row := range rows {
+		assert.True(t, row.ContentEvicted)
 		assert.Empty(t, row.ScanPayload)
 		assert.Empty(t, row.ContentSnapshot)
 	}
@@ -478,391 +481,37 @@ func TestRetainPromptAuditPayloadCapsEachSourceAndReplyIndependently(t *testing.
 	assert.Equal(t, strings.Repeat("回", 64), decoded.Output)
 }
 
-func TestPromptAuditQuestionGroupingAcrossModels(t *testing.T) {
+func TestPromptAuditListsRequestsIndependentlyWithTraceMetadata(t *testing.T) {
 	db := withPromptAuditTestDB(t)
-	runPromptAuditQuestionGroupingAcrossModels(t, db)
-}
-
-func runPromptAuditQuestionGroupingAcrossModels(t *testing.T, db *gorm.DB) {
-	t.Helper()
-	require.NoError(t, db.Where("1=1").Delete(&PromptAudit{}).Error)
-	var firstID int64
-	for index, row := range []*PromptAudit{
-		{UserID: 1, GroupKey: "question", PromptHash: "first", ModelName: "a"},
-		{UserID: 1, GroupKey: "question", PromptHash: "second", ModelName: "b"},
-		{UserID: 2, GroupKey: "question", ModelName: "b"},
-		{UserID: 1, PromptHash: "legacy", ModelName: "a"},
-		{UserID: 1, PromptHash: "legacy", ModelName: "b"},
-		{UserID: 1}, {UserID: 1},
+	for _, row := range []PromptAudit{
+		{UserID: 7, SessionKey: "trace-session", GroupKey: "trace-question", RequestKind: "prompt", PromptHash: "same-text", Status: PromptAuditStatusDone, Decision: "pass", CreatedAt: 100},
+		{UserID: 7, SessionKey: "trace-session", GroupKey: "trace-question", RequestKind: "step", PromptHash: "same-text", Status: PromptAuditStatusFailed, Decision: "unavailable", CreatedAt: 110},
 	} {
-		row.Status = PromptAuditStatusDone
-		require.NoError(t, CreatePromptAudit(row))
-		if index == 0 {
-			firstID = row.ID
-		}
-	}
-	_, total, err := ListPromptAuditRepeats(PromptAuditFilter{}, 1, 20)
-	require.NoError(t, err)
-	assert.EqualValues(t, 5, total)
-	members, total, err := ListPromptAuditGroupRows(PromptAuditFilter{}, firstID)
-	require.NoError(t, err)
-	require.Len(t, members, 2)
-	assert.EqualValues(t, 2, total)
-	filter := PromptAuditFilter{GroupIDs: []int64{firstID}}
-	eligible, active, maxID, err := PreviewPromptAuditDelete(filter)
-	require.NoError(t, err)
-	assert.Zero(t, active)
-	assert.EqualValues(t, 2, eligible)
-	deleted, err := DeletePromptAudits(filter, eligible, maxID)
-	require.NoError(t, err)
-	assert.EqualValues(t, 2, deleted)
-
-	t.Run("question_reading", func(t *testing.T) {
-		runPromptAuditQuestionReading(t, db)
-	})
-}
-
-// The same complete-set reading contract runs on SQLite and the configured
-// MySQL/PostgreSQL matrix; none of these totals can be inferred from 200 rows.
-func runPromptAuditQuestionReading(t *testing.T, db *gorm.DB) {
-	t.Helper()
-	require.NoError(t, db.Where("1=1").Delete(&PromptAudit{}).Error)
-	payload, err := common.Marshal(map[string]any{
-		"segments": []map[string]string{{"text": "continue"}, {"text": "continue"}},
-	})
-	require.NoError(t, err)
-	create := func(row PromptAudit) PromptAudit {
-		t.Helper()
 		require.NoError(t, CreatePromptAudit(&row))
-		return row
 	}
-	first := create(PromptAudit{
-		UserID: 1, Username: "reading-user", GroupKey: "reading-question", SessionKey: "reading-session",
-		Status: PromptAuditStatusFailed, PromptHash: "earliest", RequestKind: "prompt", Direction: "input",
-		CreatedAt: 1000, RedactedPreview: "earliest failed content", FullPrompt: []byte("secret raw"), ScanPayload: payload, ContentSnapshot: payload,
-	})
-	mainIDs := make([]int64, 0, 220)
-	for i := range 220 {
-		kind := "prompt"
-		if i%2 == 1 {
-			kind = "step"
-		}
-		row := create(PromptAudit{
-			UserID: 1, Username: first.Username, GroupKey: first.GroupKey, SessionKey: first.SessionKey,
-			Status: PromptAuditStatusDone, Decision: "pass", Action: "allow", PromptHash: "shared", RequestKind: kind, Direction: "input",
-			CreatedAt: int64(1001 + i), RedactedPreview: "same preview", FullPrompt: []byte("secret raw"), ScanPayload: payload, ContentSnapshot: payload,
-		})
-		mainIDs = append(mainIDs, row.ID)
-	}
-	// A representative without retained text does not mean every source lacks it.
-	require.NoError(t, db.Model(&PromptAudit{}).Where("id = ?", mainIDs[0]).Updates(map[string]any{
-		"full_prompt": nil, "scan_payload": nil, "content_snapshot": nil,
-	}).Error)
-	var branches []PromptAudit
-	for _, seed := range []struct{ kind, direction, hash, decision string }{
-		{"side:summary", "input", "shared", "block"}, {"side:summary", "input", "shared", "block"},
-		{"subagent", "input", "shared", "flag"}, {"step", "output", "shared", "pass"},
-		{"prompt", "input", "", "pass"}, {"step", "input", "", "pass"},
-	} {
-		branches = append(branches, create(PromptAudit{
-			UserID: 1, Username: first.Username, GroupKey: first.GroupKey, SessionKey: first.SessionKey,
-			Status: PromptAuditStatusDone, Decision: seed.decision, Action: "mark", PromptHash: seed.hash,
-			RequestKind: seed.kind, Direction: seed.direction, CreatedAt: int64(1221 + len(branches)), RedactedPreview: "same preview",
-		}))
-	}
-	filter := PromptAuditFilter{Username: first.Username}
-	page, err := ListPromptAuditGroupContent(filter, first.ID, PromptAuditReadOptions{})
+	rows, total, err := ListPromptAudits(PromptAuditFilter{}, 1, 20)
 	require.NoError(t, err)
-	assert.Equal(t, 1, page.Page)
-	assert.Equal(t, 20, page.PageSize)
-	assert.EqualValues(t, 7, page.Total)
-	require.Len(t, page.Items, 7)
-	assert.Equal(t, first.ID, page.Items[0].ID)
-	assert.Equal(t, "earliest failed content", page.Items[0].RedactedPreview)
-	assert.Equal(t, PromptAuditContentVersion{
-		ID: mainIDs[0], Kind: "main", Direction: "input", Count: 220, FirstAt: 1001, LastAt: 1220, RedactedPreview: "same preview",
-	}, page.Items[1])
-	assert.Equal(t, "side:summary", page.Items[2].Kind)
-	assert.EqualValues(t, 2, page.Items[2].Count)
-	assert.Equal(t, "subagent", page.Items[3].Kind)
-	assert.Equal(t, "output", page.Items[4].Direction)
-	assert.EqualValues(t, 1, page.Items[5].Count)
-	assert.EqualValues(t, 1, page.Items[6].Count)
-	assert.EqualValues(t, 227, page.Summary.Count)
-	assert.Equal(t, map[string]int64{"pass": 223, "block": 2, "flag": 1, "failed": 1}, page.Summary.OutcomeCounts)
-	assert.Zero(t, page.Summary.Blocks, "observed blocks were marks, not enforced blocks")
-	assert.Equal(t, "block", page.Summary.WorstDecision)
-
-	// Both metadata lists enumerate the entire group and never include bodies.
-	records, err := ListPromptAuditGroupRecords(filter, first.ID, 0, PromptAuditReadOptions{PageSize: 500})
-	require.NoError(t, err)
-	assert.Equal(t, 200, records.PageSize)
-	assert.EqualValues(t, 227, records.Total)
-	require.Len(t, records.Items, 200)
-	assert.Equal(t, first.ID, records.Items[0].ID)
-	lastPage, err := ListPromptAuditGroupRecords(filter, first.ID, 0, PromptAuditReadOptions{Page: 2, PageSize: 200, MaxID: records.MaxID})
-	require.NoError(t, err)
-	assert.Len(t, lastPage.Items, 27)
-	sources, err := ListPromptAuditGroupRecords(filter, first.ID, mainIDs[0], PromptAuditReadOptions{PageSize: 200})
-	require.NoError(t, err)
-	assert.EqualValues(t, 220, sources.Total)
-	assert.Equal(t, mainIDs[0], sources.Items[0].ID)
-	assert.False(t, sources.Items[0].FullPromptAvailable)
-	assert.True(t, sources.Items[1].FullPromptAvailable)
-	sideSources, err := ListPromptAuditGroupRecords(filter, first.ID, branches[0].ID, PromptAuditReadOptions{})
-	require.NoError(t, err)
-	assert.EqualValues(t, 2, sideSources.Total)
-	hashless, err := ListPromptAuditGroupRecords(filter, first.ID, branches[4].ID, PromptAuditReadOptions{})
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, hashless.Total)
-	assert.Equal(t, branches[4].ID, hashless.Items[0].ID)
-	stored, err := GetPromptAudit(mainIDs[1])
-	require.NoError(t, err)
-	assert.Equal(t, string(payload), *stored.ToResponse(true).ScanPayload, "snapshot-internal repetitions remain unchanged")
-
-	// Every original filter still scopes the group; a source anchor must be in
-	// that question, owned by that user, and visible in the requested filter.
-	blockedFilter := PromptAuditFilter{Username: first.Username, Decision: "block"}
-	blocked, err := ListPromptAuditGroupContent(blockedFilter, first.ID, PromptAuditReadOptions{})
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, blocked.Total)
-	assert.EqualValues(t, 2, blocked.Summary.Count)
-	_, err = ListPromptAuditGroupRecords(blockedFilter, first.ID, mainIDs[0], PromptAuditReadOptions{})
-	assert.ErrorIs(t, err, ErrPromptAuditNotFound)
-	otherUser := create(PromptAudit{UserID: 2, GroupKey: first.GroupKey, SessionKey: first.SessionKey, PromptHash: "shared", CreatedAt: 1300})
-	_, err = ListPromptAuditGroupRecords(PromptAuditFilter{}, first.ID, otherUser.ID, PromptAuditReadOptions{})
-	assert.ErrorIs(t, err, ErrPromptAuditNotFound)
-	otherQuestion := create(PromptAudit{UserID: 1, GroupKey: "later-question", SessionKey: first.SessionKey, PromptHash: "shared", RequestKind: "subagent", CreatedAt: 1400, RedactedPreview: "branch preview", Status: PromptAuditStatusDone, Decision: "flag"})
-	laterMain := create(PromptAudit{UserID: 1, GroupKey: otherQuestion.GroupKey, SessionKey: first.SessionKey, RequestKind: "prompt", CreatedAt: 1410, RedactedPreview: "main preview", Status: PromptAuditStatusDone, Decision: "pass"})
-	_, err = ListPromptAuditGroupRecords(PromptAuditFilter{}, first.ID, otherQuestion.ID, PromptAuditReadOptions{})
-	assert.ErrorIs(t, err, ErrPromptAuditNotFound)
-	for _, scoped := range []PromptAuditFilter{
-		{IDs: []int64{otherQuestion.ID}}, {GroupIDs: []int64{otherQuestion.ID}},
-	} {
-		content, err := ListPromptAuditGroupContent(scoped, first.ID, PromptAuditReadOptions{})
+	assert.EqualValues(t, 2, total)
+	require.Len(t, rows, 2, "requests with shared trace metadata remain separate records")
+	assert.Equal(t, "trace-session", rows[0].SessionKey)
+	assert.Equal(t, "trace-question", rows[0].GroupKey)
+	for _, row := range rows {
+		response, err := common.Marshal(row.ToResponse(false))
 		require.NoError(t, err)
-		assert.Zero(t, content.Total)
-		records, err := ListPromptAuditGroupRecords(scoped, first.ID, 0, PromptAuditReadOptions{})
-		require.NoError(t, err)
-		assert.Zero(t, records.Total)
+		assert.NotContains(t, string(response), "repeat")
 	}
-
-	// Initial watermarks are table-wide, not question-local: later questions
-	// already present must not be lost when the content page opens the session.
-	boundary, err := ListPromptAuditGroupContent(filter, first.ID, PromptAuditReadOptions{PageSize: 2})
-	require.NoError(t, err)
-	assert.Equal(t, laterMain.ID, boundary.MaxID)
-	session, err := ListPromptAuditSessionQuestions(first.ID, 1000, 1500, PromptAuditReadOptions{MaxID: boundary.MaxID})
-	require.NoError(t, err)
-	assert.True(t, session.HasSession)
-	assert.EqualValues(t, 2, session.Total)
-	require.Len(t, session.Items, 2)
-	assert.Equal(t, first.ID, session.Items[0].ID)
-	assert.Equal(t, laterMain.ID, session.Items[1].ID)
-	assert.Equal(t, "prompt", session.Items[1].RequestKind)
-	assert.Equal(t, "main preview", session.Items[1].RedactedPreview)
-	assert.EqualValues(t, 1400, session.Items[1].Repeat.FirstAt)
-	assert.Equal(t, map[string]int64{"pass": 1, "flag": 1}, session.Items[1].Repeat.OutcomeCounts)
-	assert.EqualValues(t, 227, session.Items[0].Repeat.Count)
-	oneQuestion, err := ListPromptAuditSessionQuestions(first.ID, 1400, 1500, PromptAuditReadOptions{})
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, oneQuestion.Total)
-	assert.Equal(t, laterMain.ID, oneQuestion.Items[0].ID)
-
-	newContent := create(PromptAudit{UserID: 1, Username: first.Username, GroupKey: first.GroupKey, SessionKey: first.SessionKey, PromptHash: "new-content", CreatedAt: 1100})
-	branchOnly := create(PromptAudit{UserID: 1, GroupKey: "branch-only", SessionKey: first.SessionKey, RequestKind: "side:compact", CreatedAt: 1350, Status: PromptAuditStatusDone, Decision: "pass"})
-	nextContent, err := ListPromptAuditGroupContent(filter, first.ID, PromptAuditReadOptions{Page: 2, PageSize: 2, MaxID: boundary.MaxID})
-	require.NoError(t, err)
-	assert.EqualValues(t, 7, nextContent.Total)
-	assert.Equal(t, page.Items[2:4], nextContent.Items)
-	refreshedContent, err := ListPromptAuditGroupContent(filter, first.ID, PromptAuditReadOptions{})
-	require.NoError(t, err)
-	assert.EqualValues(t, 8, refreshedContent.Total)
-	assert.Equal(t, newContent.ID, refreshedContent.Items[2].ID, "versions sort by first occurrence, not insertion ID")
-	boundedRecords, err := ListPromptAuditGroupRecords(filter, first.ID, 0, PromptAuditReadOptions{Page: 2, PageSize: 200, MaxID: boundary.MaxID})
-	require.NoError(t, err)
-	assert.EqualValues(t, 227, boundedRecords.Total)
-	assert.Len(t, boundedRecords.Items, 27)
-	_, err = ListPromptAuditGroupRecords(filter, first.ID, newContent.ID, PromptAuditReadOptions{MaxID: boundary.MaxID})
-	assert.ErrorIs(t, err, ErrPromptAuditNotFound)
-	nextSession, err := ListPromptAuditSessionQuestions(first.ID, 1000, 1500, PromptAuditReadOptions{Page: 2, PageSize: 1, MaxID: boundary.MaxID})
-	require.NoError(t, err)
-	assert.EqualValues(t, 2, nextSession.Total)
-	require.Len(t, nextSession.Items, 1)
-	assert.Equal(t, laterMain.ID, nextSession.Items[0].ID)
-	refreshed, err := ListPromptAuditSessionQuestions(first.ID, 1000, 1500, PromptAuditReadOptions{})
-	require.NoError(t, err)
-	assert.EqualValues(t, 3, refreshed.Total)
-	assert.Equal(t, branchOnly.ID, refreshed.Items[1].ID)
-	assert.Equal(t, "side:compact", refreshed.Items[1].RequestKind)
-	assert.Equal(t, laterMain.ID, refreshed.Items[2].ID)
-
-	legacy := create(PromptAudit{UserID: 1, PromptHash: "legacy-reading", Status: PromptAuditStatusDone, CreatedAt: 1500})
-	create(PromptAudit{UserID: 1, PromptHash: legacy.PromptHash, Status: PromptAuditStatusDone, CreatedAt: 1501})
-	legacyPage, err := ListPromptAuditGroupContent(PromptAuditFilter{}, legacy.ID, PromptAuditReadOptions{})
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, legacyPage.Total)
-	assert.EqualValues(t, 2, legacyPage.Items[0].Count)
-	assert.Equal(t, "unknown", legacyPage.Items[0].Kind)
-	noSession, err := ListPromptAuditSessionQuestions(legacy.ID, 0, 0, PromptAuditReadOptions{})
-	require.NoError(t, err)
-	assert.False(t, noSession.HasSession)
-	assert.Empty(t, noSession.Items)
-	require.NotNil(t, noSession.Items)
-	assert.Zero(t, noSession.Total)
-	emptyIdentity := create(PromptAudit{UserID: 1, CreatedAt: 1600})
-	require.NoError(t, db.Model(&PromptAudit{}).Where("id = ?", emptyIdentity.ID).Updates(map[string]any{
-		"group_key": nil, "prompt_hash": nil, "request_kind": nil, "direction": nil, "session_key": nil, "decision": nil,
-	}).Error)
-	create(PromptAudit{UserID: 1, CreatedAt: 1601})
-	emptyPage, err := ListPromptAuditGroupContent(PromptAuditFilter{}, emptyIdentity.ID, PromptAuditReadOptions{})
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, emptyPage.Total)
-	assert.EqualValues(t, 1, emptyPage.Summary.Count)
-	for _, value := range []any{page, records, session} {
-		data, err := common.Marshal(value)
-		require.NoError(t, err)
-		assert.NotContains(t, string(data), `"full_prompt":`)
-		assert.NotContains(t, string(data), `"scan_payload":`)
-		assert.NotContains(t, string(data), `"content_snapshot":`)
-		assert.NotContains(t, string(data), "secret raw")
-		assert.NotContains(t, string(data), "continue")
-	}
-	_, err = ListPromptAuditGroupContent(filter, -1, PromptAuditReadOptions{})
-	assert.ErrorIs(t, err, ErrPromptAuditNotFound)
-	_, err = ListPromptAuditGroupRecords(filter, -1, 0, PromptAuditReadOptions{})
-	assert.ErrorIs(t, err, ErrPromptAuditNotFound)
-	_, err = ListPromptAuditSessionQuestions(-1, 0, 0, PromptAuditReadOptions{})
-	assert.ErrorIs(t, err, ErrPromptAuditNotFound)
-
-	// 126 passes plus one unavailable verdict remain visible separately, while
-	// active statuses and unrecognized terminal outcomes are mutually exclusive.
-	for i := range 127 {
-		decision := "pass"
-		if i == 126 {
-			decision = "unavailable"
-		}
-		create(PromptAudit{UserID: 1, GroupKey: "mixed-reading", Username: "mixed-reading", Status: PromptAuditStatusDone, Decision: decision, Action: "allow"})
-	}
-	mixed, _, err := ListPromptAuditRepeats(PromptAuditFilter{Username: "mixed-reading"}, 1, 20)
-	require.NoError(t, err)
-	require.Len(t, mixed, 1)
-	assert.Equal(t, map[string]int64{"pass": 126, "unavailable": 1}, mixed[0].Repeat.OutcomeCounts)
-	assert.EqualValues(t, 127, mixed[0].Repeat.Count)
-	assert.Zero(t, mixed[0].Repeat.Unavailable)
-	unavailable, _, err := ListPromptAuditRepeats(PromptAuditFilter{Username: "mixed-reading", Decision: "unavailable"}, 1, 20)
-	require.NoError(t, err)
-	require.Len(t, unavailable, 1)
-	assert.EqualValues(t, 1, unavailable[0].Repeat.Count)
-	assert.Equal(t, map[string]int64{"unavailable": 1}, unavailable[0].Repeat.OutcomeCounts)
-	var activeID int64
-	for _, seed := range []struct {
-		status   PromptAuditStatus
-		decision string
-		kind     string
-	}{
-		{PromptAuditStatusQueued, "pass", ""}, {PromptAuditStatusProcessing, "block", "mystery"},
-		{PromptAuditStatusRetry, "unavailable", "side:compact"}, {PromptAuditStatusFailed, "", ""},
-		{PromptAuditStatusDone, "", ""}, {PromptAuditStatusDone, "future-decision", ""},
-		{PromptAuditStatusFailed, "future-decision", ""}, {PromptAuditStatusFailed, "unavailable", ""},
-	} {
-		row := create(PromptAudit{UserID: 1, GroupKey: "active-reading", Status: seed.status, Decision: seed.decision, RequestKind: seed.kind})
-		activeID = row.ID
-	}
-	active, err := ListPromptAuditGroupContent(PromptAuditFilter{}, activeID, PromptAuditReadOptions{})
-	require.NoError(t, err)
-	assert.Equal(t, map[string]int64{"queued": 1, "processing": 1, "retry": 1, "failed": 1, "unavailable": 1, "unknown": 3}, active.Summary.OutcomeCounts)
-	assert.Equal(t, "unknown", active.Items[0].Kind)
-	assert.Equal(t, "mystery", active.Items[1].Kind)
-	assert.Equal(t, "side:compact", active.Items[2].Kind)
-	hidden, err := ListPromptAuditGroupContent(PromptAuditFilter{Model: "absent-model"}, first.ID, PromptAuditReadOptions{Page: -1, PageSize: -1})
-	require.NoError(t, err)
-	assert.Empty(t, hidden.Items)
-	require.NotNil(t, hidden.Items)
-	require.NotNil(t, hidden.Summary.OutcomeCounts)
-	assert.Zero(t, hidden.Summary.Count)
-
-	t.Run("continuation_representatives_and_content", func(t *testing.T) {
-		var groups [][]PromptAudit
-		var representatives []int64
-		for i, seed := range []struct {
-			kinds          []string
-			representative int
-		}{
-			{[]string{"side:summary", "continuation", "continuation:unresolved", "step", "prompt"}, 3},
-			{[]string{"side:summary", "continuation", "prompt"}, 2},
-			{[]string{"side:summary", "continuation", "continuation:unresolved"}, 1},
-			{[]string{"side:summary", "continuation:unresolved", "continuation"}, 1},
-			{[]string{"side:summary", "subagent"}, 0},
-		} {
-			var rows []PromptAudit
-			for j, kind := range seed.kinds {
-				rows = append(rows, create(PromptAudit{
-					UserID: 1, Username: "continuation-reading", SessionKey: "continuation-reading",
-					GroupKey: fmt.Sprintf("continuation-question-%d", i), PromptHash: "same-text",
-					RequestKind: kind, Direction: "input", Status: PromptAuditStatusDone, Decision: "pass",
-					CreatedAt: int64(2000 + i*10 + j), RedactedPreview: kind,
-				}))
-			}
-			groups = append(groups, rows)
-			representatives = append(representatives, rows[seed.representative].ID)
-		}
-		filter := PromptAuditFilter{Username: "continuation-reading"}
-		collapsed, total, err := ListPromptAuditRepeats(filter, 1, 20)
-		require.NoError(t, err)
-		assert.EqualValues(t, len(groups), total)
-		require.Len(t, collapsed, len(groups))
-		session, err := ListPromptAuditSessionQuestions(groups[0][0].ID, 0, 0, PromptAuditReadOptions{})
-		require.NoError(t, err)
-		assert.EqualValues(t, len(groups), session.Total)
-		require.Len(t, session.Items, len(groups))
-		for i, rows := range groups {
-			// Representatives change, not newest-first listing or chronological session order.
-			assert.Equal(t, representatives[i], collapsed[len(groups)-1-i].Audit.ID)
-			assert.Equal(t, representatives[i], session.Items[i].ID)
-			assert.EqualValues(t, len(rows), collapsed[len(groups)-1-i].Repeat.Count)
-			assert.EqualValues(t, len(rows), session.Items[i].Repeat.Count)
-			assert.Equal(t, rows[0].CreatedAt, session.Items[i].Repeat.FirstAt)
-		}
-
-		// Identical text does not merge synthesized continuations with human main
-		// requests or with each other; source drill-down retains that distinction.
-		rows := groups[0]
-		content, err := ListPromptAuditGroupContent(filter, rows[0].ID, PromptAuditReadOptions{})
-		require.NoError(t, err)
-		assert.EqualValues(t, 4, content.Total)
-		assert.EqualValues(t, 5, content.Summary.Count)
-		require.Len(t, content.Items, 4)
-		for i, expected := range []struct {
-			kind string
-			ids  []int64
-		}{
-			{"side:summary", []int64{rows[0].ID}},
-			{"continuation", []int64{rows[1].ID}},
-			{"continuation:unresolved", []int64{rows[2].ID}},
-			{"main", []int64{rows[3].ID, rows[4].ID}},
-		} {
-			version := content.Items[i]
-			assert.Equal(t, expected.kind, version.Kind)
-			assert.EqualValues(t, len(expected.ids), version.Count)
-			sources, err := ListPromptAuditGroupRecords(filter, rows[0].ID, version.ID, PromptAuditReadOptions{})
-			require.NoError(t, err)
-			assert.EqualValues(t, len(expected.ids), sources.Total)
-			var sourceIDs []int64
-			for _, source := range sources.Items {
-				sourceIDs = append(sourceIDs, source.ID)
-			}
-			assert.Equal(t, expected.ids, sourceIDs)
-		}
-	})
+	var persisted int64
+	require.NoError(t, db.Model(&PromptAudit{}).Count(&persisted).Error)
+	assert.EqualValues(t, 2, persisted)
 }
 
 func TestPromptAuditExpiredLeaseNeverExceedsAttemptCap(t *testing.T) {
-	db := withPromptAuditTestDB(t)
+	withPromptAuditTestDB(t)
 	exhausted := &PromptAudit{
 		Status: PromptAuditStatusProcessing, Attempts: 4, MaxAttempts: 4,
 		LeaseOwner: "dead-worker", LeaseUntil: 10, ScanPayload: []byte("secret"),
 	}
+	exhaustedPayload := bytes.Clone(exhausted.ScanPayload)
 	recoverable := &PromptAudit{
 		Status: PromptAuditStatusProcessing, Attempts: 3, MaxAttempts: 4,
 		LeaseOwner: "dead-worker", LeaseUntil: 10, ScanPayload: []byte("prompt"),
@@ -876,11 +525,11 @@ func TestPromptAuditExpiredLeaseNeverExceedsAttemptCap(t *testing.T) {
 	require.Equal(t, recoverable.ID, claimed.ID)
 	assert.Equal(t, 4, claimed.Attempts)
 
-	var terminal PromptAudit
-	require.NoError(t, db.First(&terminal, exhausted.ID).Error)
+	terminal, err := GetPromptAudit(exhausted.ID)
+	require.NoError(t, err)
 	assert.Equal(t, PromptAuditStatusFailed, terminal.Status)
 	assert.Equal(t, "max_attempts_exhausted", terminal.ErrorCode)
-	assert.Equal(t, exhausted.ScanPayload, terminal.ScanPayload)
+	assert.Equal(t, exhaustedPayload, terminal.ScanPayload)
 	assert.NotZero(t, terminal.CompletedAt)
 }
 
@@ -924,10 +573,12 @@ func TestPromptAuditConcurrentClaimsHaveSingleWinner(t *testing.T) {
 }
 
 func TestPromptAuditFinishAndResponsesNeverLeakFullPromptByDefault(t *testing.T) {
-	db := withPromptAuditTestDB(t)
+	withPromptAuditTestDB(t)
+	expectedFullPrompt := []byte("top secret prompt")
+	expectedScanPayload := []byte("top secret prompt")
 	audit := &PromptAudit{
 		Status: PromptAuditStatusQueued, PromptHash: strings.Repeat("b", 64),
-		FullPrompt: []byte("top secret prompt"), ScanPayload: []byte("top secret prompt"),
+		FullPrompt: expectedFullPrompt, ScanPayload: expectedScanPayload,
 		PolicyCategories: `["pii"]`, MaxAttempts: 3,
 	}
 	require.NoError(t, CreatePromptAudit(audit))
@@ -940,17 +591,17 @@ func TestPromptAuditFinishAndResponsesNeverLeakFullPromptByDefault(t *testing.T)
 		EndpointID: "guard-a", ChunkCount: 2, LatencyMS: 25,
 	}))
 
-	var finished PromptAudit
-	require.NoError(t, db.First(&finished, audit.ID).Error)
+	finished, err := GetPromptAudit(audit.ID)
+	require.NoError(t, err)
 	assert.Equal(t, PromptAuditStatusDone, finished.Status)
-	assert.Equal(t, audit.ScanPayload, finished.ScanPayload)
+	assert.Equal(t, expectedScanPayload, finished.ScanPayload)
 	assert.Nil(t, finished.ToResponse(false).ScanPayload)
 	require.NotNil(t, finished.ToResponse(true).ScanPayload)
-	assert.Equal(t, string(audit.ScanPayload), *finished.ToResponse(true).ScanPayload)
+	assert.Equal(t, string(expectedScanPayload), *finished.ToResponse(true).ScanPayload)
 	assert.Equal(t, []string{"pii"}, finished.ToResponse(false).Categories)
 	assert.Nil(t, finished.ToResponse(false).FullPrompt)
 	require.NotNil(t, finished.ToResponse(true).FullPrompt)
-	assert.Equal(t, "top secret prompt", *finished.ToResponse(true).FullPrompt)
+	assert.Equal(t, string(expectedFullPrompt), *finished.ToResponse(true).FullPrompt)
 }
 
 func TestPromptAuditDeleteUsesPreviewHighWaterAndKeepsActiveRows(t *testing.T) {
@@ -1031,13 +682,19 @@ func TestPromptAuditRetentionPurgesOnlyTerminalFullPrompt(t *testing.T) {
 	var rows []PromptAudit
 	require.NoError(t, db.Order("id asc").Find(&rows).Error)
 	require.Len(t, rows, 2)
+	assert.True(t, rows[0].ContentEvicted)
+	assert.False(t, rows[1].ContentEvicted)
 	assert.Empty(t, rows[0].FullPrompt)
 	assert.Empty(t, rows[0].ContentSnapshot)
-	assert.Equal(t, []byte("active secret"), rows[1].FullPrompt)
-	assert.Equal(t, []byte("active secret"), rows[1].ScanPayload)
-	assert.Nil(t, rows[0].ToResponse(true).FullPrompt)
-	assert.False(t, rows[0].ToResponse(true).FullPromptAvailable)
-	assert.True(t, rows[1].ToResponse(false).FullPromptAvailable)
+	terminalView, err := GetPromptAudit(terminal.ID)
+	require.NoError(t, err)
+	assert.Nil(t, terminalView.ToResponse(true).FullPrompt)
+	assert.False(t, terminalView.ToResponse(true).FullPromptAvailable)
+	activeView, err := GetPromptAudit(active.ID)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("active secret"), activeView.FullPrompt)
+	assert.Equal(t, []byte("active secret"), activeView.ScanPayload)
+	assert.True(t, activeView.ToResponse(false).FullPromptAvailable)
 }
 
 func TestPromptAuditStatsQueriesRemainIndependent(t *testing.T) {
@@ -1064,190 +721,8 @@ func TestPromptAuditStatsQueriesRemainIndependent(t *testing.T) {
 // TestPromptAuditRepeatListingSQLite runs the collapsed listing against the
 // engine every contributor has. The MySQL and PostgreSQL runs live in
 // TestPromptAuditStorageConfiguredDatabases.
-func TestPromptAuditRepeatListingSQLite(t *testing.T) {
-	db := withPromptAuditTestDB(t)
-	var version string
-	require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
-	t.Logf("sqlite version: %s", version)
-	runPromptAuditRepeatListing(t, db)
-}
-
 func TestPromptAuditListingFiltersSQLite(t *testing.T) {
 	runPromptAuditListingFilters(t, withPromptAuditTestDB(t))
-}
-
-// runPromptAuditRepeatListing covers one audited text resent by every step of an
-// agent run. The group key is a CASE expression, the group count comes from a
-// derived table, the worst decision and the enforcement counts are CASE
-// aggregates, and the username filter reaches into the users table, so the
-// statements are dialect-sensitive: sqlite cannot stand in for MySQL or
-// PostgreSQL here.
-func runPromptAuditRepeatListing(t *testing.T, db *gorm.DB) {
-	t.Helper()
-
-	const repeatUsername = "repeat-user"
-	const repeatModel = "guarded-model"
-	sharedHash := strings.Repeat("a", 64)
-	markHash := strings.Repeat("b", 64)
-	asyncHash := strings.Repeat("c", 64)
-	pendingHash := strings.Repeat("e", 64)
-
-	type seedRow struct {
-		requestID        string
-		userID           int
-		hash             string
-		decision, action string
-		status           PromptAuditStatus
-		createdAt        int64
-		promptLength     int
-	}
-	seeded := map[string]int64{}
-	for _, seed := range []seedRow{
-		// One text resent three times with a mixed outcome: a pass, an attempt the
-		// node could not answer, then an enforced block.
-		{"repeat-block-first", 7, sharedHash, "pass", "allow", PromptAuditStatusDone, 1000, 100},
-		{"repeat-block-second", 7, sharedHash, "unavailable", "unavailable", PromptAuditStatusDone, 1010, 200},
-		{"repeat-mark-first", 7, markHash, "flag", "mark", PromptAuditStatusDone, 1020, 300},
-		// Rows from before the hash was recorded carry none, so each must stand
-		// alone rather than merge with the other hashless row of its user and model.
-		{"repeat-legacy-first", 7, "", "pass", "allow", PromptAuditStatusDone, 1030, 400},
-		{"repeat-block-third", 7, sharedHash, "block", "block", PromptAuditStatusDone, 1040, 500},
-		// Async observation stores a block decision with a mark action: the text was
-		// judged a block even though nothing was refused.
-		{"repeat-async-first", 7, asyncHash, "pass", "allow", PromptAuditStatusDone, 1050, 600},
-		{"repeat-legacy-second", 7, "", "pass", "allow", PromptAuditStatusDone, 1060, 700},
-		{"repeat-async-second", 7, asyncHash, "block", "mark", PromptAuditStatusDone, 1070, 800},
-		{"repeat-mark-second", 7, markHash, "pass", "allow", PromptAuditStatusDone, 1080, 900},
-		// A queued async request has no decision yet and an allow action: its group
-		// has not passed until it is decided.
-		{"repeat-pending-first", 7, pendingHash, "pass", "allow", PromptAuditStatusDone, 1090, 1000},
-		{"repeat-pending-second", 7, pendingHash, "", "allow", PromptAuditStatusQueued, 1100, 1100},
-		// The same hash under another user is a different text as far as the
-		// operator is concerned, and must not be folded into the group above.
-		{"repeat-other-user", 8, sharedHash, "pass", "allow", PromptAuditStatusDone, 1110, 1200},
-	} {
-		audit := &PromptAudit{
-			RequestID: seed.requestID, UserID: seed.userID, Username: repeatUsername, ModelName: repeatModel,
-			Status: seed.status, PromptHash: seed.hash, Decision: seed.decision, Action: seed.action,
-			PromptLength: seed.promptLength, CreatedAt: seed.createdAt,
-		}
-		require.NoError(t, CreatePromptAudit(audit))
-		seeded[seed.requestID] = audit.ID
-	}
-
-	filter := PromptAuditFilter{Username: repeatUsername}
-	rows, groups, err := ListPromptAuditRepeats(filter, 1, 20)
-	require.NoError(t, err)
-	assert.EqualValues(t, 7, groups)
-	require.Len(t, rows, 7)
-
-	// Groups are ordered by their newest request, so the text resent most
-	// recently comes first even when it was first submitted long ago; each row
-	// still shows the group's first request.
-	representatives := make([]string, 0, len(rows))
-	for _, row := range rows {
-		representatives = append(representatives, row.Audit.RequestID)
-	}
-	assert.Equal(t, []string{
-		"repeat-other-user", "repeat-pending-first", "repeat-mark-first", "repeat-async-first",
-		"repeat-legacy-second", "repeat-block-first", "repeat-legacy-first",
-	}, representatives)
-
-	groupFor := func(requestID string) PromptAuditRepeatRow {
-		t.Helper()
-		index := slices.IndexFunc(rows, func(row PromptAuditRepeatRow) bool { return row.Audit.RequestID == requestID })
-		require.GreaterOrEqual(t, index, 0, requestID)
-		return rows[index]
-	}
-
-	blocked := groupFor("repeat-block-first")
-	assert.Equal(t, PromptAuditRepeat{Count: 3, FirstAt: 1000, LastAt: 1040, WorstDecision: "block", Blocks: 1, Unavailable: 1, OutcomeCounts: map[string]int64{"pass": 1, "block": 1, "unavailable": 1}}, blocked.Repeat)
-	assert.EqualValues(t, 100, blocked.Audit.PromptLength)
-	assert.Equal(t, PromptAuditRepeat{Count: 2, FirstAt: 1020, LastAt: 1080, WorstDecision: "flag", OutcomeCounts: map[string]int64{"pass": 1, "flag": 1}}, groupFor("repeat-mark-first").Repeat)
-	// The worst decision is read from the decisions themselves: an observed block
-	// stays a block although its action only marked the request.
-	assert.Equal(t, PromptAuditRepeat{Count: 2, FirstAt: 1050, LastAt: 1070, WorstDecision: "block", OutcomeCounts: map[string]int64{"pass": 1, "block": 1}}, groupFor("repeat-async-first").Repeat)
-	assert.Equal(t, PromptAuditRepeat{Count: 2, FirstAt: 1090, LastAt: 1100, WorstDecision: "", OutcomeCounts: map[string]int64{"pass": 1, "queued": 1}}, groupFor("repeat-pending-first").Repeat)
-	assert.Equal(t, PromptAuditRepeat{Count: 1, FirstAt: 1030, LastAt: 1030, WorstDecision: "pass", OutcomeCounts: map[string]int64{"pass": 1}}, groupFor("repeat-legacy-first").Repeat)
-	assert.Equal(t, PromptAuditRepeat{Count: 1, FirstAt: 1110, LastAt: 1110, WorstDecision: "pass", OutcomeCounts: map[string]int64{"pass": 1}}, groupFor("repeat-other-user").Repeat)
-
-	data, err := common.Marshal(blocked.Repeat)
-	require.NoError(t, err)
-	var response struct {
-		OutcomeCounts map[string]int64 `json:"outcome_counts"`
-	}
-	require.NoError(t, common.Unmarshal(data, &response))
-	assert.Equal(t, blocked.Repeat.OutcomeCounts, response.OutcomeCounts)
-
-	// The group count must agree with the plain listing's record count for the
-	// same filter.
-	_, uncollapsedTotal, err := ListPromptAudits(filter, 1, 20)
-	require.NoError(t, err)
-	assert.EqualValues(t, 12, uncollapsedTotal)
-
-	// Paging counts groups, and the pages must not repeat one.
-	paged := map[int64]bool{}
-	for page := 1; page <= 4; page++ {
-		pageRows, pagedGroups, err := ListPromptAuditRepeats(filter, page, 2)
-		require.NoError(t, err)
-		assert.EqualValues(t, 7, pagedGroups)
-		for _, row := range pageRows {
-			assert.False(t, paged[row.Audit.ID], "group %d repeated on page %d", row.Audit.ID, page)
-			paged[row.Audit.ID] = true
-		}
-	}
-	assert.Len(t, paged, 7)
-
-	// Expanding a collapsed row returns exactly the requests it counted, newest
-	// first, together with how many the group holds.
-	expanded, expandedTotal, err := ListPromptAuditGroupRows(filter, seeded["repeat-block-first"])
-	require.NoError(t, err)
-	assert.EqualValues(t, 3, expandedTotal)
-	require.Len(t, expanded, 3)
-	assert.Equal(t, "repeat-block-third", expanded[0].RequestID)
-	assert.Equal(t, "repeat-block-first", expanded[2].RequestID)
-
-	legacyRows, legacyTotal, err := ListPromptAuditGroupRows(filter, seeded["repeat-legacy-first"])
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, legacyTotal)
-	require.Len(t, legacyRows, 1)
-	assert.Equal(t, seeded["repeat-legacy-first"], legacyRows[0].ID)
-
-	// The expansion re-applies the listing's filter, so a group the filter hides
-	// stays hidden even when its representative id is known, and a representative
-	// that no longer exists expands to nothing instead of failing.
-	hidden, _, err := ListPromptAuditGroupRows(PromptAuditFilter{Username: repeatUsername, Model: "another-model"}, seeded["repeat-other-user"])
-	require.NoError(t, err)
-	assert.Empty(t, hidden)
-	missing, missingTotal, err := ListPromptAuditGroupRows(filter, seeded["repeat-other-user"]+1000)
-	require.NoError(t, err)
-	assert.Empty(t, missing)
-	assert.Zero(t, missingTotal)
-
-	// Deleting a merged row reaches every request of its group within the same
-	// filter, and a group that still holds an active request cannot be deleted.
-	eligible, active, maxID, err := PreviewPromptAuditDelete(PromptAuditFilter{Username: repeatUsername, GroupIDs: []int64{seeded["repeat-block-first"]}})
-	require.NoError(t, err)
-	assert.EqualValues(t, 3, eligible)
-	assert.Zero(t, active)
-	_, pendingActive, _, err := PreviewPromptAuditDelete(PromptAuditFilter{Username: repeatUsername, GroupIDs: []int64{seeded["repeat-pending-first"]}})
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, pendingActive)
-	// A representative that is gone names no group: the scope is empty, never the
-	// whole filter.
-	goneEligible, goneActive, _, err := PreviewPromptAuditDelete(PromptAuditFilter{Username: repeatUsername, GroupIDs: []int64{seeded["repeat-other-user"] + 1000}})
-	require.NoError(t, err)
-	assert.Zero(t, goneEligible)
-	assert.Zero(t, goneActive)
-	deleted, err := DeletePromptAudits(PromptAuditFilter{Username: repeatUsername, GroupIDs: []int64{seeded["repeat-block-first"]}}, eligible, maxID)
-	require.NoError(t, err)
-	assert.EqualValues(t, 3, deleted)
-	_, afterDelete, err := ListPromptAuditRepeats(filter, 1, 20)
-	require.NoError(t, err)
-	assert.EqualValues(t, 6, afterDelete)
-	var remaining int64
-	require.NoError(t, db.Model(&PromptAudit{}).Where("user_id = ? AND prompt_hash = ?", 8, sharedHash).Count(&remaining).Error)
-	assert.EqualValues(t, 1, remaining, "the other user's copy of the text is not part of the group")
 }
 
 // runPromptAuditListingFilters covers the filters whose predicates reach beyond
@@ -1355,6 +830,7 @@ func TestPromptAuditStorageConfiguredDatabases(t *testing.T) {
 			require.NoError(t, db.Migrator().DropTable(&PromptAudit{}, &PromptWordlist{}, &Option{}))
 			require.NoError(t, db.AutoMigrate(&PromptAudit{}, &PromptWordlist{}, &Option{}))
 			require.NoError(t, db.AutoMigrate(&PromptAudit{}, &PromptWordlist{}, &Option{}))
+			require.NoError(t, MigratePromptAuditStorage(db))
 			assert.True(t, db.Migrator().HasTable(&PromptAudit{}))
 			// The username filter reaches into the users table for rows written
 			// before the name was snapshotted.
@@ -1443,12 +919,15 @@ func TestPromptAuditStorageConfiguredDatabases(t *testing.T) {
 
 			stale := &PromptAudit{
 				RequestID: "stale", Status: PromptAuditStatusDone,
-				FullPrompt: []byte("expired secret"), CompletedAt: 10,
+				FullPrompt: []byte("expired secret"), RawRequestBody: []byte(`{"prompt":"expired secret"}`), CompletedAt: 10,
 			}
 			require.NoError(t, CreatePromptAudit(stale))
 			purged, err := CleanupPromptAuditPromptsBefore(20, 10)
 			require.NoError(t, err)
 			assert.EqualValues(t, 1, purged)
+			evicted, err := GetPromptAudit(stale.ID)
+			require.NoError(t, err)
+			assert.False(t, evicted.ToResponse(false).RawRequestBodyAvailable, "local expiry removes the body without an external archive")
 
 			eligible, active, maxID, err := PreviewPromptAuditDelete(PromptAuditFilter{})
 			require.NoError(t, err)
@@ -1458,10 +937,8 @@ func TestPromptAuditStorageConfiguredDatabases(t *testing.T) {
 			require.NoError(t, err)
 			assert.EqualValues(t, 2, deleted)
 
-			runPromptAuditRepeatListing(t, db)
 			runPromptAuditListingFilters(t, db)
 			runPromptAuditUnsafeClientValues(t, db)
-			runPromptAuditQuestionGroupingAcrossModels(t, db)
 			runPromptAuditTerminalPayloadRetention(t, db)
 			runPromptAuditStoredRecords(t, db)
 			runPromptAuditFullRetentionRecords(t, db)

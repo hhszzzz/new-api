@@ -31,10 +31,6 @@ const SOURCE_FILES = [
   '../wordlists.tsx',
   '../scopes.ts',
   '../lib.ts',
-  '../components/prompt-audit-group-detail-sheet.tsx',
-  '../components/prompt-audit-content-version.tsx',
-  '../components/prompt-audit-session-questions.tsx',
-  '../components/prompt-audit-outcome-counts.tsx',
   '../components/prompt-audit-payload-view.tsx',
   '../test-failure.ts',
   '../components/scope-policies-section.tsx',
@@ -128,10 +124,7 @@ describe('prompt audit translations', () => {
     }
   })
 
-  // One verdict must read one word wherever it appears. The decision keys carry
-  // the verdict on a record, a filter, and a detail sheet, while the count keys
-  // carry the same verdict inside a merged row. They were authored separately,
-  // so the same "pass" could read 放行 on one screen and 通过 in a group count.
+  // One verdict must read one word wherever it appears on the records page.
   test.each([
     ['pass', 'Passed'],
     ['block', 'Blocked'],

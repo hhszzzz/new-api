@@ -598,20 +598,19 @@ describe('prompt audit management components', () => {
     expect(within(result).queryByText('Latency')).not.toBeInTheDocument()
   })
 
-  test('shows only the reply and opens its related request separately', async () => {
-    const onViewRelated = vi.fn()
-    getPromptAuditMock.mockResolvedValue({
+  test('shows only the model reply and loads the original request body separately', async () => {
+    getPromptAuditMock.mockImplementation(async (_id, stage = 'body') => ({
       success: true,
       data: {
         ...EVENT,
         direction: 'output',
-        related_input_id: 99,
-        scan_payload: JSON.stringify({
-          segments: [{ scope: 'user', text: 'Extracted user question' }],
-          output: 'The generated reply',
-        }),
+        raw_request_body_available: true,
+        scan_payload: JSON.stringify({ output: 'The generated reply' }),
+        ...(stage === 'request'
+          ? { raw_request_body: '{"model":"vision-model","inline":"aGVsbG8="}' }
+          : {}),
       },
-    })
+    }))
 
     renderWithQueryClient(
       <PromptAuditDetailSheet
@@ -619,7 +618,6 @@ describe('prompt audit management components', () => {
         canViewFullPrompt
         canManage={false}
         canDelete={false}
-        onViewRelated={onViewRelated}
         onOpenChange={vi.fn()}
         onDelete={vi.fn()}
       />
@@ -640,9 +638,12 @@ describe('prompt audit management components', () => {
       screen.queryByText('Extracted user question')
     ).not.toBeInTheDocument()
     await userEvent.click(
-      screen.getByRole('button', { name: 'View related request' })
+      screen.getByRole('button', { name: 'Original request body' })
     )
-    expect(onViewRelated).toHaveBeenCalledWith(99)
+    expect(
+      await screen.findByText('{"model":"vision-model","inline":"aGVsbG8="}')
+    ).toBeVisible()
+    expect(getPromptAuditMock).toHaveBeenCalledWith(EVENT.id, 'request')
   })
 
   test.each([

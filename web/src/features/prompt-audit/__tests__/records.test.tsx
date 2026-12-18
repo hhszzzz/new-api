@@ -33,7 +33,6 @@ import {
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18next from 'i18next'
-import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { createAppQueryClient } from '@/lib/query-client'
@@ -74,8 +73,9 @@ const EVENT: PromptAuditEvent = {
   prompt_length: 21,
   segment_count: 1,
   chunk_count: 1,
-  full_prompt_available: false,
+  full_prompt_available: true,
   full_prompt_truncated: false,
+  raw_request_body_available: true,
   redacted_preview: 'redacted-preview',
   safety: 'Safe',
   refusal: '',
@@ -110,42 +110,21 @@ const EVENT: PromptAuditEvent = {
   created_at: 1_785_000_000,
   updated_at: 1_785_000_000,
   completed_at: 1_785_000_001,
+  scan_payload: JSON.stringify({
+    segments: [{ role: 'user', scope: 'user', text: 'reviewed prompt' }],
+  }),
 }
 
-// The row the collapsed listing returns for three requests that submitted the
-// same text; expanding it reveals them.
-const MERGED: PromptAuditEvent = {
-  ...EVENT,
-  repeat: {
-    count: 3,
-    first_at: 1_784_999_400,
-    last_at: 1_785_000_600,
-    worst_decision: 'block',
-    blocks: 1,
-    unavailable: 0,
-  },
-}
-const MERGED_REQUESTS: PromptAuditEvent[] = [
-  { ...EVENT, id: 19, redacted_preview: 'third-request' },
-  { ...EVENT, id: 18, redacted_preview: 'second-request' },
-  { ...EVENT, id: 17, redacted_preview: 'first-request' },
-]
-
-// What the server holds: the listing pages and the requests of each group.
-// A group missing here is answered the way the server answers a deleted one.
 const server = {
-  pages: [] as PromptAuditEvent[][],
+  events: [] as PromptAuditEvent[],
   total: 0,
   decisions: {} as Record<string, number>,
-  groups: {} as Record<number, PromptAuditEvent[]>,
   failStats: false,
-  failGroups: false,
 }
 const clients: QueryClient[] = []
 
 function renderRecords() {
   const client = createAppQueryClient()
-  // A failed query reports at once instead of after the production backoff.
   client.setDefaultOptions({
     queries: { ...client.getDefaultOptions().queries, retry: false },
   })
@@ -167,16 +146,7 @@ function renderRecords() {
 function listingRequests(matches: (params: Params) => boolean = () => true) {
   return apiMock.get.mock.calls.filter(
     ([url, config]) =>
-      url === '/api/prompt-audit/events' &&
-      config?.params?.group_id === undefined &&
-      matches(config?.params ?? {})
-  )
-}
-
-function groupRequests(groupID: number) {
-  return apiMock.get.mock.calls.filter(
-    ([url, config]) =>
-      url === '/api/prompt-audit/events' && config?.params?.group_id === groupID
+      url === '/api/prompt-audit/events' && matches(config?.params ?? {})
   )
 }
 
@@ -186,13 +156,7 @@ function statsRequests() {
   )
 }
 
-async function expandGroup(user: ReturnType<typeof userEvent.setup>) {
-  const table = await screen.findByRole('table')
-  await user.click(await within(table).findByRole('button', { name: 'Expand' }))
-  expect(await screen.findByText('second-request')).toBeVisible()
-}
-
-async function deleteSelectedRow(user: ReturnType<typeof userEvent.setup>) {
+async function selectRecord(user: ReturnType<typeof userEvent.setup>) {
   await user.click(
     await screen.findByRole('checkbox', { name: 'Select audit record' })
   )
@@ -203,12 +167,10 @@ beforeEach(() => {
   vi.clearAllMocks()
   window.localStorage.clear()
   useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role: 100 })
-  server.pages = [[MERGED]]
+  server.events = [EVENT]
   server.total = 1
   server.decisions = {}
-  server.groups = { 17: MERGED_REQUESTS }
   server.failStats = false
-  server.failGroups = false
   apiMock.get.mockImplementation(
     async (url: string, config?: { params?: Params }) => {
       const params = config?.params ?? {}
@@ -232,61 +194,25 @@ beforeEach(() => {
           },
         }
       }
-      if (url === '/api/prompt-audit/events/17/group-content') {
-        return {
-          data: {
-            success: true,
-            data: {
-              items: [],
-              total: 0,
-              page: 1,
-              page_size: 20,
-              max_id: 99,
-              summary: MERGED.repeat,
-            },
-          },
-        }
-      }
       if (/\/api\/prompt-audit\/events\/\d+$/.test(url)) {
-        return {
-          data: {
-            success: true,
-            data: { ...EVENT, id: Number(url.split('/').at(-1)) },
-          },
-        }
+        const id = Number(url.split('/').at(-1))
+        const event = server.events.find((item) => item.id === id) ?? EVENT
+        return { data: { success: true, data: event } }
       }
       if (url !== '/api/prompt-audit/events') {
         throw new Error(`Unexpected API request: ${url}`)
       }
-      if (params.group_id !== undefined) {
-        if (server.failGroups) {
-          return { data: { success: false, message: 'group unavailable' } }
-        }
-        const items = server.groups[Number(params.group_id)]
-        if (!items) {
-          return { data: { success: false, message: 'prompt audit not found' } }
-        }
-        return {
-          data: {
-            success: true,
-            data: {
-              items,
-              total: items.length,
-              page: 1,
-              page_size: items.length,
-            },
-          },
-        }
-      }
       const page = Number(params.page ?? 1)
+      const pageSize = Number(params.page_size ?? 20)
+      const start = (page - 1) * pageSize
       return {
         data: {
           success: true,
           data: {
-            items: server.pages[page - 1] ?? [],
+            items: server.events.slice(start, start + pageSize),
             total: server.total,
             page,
-            page_size: Number(params.page_size ?? 20),
+            page_size: pageSize,
           },
         },
       }
@@ -295,8 +221,13 @@ beforeEach(() => {
   apiMock.post.mockResolvedValue({
     data: {
       success: true,
-      data: { eligible_count: 3, active_count: 0, max_id: 19 },
+      data: { eligible_count: 1, active_count: 0, max_id: 17 },
     },
+  })
+  apiMock.delete.mockImplementation(async () => {
+    server.events = []
+    server.total = 0
+    return { data: { success: true, data: { deleted_count: 1 } } }
   })
 })
 
@@ -319,99 +250,50 @@ describe('prompt audit records', () => {
     ).toBeVisible()
   })
 
-  test('opens group metadata for a merged row and single-event details for its children', async () => {
-    const user = userEvent.setup()
+  test('lists each request as its own row even when prompt hashes match', async () => {
+    server.events = [
+      EVENT,
+      { ...EVENT, id: 18, redacted_preview: 'second-request' },
+    ]
+    server.total = 2
     renderRecords()
+
     const table = await screen.findByRole('table')
-    await user.click(
-      await within(table).findByRole('button', { name: 'View details' })
+    expect(await within(table).findByText('redacted-preview')).toBeVisible()
+    expect(within(table).getByText('second-request')).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: /Collapse repeated audits/ })
+    ).not.toBeInTheDocument()
+    expect(listingRequests().at(-1)?.[1]?.params).not.toHaveProperty(
+      'collapse_repeats'
     )
-    expect(
-      await screen.findByRole('heading', { name: 'Question details' })
-    ).toBeVisible()
-    expect(
-      apiMock.get.mock.calls.some(
-        ([url]) => url === '/api/prompt-audit/events/17/group-content'
-      )
-    ).toBe(true)
-    expect(
-      apiMock.get.mock.calls.some(
-        ([url]) => url === '/api/prompt-audit/events/17'
-      )
-    ).toBe(false)
-    await user.keyboard('{Escape}')
-    await expandGroup(user)
-    const child = within(table)
-      .getByText('second-request')
-      .closest('tr') as HTMLElement
-    await user.click(
-      within(child).getByRole('button', { name: 'View details' })
-    )
-    expect(
-      await screen.findByRole('heading', { name: 'Prompt log details' })
-    ).toBeVisible()
-    expect(
-      apiMock.get.mock.calls.some(
-        ([url]) => url === '/api/prompt-audit/events/18'
-      )
-    ).toBe(true)
+    expect(listingRequests().at(-1)?.[1]?.params).not.toHaveProperty('group_id')
   })
 
-  test('opens a group of one as unchanged single-event details', async () => {
-    server.pages = [
-      [
-        {
-          ...MERGED,
-          repeat: {
-            count: 1,
-            first_at: EVENT.created_at,
-            last_at: EVENT.created_at,
-            worst_decision: 'pass',
-            blocks: 0,
-            unavailable: 0,
-          },
-        },
-      ],
-    ]
+  test('opens details for the selected individual record', async () => {
     const user = userEvent.setup()
     renderRecords()
+
     await user.click(
       await screen.findByRole('button', { name: 'View details' })
     )
+
     expect(
       await screen.findByRole('heading', { name: 'Prompt log details' })
     ).toBeVisible()
     expect(
-      apiMock.get.mock.calls.some(([url]) =>
-        String(url).endsWith('/group-content')
+      apiMock.get.mock.calls.some(
+        ([url, config]) =>
+          url === '/api/prompt-audit/events/17' &&
+          config?.params?.stage === 'metadata'
       )
-    ).toBe(false)
-  })
-
-  test('shows a retry when loading an expanded group fails', async () => {
-    const user = userEvent.setup()
-    server.failGroups = true
-    renderRecords()
-    const table = await screen.findByRole('table')
-    await user.click(
-      await within(table).findByRole('button', { name: 'Expand' })
-    )
-    await waitFor(() => expect(groupRequests(17)).toHaveLength(1))
-    expect(await screen.findByText('Failed to load prompt logs')).toBeVisible()
-
-    server.failGroups = false
-    await user.click(screen.getByRole('button', { name: 'Retry' }))
-
-    expect(await screen.findByText('second-request')).toBeVisible()
-    expect(groupRequests(17)).toHaveLength(2)
+    ).toBe(true)
   })
 
   test('keeps the header free of controls the filter bar already provides', async () => {
     renderRecords()
     await screen.findByRole('checkbox', { name: 'Select audit record' })
 
-    // Refreshing and clearing belong to the search controls, and a bulk delete
-    // that ignores the row selection is what the selection exists to avoid.
     expect(
       screen.queryByRole('button', { name: 'Refresh' })
     ).not.toBeInTheDocument()
@@ -426,13 +308,10 @@ describe('prompt audit records', () => {
   test('asks the server again when the same filters are searched', async () => {
     const user = userEvent.setup()
     renderRecords()
-    await screen.findByRole('checkbox', { name: 'Select audit record' })
+    await screen.findByText('redacted-preview')
     const listingsBefore = listingRequests().length
     const statsBefore = statsRequests().length
 
-    // Searching is also how an operator asks for the newest rows, and unchanged
-    // filters produce the same query key: the listing has to reach the server
-    // instead of answering from what it already held.
     await user.click(screen.getByRole('button', { name: 'Search' }))
 
     await waitFor(() =>
@@ -441,148 +320,54 @@ describe('prompt audit records', () => {
     expect(statsRequests().length).toBeGreaterThan(statsBefore)
   })
 
-  test('offers the batch delete only once rows are selected', async () => {
+  test('previews deletion by selected record IDs and deletes that scope', async () => {
     const user = userEvent.setup()
     renderRecords()
 
-    await user.click(
-      await screen.findByRole('checkbox', { name: 'Select audit record' })
-    )
-
-    expect(
-      screen.getByRole('button', { name: 'Delete selected (1)' })
-    ).toBeVisible()
-  })
-
-  test('deletes every request a selected merged row stands for', async () => {
-    const user = userEvent.setup()
-    renderRecords()
-
-    await deleteSelectedRow(user)
-
-    await waitFor(() => expect(apiMock.post).toHaveBeenCalledOnce())
-    const [url, body] = apiMock.post.mock.calls[0]
-    expect(url).toBe('/api/prompt-audit/events/delete-preview')
-    // The row stands for three requests; its id alone would delete only the
-    // first of them. The group is bounded by the filters the listing used.
-    expect(body.filter).toMatchObject({
-      group_ids: [17],
-      start_time: expect.any(Number),
-      end_time: expect.any(Number),
-    })
-    expect(body.filter.ids).toBeUndefined()
-  })
-
-  test('deletes the selected requests by id while the listing is split', async () => {
-    window.localStorage.setItem('prompt-audit:collapse-repeats', 'false')
-    server.pages = [[EVENT]]
-    const user = userEvent.setup()
-    renderRecords()
-
-    await deleteSelectedRow(user)
-
-    await waitFor(() => expect(apiMock.post).toHaveBeenCalledOnce())
-    expect(apiMock.post.mock.calls[0][1]).toEqual({ filter: { ids: [17] } })
-  })
-
-  test('closes a deleted group without asking the server for it again', async () => {
-    apiMock.delete.mockImplementation(async () => {
-      server.pages = [[]]
-      server.total = 0
-      server.groups = {}
-      return { data: { success: true, data: { deleted_count: 3 } } }
-    })
-    const user = userEvent.setup()
-    renderRecords()
-    await expandGroup(user)
-
-    await deleteSelectedRow(user)
+    await selectRecord(user)
     const confirm = await screen.findByRole('button', {
       name: 'Delete permanently',
     })
     await waitFor(() => expect(confirm).toBeEnabled())
     await user.click(confirm)
 
-    expect(await screen.findByText('No prompt log records found')).toBeVisible()
-    expect(groupRequests(17)).toHaveLength(1)
-    expect(toast.error).not.toHaveBeenCalled()
-  })
-
-  test('stops fetching an expanded group once its page is left', async () => {
-    server.pages = [
-      [MERGED],
-      [{ ...MERGED, id: 50, redacted_preview: 'next-page-request' }],
-    ]
-    server.total = 40
-    const user = userEvent.setup()
-    const renderResult = renderRecords()
-    await expandGroup(user)
-
-    await user.click(screen.getByRole('button', { name: 'Go to next page' }))
-    expect(await screen.findByText('next-page-request')).toBeVisible()
-    // The screen has no refresh control of its own; a reload reaches the mounted
-    // queries the same way the rest of the app triggers one.
-    await act(async () => {
-      await renderResult.client.invalidateQueries({
-        queryKey: ['prompt-audit'],
-      })
+    await waitFor(() => expect(apiMock.delete).toHaveBeenCalledOnce())
+    expect(apiMock.post).toHaveBeenCalledWith(
+      '/api/prompt-audit/events/delete-preview',
+      { filter: { ids: [17] } }
+    )
+    expect(apiMock.delete.mock.calls[0][1]).toMatchObject({
+      data: {
+        filter: { ids: [17] },
+        expected_count: 1,
+        max_id: 17,
+      },
     })
-
-    await waitFor(() =>
-      expect(listingRequests((params) => params.page === 2)).toHaveLength(2)
-    )
-    expect(groupRequests(17)).toHaveLength(1)
+    expect(await screen.findByText('No prompt log records found')).toBeVisible()
   })
 
-  test('closes the expanded groups when the page changes', async () => {
-    server.pages = [
-      [MERGED],
-      [{ ...MERGED, id: 50, redacted_preview: 'next-page-request' }],
-    ]
-    server.total = 40
+  test('advances through record pages', async () => {
+    server.events = Array.from({ length: 21 }, (_, index) => ({
+      ...EVENT,
+      id: index + 1,
+      redacted_preview: `request-${index + 1}`,
+    }))
+    server.total = 21
     const user = userEvent.setup()
     renderRecords()
-    await expandGroup(user)
+    expect(await screen.findByText('request-1')).toBeVisible()
 
     await user.click(screen.getByRole('button', { name: 'Go to next page' }))
-    expect(await screen.findByText('next-page-request')).toBeVisible()
-    await user.click(
-      screen.getByRole('button', { name: 'Go to previous page' })
-    )
 
-    expect(await screen.findByText('redacted-preview')).toBeVisible()
-    expect(
-      within(screen.getByRole('table')).getByRole('button', { name: 'Expand' })
-    ).toHaveAttribute('aria-expanded', 'false')
-    expect(screen.queryByText('second-request')).not.toBeInTheDocument()
-  })
-
-  test('keeps the statistics while the listing is merged or split', async () => {
-    const user = userEvent.setup()
-    renderRecords()
-    expect(await screen.findByText('redacted-preview')).toBeVisible()
-    expect(statsRequests()).toHaveLength(1)
-
-    await user.click(
-      screen.getByRole('button', { name: 'Collapse repeated audits' })
-    )
-
-    await waitFor(() =>
-      expect(
-        listingRequests((params) => params.collapse_repeats === undefined)
-      ).toHaveLength(1)
-    )
-    expect(statsRequests()).toHaveLength(1)
+    expect(await screen.findByText('request-21')).toBeVisible()
+    expect(listingRequests((params) => params.page === 2)).toHaveLength(1)
   })
 
   test('filters by the stored protocol value and by detector', async () => {
-    server.pages = [[EVENT]]
     const user = userEvent.setup()
     renderRecords()
-    expect(await screen.findByText('redacted-preview')).toBeVisible()
+    await screen.findByText('redacted-preview')
 
-    // The screen names a protocol, while the server matches the value it
-    // stored, so the filter picks from the names and sends the value.
     await user.click(screen.getByRole('button', { name: 'Expand' }))
     await user.click(screen.getByRole('combobox', { name: 'Protocol' }))
     await user.click(
@@ -611,11 +396,10 @@ describe('prompt audit records', () => {
     })
   })
 
-  test('filters requests stored without inspection by their status', async () => {
-    server.pages = [[EVENT]]
+  test('filters stored-without-inspection records by their status', async () => {
     const user = userEvent.setup()
     renderRecords()
-    expect(await screen.findByText('redacted-preview')).toBeVisible()
+    await screen.findByText('redacted-preview')
 
     await user.click(screen.getByRole('button', { name: 'Expand' }))
     await user.click(screen.getByRole('combobox', { name: 'Status' }))
@@ -634,7 +418,7 @@ describe('prompt audit records', () => {
     })
   })
 
-  test('shows the statistics in the interface language', async () => {
+  test('formats statistics using the interface language', async () => {
     server.decisions = { block: 1234 }
     renderRecords()
     expect(await screen.findByText('1,234')).toBeVisible()
