@@ -39,6 +39,7 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 	digest := flags.String("digest", "", "archive digest")
 	volumesPath := flags.String("volumes", "", "verified remote volume manifest")
 	restore := flags.Bool("restore", false, "restore recovery bodies instead of viewing cache")
+	contentCacheOnly := flags.Bool("content-only", false, "cache archived bodies without event metadata")
 	budget := flags.Int("budget", 1800, "seconds a statistics refresh may work before checkpointing")
 	force := flags.Bool("force", false, "refresh statistics even when the cached measurement is recent")
 	if err := flags.Parse(args[1:]); err != nil {
@@ -201,7 +202,13 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 			readers = append(readers, file)
 		}
 		if err == nil {
-			result, err = model.ImportPromptAuditArchive(db, io.MultiReader(readers...), *restore)
+			if *contentCacheOnly && *restore {
+				err = errors.New("content-only archive import cannot be combined with restore")
+			} else if *contentCacheOnly {
+				result, err = model.ImportPromptAuditArchiveContentCache(db, io.MultiReader(readers...))
+			} else {
+				result, err = model.ImportPromptAuditArchive(db, io.MultiReader(readers...), *restore)
+			}
 		}
 	default:
 		err = errors.New("unknown prompt-audit command")

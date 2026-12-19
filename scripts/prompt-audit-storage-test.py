@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -297,6 +298,64 @@ class PromptAuditHostContracts(unittest.TestCase):
                 proof = storage.upload_verified(config, file, config["REMOTE_ROOT"]+"/"+file.name, remote_first=True)
             self.assertEqual(uploads, [])
             self.assertEqual(proof["sha256"], storage.file_digest(file))
+
+    def test_backup_replenishes_only_archive_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)/"export"
+            work.mkdir()
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            item = {
+                "archive": {"digest": "a"*64},
+                "volumes": [{"name": "previous.age", "bytes": 7, "sha256": "b"*64,
+                             "remote_path": config["REMOTE_ROOT"]+"/previous.age"}],
+            }
+
+            def download(config, remote, target, name, size, checksum):
+                path = Path(target)/name
+                path.write_bytes(b"archive")
+                return path
+
+            with patch.object(storage, "cli", return_value=[item]), \
+                    patch.object(storage, "remote_download", side_effect=download), \
+                    patch.object(storage, "import_encrypted") as imported:
+                storage.replenish_previous_packages(config, work)
+
+            imported.assert_called_once()
+            arguments, options = imported.call_args
+            self.assertEqual(arguments[0], config)
+            self.assertEqual(Path(arguments[1][0]).name, "previous.age")
+            self.assertEqual(arguments[2], "a"*64)
+            self.assertTrue(options["content_only"])
+
+    def test_archive_import_reports_bounded_child_error_and_content_only_flag(self):
+        class Process:
+            def __init__(self):
+                self.stdout = io.BytesIO(b"encrypted archive")
+
+            def poll(self):
+                return 0
+
+            def wait(self):
+                return 0
+
+        config = dict(storage.DEFAULTS)
+        processes = [(Process(), Process()), (Process(), Process())]
+
+        def failed_import(*arguments, **kwargs):
+            kwargs["stdout"].write(b"ignored="+b"x"*10000+b"\narchive exceeds cache limit token=private-value")
+            return Mock(returncode=1)
+
+        with patch.object(storage, "decrypt_process", side_effect=processes), \
+                patch.object(storage, "audit_command", return_value=["new-api"]) as command, \
+                patch.object(storage.subprocess, "run", side_effect=failed_import):
+            with self.assertRaises(RuntimeError) as raised:
+                storage.import_encrypted(config, [Path("archive.age")], storage.hashlib.sha256(b"encrypted archive").hexdigest(), content_only=True)
+
+        self.assertIn("archive import rejected", str(raised.exception))
+        self.assertIn("archive exceeds cache limit", str(raised.exception))
+        self.assertNotIn("private-value", str(raised.exception))
+        self.assertLess(len(str(raised.exception)), 2200)
+        command.assert_called_once_with(config, "import", "--content-only", "/dev/stdin", input_stream=True)
 
     def test_pending_archive_resume_keeps_encrypted_parts_until_verified(self):
         with tempfile.TemporaryDirectory() as directory:

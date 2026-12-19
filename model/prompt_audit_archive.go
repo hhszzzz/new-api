@@ -377,7 +377,21 @@ func promptAuditCompressedContentSize(hash string, data []byte) (int64, error) {
 // Validation and import use the same parser. Until the final checksum manifest
 // and all references are checked, the transaction remains uncommitted.
 func ImportPromptAuditArchive(db *gorm.DB, reader io.Reader, restore bool) (PromptAuditArchiveImport, error) {
+	return importPromptAuditArchive(db, reader, restore, false)
+}
+
+// ImportPromptAuditArchiveContentCache loads verified body blocks without copying
+// archived event metadata into the viewing cache. Backup recovery only needs
+// these bodies because current event metadata remains in the primary audit table.
+func ImportPromptAuditArchiveContentCache(db *gorm.DB, reader io.Reader) (PromptAuditArchiveImport, error) {
+	return importPromptAuditArchive(db, reader, false, true)
+}
+
+func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCacheOnly bool) (PromptAuditArchiveImport, error) {
 	var result PromptAuditArchiveImport
+	if restore && contentCacheOnly {
+		return result, errors.New("archive content cache import cannot restore a database")
+	}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var state PromptAuditStorageState
 		if err := lockForUpdate(tx).First(&state, 1).Error; err != nil {
@@ -405,6 +419,8 @@ func ImportPromptAuditArchive(db *gorm.DB, reader io.Reader, restore bool) (Prom
 		pack := tar.NewReader(decoder)
 		entries := make(map[string]promptAuditArchiveEntry)
 		records := make(map[int64]bool)
+		referencedHashes := make(map[string]bool)
+		var recordCount int64
 		// Stage record metadata in the uncommitted transaction. Retaining every
 		// record in memory can exhaust a small host when several days are imported.
 		stagingSource := "import-" + common.GetUUID()
@@ -421,9 +437,11 @@ func ImportPromptAuditArchive(db *gorm.DB, reader io.Reader, restore bool) (Prom
 			if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > PromptAuditImportCacheBytes {
 				return errors.New("invalid archive entry")
 			}
-			readBytes += header.Size
-			if !restore && readBytes > PromptAuditImportCacheBytes {
-				return errors.New("archive exceeds the 2 GiB viewing cache limit")
+			if !contentCacheOnly {
+				readBytes += header.Size
+				if !restore && readBytes > PromptAuditImportCacheBytes {
+					return errors.New("archive exceeds the 2 GiB viewing cache limit")
+				}
 			}
 			if _, exists := entries[header.Name]; exists || manifest.ID != "" {
 				return errors.New("duplicate entry or trailing data in archive")
@@ -456,10 +474,17 @@ func ImportPromptAuditArchive(db *gorm.DB, reader io.Reader, restore bool) (Prom
 				if err := validatePromptAuditManifest(content); err != nil {
 					return err
 				}
-				if err := tx.Create(&PromptAuditImportedRecord{SourceID: stagingSource, AuditID: id, Record: LongText(data), ExpiresAt: now}).Error; err != nil {
-					return err
+				recordCount++
+				if contentCacheOnly {
+					for _, hash := range promptAuditManifestRefs(content) {
+						referencedHashes[hash] = true
+					}
+				} else {
+					if err := tx.Create(&PromptAuditImportedRecord{SourceID: stagingSource, AuditID: id, Record: LongText(data), ExpiresAt: now}).Error; err != nil {
+						return err
+					}
+					records[id] = true
 				}
-				records[id] = true
 			} else if value, ok := strings.CutPrefix(header.Name, "blobs/"); ok {
 				hash, ok := strings.CutSuffix(value, ".zst")
 				if !ok {
@@ -545,6 +570,13 @@ func ImportPromptAuditArchive(db *gorm.DB, reader io.Reader, restore bool) (Prom
 				}
 			}
 		}
+		if contentCacheOnly {
+			for hash := range referencedHashes {
+				if !seen["blobs/"+hash+".zst"] {
+					return errors.New("archive is not independently recoverable: a referenced body is missing")
+				}
+			}
+		}
 		for id := range records {
 			var staged PromptAuditImportedRecord
 			if err := tx.Select("record").Where("source_id = ? AND audit_id = ?", stagingSource, id).First(&staged).Error; err != nil {
@@ -607,9 +639,11 @@ func ImportPromptAuditArchive(db *gorm.DB, reader io.Reader, restore bool) (Prom
 				}
 			}
 		}
-		result = PromptAuditArchiveImport{ID: manifest.ID, SourceID: manifest.SourceID, Day: manifest.Day, RecordCount: int64(len(records)), ImportedAt: now, ExpiresAt: expires}
-		if err := tx.Where("source_id = ?", stagingSource).Delete(&PromptAuditImportedRecord{}).Error; err != nil {
-			return err
+		result = PromptAuditArchiveImport{ID: manifest.ID, SourceID: manifest.SourceID, Day: manifest.Day, RecordCount: recordCount, ImportedAt: now, ExpiresAt: expires}
+		if !contentCacheOnly {
+			if err := tx.Where("source_id = ?", stagingSource).Delete(&PromptAuditImportedRecord{}).Error; err != nil {
+				return err
+			}
 		}
 		if !restore {
 			var cacheBytes int64
@@ -622,6 +656,9 @@ func ImportPromptAuditArchive(db *gorm.DB, reader io.Reader, restore bool) (Prom
 			}
 			if cacheBytes+metadataBytes > PromptAuditImportCacheBytes {
 				return errors.New("viewing cache including metadata exceeds 2 GiB")
+			}
+			if contentCacheOnly {
+				return nil
 			}
 			return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"imported_at", "expires_at"})}).Create(&result).Error
 		}

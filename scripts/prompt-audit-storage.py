@@ -314,7 +314,7 @@ def decrypt_process(config, paths):
     return source, decrypt
 
 
-def import_encrypted(config, paths, expected_digest):
+def import_encrypted(config, paths, expected_digest, content_only=False):
     # Validate the entire age stream before any viewing-cache transaction can
     # commit. No decrypted archive is written to disk, even for large day packs.
     source, decrypt = decrypt_process(config, paths)
@@ -327,7 +327,11 @@ def import_encrypted(config, paths, expected_digest):
         raise RuntimeError("encrypted archive integrity check failed")
     source, decrypt = decrypt_process(config, paths)
     with tempfile.TemporaryFile() as output:
-        imported = subprocess.run(audit_command(config, "import", "/dev/stdin", input_stream=True), stdin=decrypt.stdout, stdout=output, stderr=subprocess.DEVNULL)
+        arguments = ["import"]
+        if content_only:
+            arguments.append("--content-only")
+        arguments.append("/dev/stdin")
+        imported = subprocess.run(audit_command(config, *arguments, input_stream=True), stdin=decrypt.stdout, stdout=output, stderr=output)
         decrypt.stdout.close()
         if imported.returncode:
             if decrypt.poll() is None:
@@ -336,7 +340,11 @@ def import_encrypted(config, paths, expected_digest):
                 source.kill()
         decrypt_status, source_status = decrypt.wait(), source.wait()
         if imported.returncode or decrypt_status or source_status:
-            raise RuntimeError("archive import rejected; check the cache capacity and package format")
+            output.seek(0, os.SEEK_END)
+            output.seek(max(0, output.tell()-DIAGNOSTIC_BYTES*4))
+            detail = diagnostic_text(output.read())
+            suffix = ": "+detail if detail else ""
+            raise RuntimeError("archive import rejected"+suffix)
 
 
 def replenish_previous_packages(config, work):
@@ -345,7 +353,7 @@ def replenish_previous_packages(config, work):
         with tempfile.TemporaryDirectory(prefix="previous-", dir=work) as directory:
             for volume in item["volumes"]:
                 paths.append(remote_download(config, volume["remote_path"], directory, volume["name"], volume["bytes"], volume["sha256"]))
-            import_encrypted(config, paths, item["archive"]["digest"])
+            import_encrypted(config, paths, item["archive"]["digest"], content_only=True)
 
 
 def resume_archive(config, work, resume, stage=None, remote_first=False):

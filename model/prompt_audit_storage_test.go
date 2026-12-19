@@ -489,6 +489,31 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	assert.True(t, inputEviction.ToResponse(false).RawRequestBodyAvailable, "shared eviction retains the request through its verified archive")
 	var originalCount int64
 	require.NoError(t, db.Model(&PromptAudit{}).Count(&originalCount).Error)
+	_, err = ImportPromptAuditArchiveContentCache(db, bytes.NewReader(secondBytes))
+	require.NoError(t, err)
+	var contentOnlyRecords int64
+	require.NoError(t, db.Model(&PromptAuditImportedRecord{}).Count(&contentOnlyRecords).Error)
+	assert.Zero(t, contentOnlyRecords, "backup recovery caches bodies without duplicating all archive metadata")
+	var cachedContent int64
+	require.NoError(t, db.Model(&PromptAuditImportedContent{}).Count(&cachedContent).Error)
+	assert.Positive(t, cachedContent)
+	restoredForExport, err := GetPromptAudit(output.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "imported", restoredForExport.ContentState)
+	assert.Equal(t, reply, string(restoredForExport.FullPrompt), "cached archive bodies remain available to a later export")
+	var archivedOutput PromptAudit
+	require.NoError(t, db.First(&archivedOutput, output.ID).Error)
+	require.NoError(t, UpdatePromptAuditDelivery(output.ID, "delivery_retried"))
+	var resumedBytes bytes.Buffer
+	resumed, err := WritePromptAuditArchive(db, &resumedBytes, second.SourceID, "2026-10-12", 3, false)
+	require.NoError(t, err)
+	assert.Positive(t, resumed.RecordCount)
+	assert.NotEmpty(t, resumedBytes.Bytes(), "a changed evicted event can be re-exported from cached content")
+	require.NoError(t, db.Model(&PromptAudit{}).Where("id = ?", output.ID).Updates(map[string]any{
+		"delivery_status": archivedOutput.DeliveryStatus,
+		"updated_at":      archivedOutput.UpdatedAt,
+		"archived_digest": archivedOutput.ArchivedDigest,
+	}).Error)
 	_, err = ImportPromptAuditArchive(db, bytes.NewReader(secondBytes), false)
 	require.NoError(t, err)
 	_, err = ImportPromptAuditArchive(db, bytes.NewReader(firstBytes), false)
