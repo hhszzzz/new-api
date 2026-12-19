@@ -49,12 +49,12 @@ import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import { PluginScopeSummary } from '@/features/task-plugins/components/plugin-scope-summary'
 import { RequestPluginDryRunDialog } from '@/features/task-plugins/components/request-plugin-dry-run-dialog'
 import { RequestPluginInstanceEditor } from '@/features/task-plugins/components/request-plugin-instance-editor'
+import { RequestPluginRunLine } from '@/features/task-plugins/components/request-plugin-summary'
 import { localizedPluginName } from '@/features/task-plugins/lib/plugin-name'
 import { pluginScopeNeedsReview } from '@/features/task-plugins/lib/plugin-scope'
 import {
   REQUEST_PLUGIN_INSTANCES_QUERY_KEY,
   REQUEST_PLUGIN_OPTIONS_QUERY_KEY,
-  REQUEST_PLUGIN_STAGE_LABELS,
   requestPluginCanDryRun,
 } from '@/features/task-plugins/lib/request-plugins'
 import type { RequestPluginInstance } from '@/features/task-plugins/types'
@@ -181,17 +181,6 @@ export function RequestPluginInstances() {
                 (item) => item.key === instance.plugin
               )
               const needsReview = pluginScopeNeedsReview(instance, plugin)
-              const hooks = [
-                ...(plugin?.transform_hooks ?? []),
-                ...(plugin?.native_hooks ?? []),
-              ]
-              const stageSummary = hooks.length
-                ? hooks
-                    .map((stage) =>
-                      t(REQUEST_PLUGIN_STAGE_LABELS[stage] ?? stage)
-                    )
-                    .join(' · ')
-                : '—'
               let scope = t('Channels only')
               if (instance.global) scope = t('All requests')
               else if (instance.groups.length) {
@@ -250,7 +239,7 @@ export function RequestPluginInstances() {
                     </div>
                   </TableCell>
                   <TableCell className='text-muted-foreground max-w-52 text-xs break-words whitespace-normal'>
-                    {stageSummary}
+                    {plugin ? <RequestPluginRunLine plugin={plugin} /> : '—'}
                   </TableCell>
                   <TableCell className='max-w-56 break-words whitespace-normal'>
                     {instance.plugin_scope ? (

@@ -193,6 +193,10 @@ const nativePolicyPlugins: TaskPluginOption[] = [
     provider: false,
     transform: true,
     native_hooks: ['candidate'],
+    native_settings: {
+      target: 'protocols',
+      description: { en: 'Protocol policy settings are shared' },
+    },
   },
   {
     key: 'client-policy',
@@ -202,6 +206,10 @@ const nativePolicyPlugins: TaskPluginOption[] = [
     provider: false,
     transform: true,
     native_hooks: ['candidate'],
+    native_settings: {
+      target: 'client-policy',
+      description: { en: 'Client policy settings are shared' },
+    },
   },
   {
     key: 'prompt-audit',
@@ -211,6 +219,10 @@ const nativePolicyPlugins: TaskPluginOption[] = [
     provider: false,
     transform: true,
     native_hooks: ['prompt_input', 'prompt_output', 'prompt_record'],
+    native_settings: {
+      target: 'prompt-audit',
+      description: { en: 'Prompt audit settings are shared' },
+    },
   },
   {
     key: 'prompt-wordlists',
@@ -220,6 +232,10 @@ const nativePolicyPlugins: TaskPluginOption[] = [
     provider: false,
     transform: true,
     native_hooks: ['prompt_input'],
+    native_settings: {
+      target: 'prompt-wordlists',
+      description: { en: 'Prompt wordlist settings are shared' },
+    },
   },
   {
     key: 'distribution-risk',
@@ -229,6 +245,10 @@ const nativePolicyPlugins: TaskPluginOption[] = [
     provider: false,
     transform: true,
     native_hooks: ['relay'],
+    native_settings: {
+      target: 'distribution-risk',
+      description: { en: 'Distribution risk settings are shared' },
+    },
   },
 ]
 
@@ -242,7 +262,10 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function openEditor(pluginName: string) {
+async function openEditor(
+  pluginName: string,
+  additionalPlugins: TaskPluginOption[] = []
+) {
   const user = userEvent.setup()
   const onSave = vi.fn<(instance: RequestPluginInstance) => void>()
   renderWithRouter(
@@ -256,6 +279,7 @@ async function openEditor(pluginName: string) {
           moderationPlugin,
           scopedPlugin,
           ...nativePolicyPlugins,
+          ...additionalPlugins,
         ]}
         instanceCounts={{}}
         groups={[]}
@@ -286,6 +310,7 @@ test.each([
   'native policy plugin %s links to its detailed settings',
   async (pluginName, settingsPath) => {
     const { dialog } = await openEditor(pluginName)
+    expect(within(dialog).getByText(/settings are shared/i)).toBeVisible()
     expect(
       within(dialog).getByRole('link', { name: 'Configure' })
     ).toHaveAttribute('href', settingsPath)
@@ -294,6 +319,37 @@ test.each([
     ).not.toBeInTheDocument()
   }
 )
+
+test('native policy settings remain visible beside instance config fields', async () => {
+  const plugin: TaskPluginOption = {
+    key: 'native-policy-with-config',
+    name: 'Native policy with config',
+    models: [],
+    task: false,
+    provider: false,
+    transform: true,
+    native_hooks: ['candidate'],
+    native_settings: {
+      target: 'client-policy',
+      description: { en: 'Shared policy settings stay in the host.' },
+    },
+    configSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', title: 'Instance reason' },
+      },
+    },
+  }
+  const { dialog } = await openEditor(plugin.name, [plugin])
+
+  expect(
+    within(dialog).getByText('Shared policy settings stay in the host.')
+  ).toBeVisible()
+  expect(
+    within(dialog).getByRole('link', { name: 'Configure' })
+  ).toHaveAttribute('href', '/system-settings/security/client-policy')
+  expect(within(dialog).getByLabelText('Instance reason')).toBeVisible()
+})
 
 async function chooseMode(
   user: ReturnType<typeof userEvent.setup>,

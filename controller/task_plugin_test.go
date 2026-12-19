@@ -636,10 +636,16 @@ func TestNativeRequestPluginsAppearAsRequestPluginsOnly(t *testing.T) {
 		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), result))
 	}
 	type nativeOption struct {
-		Key            string   `json:"key"`
-		Transform      bool     `json:"transform"`
-		TransformHooks []string `json:"transform_hooks"`
-		NativeHooks    []string `json:"native_hooks"`
+		Key            string                 `json:"key"`
+		Transform      bool                   `json:"transform"`
+		TransformHooks []string               `json:"transform_hooks"`
+		NativeHooks    []string               `json:"native_hooks"`
+		NameI18n       jsplugin.LocalizedText `json:"name_i18n"`
+		Description    jsplugin.LocalizedText `json:"description"`
+		NativeSettings struct {
+			Target      string                 `json:"target"`
+			Description jsplugin.LocalizedText `json:"description"`
+		} `json:"native_settings"`
 	}
 	var options struct {
 		Data []nativeOption `json:"data"`
@@ -663,6 +669,22 @@ func TestNativeRequestPluginsAppearAsRequestPluginsOnly(t *testing.T) {
 		assert.True(t, option.Transform)
 		assert.Empty(t, option.TransformHooks, "host hooks are not JavaScript stage hooks")
 		assert.Equal(t, hooks, option.NativeHooks)
+		assert.NotEmpty(t, option.NameI18n["zh-CN"])
+		assert.NotEmpty(t, option.NameI18n["zh-TW"])
+		assert.NotEqual(t, option.NameI18n["zh-CN"], option.NameI18n["zh-TW"])
+		assert.NotEmpty(t, option.Description["en"])
+		assert.NotEmpty(t, option.Description["zh-CN"])
+		assert.NotEmpty(t, option.Description["zh-TW"])
+		settings, hasSettings := plugins.NativeRequestPluginSettingsFor(key)
+		require.True(t, hasSettings)
+		assert.Equal(t, string(settings.Target), option.NativeSettings.Target)
+		for _, locale := range []string{"en", "zh-CN", "zh-TW", "fr", "ja", "ru", "vi"} {
+			assert.NotEmpty(t, option.NativeSettings.Description[locale], locale)
+		}
+		settings.Description["en"] = "mutated by caller"
+		unchanged, stillExists := plugins.NativeRequestPluginSettingsFor(key)
+		require.True(t, stillExists)
+		assert.NotEqual(t, "mutated by caller", unchanged.Description["en"], "settings metadata is returned as a detached value")
 	}
 	var pluginsList struct {
 		Data []struct {

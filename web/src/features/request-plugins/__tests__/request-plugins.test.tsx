@@ -130,6 +130,10 @@ const nativeRequestPlugins: TaskPluginOption[] = [
     provider: false,
     transform: true,
     native_hooks: ['candidate'],
+    native_settings: {
+      target: 'protocols',
+      description: { en: 'Protocol settings are shared' },
+    },
   },
   {
     key: 'client-policy',
@@ -140,6 +144,10 @@ const nativeRequestPlugins: TaskPluginOption[] = [
     provider: false,
     transform: true,
     native_hooks: ['candidate'],
+    native_settings: {
+      target: 'client-policy',
+      description: { en: 'Client policy settings are shared' },
+    },
   },
   {
     key: 'prompt-audit',
@@ -150,6 +158,10 @@ const nativeRequestPlugins: TaskPluginOption[] = [
     provider: false,
     transform: true,
     native_hooks: ['prompt_input', 'prompt_output', 'prompt_record'],
+    native_settings: {
+      target: 'prompt-audit',
+      description: { en: 'Prompt audit settings are shared' },
+    },
   },
   {
     key: 'prompt-wordlists',
@@ -160,6 +172,10 @@ const nativeRequestPlugins: TaskPluginOption[] = [
     provider: false,
     transform: true,
     native_hooks: ['prompt_input'],
+    native_settings: {
+      target: 'prompt-wordlists',
+      description: { en: 'Prompt wordlist settings are shared' },
+    },
   },
   {
     key: 'distribution-risk',
@@ -170,6 +186,10 @@ const nativeRequestPlugins: TaskPluginOption[] = [
     provider: false,
     transform: true,
     native_hooks: ['relay'],
+    native_settings: {
+      target: 'distribution-risk',
+      description: { en: 'Distribution risk settings are shared' },
+    },
   },
 ]
 
@@ -348,9 +368,7 @@ test('native request plugins are discoverable and show their hooks and settings 
   expect(
     await screen.findByRole('link', { name: 'Configure' })
   ).toHaveAttribute('href', '/prompt-audit/settings')
-  expect(
-    screen.getByText('This plugin uses host-managed policy settings.')
-  ).toBeVisible()
+  expect(screen.getByText('Prompt audit settings are shared')).toBeVisible()
   expect(screen.queryByRole('complementary', { name: 'Try it' })).toBeNull()
 })
 
@@ -376,6 +394,27 @@ test('disables dry run when only host-managed policies are enabled', async () =>
   expect(screen.getByRole('note')).toHaveTextContent(
     'Dry run uses enabled JavaScript request and reply hooks only. Host-managed policy hooks and final reports are not simulated.'
   )
+})
+
+test('marks native request policy instances as host-managed in the list', async () => {
+  instances = [
+    {
+      id: 'rp_native001',
+      name: 'Prompt audit',
+      plugin: 'prompt-audit',
+      enabled: true,
+      global: true,
+      groups: [],
+      models: [],
+      config: {},
+    },
+  ]
+  pluginOptions = nativeRequestPlugins
+  renderInstances()
+
+  const row = await screen.findByRole('row', { name: /Prompt audit/ })
+  expect(within(row).getByText('Host-managed policy')).toBeVisible()
+  expect(within(row).getByText('Prompt input inspection')).toBeVisible()
 })
 
 test('does not describe skipped hooks when every policy instance is disabled', async () => {

@@ -134,6 +134,8 @@ export type TaskPluginOption = {
   transform_hooks?: string[] | null
   /** Host lifecycle hooks used by built-in request policy plugins. */
   native_hooks?: string[] | null
+  /** Shared settings owned by the host for a built-in request policy. */
+  native_settings?: NativeRequestPluginSettings | null
   /** The models and channel types the plugin is made for, if it names them. */
   scope?: { models?: string[] | null; channelTypes?: number[] | null } | null
   configSchema?: RequestPluginConfigSchema
@@ -153,6 +155,16 @@ export type TaskPluginOption = {
   relayRoutes?: PluginRelayRoute[] | null
   /** A channel of the plugin can serve the Responses WebSocket. */
   responsesWebsocket?: boolean
+}
+
+export type NativeRequestPluginSettings = {
+  target:
+    | 'protocols'
+    | 'client-policy'
+    | 'prompt-audit'
+    | 'prompt-wordlists'
+    | 'distribution-risk'
+  description: LocalizedTextValue
 }
 
 /** A relay route of a plugin, as a channel switches it. */

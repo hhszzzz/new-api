@@ -1043,6 +1043,11 @@ func GetTaskPluginOptions(c *gin.Context) {
 				"relayRoutes":        relayRouteOptions(loaded.Meta),
 				"responsesWebsocket": loaded.Meta.ServesResponsesWebSocket(""),
 			}
+			if loaded.IsNative() {
+				if nativeSettings, exists := plugins.NativeRequestPluginSettingsFor(meta.Key); exists {
+					option["native_settings"] = nativeSettings
+				}
+			}
 			if len(loaded.Meta.KeyHint) > 0 {
 				option["keyHint"] = loaded.Meta.KeyHint
 			}

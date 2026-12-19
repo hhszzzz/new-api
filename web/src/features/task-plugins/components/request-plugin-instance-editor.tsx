@@ -458,6 +458,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
               <RequestPluginConfigForm
                 pluginKey={pluginKey}
                 schema={plugin.configSchema}
+                nativeSettings={plugin.native_settings}
                 draft={draft}
                 errors={parsed.errors}
                 showAllErrors={showAllErrors}
