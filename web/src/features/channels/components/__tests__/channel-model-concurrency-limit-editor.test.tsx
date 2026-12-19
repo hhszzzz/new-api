@@ -16,51 +16,95 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { useState } from 'react'
 import { expect, test, vi } from 'vitest'
 
-import type { ChannelModelConcurrencyLimit } from '../../types'
 import { ChannelModelConcurrencyLimitEditor } from '../channel-model-concurrency-limit-editor'
-
-function StatefulEditor() {
-  const [value, setValue] = useState<ChannelModelConcurrencyLimit[]>([
-    { model_name: 'gpt-4.1', concurrency_limit: 2 },
-  ])
-
-  return (
-    <ChannelModelConcurrencyLimitEditor value={value} onChange={setValue} />
-  )
-}
 
 test('adds a model-specific concurrency cap from the channel editor', async () => {
   const user = userEvent.setup()
   const onChange = vi.fn()
 
-  render(<ChannelModelConcurrencyLimitEditor value={[]} onChange={onChange} />)
+  render(
+    <ChannelModelConcurrencyLimitEditor
+      value={[]}
+      onChange={onChange}
+      availableModels={['gpt-4.1', 'claude-sonnet-4']}
+    />
+  )
 
-  await user.click(screen.getByRole('button', { name: 'Add model' }))
+  await user.click(screen.getByRole('combobox', { name: 'Add model' }))
+  await user.click(screen.getByRole('option', { name: 'gpt-4.1' }))
 
   expect(onChange).toHaveBeenCalledWith([
-    expect.objectContaining({ model_name: '', concurrency_limit: 1 }),
+    expect.objectContaining({ model_name: 'gpt-4.1', concurrency_limit: 1 }),
   ])
 })
 
-test('keeps the model name field focused while editing its value', async () => {
+test('limits model choices to those configured on the channel', async () => {
   const user = userEvent.setup()
+  const onChange = vi.fn()
 
-  render(<StatefulEditor />)
+  render(
+    <ChannelModelConcurrencyLimitEditor
+      value={[{ model_name: 'gpt-4.1', concurrency_limit: 2 }]}
+      onChange={onChange}
+      availableModels={['gpt-4.1', 'claude-sonnet-4']}
+    />
+  )
 
-  const modelName = screen.getByRole('textbox', { name: 'Model name' })
-  await user.clear(modelName)
-  await user.type(modelName, 'claude-sonnet-4')
+  await user.click(screen.getByRole('combobox', { name: 'Add model' }))
+  expect(
+    screen.queryByRole('option', { name: 'gpt-4.1' })
+  ).not.toBeInTheDocument()
+  await user.click(screen.getByRole('option', { name: 'claude-sonnet-4' }))
 
-  expect(modelName).toHaveValue('claude-sonnet-4')
-  expect(modelName).toHaveFocus()
+  expect(onChange).toHaveBeenCalledWith([
+    expect.objectContaining({ model_name: 'gpt-4.1', concurrency_limit: 2 }),
+    expect.objectContaining({
+      model_name: 'claude-sonnet-4',
+      concurrency_limit: 1,
+    }),
+  ])
 })
 
-test('keeps model field labels unique across editors and disables add at 500 limits', () => {
+test('updates the cap while keeping its selected model', () => {
+  const onChange = vi.fn()
+
+  render(
+    <ChannelModelConcurrencyLimitEditor
+      value={[{ model_name: 'gpt-4.1', concurrency_limit: 2 }]}
+      onChange={onChange}
+      availableModels={['gpt-4.1']}
+    />
+  )
+
+  fireEvent.change(
+    screen.getByRole('spinbutton', { name: 'Concurrent requests' }),
+    {
+      target: { value: '5' },
+    }
+  )
+
+  expect(onChange).toHaveBeenCalledWith([
+    { model_name: 'gpt-4.1', concurrency_limit: 5 },
+  ])
+})
+
+test('disables adding model limits when the channel has no unconfigured models', () => {
+  render(
+    <ChannelModelConcurrencyLimitEditor
+      value={[]}
+      onChange={vi.fn()}
+      availableModels={[]}
+    />
+  )
+
+  expect(screen.getByRole('combobox', { name: 'Add model' })).toBeDisabled()
+})
+
+test('keeps concurrency inputs uniquely labeled and disables adding at 500 limits', () => {
   const onChange = vi.fn()
   const configuredLimits = Array.from({ length: 500 }, (_, index) => ({
     model_name: `model-${index}`,
@@ -72,19 +116,22 @@ test('keeps model field labels unique across editors and disables add at 500 lim
       <ChannelModelConcurrencyLimitEditor
         value={[{ model_name: 'gpt-4.1', concurrency_limit: 1 }]}
         onChange={onChange}
+        availableModels={['gpt-4.1']}
       />
       <ChannelModelConcurrencyLimitEditor
         value={configuredLimits}
         onChange={onChange}
+        availableModels={configuredLimits.map((limit) => limit.model_name)}
       />
     </>
   )
 
-  const modelNameFields = container.querySelectorAll('input[id$="-model-name"]')
-  const ids = [...modelNameFields].map((field) => field.id)
-  expect(new Set(ids).size).toBe(501)
-  const addButtons = [...container.querySelectorAll('button')].filter(
-    (button) => button.textContent?.includes('Add model')
+  const concurrencyInputs = container.querySelectorAll(
+    'input[id$="-concurrency-limit"]'
   )
-  expect(addButtons[1]).toBeDisabled()
+  const ids = [...concurrencyInputs].map((field) => field.id)
+  expect(new Set(ids).size).toBe(501)
+  const addControls = screen.getAllByRole('combobox', { name: 'Add model' })
+  expect(addControls).toHaveLength(2)
+  expect(addControls[1]).toBeDisabled()
 })

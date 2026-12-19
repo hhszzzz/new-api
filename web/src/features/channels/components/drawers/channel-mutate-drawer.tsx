@@ -5943,6 +5943,7 @@ export function ChannelMutateDrawer({
                       <ChannelModelConcurrencyLimitEditor
                         value={field.value ?? []}
                         onChange={field.onChange}
+                        availableModels={currentModelsArray}
                       />
                     </FormControl>
                     <FormMessage />

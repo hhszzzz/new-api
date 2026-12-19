@@ -23,12 +23,20 @@ import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 
 import type { ChannelModelConcurrencyLimit } from '../types'
 
 interface ChannelModelConcurrencyLimitEditorProps {
   value: EditableModelConcurrencyLimit[]
   onChange: (value: ChannelModelConcurrencyLimit[]) => void
+  availableModels: string[]
   disabled?: boolean
 }
 
@@ -43,21 +51,17 @@ export function ChannelModelConcurrencyLimitEditor(
   const disabled = props.disabled === true
   const rowIdPrefix = useId()
   const [nextRowId, setNextRowId] = useState(0)
-
-  const updateLimit = (
-    index: number,
-    field: keyof ChannelModelConcurrencyLimit,
-    value: string
-  ) => {
-    props.onChange(
-      props.value.map((limit, limitIndex) => {
-        if (limitIndex !== index) return limit
-        return field === 'model_name'
-          ? { ...limit, model_name: value }
-          : { ...limit, concurrency_limit: value === '' ? 1 : Number(value) }
-      })
-    )
-  }
+  const modelOptions = [
+    ...new Set(
+      props.availableModels.map((modelName) => modelName.trim()).filter(Boolean)
+    ),
+  ]
+  const selectedModelNames = new Set(
+    props.value.map((limit) => limit.model_name).filter(Boolean)
+  )
+  const selectableModels = modelOptions.filter(
+    (modelName) => !selectedModelNames.has(modelName)
+  )
 
   return (
     <div className='space-y-3'>
@@ -72,14 +76,18 @@ export function ChannelModelConcurrencyLimitEditor(
             {t('Up to 500 model concurrency limits can be configured.')}
           </p>
         </div>
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          disabled={disabled || props.value.length >= 500}
-          onClick={() => {
+        <Select
+          items={selectableModels.map((modelName) => ({
+            value: modelName,
+            label: modelName,
+          }))}
+          value={null}
+          onValueChange={(modelName) => {
+            if (modelName === null || disabled || props.value.length >= 500) {
+              return
+            }
             const newLimit: EditableModelConcurrencyLimit = {
-              model_name: '',
+              model_name: modelName,
               concurrency_limit: 1,
               rowId: `${rowIdPrefix}-${nextRowId}`,
             }
@@ -87,9 +95,27 @@ export function ChannelModelConcurrencyLimitEditor(
             props.onChange([...props.value, newLimit])
           }}
         >
-          <Plus className='mr-1 size-4' />
-          {t('Add model')}
-        </Button>
+          <SelectTrigger
+            aria-label={t('Add model')}
+            className='w-fit'
+            disabled={
+              disabled ||
+              selectableModels.length === 0 ||
+              props.value.length >= 500
+            }
+            size='sm'
+          >
+            <Plus data-icon='inline-start' className='size-4' />
+            <SelectValue placeholder={t('Add model')} />
+          </SelectTrigger>
+          <SelectContent alignItemWithTrigger={false}>
+            {selectableModels.map((modelName) => (
+              <SelectItem key={modelName} value={modelName}>
+                {modelName}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </div>
 
       {props.value.length === 0 ? (
@@ -106,18 +132,19 @@ export function ChannelModelConcurrencyLimitEditor(
                 key={rowId}
                 className='flex flex-wrap items-end gap-2 rounded-lg border p-3'
               >
-                <div className='min-w-40 flex-1'>
-                  <Label htmlFor={`${rowId}-model-name`} className='text-xs'>
+                <div className='min-w-40 flex-1 space-y-1'>
+                  <p className='text-muted-foreground text-xs font-medium'>
                     {t('Model name')}
-                  </Label>
-                  <Input
-                    id={`${rowId}-model-name`}
-                    value={limit.model_name}
-                    disabled={disabled}
-                    onChange={(event) =>
-                      updateLimit(index, 'model_name', event.target.value)
-                    }
-                  />
+                  </p>
+                  <div className='border-input bg-muted/30 flex h-8 items-center rounded-lg border px-2.5 text-sm'>
+                    {limit.model_name || '—'}
+                    {limit.model_name &&
+                      !modelOptions.includes(limit.model_name) && (
+                        <span className='text-muted-foreground ml-2 text-xs'>
+                          {t('Not available')}
+                        </span>
+                      )}
+                  </div>
                 </div>
                 <div className='w-32'>
                   <Label
@@ -134,13 +161,19 @@ export function ChannelModelConcurrencyLimitEditor(
                     step={1}
                     value={limit.concurrency_limit}
                     disabled={disabled}
-                    onChange={(event) =>
-                      updateLimit(
-                        index,
-                        'concurrency_limit',
-                        event.target.value
+                    onChange={(event) => {
+                      const value =
+                        event.target.value === ''
+                          ? 1
+                          : Number(event.target.value)
+                      props.onChange(
+                        props.value.map((item, limitIndex) =>
+                          limitIndex === index
+                            ? { ...item, concurrency_limit: value }
+                            : item
+                        )
                       )
-                    }
+                    }}
                   />
                 </div>
                 <Button
