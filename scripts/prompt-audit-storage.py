@@ -619,12 +619,16 @@ def import_jobs(config):
 
 
 def disk_alert_decision(state, usage, now):
-    if usage < 90:
+    # Warn at 80% because the scheduled backup requires substantial staging
+    # headroom. Raise a second alert at 92% if the disk keeps filling.
+    if usage < 80:
         state["armed"] = True
-    if usage >= 95 and (state.get("armed", True) or now-state.get("last_alert", 0) >= 86400):
-        state["armed"], state["last_alert"] = False, now
-        return True
-    return False
+        state["tier"] = 0
+    tier = 2 if usage >= 92 else 1 if usage >= 80 else 0
+    if tier > state.get("tier", 0) or (tier and now-state.get("last_alert", 0) >= 86400):
+        state["armed"], state["tier"], state["last_alert"] = False, tier, now
+        return tier
+    return 0
 
 
 def disk_check(config):
@@ -644,8 +648,11 @@ def disk_check(config):
         detail = f"正文逻辑占用 {body/(1<<30):.2f} GiB；近期增长约 {growth/(1<<30):.2f} GiB/天；待归档 {stats['archive_backlog']} 条"
     except (RuntimeError, KeyError, ValueError, subprocess.SubprocessError):
         pass
-    if disk_alert_decision(state, usage, now):
-        notify(config, "warn", f"New-API 磁盘使用率 {usage}%：剩余 {available/(1<<30):.2f} GiB；{detail}")
+    tier = disk_alert_decision(state, usage, now)
+    if tier == 2:
+        notify(config, "fail", f"New-API 磁盘使用率 {usage}%（严重）：剩余 {available/(1<<30):.2f} GiB；{detail}")
+    elif tier == 1:
+        notify(config, "warn", f"New-API 磁盘使用率 {usage}%（备份余量即将不足）：剩余 {available/(1<<30):.2f} GiB；{detail}")
     write_json(state_path, state)
 
 

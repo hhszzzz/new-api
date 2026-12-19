@@ -193,21 +193,25 @@ class PromptAuditHostContracts(unittest.TestCase):
 
     def test_alert_threshold_daily_limit_and_recovery(self):
         state = {}
-        cases = [(94, 100, False), (95, 200, True), (99, 86400, False),
-                 (95, 86600, True), (90, 86700, False), (89, 86800, False),
-                 (95, 86900, True)]
+        cases = [(79, 100, 0), (80, 200, 1), (89, 300, 0), (92, 400, 2),
+                 (95, 40399, 0), (95, 86801, 2), (79, 86802, 0), (80, 86803, 1)]
         for usage, now, expected in cases:
             with self.subTest(usage=usage, now=now):
                 self.assertEqual(storage.disk_alert_decision(state, usage, now), expected)
 
     def test_statistics_failure_still_sends_df_alert(self):
-        with tempfile.TemporaryDirectory() as directory:
-            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
-            with patch.object(storage, "run", return_value=b"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 1000 950 50 95% /\n"), patch.object(storage, "cli", side_effect=RuntimeError("offline")), patch.object(storage, "notify") as notify:
-                storage.disk_check(config)
-            self.assertEqual(notify.call_count, 1)
-            self.assertIn("95%", notify.call_args.args[2])
-            self.assertIn("正文统计暂不可用", notify.call_args.args[2])
+        for usage, level in ((81, "warn"), (95, "fail")):
+            with self.subTest(usage=usage), tempfile.TemporaryDirectory() as directory:
+                config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+                report = f"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 1000 950 50 {usage}% /"
+                with patch.object(storage, "run", return_value=report.encode()), \
+                        patch.object(storage, "cli", side_effect=RuntimeError("offline")), \
+                        patch.object(storage, "notify") as notify:
+                    storage.disk_check(config)
+                notify.assert_called_once()
+                self.assertEqual(notify.call_args.args[1], level)
+                self.assertIn(f"{usage}%", notify.call_args.args[2])
+                self.assertIn("正文统计暂不可用", notify.call_args.args[2])
 
     def test_upload_download_checksum_failure_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
