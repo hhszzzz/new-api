@@ -150,6 +150,8 @@ export const meta = {
 
 const TEXT_PART_TYPES = ["text", "input_text", "output_text"];
 const MEDIA_PLACEHOLDER = /^\[media:\d+\]$/;
+const MAX_REPLY_HOLD = 8192;
+const MAX_REPLY_MATCH_LENGTH = MAX_REPLY_HOLD;
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -164,6 +166,20 @@ function pushText(texts, value) {
 function pushJSON(texts, value) {
   if (typeof value === "string") pushText(texts, value);
   else if (value !== undefined && value !== null) pushText(texts, JSON.stringify(value));
+}
+
+function pushJSONValues(texts, value) {
+  if (typeof value === "string") {
+    pushText(texts, value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) pushJSONValues(texts, item);
+    return;
+  }
+  if (isObject(value)) {
+    for (const item of Object.values(value)) pushJSONValues(texts, item);
+  }
 }
 
 // Message content: a string, or parts in the OpenAI, Responses, Claude or
@@ -303,6 +319,7 @@ function collectTexts(body, format) {
     }
   }
   pushText(texts, body.query);
+  if (isObject(body.commands)) pushJSONValues(texts, body.commands.search_query);
   if (Array.isArray(body.documents)) {
     for (const document of body.documents) pushJSON(texts, document);
   }
@@ -310,6 +327,7 @@ function collectTexts(body, format) {
   if (isObject(body.input)) {
     collectContent(texts, body.input.prompt);
     pushText(texts, body.input.negative_prompt);
+    pushText(texts, body.input.negativePrompt);
     if (Array.isArray(body.input.messages)) {
       for (const message of body.input.messages) {
         if (isObject(message)) collectContent(texts, message.content);
@@ -334,6 +352,8 @@ function compileRule(rule, id) {
       id: id,
       keyword: caseSensitive ? rule.pattern : rule.pattern.toLowerCase(),
       caseSensitive: caseSensitive,
+      replyWindow: rule.pattern.length,
+      replyWindowFinite: true,
     };
   }
   let source = rule.pattern;
@@ -343,10 +363,144 @@ function compileRule(rule, id) {
     insensitive = true;
   }
   try {
-    return { id: id, regex: new RegExp(source, insensitive ? "i" : "") };
+    return {
+      id: id,
+      regex: new RegExp(source, insensitive ? "i" : ""),
+      ...regexReplyWindow(source),
+    };
   } catch {
     throw new Error('Rule "' + id + '" has an invalid regular expression');
   }
+}
+
+// regexReplyWindow bounds the input window needed by a regular expression.
+// Assertions count toward the window because a match can depend on text before
+// or after its matched span. Unbounded repetition, backreferences, negative
+// lookaheads and whole-stream anchors are not safe in a rolling stream window.
+function regexReplyWindow(pattern) {
+  const overflow = MAX_REPLY_MATCH_LENGTH + 1;
+  let index = 0;
+  let finite = true;
+
+  function unbounded() {
+    finite = false;
+    return overflow;
+  }
+
+  function add(left, right) {
+    return Math.min(overflow, left + right);
+  }
+
+  function multiply(width, count) {
+    if (width === 0 || count === 0) return 0;
+    if (width > overflow / count) return overflow;
+    return Math.min(overflow, width * count);
+  }
+
+  function characterClassWidth() {
+    while (index < pattern.length) {
+      const character = pattern[index++];
+      if (character === "\\") {
+        if (index < pattern.length) index++;
+      } else if (character === "]") {
+        return 1;
+      }
+    }
+    return overflow;
+  }
+
+  function atomWidth() {
+    const character = pattern[index++];
+    if (character === "[") return characterClassWidth();
+    if (character === "\\") {
+      if (index >= pattern.length) return unbounded();
+      const escaped = pattern[index++];
+      if (/[1-9]/.test(escaped) || escaped === "k") return unbounded();
+      if (escaped === "x") index += 2;
+      else if (escaped === "u") {
+        if (pattern[index] === "{") return unbounded();
+        index += 4;
+      } else if (escaped === "c") index++;
+      // Word boundaries consume no text, but need neighboring text to be
+      // present in the window for a decision at a chunk boundary.
+      return 1;
+    }
+    // Whole-stream anchors cannot be applied to a bounded rolling window.
+    if (character === "^" || character === "$") return unbounded();
+    if (character !== "(") return 1;
+
+    if (pattern[index] === "?") {
+      index++;
+      const groupType = pattern[index];
+      if (groupType === ":" || groupType === "=") {
+        index++;
+      } else if (groupType === "!") {
+        index++;
+        expressionWidth(true);
+        if (pattern[index] === ")") index++;
+        return unbounded();
+      } else if (groupType === "<") {
+        if (pattern[index + 1] === "=" || pattern[index + 1] === "!") {
+          index += 2;
+        } else {
+          const end = pattern.indexOf(">", index + 1);
+          if (end < 0) return unbounded();
+          index = end + 1;
+        }
+      } else {
+        return unbounded();
+      }
+    }
+
+    const width = expressionWidth(true);
+    if (pattern[index] !== ")") return unbounded();
+    index++;
+    return width;
+  }
+
+  function quantifiedWidth(width) {
+    const character = pattern[index];
+    if (character === "*" || character === "+") return unbounded();
+    if (character === "?") {
+      index++;
+      return width;
+    }
+    if (character !== "{") return width;
+
+    const end = pattern.indexOf("}", index + 1);
+    if (end < 0) return width;
+    const quantifier = pattern.slice(index + 1, end);
+    const bounds = /^(\d+)(?:,(\d*)?)?$/.exec(quantifier);
+    if (!bounds) return width;
+    if (quantifier.includes(",") && bounds[2] === "") return unbounded();
+
+    const maximum = Number(quantifier.includes(",") ? bounds[2] : bounds[1]);
+    if (!Number.isSafeInteger(maximum)) return unbounded();
+    index = end + 1;
+    if (pattern[index] === "?") index++;
+    return multiply(width, maximum);
+  }
+
+  function expressionWidth(stopAtGroup) {
+    let branch = 0;
+    let longest = 0;
+    while (index < pattern.length) {
+      const character = pattern[index];
+      if (character === ")" && stopAtGroup) break;
+      if (character === "|") {
+        longest = Math.max(longest, branch);
+        branch = 0;
+        index++;
+        continue;
+      }
+      const width = quantifiedWidth(atomWidth());
+      branch = add(branch, width);
+    }
+    return Math.max(longest, branch);
+  }
+
+  const width = expressionWidth(false);
+  return { replyWindow: index === pattern.length ? width : unbounded(), replyWindowFinite: finite };
 }
 
 // A rule without an id is named by its position in the list: rule-1, rule-2.
@@ -358,6 +512,25 @@ function compileRules(config) {
     if (isObject(rule) && rule.pattern) compiled.push(compileRule(rule, rule.id || "rule-" + (i + 1)));
   }
   return compiled;
+}
+
+function replyHold(config, rules) {
+  if (config.replies !== true) return 0;
+  const keywordLength = hasKeywords(config) ? config.keywords.longest : 0;
+  let hold = Math.max(0, keywordLength - 1);
+  let longestRegexWindow = 0;
+  for (const rule of rules) {
+    if (!rule.replyWindowFinite) {
+      throw new Error("Reply rules must use a bounded, stream-safe regular expression");
+    }
+    if (rule.regex) longestRegexWindow = Math.max(longestRegexWindow, rule.replyWindow || 0);
+    else hold = Math.max(hold, rule.keyword.length - 1);
+  }
+  if (keywordLength > MAX_REPLY_HOLD + 1 || longestRegexWindow > MAX_REPLY_HOLD) {
+    throw new Error("Reply rules must fit within an 8192-character stream window");
+  }
+  hold = Math.max(hold, longestRegexWindow);
+  return Math.min(MAX_REPLY_HOLD, hold);
 }
 
 function matches(rule, text, lowered) {
@@ -393,9 +566,34 @@ function firstMatch(config, rules, texts) {
   return "";
 }
 
+// A regex result at the end of a streamed chunk may be temporary, such as an
+// end anchor or a negative lookahead. Wait until the complete bounded input
+// window is available before acting on that match.
+function firstReplyMatch(config, rules, text, final) {
+  const lowered = text.toLowerCase();
+  for (const rule of rules) {
+    if (!rule.regex) {
+      if (matches(rule, text, lowered)) return rule.id;
+      continue;
+    }
+    const regex = new RegExp(rule.regex.source, rule.regex.flags + "g");
+    for (const match of text.matchAll(regex)) {
+      if (!final && match.index + match[0].length >= text.length) continue;
+      return rule.id;
+    }
+  }
+  if (hasKeywords(config)) {
+    const found = utils.keywords("keywords", text, {
+      caseSensitive: config.keywordsCaseSensitive === true,
+    });
+    if (found.length > 0) return "keywords";
+  }
+  return "";
+}
+
 // The text of the request's documents: text, PDF and DOCX files, as far as
-// the host reads them. Images, and files the request only names by id or
-// URL, are not read.
+// the host reads them. Images are not read. A document named only by id or URL
+// is incomplete and is rejected when any request rule is active.
 function attachmentTexts() {
   const texts = [];
   for (const attachment of utils.attachments()) {
@@ -410,8 +608,8 @@ function attachmentTexts() {
   return { texts: texts, incomplete: false };
 }
 
-// check reads the attachments only when the text passed, and only when
-// asked: at ingress.
+// check reads the attachments only when the JSON text passed. Ingress and
+// egress both inspect them because an outbound hook may rewrite a document.
 function check(ctx, req, attachments) {
   const config = ctx.config || {};
   const rules = compileRules(config);
@@ -438,7 +636,8 @@ function check(ctx, req, attachments) {
 // Runs when an instance is saved, so a rule that cannot compile is refused
 // there instead of failing every request.
 export function validateConfig(config) {
-  compileRules(config || {});
+  const normalized = config || {};
+  replyHold(normalized, compileRules(normalized));
 }
 
 export function ingress(ctx, req) {
@@ -446,25 +645,13 @@ export function ingress(ctx, req) {
 }
 
 // The final body may carry text added after ingress, such as a channel's
-// parameter override. Attachments are as ingress read them.
+// parameter override. Attachments are read from that final body as well.
 export function egress(ctx, req) {
-  return check(ctx, req, false);
-}
-
-// A regular expression can match text of any length; a stream holds back
-// this much text for it.
-const REGEX_HOLD = 256;
-
-// A stream holds back enough text for the longest keyword to be found when
-// it is split across two chunks.
-function replyHold(config, rules) {
-  let hold = hasKeywords(config) ? config.keywords.longest - 1 : 0;
-  for (const rule of rules) hold = Math.max(hold, rule.regex ? REGEX_HOLD : rule.keyword.length - 1);
-  return hold;
+  return check(ctx, req, true);
 }
 
 // With replies checked, a reply that matches a rule or the keyword list is
-// stopped.
+// stopped after the complete bounded input window has arrived.
 export function reply(ctx, res) {
   const config = ctx.config || {};
   if (config.replies !== true) return { action: "pass" };
@@ -472,7 +659,7 @@ export function reply(ctx, res) {
   if (rules.length === 0 && !hasKeywords(config)) return { action: "pass" };
   for (const output of res.outputs) {
     if (output.text === "") continue;
-    const ruleId = firstMatch(config, rules, [output.text]);
+    const ruleId = firstReplyMatch(config, rules, output.text, output.final);
     if (ruleId === "") continue;
     const result = {
       action: "stop",

@@ -1,10 +1,13 @@
 package plugins_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -26,6 +29,10 @@ import (
 // does when an instance is saved, and runs one stage hook of a built-in
 // request processing plugin.
 func runRequestPlugin(t *testing.T, key, stage, config string, req jsplugin.TransformRequest) jsplugin.TransformResult {
+	return runRequestPluginWithMedia(t, key, stage, config, req, nil)
+}
+
+func runRequestPluginWithMedia(t *testing.T, key, stage, config string, req jsplugin.TransformRequest, media jsplugin.MediaSource) jsplugin.TransformResult {
 	t.Helper()
 	plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
 	require.True(t, found, key)
@@ -40,9 +47,51 @@ func runRequestPlugin(t *testing.T, key, stage, config string, req jsplugin.Tran
 		Group:         "default",
 		Instance:      jsplugin.TransformInstance{ID: "rp_test0001", Name: "test"},
 		Config:        validated,
+		Media:         media,
 	}, req)
 	require.NoError(t, err)
 	return result
+}
+
+type requestPluginTestMedia struct {
+	attachment  jsplugin.Attachment
+	text        jsplugin.MediaText
+	attachments []jsplugin.Attachment
+	texts       map[string]jsplugin.MediaText
+}
+
+func (media requestPluginTestMedia) Attachments() []jsplugin.Attachment {
+	if media.attachments != nil {
+		return media.attachments
+	}
+	return []jsplugin.Attachment{media.attachment}
+}
+
+func (media requestPluginTestMedia) Media(ref string) (jsplugin.MediaInfo, bool) {
+	if media.attachments != nil {
+		for _, attachment := range media.attachments {
+			if ref == attachment.Ref {
+				return jsplugin.MediaInfo{Kind: attachment.Kind, Mime: attachment.Mime, Rewritable: attachment.Rewritable}, true
+			}
+		}
+		return jsplugin.MediaInfo{}, false
+	}
+	if ref != media.attachment.Ref {
+		return jsplugin.MediaInfo{}, false
+	}
+	return jsplugin.MediaInfo{Kind: media.attachment.Kind, Mime: media.attachment.Mime, Rewritable: media.attachment.Rewritable}, true
+}
+
+func (media requestPluginTestMedia) MediaText(_ context.Context, ref string, _ int) (jsplugin.MediaText, bool) {
+	if media.texts != nil {
+		text, exists := media.texts[ref]
+		return text, exists
+	}
+	return media.text, ref == media.attachment.Ref
+}
+
+func (requestPluginTestMedia) FetchBody(body string) (io.Reader, int64, error) {
+	return bytes.NewBufferString(body), int64(len(body)), nil
 }
 
 // applyEffects applies a result's effects to body and headers through the
@@ -118,6 +167,18 @@ func TestRequestFilterPlugin(t *testing.T) {
 		]}`))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `Rule "r2" has an invalid regular expression`)
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"type":"regex","pattern":"a+b"}]}`))
+		require.ErrorContains(t, err, "stream-safe regular expression")
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"type":"regex","pattern":"secret(?!x)"}]}`))
+		require.ErrorContains(t, err, "stream-safe regular expression")
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"keywords":"` + strings.Repeat("x", 8194) + `"}`))
+		require.ErrorContains(t, err, "8192-character stream window")
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"type":"regex","pattern":"a{300}b"}]}`))
+		require.NoError(t, err)
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"type":"regex","pattern":"(?:ab|c){4000}"}]}`))
+		require.NoError(t, err, "bounded quantifiers use the pattern's maximum match window")
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"type":"regex","pattern":"secret$"}]}`))
+		require.ErrorContains(t, err, "stream-safe regular expression")
 	})
 
 	t.Run("without a message the host's default applies", func(t *testing.T) {
@@ -261,8 +322,99 @@ func TestRequestRedactPlugin(t *testing.T) {
 		}`, patched)
 	})
 
-		t.Run("redacts text in tool arguments and results", func(t *testing.T) {
-			body := `{
+	t.Run("redacts rerank and search request fields", func(t *testing.T) {
+		body := `{
+				"query": "queryer@example.com",
+				"documents": ["doc@example.com", {"text": "nested@example.com"}],
+				"ori_question": "question@example.com",
+				"url": "https://example.com/?contact=url@example.com",
+			"commands": {"search_query": [{"q": "search@example.com", "recency": 1}]},
+				"prompt": {"text": "prompt@example.com"},
+				"metadata": {"contact": "metadata@example.com"},
+				"tools": [{"function": {"description": "tool@example.com"}}]
+			}`
+		result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: 9}}, result.Findings)
+		patched, _ := applyEffects(t, body, result)
+		assert.JSONEq(t, `{
+				"query": "[REDACTED]",
+				"documents": ["[REDACTED]", {"text": "[REDACTED]"}],
+				"ori_question": "[REDACTED]",
+				"url": "https://example.com/?contact=[REDACTED]",
+				"commands": {"search_query": [{"q": "[REDACTED]", "recency": 1}]},
+				"prompt": {"text": "[REDACTED]"},
+				"metadata": {"contact": "[REDACTED]"},
+				"tools": [{"function": {"description": "[REDACTED]"}}]
+			}`, patched)
+	})
+
+	t.Run("redacts task negativePrompt alias", func(t *testing.T) {
+		body := `{"input":{"negativePrompt":"negative@example.com"}}`
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: 1}}, result.Findings)
+		patched, _ := applyEffects(t, body, result)
+		assert.JSONEq(t, `{"input":{"negativePrompt":"[REDACTED]"}}`, patched)
+
+		filter := `{"rules":[{"pattern":"deny this phrase"}]}`
+		result = runRequestPlugin(t, "request-filter", "ingress", filter, jsplugin.TransformRequest{Body: json.RawMessage(`{"input":{"negativePrompt":"Deny this phrase"}}`)})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "rule-1", result.RuleID)
+
+		result = runRequestPlugin(t, "request-filter", "ingress", `{"rules":[{"pattern":"blocked search"}]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(`{"commands":{"search_query":[{"q":"blocked search","recency":1}]}}`)})
+		assert.Equal(t, "reject", result.Action, "Alpha Search queries are checked before relay")
+	})
+
+	t.Run("folds many redactions with escaped and prototype-sensitive keys", func(t *testing.T) {
+		metadata := make(map[string]any, 514)
+		for index := range 513 {
+			metadata[fmt.Sprintf("contact/%03d~", index)] = "person@example.com"
+		}
+		metadata["__proto__"] = "prototype@example.com"
+		bodyBytes, err := common.Marshal(map[string]any{"metadata": metadata})
+		require.NoError(t, err)
+		body := string(bodyBytes)
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(bodyBytes)})
+		require.Equal(t, "continue", result.Action)
+		patched, _ := applyEffects(t, body, result)
+		var values map[string]map[string]string
+		require.NoError(t, common.Unmarshal([]byte(patched), &values))
+		require.Len(t, values["metadata"], 514)
+		for key, value := range values["metadata"] {
+			assert.Equal(t, "[REDACTED]", value, key)
+		}
+
+		items := make([]any, 514)
+		mediaRef := "[media:0:0123456789abcdef0123456789abcdef]"
+		for index := range items {
+			items[index] = map[string]any{"contact": "person@example.com"}
+		}
+		items[256] = mediaRef
+		bodyWithMedia, err := common.Marshal(map[string]any{"metadata": map[string]any{"items": items}})
+		require.NoError(t, err)
+		media := requestPluginTestMedia{attachment: jsplugin.Attachment{Ref: mediaRef, Kind: "image", Mime: "image/png"}}
+		result = runRequestPluginWithMedia(t, "request-redact", "ingress", `{"categories":["email"]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(bodyWithMedia)}, media)
+		require.Equal(t, "continue", result.Action)
+		patched, _ = applyEffects(t, string(bodyWithMedia), result)
+		var mediaValues struct {
+			Metadata struct {
+				Items []any `json:"items"`
+			} `json:"metadata"`
+		}
+		require.NoError(t, common.Unmarshal([]byte(patched), &mediaValues))
+		require.Len(t, mediaValues.Metadata.Items, len(items))
+		assert.Equal(t, mediaRef, mediaValues.Metadata.Items[256], "folding preserves the opaque attachment reference")
+		for index, item := range mediaValues.Metadata.Items {
+			if index == 256 {
+				continue
+			}
+			assert.Equal(t, map[string]any{"contact": "[REDACTED]"}, item, index)
+		}
+	})
+
+	t.Run("redacts text in tool arguments and results", func(t *testing.T) {
+		body := `{
 				"model": "gpt-test",
 				"messages": [{
 					"content": [{"type": "tool_use", "input": {"email": "a@example.com"}}],
@@ -278,10 +430,10 @@ func TestRequestRedactPlugin(t *testing.T) {
 					{"functionResponse": {"response": {"email": "e@example.com"}}}
 				]}]
 			}`
-			result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
-			assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: 7}}, result.Findings)
-			patched, _ := applyEffects(t, body, result)
-			assert.JSONEq(t, `{
+		result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: 7}}, result.Findings)
+		patched, _ := applyEffects(t, body, result)
+		assert.JSONEq(t, `{
 				"model": "gpt-test",
 				"messages": [{
 					"content": [{"type": "tool_use", "input": {"email": "[REDACTED]"}}],
@@ -297,18 +449,18 @@ func TestRequestRedactPlugin(t *testing.T) {
 					{"functionResponse": {"response": {"email": "[REDACTED]"}}}
 				]}]
 			}`, patched)
-		})
+	})
 
-		t.Run("keeps JSON tool arguments valid with quoted replacements", func(t *testing.T) {
-			body := `{"input": [{"type": "function_call", "arguments": "{\"email\":\"f@example.com\"}"}]}`
-			result := runRequestPlugin(t, "request-redact", "ingress", `{"categories": ["email"], "replacement": "\"hidden\""}`,
-				jsplugin.TransformRequest{Body: json.RawMessage(body)})
-			patched, _ := applyEffects(t, body, result)
-			arguments := gjson.Get(patched, "input.0.arguments").Str
-			var values map[string]string
-			require.NoError(t, common.Unmarshal([]byte(arguments), &values))
-			assert.Equal(t, `"hidden"`, values["email"])
-		})
+	t.Run("keeps JSON tool arguments valid with quoted replacements", func(t *testing.T) {
+		body := `{"input": [{"type": "function_call", "arguments": "{\"email\":\"f@example.com\"}"}]}`
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories": ["email"], "replacement": "\"hidden\""}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		patched, _ := applyEffects(t, body, result)
+		arguments := gjson.Get(patched, "input.0.arguments").Str
+		var values map[string]string
+		require.NoError(t, common.Unmarshal([]byte(arguments), &values))
+		assert.Equal(t, `"hidden"`, values["email"])
+	})
 
 	t.Run("saving compiles every custom rule", func(t *testing.T) {
 		plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
@@ -318,6 +470,16 @@ func TestRequestRedactPlugin(t *testing.T) {
 		_, err = plugin.ValidateConfig(json.RawMessage(`{"rules": [{"id": "employee", "pattern": "EMP-\\d{6}"}, {"id": "r3", "pattern": "[unclosed"}]}`))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `Rule "r3" has an invalid regular expression`)
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"pattern":"a+b"}]}`))
+		require.ErrorContains(t, err, "stream-safe regular expression")
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"pattern":"a{300}b"}]}`))
+		require.NoError(t, err)
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"pattern":"EMP-\\d{6}"}]}`))
+		require.NoError(t, err)
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"pattern":"(?:ab|c){4000}"}]}`))
+		require.NoError(t, err, "bounded quantifiers use the pattern's maximum match window")
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"pattern":"a{8193}"}]}`))
+		require.ErrorContains(t, err, "8192-character stream window")
 	})
 
 	t.Run("a custom rule without an id is named by its position", func(t *testing.T) {
@@ -644,12 +806,51 @@ func TestRequestRedactReply(t *testing.T) {
 		categories = append(categories, mask.Category)
 	}
 	assert.ElementsMatch(t, []string{"email", "phone", "api_key"}, categories)
+	result = runReplyHook(t, "request-redact", `{"replies": true}`, true, false, text)
+	assert.Equal(t, 1024, result.Hold, "credential detection holds only the bounded stream window")
 
 	// A stream holds back enough text for a match split across chunks.
-	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": ["email"], "rules": [{"pattern": "EMP-\\d{6}"}]}`, true, false, "id EMP-123456, call +14155550123")
-	assert.Equal(t, 128, result.Hold)
-	assert.Equal(t, "id ***, call +14155550123", masked("id EMP-123456, call +14155550123", result))
+	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": ["email"], "rules": [{"pattern": "EMP-\\d{6}"}]}`, true, false, "id EMP-123")
+	assert.Equal(t, 665, result.Hold)
+	assert.Empty(t, result.Masks, "an incomplete custom expression stays held")
+	continued := "id EMP-123456 "
+	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": ["email"], "rules": [{"pattern": "EMP-\\d{6}"}]}`, true, false, continued)
+	assert.Equal(t, "id *** ", masked(continued, result))
 	assert.Equal(t, "custom", result.Masks[0].Category)
+
+	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": ["email"]}`, true, false, "id EMP-123456, mail alice@example.com")
+	assert.Empty(t, result.Masks, "a valid-looking email at the chunk edge may continue in the next chunk")
+	assert.Equal(t, 665, result.Hold)
+	continued = "id EMP-123456, mail alice@example.com.internal "
+	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": ["email"]}`, true, false, continued)
+	assert.Len(t, result.Masks, 1)
+	assert.Equal(t, "id EMP-123456, mail *** ", masked(continued, result))
+
+	longToken := "Bearer " + strings.Repeat("a1", 4096)
+	result = runReplyHook(t, "request-redact", `{"replies": true}`, true, false, longToken)
+	assert.Equal(t, "stop", result.Action, "an unbounded credential match must fail closed before the host releases its prefix")
+	assert.Equal(t, "sensitive_output_too_long", result.Code)
+	letterOnlyPrefix := "Bearer " + strings.Repeat("a", 1000)
+	result = runReplyHook(t, "request-redact", `{"replies": true}`, true, false, letterOnlyPrefix)
+	assert.Empty(t, result.Masks, "do not release a credential-shaped prefix before its random suffix is known")
+	assert.Equal(t, 1024, result.Hold)
+	completedToken := letterOnlyPrefix + "1 "
+	result = runReplyHook(t, "request-redact", `{"replies": true}`, true, false, completedToken)
+	assert.Equal(t, "Bearer *** ", masked(completedToken, result))
+	result = runReplyHook(t, "request-redact", `{"replies": true}`, true, false, "Bearer "+strings.Repeat("a", 2000))
+	assert.Equal(t, "stop", result.Action, "an overlong credential-shaped prefix must stop before it can outgrow the hold window")
+
+	addresses := strings.Repeat("a@example.com ", 1025)
+	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": ["email"]}`, false, true, addresses)
+	assert.Len(t, result.Masks, 1, "many matches are coalesced into one bounded host effect")
+	assert.Equal(t, 0, result.Masks[0].Start)
+	assert.Equal(t, len(addresses), result.Masks[0].End)
+	assert.Empty(t, result.Masks[0].Category)
+	assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: 1025}}, result.Findings)
+	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": ["email"]}`, true, false, addresses)
+	assert.Equal(t, "stop", result.Action, "an over-budget streamed reply is stopped before any unmasked prefix is released")
+	assert.Equal(t, "sensitive_output_too_many_matches", result.Code)
+	assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: 1025}}, result.Findings)
 }
 
 func TestRequestFilterReply(t *testing.T) {
@@ -660,15 +861,116 @@ func TestRequestFilterReply(t *testing.T) {
 	result := runReplyHook(t, "request-filter", keywords, true, false, "The plan is PROJECT FALCON.")
 	assert.Equal(t, jsplugin.ReplyResult{Action: "stop", Code: "request_filtered", Message: "Not here", Findings: []jsplugin.TransformFinding{{Rule: "falcon", Count: 1}}}, result)
 
-	// The hold covers the longest keyword; a regular expression gets a fixed
-	// hold.
+	// Keywords and bounded regular expressions hold the full input window.
 	result = runReplyHook(t, "request-filter", keywords, true, false, "nothing to see")
 	assert.Equal(t, jsplugin.ReplyResult{Action: "continue", Hold: len("Project Falcon") - 1}, result)
-	result = runReplyHook(t, "request-filter", `{"rules": [{"type": "regex", "pattern": "a+b"}], "replies": true}`, true, false, "nothing")
-	assert.Equal(t, 256, result.Hold)
-	result = runReplyHook(t, "request-filter", `{"rules": [{"id": "r", "type": "regex", "pattern": "a+b"}], "replies": true}`, false, true, "xaaab")
+	result = runReplyHook(t, "request-filter", `{"rules": [{"type": "regex", "pattern": "a{3}b"}], "replies": true}`, true, false, "nothing")
+	assert.GreaterOrEqual(t, result.Hold, 3)
+	result = runReplyHook(t, "request-filter", `{"rules": [{"type": "regex", "pattern": "a{300}b"}], "replies": true}`, true, false, "nothing")
+	assert.GreaterOrEqual(t, result.Hold, 300)
+	result = runReplyHook(t, "request-filter", `{"rules": [{"id": "r", "type": "regex", "pattern": "a{1,5}b"}], "replies": true}`, false, true, "xaaab")
 	assert.Equal(t, "stop", result.Action)
 	assert.Empty(t, result.Message)
+	result = runReplyHook(t, "request-filter", `{"rules": [{"type": "regex", "pattern": "(?:ab|c){4000}"}], "replies": true}`, true, false, "nothing")
+	assert.Equal(t, 8000, result.Hold)
+	result = runReplyHook(t, "request-filter", `{"rules": [{"type": "regex", "pattern": "secret(?=.{500})"}], "replies": true}`, true, false, "nothing")
+	assert.Equal(t, 506, result.Hold, "lookahead text must remain in the bounded stream window")
+	result = runReplyHook(t, "request-filter", `{"rules": [{"type": "regex", "pattern": "secret(?= )"}], "replies": true}`, true, false, "secret")
+	assert.Equal(t, "continue", result.Action, "a positive lookahead is not matched before its context arrives")
+	assert.Equal(t, 7, result.Hold)
+	result = runReplyHook(t, "request-filter", `{"rules": [{"type": "regex", "pattern": "secret(?= )"}], "replies": true}`, true, false, "secretx")
+	assert.Equal(t, "continue", result.Action)
+	result = runReplyHook(t, "request-filter", `{"rules": [{"type": "regex", "pattern": "secret(?= )"}], "replies": true}`, true, false, "secret  ")
+	assert.Equal(t, "stop", result.Action, "the match is accepted when its input window is complete")
+}
+
+func TestRequestRedactUsesBoundedStreamWindows(t *testing.T) {
+	result := runReplyHook(t, "request-redact", `{"replies": true, "categories": [], "rules": [{"pattern": "(?:ab|c){4000}"}]}`, true, false, "nothing")
+	assert.Equal(t, 8000, result.Hold)
+	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": [], "rules": [{"pattern": "secret(?=.{500})"}]}`, true, false, "nothing")
+	assert.Equal(t, 506, result.Hold, "lookahead text must remain in the held output")
+	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": [], "rules": [{"pattern": "secret(?= )"}]}`, true, false, "secret")
+	assert.Empty(t, result.Masks, "a positive lookahead is not matched before its context arrives")
+	assert.Equal(t, 7, result.Hold)
+	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": [], "rules": [{"pattern": "secret(?= )"}]}`, true, false, "secretx")
+	assert.Empty(t, result.Masks)
+	result = runReplyHook(t, "request-redact", `{"replies": true, "categories": [], "rules": [{"pattern": "secret(?= )"}]}`, true, false, "secret  ")
+	assert.Len(t, result.Masks, 1, "the match is masked after its input window is complete")
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
+	require.True(t, found)
+	_, err := plugin.ValidateConfig(json.RawMessage(`{"replies":true,"categories":[],"rules":[{"pattern":"secret$"}]}`))
+	require.ErrorContains(t, err, "stream-safe regular expression")
+	_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"categories":[],"rules":[{"pattern":"secret(?!x)"}]}`))
+	require.ErrorContains(t, err, "stream-safe regular expression")
+}
+
+func TestRequestPluginsRecheckFinalDocumentAttachmentsAtEgress(t *testing.T) {
+	media := requestPluginTestMedia{
+		attachment: jsplugin.Attachment{Ref: "[media:0]", Kind: "document", Mime: "text/plain", Rewritable: true},
+		text:       jsplugin.MediaText{Text: "outbound added forbidden@example.com"},
+	}
+	request := jsplugin.TransformRequest{Body: json.RawMessage(`{"model":"gpt-test","messages":[{"role":"user","content":"clean"}]}`)}
+
+	filter := runRequestPluginWithMedia(t, "request-filter", "egress", `{"rules":[{"pattern":"forbidden"}]}`, request, media)
+	assert.Equal(t, "reject", filter.Action)
+	assert.Equal(t, "request_filtered", filter.Code)
+	assert.Equal(t, "rule-1", filter.RuleID)
+
+	redact := runRequestPluginWithMedia(t, "request-redact", "egress", `{}`, request, media)
+	assert.Equal(t, "reject", redact.Action)
+	assert.Equal(t, "sensitive_content", redact.Code)
+	assert.Equal(t, "email", redact.RuleID)
+
+	media.text = jsplugin.MediaText{Unchecked: "unreadable"}
+	filter = runRequestPluginWithMedia(t, "request-filter", "egress", `{"rules":[{"pattern":"forbidden"}]}`, request, media)
+	assert.Equal(t, "request_filter_unchecked", filter.Code)
+	redact = runRequestPluginWithMedia(t, "request-redact", "egress", `{}`, request, media)
+	assert.Equal(t, "attachment_unchecked", redact.RuleID)
+
+	noRules := runRequestPluginWithMedia(t, "request-redact", "egress", `{"categories":[]}`, request, media)
+	assert.Equal(t, "continue", noRules.Action, "disabled redaction rules do not reject attachments")
+	noFilterRules := runRequestPluginWithMedia(t, "request-filter", "egress", `{}`, request, media)
+	assert.Equal(t, "continue", noFilterRules.Action, "disabled filter rules do not reject attachments")
+}
+
+func TestRequestRedactHandlesOpaqueMediaRefsAndEffectLimits(t *testing.T) {
+	request := jsplugin.TransformRequest{Body: json.RawMessage(`{"model":"gpt-test"}`)}
+	media := requestPluginTestMedia{
+		attachment: jsplugin.Attachment{
+			Ref: "[media:0:0123456789abcdef0123456789abcdef]", Kind: "document", Mime: "text/plain", Rewritable: true,
+		},
+		text: jsplugin.MediaText{Text: "contact opaque@example.com"},
+	}
+	result := runRequestPluginWithMedia(t, "request-redact", "ingress", `{"categories":["email"]}`, request, media)
+	require.Equal(t, "continue", result.Action)
+	var effects []struct {
+		Type  string `json:"type"`
+		Media int    `json:"media"`
+		Text  string `json:"text"`
+	}
+	require.NoError(t, common.Unmarshal(result.Effects, &effects))
+	require.Len(t, effects, 1)
+	assert.Equal(t, "media.text", effects[0].Type)
+	assert.Zero(t, effects[0].Media, "opaque collision-safe refs retain their underlying media index")
+	assert.Equal(t, "contact [REDACTED]", effects[0].Text)
+
+	attachments := make([]jsplugin.Attachment, 33)
+	texts := make(map[string]jsplugin.MediaText, len(attachments))
+	for index := range attachments {
+		ref := fmt.Sprintf("[media:%d]", index)
+		attachments[index] = jsplugin.Attachment{Ref: ref, Kind: "document", Mime: "text/plain", Rewritable: true}
+		texts[ref] = jsplugin.MediaText{Text: fmt.Sprintf("person%d@example.com", index)}
+	}
+	media = requestPluginTestMedia{attachments: attachments, texts: texts}
+	result = runRequestPluginWithMedia(t, "request-redact", "ingress", `{"categories":["email"]}`, request, media)
+	assert.Equal(t, "reject", result.Action, "the default final check refuses a request that exceeds the effect budget")
+	assert.Equal(t, "sensitive_content", result.Code)
+	assert.Equal(t, "email", result.RuleID)
+
+	result = runRequestPluginWithMedia(t, "request-redact", "ingress", `{"categories":["email"],"finalCheck":"off"}`, request, media)
+	require.Equal(t, "continue", result.Action)
+	require.NoError(t, common.Unmarshal(result.Effects, &effects))
+	assert.Len(t, effects, 32, "the plugin stays within the host's maximum result size")
 }
 
 // A built-in whose reply option is off lets the reply pass in a dry run: the
@@ -792,21 +1094,21 @@ func TestRequestPluginsReadTaskSubmissions(t *testing.T) {
 		"prompt": "a@example.com walks",
 		"negative_prompt": "b@example.com",
 		"lyrics": "c@example.com",
-		"input": {"prompt": "d@example.com", "negative_prompt": "e@example.com", "messages": [{"role": "user", "content": [{"type": "text", "text": "f@example.com"}]}]},
+		"input": {"prompt": "d@example.com", "negative_prompt": "e@example.com", "negativePrompt": "alias@example.com", "messages": [{"role": "user", "content": [{"type": "text", "text": "f@example.com"}]}]},
 		"parameters": {"negative_prompt": "g@example.com"},
 		"instances": [{"prompt": "h@example.com", "image": {"bytesBase64Encoded": "[media:0]"}}],
 		"content": [{"type": "text", "text": "i@example.com --ratio 16:9"}, {"type": "image_url", "image_url": {"url": "[media:1]"}}],
 		"customId": "j@example.com"
 	}`
 	result := runRequestPlugin(t, "request-redact", "ingress", `{"categories": ["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
-	assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: 9}}, result.Findings)
+	assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: 10}}, result.Findings)
 	patched, _ := applyEffects(t, body, result)
 	assert.JSONEq(t, `{
 		"model": "veo",
 		"prompt": "[REDACTED] walks",
 		"negative_prompt": "[REDACTED]",
 		"lyrics": "[REDACTED]",
-		"input": {"prompt": "[REDACTED]", "negative_prompt": "[REDACTED]", "messages": [{"role": "user", "content": [{"type": "text", "text": "[REDACTED]"}]}]},
+		"input": {"prompt": "[REDACTED]", "negative_prompt": "[REDACTED]", "negativePrompt": "[REDACTED]", "messages": [{"role": "user", "content": [{"type": "text", "text": "[REDACTED]"}]}]},
 		"parameters": {"negative_prompt": "[REDACTED]"},
 		"instances": [{"prompt": "[REDACTED]", "image": {"bytesBase64Encoded": "[media:0]"}}],
 		"content": [{"type": "text", "text": "[REDACTED] --ratio 16:9"}, {"type": "image_url", "image_url": {"url": "[media:1]"}}],

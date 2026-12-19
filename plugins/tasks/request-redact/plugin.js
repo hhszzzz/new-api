@@ -1,6 +1,11 @@
 const CATEGORIES = ["email", "phone", "id_card", "bank_card", "api_key", "ipv4"];
 // IPv4 is off by default: version numbers and sample addresses look the same.
 const DEFAULT_CATEGORIES = ["email", "phone", "id_card", "bank_card", "api_key"];
+const MAX_REPLY_HOLD = 8192;
+const MAX_REPLY_MATCH_LENGTH = MAX_REPLY_HOLD;
+const MAX_REPLY_MASKS = 1024;
+const MAX_PLUGIN_EFFECTS = 32;
+const MAX_STREAM_API_KEY_LENGTH = 1024;
 
 export const meta = {
   apiVersion: 1,
@@ -235,9 +240,34 @@ const BUILT_IN_RULES = {
   },
 };
 const BUILT_IN_ORDER = ["api_key", "email", "id_card", "bank_card", "phone", "ipv4"];
+const BUILT_IN_REPLY_WINDOW = {
+  // Very long credentials are stopped before the hold window can slide past
+  // their prefix. This keeps normal reply latency bounded.
+  api_key: MAX_STREAM_API_KEY_LENGTH,
+  email: 665,
+  id_card: 18,
+  bank_card: 23,
+  phone: 16,
+  ipv4: 15,
+};
 
 const TEXT_PART_TYPES = ["text", "input_text", "output_text"];
-const MEDIA_PLACEHOLDER = /^\[media:\d+\]$/;
+const MEDIA_PLACEHOLDER = /^\[media:\d+(?::[0-9a-f]{32})?\]$/;
+
+function escapePointerSegment(value) {
+  return String(value).replace(/~/g, "~0").replace(/\//g, "~1");
+}
+
+function unescapePointerSegment(value) {
+  return value.replace(/~1/g, "/").replace(/~0/g, "~");
+}
+
+function mediaIndex(ref) {
+  const match = /^\[media:(\d+)(?::[0-9a-f]{32})?\]$/.exec(ref);
+  if (!match) return null;
+  const index = Number(match[1]);
+  return Number.isSafeInteger(index) && String(index) === match[1] ? index : null;
+}
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -262,7 +292,7 @@ function collectJSONText(fields, path, value) {
   }
   if (!isObject(value)) return;
   for (const key of Object.keys(value)) {
-    const escaped = String(key).replace(/~/g, "~0").replace(/\//g, "~1");
+    const escaped = escapePointerSegment(key);
     collectJSONText(fields, path + "/" + escaped, value[key]);
   }
 }
@@ -375,8 +405,20 @@ function collectTexts(body) {
     }
   }
   collectContent(fields, "/system", body.system);
-  pushText(fields, "/instructions", body.instructions);
-  collectContent(fields, "/prompt", body.prompt);
+  if (Array.isArray(body.instructions)) {
+    for (let i = 0; i < body.instructions.length; i++) {
+      const item = body.instructions[i];
+      if (isObject(item) && item.content !== undefined) {
+        collectContent(fields, "/instructions/" + i + "/content", item.content);
+      } else {
+        collectJSONText(fields, "/instructions/" + i, item);
+      }
+    }
+  } else {
+    pushText(fields, "/instructions", body.instructions);
+  }
+  if (isObject(body.prompt)) collectJSONText(fields, "/prompt", body.prompt);
+  else collectContent(fields, "/prompt", body.prompt);
   if (typeof body.input === "string") pushText(fields, "/input", body.input);
   else if (Array.isArray(body.input)) {
     for (let i = 0; i < body.input.length; i++) {
@@ -408,6 +450,7 @@ function collectTexts(body) {
   if (isObject(body.input)) {
     collectContent(fields, "/input/prompt", body.input.prompt);
     pushText(fields, "/input/negative_prompt", body.input.negative_prompt);
+    pushText(fields, "/input/negativePrompt", body.input.negativePrompt);
     if (Array.isArray(body.input.messages)) {
       for (let i = 0; i < body.input.messages.length; i++) {
         const message = body.input.messages[i];
@@ -422,6 +465,31 @@ function collectTexts(body) {
     }
   }
   if (Array.isArray(body.content)) collectContent(fields, "/content", body.content);
+  // Rerank and search endpoints use query fields outside chat-style messages.
+  pushText(fields, "/query", body.query);
+  pushText(fields, "/ori_question", body.ori_question);
+  if (Array.isArray(body.documents)) {
+    for (let i = 0; i < body.documents.length; i++) {
+      collectJSONText(fields, "/documents/" + i, body.documents[i]);
+    }
+  }
+  if (isObject(body.commands)) collectJSONText(fields, "/commands/search_query", body.commands.search_query);
+
+  // The search endpoints may put additional user text under protocol-specific
+  // fields. Keep URLs as a whole text value, but do not rewrite model IDs or
+  // other routing fields.
+  for (const key of ["url", "text", "metadata", "tool_choice", "tools", "functions", "function_call", "response_format"]) {
+    if (body[key] !== undefined) collectJSONText(fields, "/" + key, body[key]);
+  }
+  if (Array.isArray(body.messages)) {
+    for (let i = 0; i < body.messages.length; i++) {
+      const message = body.messages[i];
+      if (!isObject(message)) continue;
+      for (const key of ["tools", "tool_choice"]) {
+        if (message[key] !== undefined) collectJSONText(fields, "/messages/" + i + "/" + key, message[key]);
+      }
+    }
+  }
   return fields;
 }
 
@@ -443,6 +511,8 @@ function activeRules(config) {
       keepPrefix: builtIn.keepPrefix === true,
       replacement: defaultReplacement,
       count: 0,
+      replyWindow: BUILT_IN_REPLY_WINDOW[category],
+      replyWindowFinite: category !== "api_key",
     });
   }
   const customRules = config.rules || [];
@@ -462,6 +532,7 @@ function activeRules(config) {
     } catch {
       throw new Error('Rule "' + id + '" has an invalid regular expression');
     }
+    const replyWindow = regexReplyWindow(source);
     rules.push({
       id: id,
       category: "custom",
@@ -469,9 +540,162 @@ function activeRules(config) {
       keepPrefix: false,
       replacement: rule.replacement || defaultReplacement,
       count: 0,
+      replyWindow: replyWindow.replyWindow,
+      replyWindowFinite: replyWindow.replyWindowFinite,
     });
   }
   return rules;
+}
+
+// regexReplyWindow bounds the text needed to decide a match across streamed
+// chunks. Assertions count toward the window. Unbounded repetition,
+// backreferences, negative lookaheads and whole-stream anchors are not safe in
+// a rolling window.
+function regexReplyWindow(pattern) {
+  const overflow = MAX_REPLY_MATCH_LENGTH + 1;
+  let index = 0;
+  let finite = true;
+
+  function unbounded() {
+    finite = false;
+    return overflow;
+  }
+
+  function add(left, right) {
+    return Math.min(overflow, left + right);
+  }
+
+  function multiply(width, count) {
+    if (width === 0 || count === 0) return 0;
+    if (width > overflow / count) return overflow;
+    return Math.min(overflow, width * count);
+  }
+
+  function characterClassWidth() {
+    while (index < pattern.length) {
+      const character = pattern[index++];
+      if (character === "\\") {
+        if (index < pattern.length) index++;
+      } else if (character === "]") {
+        return 1;
+      }
+    }
+    return unbounded();
+  }
+
+  function atomWidth() {
+    const character = pattern[index++];
+    if (character === "[") return characterClassWidth();
+    if (character === "\\") {
+      if (index >= pattern.length) return unbounded();
+      const escaped = pattern[index++];
+      if (/[1-9]/.test(escaped) || escaped === "k") return unbounded();
+      if (escaped === "x") index += 2;
+      else if (escaped === "u") {
+        if (pattern[index] === "{") return unbounded();
+        index += 4;
+      } else if (escaped === "c") index++;
+      // Word boundaries consume no text but need neighboring code units in
+      // the held window to decide a match at a chunk edge.
+      return 1;
+    }
+    // Whole-stream anchors cannot be applied to a bounded rolling window.
+    if (character === "^" || character === "$") return unbounded();
+    if (character !== "(") return 1;
+
+    if (pattern[index] === "?") {
+      index++;
+      const groupType = pattern[index];
+      if (groupType === ":" || groupType === "=") {
+        index++;
+      } else if (groupType === "!") {
+        index++;
+        expressionWidth(true);
+        if (pattern[index] === ")") index++;
+        return unbounded();
+      } else if (groupType === "<") {
+        if (pattern[index + 1] === "=" || pattern[index + 1] === "!") {
+          index += 2;
+        } else {
+          const end = pattern.indexOf(">", index + 1);
+          if (end < 0) return unbounded();
+          index = end + 1;
+        }
+      } else {
+        return unbounded();
+      }
+    }
+
+    const width = expressionWidth(true);
+    if (pattern[index] !== ")") return unbounded();
+    index++;
+    return width;
+  }
+
+  function quantifiedWidth(width) {
+    const character = pattern[index];
+    if (character === "*" || character === "+") return unbounded();
+    if (character === "?") {
+      index++;
+      return width;
+    }
+    if (character !== "{") return width;
+
+    const end = pattern.indexOf("}", index + 1);
+    if (end < 0) return width;
+    const quantifier = pattern.slice(index + 1, end);
+    const bounds = /^(\d+)(?:,(\d*)?)?$/.exec(quantifier);
+    if (!bounds) return width;
+    if (quantifier.includes(",") && bounds[2] === "") return unbounded();
+
+    const maximum = Number(quantifier.includes(",") ? bounds[2] : bounds[1]);
+    if (!Number.isSafeInteger(maximum)) return unbounded();
+    index = end + 1;
+    if (pattern[index] === "?") index++;
+    return multiply(width, maximum);
+  }
+
+  function expressionWidth(stopAtGroup) {
+    let branch = 0;
+    let longest = 0;
+    while (index < pattern.length) {
+      const character = pattern[index];
+      if (character === ")" && stopAtGroup) break;
+      if (character === "|") {
+        longest = Math.max(longest, branch);
+        branch = 0;
+        index++;
+        continue;
+      }
+      branch = add(branch, quantifiedWidth(atomWidth()));
+    }
+    return Math.max(longest, branch);
+  }
+
+  const replyWindow = expressionWidth(false);
+  return {
+    replyWindow: index === pattern.length ? replyWindow : unbounded(),
+    replyWindowFinite: finite,
+  };
+}
+
+function replyHold(config, rules) {
+  if (config.replies !== true) return 0;
+  let longest = 0;
+  for (const rule of rules) {
+    if (!rule.replyWindowFinite && rule.category !== "api_key") {
+      throw new Error("Reply rules must use a bounded, stream-safe regular expression");
+    }
+    longest = Math.max(longest, rule.replyWindow || 0);
+  }
+  if (longest > MAX_REPLY_HOLD) {
+    throw new Error("Reply rules must fit within an 8192-character stream window");
+  }
+  return longest;
+}
+
+function replyFindings(rules) {
+  return rules.filter((rule) => rule.count > 0).map((rule) => ({ rule: rule.id, category: rule.category, count: rule.count }));
 }
 
 function applyRule(text, rule) {
@@ -487,7 +711,8 @@ function applyRule(text, rule) {
 // Runs when an instance is saved, so a rule that cannot compile is refused
 // there instead of failing every request.
 export function validateConfig(config) {
-  activeRules(config || {});
+  const normalized = config || {};
+  replyHold(normalized, activeRules(normalized));
 }
 
 // redact applies every rule to text and returns the new text and the id of
@@ -504,27 +729,65 @@ function redact(rules, text) {
 }
 
 // Documents go by the same rules: text, PDF and DOCX files, as far as the
-// host reads them. A text file read whole takes the new text. Any other file
-// that holds a match cannot be rewritten: with the check before sending on,
-// that rejects the request; off, the file goes as it is and the record says
-// it could not be rewritten. Images and files the request only names are
-// left alone.
+// host reads them. A whole, rewritable text file takes the new text. Other
+// matched documents cannot be rewritten and fail the final check. With that
+// check off they go as they are, and the record says they could not be
+// rewritten. Images are not inspected. Document references by id or URL cannot
+// be read and fail the final check, or pass through when it is off.
 function redactAttachments(rules, finalCheck, effects) {
+  const seen = new Set();
   for (const attachment of utils.attachments()) {
-    if (!attachment.ref || attachment.kind !== "document") continue;
+    if (attachment.kind !== "document") continue;
+    if (!attachment.ref) {
+      if (finalCheck !== "off") return "attachment_unchecked";
+      continue;
+    }
+    if (seen.has(attachment.ref)) continue;
+    seen.add(attachment.ref);
     const read = utils.mediaText(attachment.ref);
-    if (!read) continue;
+    if (!read) {
+      if (finalCheck !== "off") return "attachment_unchecked";
+      continue;
+    }
     if (finalCheck !== "off" && (read.unchecked || typeof read.text !== "string")) return "attachment_unchecked";
     if (finalCheck !== "off" && read.truncated) return "attachment_truncated";
     if (typeof read.text !== "string") continue;
     const redacted = redact(rules, read.text);
     if (redacted.ruleId === "") continue;
     if (finalCheck !== "off" && attachment.rewritable !== true) return redacted.ruleId;
+    if (effects.length >= MAX_PLUGIN_EFFECTS) {
+      if (finalCheck !== "off") return redacted.ruleId;
+      continue;
+    }
+    const index = mediaIndex(attachment.ref);
+    if (index === null) {
+      if (finalCheck !== "off") return "attachment_unchecked";
+      continue;
+    }
     effects.push({
       type: "media.text",
-      media: Number(attachment.ref.slice(7, -1)),
+      media: index,
       text: redacted.text,
     });
+  }
+  return "";
+}
+
+// Egress cannot rewrite attachments: it runs after outbound, the last stage
+// that accepts effects. It reads the final bytes and rejects content that a
+// prior hook introduced or failed to remove.
+function checkRedactedAttachments(rules) {
+  const seen = new Set();
+  for (const attachment of utils.attachments()) {
+    if (attachment.kind !== "document") continue;
+    if (!attachment.ref) return "attachment_unchecked";
+    if (seen.has(attachment.ref)) continue;
+    seen.add(attachment.ref);
+    const read = utils.mediaText(attachment.ref);
+    if (!read || read.unchecked || typeof read.text !== "string") return "attachment_unchecked";
+    if (read.truncated) return "attachment_truncated";
+    const result = redact(rules, read.text);
+    if (result.ruleId !== "") return result.ruleId;
   }
   return "";
 }
@@ -532,7 +795,7 @@ function redactAttachments(rules, finalCheck, effects) {
 // The host takes at most this many json.patch operations from one result.
 const MAX_PATCH_OPS = 512;
 // A json.patch value must not hold a file reference.
-const FILE_REF = /\[media:\d+\]/;
+const FILE_REF = /\[media:\d+(?::[0-9a-f]{32})?\]/;
 // The body member that holds an array while its file items are moved into
 // it.
 const SCRATCH = "__request_redact";
@@ -553,7 +816,7 @@ function foldedOps(path, value, changed, inObject) {
   const fileItems = [];
   const rest = [];
   for (const key of Object.keys(value)) {
-    const itemPath = path + "/" + key;
+    const itemPath = path + "/" + escapePointerSegment(key);
     const ops = changed.has(itemPath) ? foldedOps(itemPath, value[key], changed, !isArray) : [];
     separate.push(...ops);
     if (isArray && FILE_REF.test(JSON.stringify(value[key]))) {
@@ -605,20 +868,26 @@ export function ingress(ctx, req) {
   if (ops.length > MAX_PATCH_OPS) {
     let folded = null;
     if (req.form !== true && !(SCRATCH in req.body)) {
+      // Hook arguments are read-only snapshots under API v1. Work on a copy
+      // when folding writes, so this path follows the same rule as ordinary
+      // patch effects.
+      const body = JSON.parse(JSON.stringify(req.body));
       const changed = new Set();
       for (const change of changes) {
-        const keys = change.path.split("/").slice(1);
-        let parent = req.body;
+        const pointerKeys = change.path.split("/").slice(1);
+        const keys = pointerKeys.map(unescapePointerSegment);
+        let parent = body;
         for (let i = 0; i < keys.length - 1; i++) {
-          changed.add("/" + keys.slice(0, i + 1).join("/"));
+          changed.add("/" + pointerKeys.slice(0, i + 1).join("/"));
           parent = parent[keys[i]];
         }
         parent[keys[keys.length - 1]] = change.text;
         changed.add(change.path);
       }
       folded = [];
-      for (const key of Object.keys(req.body)) {
-        if (changed.has("/" + key)) folded.push(...foldedOps("/" + key, req.body[key], changed, true));
+      for (const key of Object.keys(body)) {
+        const path = "/" + escapePointerSegment(key);
+        if (changed.has(path)) folded.push(...foldedOps(path, body[key], changed, true));
       }
     }
     if (folded !== null && folded.length <= MAX_PATCH_OPS) ops = folded;
@@ -650,6 +919,7 @@ export function egress(ctx, req) {
   const config = ctx.config || {};
   if (config.finalCheck === "off") return { action: "continue" };
   const rules = activeRules(config);
+  if (rules.length === 0) return { action: "continue" };
   for (const field of collectTexts(req.body)) {
     for (const rule of rules) {
       if (applyRule(field.text, rule).count > 0) {
@@ -657,12 +927,12 @@ export function egress(ctx, req) {
       }
     }
   }
+  const attachmentRule = checkRedactedAttachments(rules);
+  if (attachmentRule !== "") {
+    return { action: "reject", code: "sensitive_content", ruleId: attachmentRule };
+  }
   return { action: "continue" };
 }
-
-// A stream holds back this much text, so a match split across two chunks is
-// still found whole.
-const REPLY_HOLD = 128;
 
 // With replies on, the same types and rules are masked in the reply.
 export function reply(ctx, res) {
@@ -671,19 +941,60 @@ export function reply(ctx, res) {
   const rules = activeRules(config);
   if (rules.length === 0) return { action: "pass" };
   const mask = [];
+  const hold = replyHold(config, rules);
   for (const output of res.outputs) {
     for (const rule of rules) {
       for (const match of output.text.matchAll(rule.regex)) {
-        if (match[0] === "" || (rule.valid && !rule.valid(match[0]))) continue;
+        if (match[0] === "") continue;
         const start = match.index + (rule.keepPrefix && match[1] ? match[1].length : 0);
-        mask.push({
-          index: output.index,
-          start: start,
-          end: match.index + match[0].length,
-          category: rule.category,
-        });
+        const end = match.index + match[0].length;
+        const atStreamBoundary = res.stream && !output.final && end === output.text.length;
+        const incompleteInputWindow = atStreamBoundary;
+        if (!rule.replyWindowFinite && atStreamBoundary && match[0].length > MAX_STREAM_API_KEY_LENGTH) {
+          return {
+            action: "stop",
+            code: "sensitive_output_too_long",
+            findings: [{ rule: rule.id, category: rule.category, count: 1 }],
+          };
+        }
+        if (rule.valid && !rule.valid(match[0])) {
+          // A random token may not contain a digit until later chunks arrive.
+          // Keep a plausible credential prefix intact until it is complete.
+          if (!rule.replyWindowFinite && atStreamBoundary) continue;
+          continue;
+        }
+        if (incompleteInputWindow) {
+          continue;
+        }
+        rule.count++;
+        mask.push({ index: output.index, start, end, category: rule.category });
       }
     }
   }
-  return { action: "continue", mask: mask, hold: res.stream ? REPLY_HOLD : 0 };
+  if (mask.length > MAX_REPLY_MASKS) {
+    if (res.stream && res.outputs.some((output) => !output.final)) {
+      return {
+        action: "stop",
+        code: "sensitive_output_too_many_matches",
+        findings: replyFindings(rules),
+      };
+    }
+    const maskedOutputs = new Set(mask.map((entry) => entry.index));
+    if (maskedOutputs.size > MAX_REPLY_MASKS) {
+      return {
+        action: "stop",
+        code: "sensitive_output_too_many_matches",
+        findings: replyFindings(rules),
+      };
+    }
+    return {
+      action: "continue",
+      mask: res.outputs
+        .filter((output) => maskedOutputs.has(output.index) && output.text !== "")
+        .map((output) => ({ index: output.index, start: 0, end: output.text.length })),
+      findings: replyFindings(rules),
+      hold: res.stream ? hold : 0,
+    };
+  }
+  return { action: "continue", mask: mask, hold: res.stream ? hold : 0 };
 }
