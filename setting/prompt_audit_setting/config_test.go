@@ -72,6 +72,22 @@ func TestPromptAuditSettingValidation(t *testing.T) {
 		wantErr string
 	}{
 		{name: "valid", mutate: func(*PromptAuditSetting) {}},
+		{name: "shared content keeps a one day local window", mutate: func(setting *PromptAuditSetting) {
+			setting.SharedContentEnabled = true
+			setting.RetentionDays = 1
+		}},
+		{name: "shared content allows a seven day local window", mutate: func(setting *PromptAuditSetting) {
+			setting.SharedContentEnabled = true
+			setting.RetentionDays = 7
+		}},
+		{name: "shared content requires at least one local day", mutate: func(setting *PromptAuditSetting) {
+			setting.SharedContentEnabled = true
+			setting.RetentionDays = 0
+		}, wantErr: "between 1 and 7"},
+		{name: "shared content caps local days at seven", mutate: func(setting *PromptAuditSetting) {
+			setting.SharedContentEnabled = true
+			setting.RetentionDays = 8
+		}, wantErr: "between 1 and 7"},
 		{name: "token optional for private nodes", mutate: func(setting *PromptAuditSetting) { setting.Endpoints[0].Token = "" }},
 		{name: "invalid mode", mutate: func(setting *PromptAuditSetting) { setting.Mode = "audit" }, wantErr: "mode"},
 		{name: "invalid resume input mode", mutate: func(setting *PromptAuditSetting) { setting.ResumeMode = "audit" }, wantErr: "resume input"},

@@ -127,7 +127,13 @@ func (record promptAuditArchiveRecord) event() PromptAudit {
 }
 
 func promptAuditArchiveFingerprint(audit PromptAudit) (string, error) {
-	data, err := common.Marshal(promptAuditRecordForArchive(audit))
+	record := promptAuditRecordForArchive(audit)
+	manifest, err := decodePromptAuditContentManifestData(string(record.Manifest))
+	if err != nil {
+		return "", err
+	}
+	record.Manifest = LongText(manifest)
+	data, err := common.Marshal(record)
 	if err != nil {
 		return "", err
 	}
@@ -302,7 +308,7 @@ func WritePromptAuditArchive(tx *gorm.DB, writer io.Writer, sourceID, day string
 
 func writePromptAuditArchiveRecord(pack *tar.Writer, audit PromptAudit, manifest *promptAuditArchiveManifest, hashes map[string]bool) error {
 	var content promptAuditContentManifest
-	if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &content); err != nil {
+	if err := decodePromptAuditContentManifest(string(audit.ContentManifest), &content); err != nil {
 		return err
 	}
 	if err := validatePromptAuditManifest(content); err != nil {
@@ -311,7 +317,13 @@ func writePromptAuditArchiveRecord(pack *tar.Writer, audit PromptAudit, manifest
 	for _, hash := range promptAuditManifestRefs(content) {
 		hashes[hash] = true
 	}
-	data, err := common.Marshal(promptAuditRecordForArchive(audit))
+	record := promptAuditRecordForArchive(audit)
+	manifestData, err := decodePromptAuditContentManifestData(string(record.Manifest))
+	if err != nil {
+		return err
+	}
+	record.Manifest = LongText(manifestData)
+	data, err := common.Marshal(record)
 	if err != nil {
 		return err
 	}
@@ -551,7 +563,7 @@ func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCac
 					return errors.New("invalid audit identity")
 				}
 				var content promptAuditContentManifest
-				if err := common.UnmarshalJsonStr(string(record.Manifest), &content); err != nil {
+				if err := decodePromptAuditContentManifest(string(record.Manifest), &content); err != nil {
 					return err
 				}
 				if err := validatePromptAuditManifest(content); err != nil {
@@ -677,7 +689,7 @@ func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCac
 			}
 			audit := record.event()
 			var content promptAuditContentManifest
-			if err := common.UnmarshalJsonStr(string(record.Manifest), &content); err != nil {
+			if err := decodePromptAuditContentManifest(string(record.Manifest), &content); err != nil {
 				return err
 			}
 			for _, hash := range promptAuditManifestRefs(content) {
@@ -848,8 +860,7 @@ func VerifyPromptAuditArchive(db *gorm.DB, id, digest string, volumes []PromptAu
 	})
 }
 
-func CleanupPromptAuditSharedContent(db *gorm.DB, now int64, batchSize int) (int64, error) {
-	cutoff := now - 7*24*60*60
+func CleanupPromptAuditSharedContent(db *gorm.DB, cutoff, now int64, batchSize int) (int64, error) {
 	limit := min(max(batchSize, 1), 500)
 	var candidates []PromptAudit
 	if err := db.Omit("full_prompt", "scan_payload", "content_snapshot").Where("content_manifest IS NOT NULL AND content_manifest <> '' AND COALESCE(content_evicted, false) = ? AND status IN ? AND completed_at > 0 AND completed_at < ? AND archived_digest <> ''", false, promptAuditTerminalStatuses(), cutoff).Order("id asc").Limit(limit).Find(&candidates).Error; err != nil {
@@ -946,7 +957,7 @@ func CleanupPromptAuditLocalContent(db *gorm.DB, cutoff int64, batchSize int) (i
 
 func releasePromptAuditContent(tx *gorm.DB, audit *PromptAudit) ([]string, error) {
 	var manifest promptAuditContentManifest
-	if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest); err != nil {
+	if err := decodePromptAuditContentManifest(string(audit.ContentManifest), &manifest); err != nil {
 		return nil, err
 	}
 	hashes := promptAuditManifestRefs(manifest)

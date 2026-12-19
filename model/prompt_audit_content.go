@@ -3,6 +3,7 @@ package model
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -80,6 +81,9 @@ type promptAuditContentManifest struct {
 	RawRequestRef string                    `json:"raw_request_ref,omitempty"`
 }
 
+const promptAuditCompressedManifestPrefix = "zstd1:"
+const promptAuditManifestMaxBytes = 16 << 20
+
 var promptAuditContentEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
 	return zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3)), zstd.WithEncoderConcurrency(1), zstd.WithZeroFrames(true))
 })
@@ -90,6 +94,61 @@ func encodePromptAuditContent(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return encoder.EncodeAll(data, nil), nil
+}
+
+func encodePromptAuditContentManifest(manifest promptAuditContentManifest) (string, error) {
+	data, err := common.Marshal(manifest)
+	if err != nil {
+		return "", err
+	}
+	return encodePromptAuditContentManifestData(data)
+}
+
+func encodePromptAuditContentManifestData(data []byte) (string, error) {
+	if len(data) > promptAuditManifestMaxBytes {
+		return string(data), nil
+	}
+	compressed, err := encodePromptAuditContent(data)
+	if err != nil {
+		return "", err
+	}
+	encoded := base64.RawStdEncoding.EncodeToString(compressed)
+	if len(encoded)+len(promptAuditCompressedManifestPrefix) >= len(data) {
+		return string(data), nil
+	}
+	return promptAuditCompressedManifestPrefix + encoded, nil
+}
+
+func decodePromptAuditContentManifestData(value string) ([]byte, error) {
+	compressed, ok := strings.CutPrefix(value, promptAuditCompressedManifestPrefix)
+	if !ok {
+		return []byte(value), nil
+	}
+	data, err := base64.RawStdEncoding.DecodeString(compressed)
+	if err != nil {
+		return nil, err
+	}
+	decoder, err := zstd.NewReader(bytes.NewReader(data), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(128<<20))
+	if err != nil {
+		return nil, err
+	}
+	defer decoder.Close()
+	decoded, err := io.ReadAll(io.LimitReader(decoder, promptAuditManifestMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(decoded) > promptAuditManifestMaxBytes {
+		return nil, errors.New("prompt audit content manifest exceeds the size limit")
+	}
+	return decoded, nil
+}
+
+func decodePromptAuditContentManifest(value string, manifest *promptAuditContentManifest) error {
+	data, err := decodePromptAuditContentManifestData(value)
+	if err != nil {
+		return err
+	}
+	return common.Unmarshal(data, manifest)
 }
 
 func decodePromptAuditContent(hash string, data []byte, rawBytes int64) ([]byte, error) {
@@ -233,7 +292,7 @@ func persistPromptAuditContents(tx *gorm.DB, audit *PromptAudit) error {
 		manifest.FullTextRef = promptAuditContentHash(audit.FullPrompt)
 		blobs[manifest.FullTextRef] = audit.FullPrompt
 	}
-	encoded, err := common.Marshal(manifest)
+	encoded, err := encodePromptAuditContentManifest(manifest)
 	if err != nil {
 		return err
 	}
@@ -295,6 +354,54 @@ func persistPromptAuditContents(tx *gorm.DB, audit *PromptAudit) error {
 	return nil
 }
 
+// CompactPromptAuditContentManifests re-encodes one locked page of legacy JSON
+// manifests. It preserves the manifest bytes, archive fingerprint and reference
+// counts while reducing the repeated per-segment JSON stored in each audit row.
+func CompactPromptAuditContentManifests(db *gorm.DB, afterID int64, batchSize int) (int64, int64, error) {
+	if db == nil {
+		return 0, afterID, errors.New("prompt audit database is unavailable")
+	}
+	if afterID < 0 {
+		return 0, afterID, errors.New("invalid prompt audit manifest cursor")
+	}
+	limit := min(max(batchSize, 1), 500)
+	var compacted, nextID int64
+	nextID = afterID
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var audits []PromptAudit
+		query := lockForUpdate(tx).Select("id", "content_manifest").
+			Where("id > ? AND content_manifest <> '' AND content_manifest NOT LIKE ?", afterID, promptAuditCompressedManifestPrefix+"%").
+			Order("id asc").Limit(limit)
+		if err := query.Find(&audits).Error; err != nil {
+			return err
+		}
+		for _, audit := range audits {
+			nextID = audit.ID
+			value := string(audit.ContentManifest)
+			var manifest promptAuditContentManifest
+			if err := decodePromptAuditContentManifest(value, &manifest); err != nil {
+				return fmt.Errorf("decode prompt audit content manifest %d: %w", audit.ID, err)
+			}
+			if err := validatePromptAuditManifest(manifest); err != nil {
+				return fmt.Errorf("validate prompt audit content manifest %d: %w", audit.ID, err)
+			}
+			encoded, err := encodePromptAuditContentManifestData([]byte(value))
+			if err != nil {
+				return err
+			}
+			if !strings.HasPrefix(encoded, promptAuditCompressedManifestPrefix) {
+				continue
+			}
+			if err := tx.Model(&PromptAudit{}).Where("id = ?", audit.ID).UpdateColumn("content_manifest", encoded).Error; err != nil {
+				return err
+			}
+			compacted++
+		}
+		return nil
+	})
+	return compacted, nextID, err
+}
+
 func promptAuditManifestRefs(manifest promptAuditContentManifest) []string {
 	refs := make(map[string]bool)
 	for _, payload := range []promptAuditStoredPayload{manifest.Raw, manifest.Scan} {
@@ -322,12 +429,12 @@ func promptAuditManifestRefs(manifest promptAuditContentManifest) []string {
 func applyPromptAuditContentRefDelta(tx *gorm.DB, oldManifest string, oldEvicted bool, newManifest string, newEvicted bool) error {
 	var oldContent, newContent promptAuditContentManifest
 	if oldManifest != "" {
-		if err := common.UnmarshalJsonStr(oldManifest, &oldContent); err != nil {
+		if err := decodePromptAuditContentManifest(oldManifest, &oldContent); err != nil {
 			return err
 		}
 	}
 	if newManifest != "" {
-		if err := common.UnmarshalJsonStr(newManifest, &newContent); err != nil {
+		if err := decodePromptAuditContentManifest(newManifest, &newContent); err != nil {
 			return err
 		}
 	}
@@ -734,7 +841,7 @@ func LoadPromptAuditContentStage(tx *gorm.DB, audit *PromptAudit, stage PromptAu
 			return nil
 		}
 		var manifest promptAuditContentManifest
-		if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest); err != nil {
+		if err := decodePromptAuditContentManifest(string(audit.ContentManifest), &manifest); err != nil {
 			return err
 		}
 		audit.RawRequestBodyAvailable = manifest.RawRequestRef != ""
@@ -757,7 +864,7 @@ func LoadPromptAuditContentStage(tx *gorm.DB, audit *PromptAudit, stage PromptAu
 		return nil
 	}
 	var manifest promptAuditContentManifest
-	if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest); err != nil {
+	if err := decodePromptAuditContentManifest(string(audit.ContentManifest), &manifest); err != nil {
 		return err
 	}
 	if manifest.Version != 1 {
@@ -784,7 +891,7 @@ func LoadPromptAuditContent(tx *gorm.DB, audit *PromptAudit, work bool) error {
 		return nil
 	}
 	var manifest promptAuditContentManifest
-	if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest); err != nil {
+	if err := decodePromptAuditContentManifest(string(audit.ContentManifest), &manifest); err != nil {
 		return err
 	}
 	if manifest.Version != 1 {
@@ -850,7 +957,7 @@ func retainedPromptAuditContentUpdates(tx *gorm.DB, audit *PromptAudit, payload 
 		return map[string]any{"scan_payload": payload, "content_snapshot": payload, "scan_payload_truncated": truncated}, nil
 	}
 	var manifest promptAuditContentManifest
-	if err := common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest); err != nil {
+	if err := decodePromptAuditContentManifest(string(audit.ContentManifest), &manifest); err != nil {
 		return nil, err
 	}
 	oldManifest, oldEvicted := string(audit.ContentManifest), audit.ContentEvicted
@@ -861,11 +968,11 @@ func retainedPromptAuditContentUpdates(tx *gorm.DB, audit *PromptAudit, payload 
 		return nil, err
 	}
 	var updated promptAuditContentManifest
-	if err := common.UnmarshalJsonStr(string(copy.ContentManifest), &updated); err != nil {
+	if err := decodePromptAuditContentManifest(string(copy.ContentManifest), &updated); err != nil {
 		return nil, err
 	}
 	manifest.Scan, manifest.Snapshot = updated.Scan, nil
-	data, err := common.Marshal(manifest)
+	data, err := encodePromptAuditContentManifest(manifest)
 	if err != nil {
 		return nil, err
 	}

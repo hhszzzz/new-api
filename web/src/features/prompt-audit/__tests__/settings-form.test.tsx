@@ -504,6 +504,41 @@ describe('prompt audit settings page', () => {
     })
   })
 
+  test('saves a shorter local retention period for shared bodies', async () => {
+    const user = userEvent.setup()
+    apiMock.get.mockImplementation(async (url: string) => {
+      const data: Record<string, unknown> = {
+        '/api/prompt-audit/config': {
+          ...config,
+          shared_content_enabled: true,
+          retention_days: 7,
+        },
+        '/api/prompt-audit/categories': categories,
+        '/api/prompt-audit/wordlists': [],
+        '/api/group/': [],
+      }
+      if (!(url in data)) throw new Error(`Unexpected API request: ${url}`)
+      return { data: { success: true, data: data[url] } }
+    })
+
+    renderSettings()
+    await screen.findByText('Enforcement policy')
+    await user.click(
+      screen.getByRole('button', { name: 'Advanced parameters' })
+    )
+    const retention = screen.getByLabelText('Retention (days)')
+    expect(retention).toHaveAttribute('min', '1')
+    expect(retention).toHaveAttribute('max', '7')
+    await user.clear(retention)
+    await user.type(retention, '1')
+    await user.click(await screen.findByRole('button', { name: /^Save/ }))
+
+    await waitFor(() => {
+      const put = apiMock.put.mock.calls.at(-1)
+      expect(put?.[1]).toMatchObject({ retention_days: 1 })
+    })
+  })
+
   test('a failed model test reports the cause the backend measured', async () => {
     const user = userEvent.setup()
     renderSettings()

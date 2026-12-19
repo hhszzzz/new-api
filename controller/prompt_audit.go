@@ -320,13 +320,24 @@ func UpdatePromptAuditConfig(c *gin.Context) {
 	promptAuditSetInt(values, "prompt_audit.worker_count", update.WorkerCount)
 	promptAuditSetInt(values, "prompt_audit.max_attempts", update.MaxAttempts)
 	promptAuditSetInt(values, "prompt_audit.retention_days", update.RetentionDays)
+	if update.RetentionDays != nil {
+		proposed.RetentionDays = *update.RetentionDays
+	}
 	promptAuditSetInt(values, "prompt_audit.global_concurrency", update.GlobalConcurrency)
 	promptAuditSetInt(values, "prompt_audit.endpoint_concurrency", update.EndpointConcurrency)
 	promptAuditSetInt(values, "prompt_audit.output_max_bytes", update.OutputMaxBytes)
 	promptAuditSetInt(values, "prompt_audit.output_memory_bytes", update.OutputMemoryBytes)
 	promptAuditSetInt(values, "prompt_audit.full_prompt_max_runes", update.FullPromptMaxRunes)
 	if proposed.SharedContentEnabled {
-		values["prompt_audit.retention_days"], values["prompt_audit.full_prompt_max_runes"] = "7", "0"
+		if !current.SharedContentEnabled && update.RetentionDays == nil {
+			proposed.RetentionDays = 7
+			values["prompt_audit.retention_days"] = "7"
+		}
+		if proposed.RetentionDays < 1 || proposed.RetentionDays > 7 {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "shared prompt audit retention days must be between 1 and 7"})
+			return
+		}
+		values["prompt_audit.full_prompt_max_runes"] = "0"
 	}
 	if err := validatePromptWordlistReviewBindings(proposed); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})

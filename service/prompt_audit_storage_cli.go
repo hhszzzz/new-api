@@ -21,12 +21,13 @@ import (
 // Host maintenance deliberately bypasses gateway startup and background workers.
 func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "prompt-audit: migrate, stats, stats-lite, export, verify, import, cleanup, archives, needed")
+		fmt.Fprintln(stderr, "prompt-audit: migrate, stats, stats-lite, compact-manifests, export, verify, import, cleanup, archives, needed")
 		return 2
 	}
 	flags := flag.NewFlagSet("prompt-audit "+args[0], flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	batch := flags.Int("batch", 100, "migration batch size")
+	after := flags.Int64("after", 0, "resume manifest compaction after this audit id")
 	enable := flags.Bool("enable", false, "activate complete shared storage after migration")
 	out := flags.String("out", "", "archive output path")
 	day := flags.String("day", time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02"), "archive day")
@@ -104,6 +105,19 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 		}
 	case "stats-lite":
 		result, err = model.GetCachedPromptAuditStorageStats(db)
+	case "compact-manifests":
+		var total int64
+		afterID := *after
+		for {
+			var count, nextID int64
+			count, nextID, err = model.CompactPromptAuditContentManifests(db, afterID, *batch)
+			if err != nil || nextID == afterID {
+				break
+			}
+			total += count
+			afterID = nextID
+		}
+		result = map[string]any{"compacted": total, "after": afterID}
 	case "archives":
 		var archives []model.PromptAuditArchive
 		archives, err = model.ListPromptAuditArchives(db)

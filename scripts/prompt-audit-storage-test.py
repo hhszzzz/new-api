@@ -345,6 +345,18 @@ class PromptAuditHostContracts(unittest.TestCase):
 
             backup.assert_called_once_with(config, stage, False, True)
 
+    def test_manifest_compaction_command_uses_the_locked_maintenance_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            with patch.object(storage, "configuration", return_value=config), \
+                    patch.object(storage, "cleanup_workers"), \
+                    patch.object(storage, "maintenance_resources_available", return_value=True), \
+                    patch.object(storage, "cli") as command, \
+                    patch("sys.argv", ["maintenance", "compact-manifests"]):
+                storage.main()
+
+            command.assert_called_once_with(config, "compact-manifests", "--batch", "500")
+
     def test_archive_import_reports_bounded_child_error_and_content_only_flag(self):
         class Process:
             def __init__(self):

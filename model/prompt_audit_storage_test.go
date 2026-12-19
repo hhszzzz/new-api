@@ -2,7 +2,9 @@ package model
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,6 +37,39 @@ func TestPromptAuditOutputResponseContainsOnlyReply(t *testing.T) {
 	assert.Equal(t, "model reply", *response.FullPrompt)
 	require.NotNil(t, response.ScanPayload)
 	assert.NotContains(t, *response.ScanPayload, "request context")
+}
+
+func TestPromptAuditContentManifestCompressionPreservesArchiveFingerprint(t *testing.T) {
+	manifest := promptAuditContentManifest{Version: 1}
+	for i := range 600 {
+		hash := sha256.Sum256([]byte(fmt.Sprintf("prompt segment %d", i)))
+		segment := promptAuditStoredSegment{TextRef: hex.EncodeToString(hash[:])}
+		manifest.Raw.Segments = append(manifest.Raw.Segments, segment)
+		manifest.Scan.Segments = append(manifest.Scan.Segments, segment)
+	}
+
+	plain, err := common.Marshal(manifest)
+	require.NoError(t, err)
+	compressed, err := encodePromptAuditContentManifest(manifest)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(compressed, promptAuditCompressedManifestPrefix))
+	assert.Less(t, len(compressed), len(plain)*2/3)
+
+	var decoded promptAuditContentManifest
+	require.NoError(t, decodePromptAuditContentManifest(compressed, &decoded))
+	assert.Equal(t, manifest, decoded)
+
+	legacyAudit := PromptAudit{ID: 1, ContentManifest: LongText(plain)}
+	legacyFingerprint, err := promptAuditArchiveFingerprint(legacyAudit)
+	require.NoError(t, err)
+	legacyAudit.ContentManifest = LongText(compressed)
+	compressedFingerprint, err := promptAuditArchiveFingerprint(legacyAudit)
+	require.NoError(t, err)
+	assert.Equal(t, legacyFingerprint, compressedFingerprint, "manifest storage encoding must not change archive coverage")
+
+	small, err := encodePromptAuditContentManifest(promptAuditContentManifest{Version: 1})
+	require.NoError(t, err)
+	assert.False(t, strings.HasPrefix(small, promptAuditCompressedManifestPrefix), "small manifests avoid compression overhead")
 }
 
 func TestPromptAuditSharedStorageMatrix(t *testing.T) {
@@ -176,6 +211,22 @@ func TestPromptAuditSharedStorageMatrix(t *testing.T) {
 					configured.SharedContentEnabled = true
 					configured.PublishConfig()
 					runPromptAuditArchiveLifecycle(t, db, engine)
+					largeManifest := promptAuditContentManifest{Version: 1}
+					for i := range 300 {
+						hash := sha256.Sum256([]byte(fmt.Sprintf("legacy prompt segment %d", i)))
+						largeManifest.Scan.Segments = append(largeManifest.Scan.Segments, promptAuditStoredSegment{TextRef: hex.EncodeToString(hash[:])})
+					}
+					legacyManifest, err := common.Marshal(largeManifest)
+					require.NoError(t, err)
+					legacyAudit := PromptAudit{RequestID: "manifest-compaction", Status: PromptAuditStatusStored, ContentManifest: LongText(legacyManifest), CreatedAt: common.GetTimestamp(), CompletedAt: common.GetTimestamp()}
+					require.NoError(t, db.Create(&legacyAudit).Error)
+					compacted, nextID, err := CompactPromptAuditContentManifests(db, legacyAudit.ID-1, 1)
+					require.NoError(t, err)
+					assert.EqualValues(t, 1, compacted)
+					assert.Equal(t, legacyAudit.ID, nextID)
+					var compactedAudit PromptAudit
+					require.NoError(t, db.Select("id", "content_manifest").First(&compactedAudit, legacyAudit.ID).Error)
+					assert.True(t, strings.HasPrefix(string(compactedAudit.ContentManifest), promptAuditCompressedManifestPrefix))
 					runPromptAuditOrphanCleanup(t, db)
 				})
 			}
@@ -448,7 +499,9 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	before, err := GetPromptAuditStorageStats(db)
 	require.NoError(t, err)
 	assert.Greater(t, before.References, before.ContentBlocks)
-	purged, err := CleanupPromptAuditSharedContent(db, now+8*86400, 100)
+	cleanupNow := now + 8*86400
+	cleanupCutoff := cleanupNow - 86400
+	purged, err := CleanupPromptAuditSharedContent(db, cleanupCutoff, cleanupNow, 100)
 	require.NoError(t, err)
 	assert.Zero(t, purged, "upload failure must retain every body")
 	require.NoError(t, db.Model(&PromptAudit{}).Where("id = ?", input.ID).UpdateColumn("updated_at", now-86400).Error)
@@ -470,7 +523,7 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	// The writer and GC share hash locks; either ordering must retain the new reference.
 	errorsCh = make(chan error, 2)
 	wait.Go(func() { errorsCh <- CreatePromptAudit(newer) })
-	wait.Go(func() { _, err := CleanupPromptAuditSharedContent(db, now+8*86400, 100); errorsCh <- err })
+	wait.Go(func() { _, err := CleanupPromptAuditSharedContent(db, cleanupCutoff, cleanupNow, 100); errorsCh <- err })
 	wait.Wait()
 	close(errorsCh)
 	for err := range errorsCh {

@@ -166,11 +166,11 @@ export function AdvancedLimitsSection({
           id: 'prompt-audit-retention',
           key: 'retention_days',
           label: t('Retention (days)'),
-          min: config.shared_content_enabled ? 7 : 0,
+          min: config.shared_content_enabled ? 1 : 0,
           max: config.shared_content_enabled ? 7 : 3650,
           description: config.shared_content_enabled
             ? t(
-                'Complete bodies stay locally for seven days and are removed only after archive verification.'
+                'Choose a local retention period from 1 to 7 days. Bodies are removed only after archive verification.'
               )
             : t('Use 0 to retain full prompt text permanently.'),
           full: true,

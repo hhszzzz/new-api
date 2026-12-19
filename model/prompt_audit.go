@@ -297,7 +297,7 @@ func (audit *PromptAudit) ToResponse(includeFullPrompt bool) PromptAuditResponse
 	rawRequestBodyAvailable := audit.RawRequestBodyAvailable
 	if audit.ContentManifest != "" {
 		var manifest promptAuditContentManifest
-		if common.UnmarshalJsonStr(string(audit.ContentManifest), &manifest) == nil {
+		if decodePromptAuditContentManifest(string(audit.ContentManifest), &manifest) == nil {
 			if !fullPromptAvailable && !audit.ContentEvicted {
 				fullPromptAvailable = manifest.FullTextRef != "" || manifest.LegacyFullRef != "" ||
 					manifest.Raw.OpaqueRef != "" || manifest.Raw.OutputRef != "" || len(manifest.Raw.Segments) > 0 || audit.Direction == "output"
@@ -940,7 +940,7 @@ func CleanupPromptAuditPromptsBeforeOn(db *gorm.DB, cutoff int64, batchSize int)
 		}
 	}
 	if shared {
-		return CleanupPromptAuditSharedContent(db, common.GetTimestamp(), batchSize)
+		return CleanupPromptAuditSharedContent(db, cutoff, common.GetTimestamp(), batchSize)
 	}
 	return CleanupPromptAuditLocalContent(db, cutoff, batchSize)
 }

@@ -431,7 +431,9 @@ func (setting *PromptAuditSetting) ValidateConfig() error {
 		return fmt.Errorf("prompt audit retention days must be between 0 and 3650")
 	}
 	if setting.SharedContentEnabled {
-		setting.RetentionDays = 7
+		if setting.RetentionDays < 1 || setting.RetentionDays > 7 {
+			return fmt.Errorf("shared prompt audit retention days must be between 1 and 7")
+		}
 		value := 0
 		setting.FullPromptMaxRunes = &value
 	}
@@ -670,7 +672,9 @@ func (setting *PromptAuditSetting) PublishConfig() {
 		snapshot.OutputMemoryBytes = DefaultOutputMemoryBytes
 	}
 	if snapshot.SharedContentEnabled {
-		snapshot.RetentionDays = 7
+		if snapshot.RetentionDays < 1 || snapshot.RetentionDays > 7 {
+			snapshot.RetentionDays = 7
+		}
 		value := 0
 		snapshot.FullPromptMaxRunes = &value
 	}

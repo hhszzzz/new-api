@@ -129,6 +129,20 @@ function renderPage() {
 }
 
 describe('prompt audit storage archive volumes', () => {
+  test('explains that cleanup requires both age and a verified archive', async () => {
+    getPromptAuditStorageMock.mockResolvedValue(STATS)
+    listPromptAuditArchivesMock.mockResolvedValue([])
+    listPromptAuditImportsMock.mockResolvedValue([])
+
+    renderPage()
+
+    expect(
+      await screen.findByText(
+        'Only archive-verified bodies older than the configured retention period are removed.'
+      )
+    ).toBeVisible()
+  })
+
   test('renders an archive awaiting verification when its volume list is empty', async () => {
     getPromptAuditStorageMock.mockResolvedValue(STATS)
     listPromptAuditArchivesMock.mockResolvedValue([archive([])])

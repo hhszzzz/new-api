@@ -57,13 +57,19 @@ func promptAuditStorageBaseStats(db *gorm.DB) (PromptAuditStorageStats, error) {
 		if err := db.Where(map[string]any{"key": []string{"prompt_audit.shared_content_enabled", "prompt_audit.retention_days"}}).Find(&options).Error; err != nil {
 			return stats, err
 		}
-		legacyDays := 0
+		legacyDays := stats.LocalDays
+		retentionConfigured := false
 		for _, option := range options {
 			if option.Key == "prompt_audit.shared_content_enabled" {
 				stats.SharedEnabled = option.Value == "true"
 			} else {
-				legacyDays, _ = strconv.Atoi(option.Value)
+				if value, err := strconv.Atoi(option.Value); err == nil && value >= 0 {
+					legacyDays, retentionConfigured = value, true
+				}
 			}
+		}
+		if retentionConfigured {
+			stats.LocalDays = legacyDays
 		}
 		if !stats.SharedEnabled {
 			stats.LocalDays, stats.ArchiveRequired = legacyDays, false
@@ -254,6 +260,7 @@ func PromptAuditRetentionDays(db *gorm.DB) (int, error) {
 		return 0, err
 	}
 	shared := false
+	retentionConfigured := false
 	for _, option := range options {
 		switch option.Key {
 		case "prompt_audit.shared_content_enabled":
@@ -261,10 +268,11 @@ func PromptAuditRetentionDays(db *gorm.DB) (int, error) {
 		case "prompt_audit.retention_days":
 			if value, err := strconv.Atoi(option.Value); err == nil && value >= 0 {
 				days = value
+				retentionConfigured = true
 			}
 		}
 	}
-	if shared {
+	if shared && !retentionConfigured {
 		days = 7
 	}
 	return days, nil

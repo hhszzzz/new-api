@@ -81,6 +81,33 @@ func TestPromptAuditStorageMigrationCLIEnablesOnFreshDatabase(t *testing.T) {
 		"prompt_audit.retention_days":         "7",
 		"prompt_audit.full_prompt_max_runes":  "0",
 	}, values)
+	require.NoError(t, db.Model(&model.Option{}).Where("key = ?", "prompt_audit.retention_days").Update("value", "1").Error)
+	days, err := model.PromptAuditRetentionDays(db)
+	require.NoError(t, err)
+	assert.Equal(t, 1, days, "shared storage honors the configured local retention window")
+	stats, err := model.GetPromptAuditStorageStats(db)
+	require.NoError(t, err)
+	assert.Equal(t, 1, stats.LocalDays)
+}
+
+func TestPromptAuditManifestCompactionCLIHandlesAnEmptyStore(t *testing.T) {
+	previousSQLitePath, previousDatabaseType := common.SQLitePath, common.MainDatabaseType()
+	t.Cleanup(func() {
+		common.SQLitePath = previousSQLitePath
+		common.SetMainDatabaseType(previousDatabaseType)
+	})
+	directory := t.TempDir()
+	t.Setenv("SQL_DSN", "")
+	t.Setenv("SQLITE_PATH", directory+"/prompt-audit.db")
+	var stdout, stderr bytes.Buffer
+	status := RunPromptAuditStorageCLI([]string{"migrate", "--batch", "10"}, &stdout, &stderr)
+	require.Equal(t, 0, status, stderr.String())
+	stdout.Reset()
+	stderr.Reset()
+
+	status = RunPromptAuditStorageCLI([]string{"compact-manifests", "--batch", "10"}, &stdout, &stderr)
+	require.Equal(t, 0, status, stderr.String())
+	assert.Contains(t, stdout.String(), `"compacted":0`)
 }
 
 func TestPromptAuditProbeBlockingAndExemptions(t *testing.T) {

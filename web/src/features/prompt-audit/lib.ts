@@ -645,7 +645,11 @@ export function validatePromptAuditConfig(
     [config.cache_ttl_seconds, 0, 86400],
     [config.worker_count, 1, 64],
     [config.max_attempts, 1, 4],
-    [config.retention_days, 0, 3650],
+    [
+      config.retention_days,
+      config.shared_content_enabled ? 1 : 0,
+      config.shared_content_enabled ? 7 : 3650,
+    ],
     [config.global_concurrency, 1, 1024],
     [config.endpoint_concurrency, 1, 256],
     [config.output_max_bytes, 1024, 64 * 1024 * 1024],

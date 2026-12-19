@@ -273,7 +273,7 @@ export function PromptAuditStorage() {
             <p className='text-muted-foreground text-sm'>
               {stats.data.archive_required
                 ? t(
-                    'Complete bodies stay locally for seven days and are removed only after archive verification.'
+                    'Only archive-verified bodies older than the configured retention period are removed.'
                   )
                 : t('Shared body storage is not enabled yet.')}
             </p>

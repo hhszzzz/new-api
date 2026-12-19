@@ -685,7 +685,7 @@ def acquire_host_lock(host_lock, wait_seconds):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["backup", "import-jobs", "disk-check", "stats", "cleanup", "worker", "cleanup-workers", "database-backup"])
+    parser.add_argument("command", choices=["backup", "import-jobs", "disk-check", "stats", "cleanup", "compact-manifests", "worker", "cleanup-workers", "database-backup"])
     parser.add_argument("--stage")
     parser.add_argument("--defer-cleanup", action="store_true", help="retain local bodies while validating the initial recovery backup")
     parser.add_argument("--archive-only", action="store_true", help="upload a verified prompt audit archive without a full database dump")
@@ -749,7 +749,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.command == "stats":
                 acquire_host_lock(host_lock, 300)
-            elif args.command == "cleanup":
+            elif args.command in ("cleanup", "compact-manifests"):
                 fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.command == "import-jobs":
                 # The core backup holds this lock through its final upload;
@@ -766,7 +766,7 @@ def main():
                     resumable = (previous/"resume.json").is_file() and not (previous/"resume.json").is_symlink()
                     if re.fullmatch(r"export-[a-f0-9]{32}", previous.name) and previous.is_dir() and not previous.is_symlink() and not resumable and now-previous.stat().st_mtime > 86400:
                         shutil.rmtree(previous)
-            if args.command in ("backup", "import-jobs", "stats", "cleanup") and not maintenance_resources_available():
+            if args.command in ("backup", "import-jobs", "stats", "cleanup", "compact-manifests") and not maintenance_resources_available():
                 if args.command == "backup":
                     raise RuntimeError("host memory or load has insufficient headroom; original bodies retained")
                 return
@@ -781,6 +781,8 @@ def main():
                 cli(config, "stats")
             elif args.command == "cleanup":
                 cli(config, "cleanup")
+            elif args.command == "compact-manifests":
+                cli(config, "compact-manifests", "--batch", "500")
             else:
                 disk_check(config)
         except Exception as error:
