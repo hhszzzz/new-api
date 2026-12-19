@@ -146,6 +146,10 @@ func UploadTaskPlugin(c *gin.Context) {
 		common.ApiErrorMsg(c, err.Error())
 		return
 	}
+	if jsplugin.DefaultRegistry.IsNativeFactoryKey(loaded.Meta.Key) {
+		common.ApiErrorT(c, "Plugin key {{key}} is reserved for a host-managed request policy", map[string]any{"key": loaded.Meta.Key})
+		return
+	}
 	// A plugin from a community or third-party source must not take the key
 	// of a built-in plugin, and its key carries its author's name.
 	if marketplaceKind != "" && marketplaceKind != setting.TaskPluginMarketplaceKindOfficial {
@@ -699,6 +703,10 @@ func ActivateTaskPlugin(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgTaskPluginVersionNotFound)
 		return
 	}
+	if jsplugin.DefaultRegistry.IsNativeFactoryKey(target.Key) {
+		common.ApiErrorT(c, "Plugin key {{key}} is reserved for a host-managed request policy", map[string]any{"key": target.Key})
+		return
+	}
 	loaded, err := jsplugin.NewRegistry().Register(string(target.Source), jsplugin.Options{Key: target.Key, Version: target.Version})
 	if err != nil {
 		taskPluginCompileError(c, err)
@@ -850,6 +858,10 @@ func taskPluginHasFactory(key string) bool {
 // has nothing to check. Keeping every enabled plugin conflict-free leaves the
 // restart order nothing to decide.
 func rejectTaskPluginRoutingConflict(c *gin.Context, key string, row *model.TaskPlugin) bool {
+	if row != nil && jsplugin.DefaultRegistry.IsNativeFactoryKey(key) {
+		common.ApiErrorT(c, "Plugin key {{key}} is reserved for a host-managed request policy", map[string]any{"key": key})
+		return true
+	}
 	var candidate *jsplugin.LoadedPlugin
 	var err error
 	if row != nil {
@@ -1103,6 +1115,11 @@ func SyncTaskPluginsOnceContext(ctx context.Context) error {
 	seen := make(map[string]bool, len(databasePlugins))
 	for _, plugin := range databasePlugins {
 		seen[plugin.Key] = true
+		if jsplugin.DefaultRegistry.IsNativeFactoryKey(plugin.Key) {
+			taskPluginSyncState.errors[plugin.Key] = fmt.Sprintf("plugin key %q is reserved for a host-managed request policy", plugin.Key)
+			logger.LogDebug(ctx, "task_plugin subsystem=sync event=plugin plugin=%q version=%q action=reserved_key_rejected", plugin.Key, plugin.Version)
+			continue
+		}
 		if current := currentOverrides[plugin.Key]; current != nil && taskPluginSyncState.hashes[plugin.Key] == plugin.SourceHash {
 			nextOverrides = append(nextOverrides, current)
 			nextHashes[plugin.Key] = plugin.SourceHash

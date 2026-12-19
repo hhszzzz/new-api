@@ -6649,6 +6649,7 @@
     "Plugin is disabled": "插件已停用",
     "Plugin is still in use": "插件仍在使用中",
     "Plugin key": "插件键",
+    "Plugin key {{key}} is reserved for a host-managed request policy": "插件标识 {{key}} 已保留给宿主管理的请求策略",
     "Plugin kind": "插件类型",
     "Plugin login failed: {{error}}": "插件登录失败：{{error}}",
     "Plugin metadata": "插件元数据",

@@ -6649,6 +6649,7 @@
     "Plugin is disabled": "Plugin đã tắt",
     "Plugin is still in use": "Plugin vẫn đang được sử dụng",
     "Plugin key": "Khóa plugin",
+    "Plugin key {{key}} is reserved for a host-managed request policy": "Khóa plugin {{key}} được dành riêng cho chính sách yêu cầu do máy chủ quản lý",
     "Plugin kind": "Loại plugin",
     "Plugin login failed: {{error}}": "Đăng nhập qua plugin thất bại: {{error}}",
     "Plugin metadata": "Siêu dữ liệu plugin",

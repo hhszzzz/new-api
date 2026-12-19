@@ -113,9 +113,15 @@ func (r *Registry) registerLoaded(plugin *LoadedPlugin, factory bool) (*LoadedPl
 	factoryPlugins := clonePluginMap(r.factory)
 	overridePlugins := clonePluginMap(r.override)
 	if factory {
+		if current := factoryPlugins[plugin.Meta.Key]; current != nil && current.IsNative() && !plugin.IsNative() {
+			return nil, nativeFactoryOverrideError(plugin.Meta.Key)
+		}
 		factoryPlugins[plugin.Meta.Key] = plugin
 	} else {
 		overridePlugins[plugin.Meta.Key] = plugin
+	}
+	if err := validateNativeFactoryOverrides(factoryPlugins, overridePlugins); err != nil {
+		return nil, err
 	}
 	generation, routingErrors, err := r.prepareGeneration(filterDisabledFactory(factoryPlugins, r.disabledFactory), overridePlugins, false, nil)
 	if err != nil {
@@ -151,6 +157,15 @@ func (r *Registry) GetIgnoringMasterSwitch(key string) (*LoadedPlugin, bool) {
 	}
 	plugin, ok := (*switchedOff)[key]
 	return plugin, ok
+}
+
+// IsNativeFactoryKey reports whether key belongs to a host-managed factory
+// plugin. Such keys cannot be replaced by uploaded JavaScript source.
+func (r *Registry) IsNativeFactoryKey(key string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	plugin := r.factory[key]
+	return plugin != nil && plugin.IsNative()
 }
 
 func (r *Registry) PluginsByChannelType(channelType int) []*LoadedPlugin {
@@ -254,6 +269,9 @@ func (r *Registry) ReplaceOverrides(plugins []*LoadedPlugin) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := validateNativeFactoryOverrides(r.factory, overridePlugins); err != nil {
+		return err
+	}
 	if samePluginMap(r.override, overridePlugins) {
 		return nil
 	}
@@ -338,6 +356,9 @@ func (r *Registry) prepareGeneration(
 	tolerateConflicts bool,
 	retainCurrent map[string]struct{},
 ) (*RoutingGeneration, map[string]string, error) {
+	if err := validateNativeFactoryOverrides(r.factory, override); err != nil {
+		return nil, nil, err
+	}
 	if !r.masterEnabled.Load() {
 		factory = map[string]*LoadedPlugin{}
 		override = map[string]*LoadedPlugin{}
@@ -382,6 +403,20 @@ func (r *Registry) prepareGeneration(
 		maps.Copy(routingErrors, prepared.Errors)
 	}
 	return generation, routingErrors, nil
+}
+
+func validateNativeFactoryOverrides(factory, overrides map[string]*LoadedPlugin) error {
+	for key, override := range overrides {
+		builtIn := factory[key]
+		if builtIn != nil && builtIn.IsNative() && override != nil && !override.IsNative() {
+			return nativeFactoryOverrideError(key)
+		}
+	}
+	return nil
+}
+
+func nativeFactoryOverrideError(key string) error {
+	return fmt.Errorf("plugin key %q is reserved for a host-managed request policy", key)
 }
 
 func (r *Registry) publishGeneration(

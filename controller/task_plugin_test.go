@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -80,6 +81,96 @@ func cleanupTaskPluginControllerRuntime(t *testing.T, key string) {
 		delete(taskPluginSyncState.errors, key)
 		taskPluginSyncState.Unlock()
 	})
+}
+
+func TestUploadTaskPluginCannotReplaceNativeRequestPolicy(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	const key = "client-policy"
+	source := `export const meta = {apiVersion: 1, key: "client-policy", name: "Client policy override", version: "1.0.0", author: {name: "Test"}};
+export function ingress() { return {action: "continue"}; }`
+	body, err := common.Marshal(map[string]any{"source": source})
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/plugin/task", bytes.NewReader(body))
+	context.Request.Header.Set("Content-Type", "application/json")
+
+	UploadTaskPlugin(context)
+
+	assert.Contains(t, recorder.Body.String(), "Plugin key {{key}} is reserved for a host-managed request policy")
+	assert.Contains(t, recorder.Body.String(), `"key":"client-policy"`)
+	_, err = model.GetTaskPluginVersion(key, "")
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	plugin, ok := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(key)
+	require.True(t, ok)
+	assert.True(t, plugin.IsNative())
+}
+
+func TestPluginSyncSkipsLegacyOverrideOfNativeRequestPolicy(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	const key = "client-policy"
+	source := `export const meta = {apiVersion: 1, key: "client-policy", name: "Client policy override", version: "1.0.0", author: {name: "Test"}};
+export function ingress() { return {action: "continue"}; }`
+	compiled, err := jsplugin.CompilePlugin(source, jsplugin.Options{})
+	require.NoError(t, err)
+	plugin := model.TaskPlugin{
+		Key: compiled.Meta.Key, APIVersion: compiled.Meta.APIVersion, Version: compiled.Meta.Version,
+		Source: model.LongText(source), SourceHash: fmt.Sprintf("%x", sha256.Sum256([]byte(source))), Enabled: true,
+	}
+	require.NoError(t, model.SaveTaskPlugin(&plugin))
+
+	previousOverrides := jsplugin.DefaultRegistry.OverridePlugins()
+	taskPluginSyncState.Lock()
+	previousHashes := maps.Clone(taskPluginSyncState.hashes)
+	previousErrors := maps.Clone(taskPluginSyncState.errors)
+	previousRebuild := taskPluginSyncState.lastRebuild
+	taskPluginSyncState.Unlock()
+	t.Cleanup(func() {
+		overrides := make([]*jsplugin.LoadedPlugin, 0, len(previousOverrides))
+		for _, previous := range previousOverrides {
+			overrides = append(overrides, previous)
+		}
+		require.NoError(t, jsplugin.DefaultRegistry.ReplaceOverrides(overrides))
+		taskPluginSyncState.Lock()
+		taskPluginSyncState.hashes = previousHashes
+		taskPluginSyncState.errors = previousErrors
+		taskPluginSyncState.lastRebuild = previousRebuild
+		taskPluginSyncState.Unlock()
+	})
+
+	require.NoError(t, syncTaskPluginsOnce())
+	assert.True(t, jsplugin.DefaultRegistry.IsNativeFactoryKey(key))
+	assert.Nil(t, jsplugin.DefaultRegistry.OverridePlugins()[key])
+	taskPluginSyncState.Lock()
+	syncError := taskPluginSyncState.errors[key]
+	taskPluginSyncState.Unlock()
+	assert.Contains(t, syncError, "reserved for a host-managed request policy")
+}
+
+func TestActivateTaskPluginCannotActivateNativeRequestPolicyOverride(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	const key = "client-policy"
+	source := `export const meta = {apiVersion: 1, key: "client-policy", name: "Client policy override", version: "1.0.0", author: {name: "Test"}};
+export function ingress() { return {action: "continue"}; }`
+	compiled, err := jsplugin.CompilePlugin(source, jsplugin.Options{})
+	require.NoError(t, err)
+	require.NoError(t, model.SaveTaskPlugin(&model.TaskPlugin{
+		Key: compiled.Meta.Key, APIVersion: compiled.Meta.APIVersion, Version: compiled.Meta.Version,
+		Source: model.LongText(source), SourceHash: fmt.Sprintf("%x", sha256.Sum256([]byte(source))), Enabled: false,
+	}))
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Params = gin.Params{{Key: "key", Value: key}}
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/plugin/task/"+key+"/activate", strings.NewReader(`{"version":"1.0.0"}`))
+	context.Request.Header.Set("Content-Type", "application/json")
+
+	ActivateTaskPlugin(context)
+
+	assert.Contains(t, recorder.Body.String(), "Plugin key {{key}} is reserved for a host-managed request policy")
+	row, err := model.GetTaskPluginVersion(key, "1.0.0")
+	require.NoError(t, err)
+	assert.False(t, row.Enabled)
 }
 
 func TestCommunityInstallReportDoesNotFollowRedirects(t *testing.T) {

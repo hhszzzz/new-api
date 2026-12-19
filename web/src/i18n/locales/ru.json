@@ -6649,6 +6649,7 @@
     "Plugin is disabled": "Плагин отключён",
     "Plugin is still in use": "Плагин всё ещё используется",
     "Plugin key": "Ключ плагина",
+    "Plugin key {{key}} is reserved for a host-managed request policy": "Ключ плагина {{key}} зарезервирован для политики запросов, управляемой хостом",
     "Plugin kind": "Вид плагина",
     "Plugin login failed: {{error}}": "Не удалось войти через плагин: {{error}}",
     "Plugin metadata": "Метаданные плагина",

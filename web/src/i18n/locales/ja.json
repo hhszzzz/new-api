@@ -6649,6 +6649,7 @@
     "Plugin is disabled": "プラグインは無効です",
     "Plugin is still in use": "プラグインは使用中です",
     "Plugin key": "プラグインキー",
+    "Plugin key {{key}} is reserved for a host-managed request policy": "プラグインキー {{key}} はホスト管理のリクエストポリシー用に予約されています",
     "Plugin kind": "プラグインの種類",
     "Plugin login failed: {{error}}": "プラグインのログインに失敗しました：{{error}}",
     "Plugin metadata": "プラグインメタデータ",

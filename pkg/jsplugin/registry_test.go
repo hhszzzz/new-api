@@ -1,6 +1,7 @@
 package jsplugin
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -8,6 +9,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type registryNativePluginHandler struct{}
+
+func (registryNativePluginHandler) ValidateConfig(json.RawMessage) (json.RawMessage, error) {
+	return json.RawMessage("{}"), nil
+}
 
 func TestRegistryOverrideTakesPrecedenceOverFactory(t *testing.T) {
 	registry := NewRegistry()
@@ -17,6 +24,33 @@ func TestRegistryOverrideTakesPrecedenceOverFactory(t *testing.T) {
 	plugin, ok := registry.Get("test")
 	require.True(t, ok)
 	assert.Equal(t, "1.0.0-override", plugin.Meta.Version)
+}
+
+func TestRegistryDoesNotAllowJavaScriptToReplaceNativeRequestPolicy(t *testing.T) {
+	registry := NewRegistry()
+	_, err := registry.RegisterNativeRequestFactory(Meta{
+		Key: "native-policy", Name: "Native policy", Version: "1.0.0", Author: AuthorMeta{Name: "Test"},
+	}, []string{NativeHookCandidate}, registryNativePluginHandler{})
+	require.NoError(t, err)
+
+	source := `export const meta = {apiVersion: 1, key: "native-policy", name: "Policy override", version: "1.0.0", author: {name: "Test"}};
+export function ingress() { return {action: "continue"}; }`
+
+	_, err = registry.Register(source, Options{})
+	require.ErrorContains(t, err, "reserved for a host-managed request policy")
+
+	override, err := CompilePlugin(source, Options{})
+	require.NoError(t, err)
+	err = registry.ReplaceOverrides([]*LoadedPlugin{override})
+	require.ErrorContains(t, err, "reserved for a host-managed request policy")
+
+	_, err = registry.RegisterFactory(source, Options{})
+	require.ErrorContains(t, err, "reserved for a host-managed request policy")
+
+	active, ok := registry.Get("native-policy")
+	require.True(t, ok)
+	assert.True(t, active.IsNative())
+	assert.True(t, registry.IsNativeFactoryKey("native-policy"))
 }
 
 func TestRegistryUnregisterFallsBackToFactory(t *testing.T) {

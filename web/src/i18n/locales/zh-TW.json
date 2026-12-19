@@ -6649,6 +6649,7 @@
     "Plugin is disabled": "外掛已停用",
     "Plugin is still in use": "外掛仍在使用中",
     "Plugin key": "外掛键",
+    "Plugin key {{key}} is reserved for a host-managed request policy": "外掛鍵 {{key}} 已保留給主機管理的請求策略",
     "Plugin kind": "外掛類型",
     "Plugin login failed: {{error}}": "外掛登入失敗：{{error}}",
     "Plugin metadata": "外掛元数据",

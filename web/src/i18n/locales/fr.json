@@ -6649,6 +6649,7 @@
     "Plugin is disabled": "Plugin désactivé",
     "Plugin is still in use": "Le plugin est encore utilisé",
     "Plugin key": "Clé du plugin",
+    "Plugin key {{key}} is reserved for a host-managed request policy": "La clé de plugin {{key}} est réservée à une politique de requête gérée par l’hôte",
     "Plugin kind": "Type de plugin",
     "Plugin login failed: {{error}}": "La connexion via le plugin a échoué : {{error}}",
     "Plugin metadata": "Métadonnées du plugin",
