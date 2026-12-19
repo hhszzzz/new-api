@@ -891,14 +891,57 @@ func TestStructuredSubmitPreservesRetryPolicy(t *testing.T) {
 		{401, "retry"}, {403, "retry"}, {429, "retry"}, {503, "retry"},
 	} {
 		taskErr := &dto.TaskError{StatusCode: tc.status, Upstream: &dto.TaskUpstreamError{Status: tc.status}}
-		assert.Equal(t, tc.want, decideTaskRetry(c, taskErr, 1).Action, tc.status)
-		assert.Equal(t, "stop", decideTaskRetry(c, taskErr, 0).Action, tc.status)
+		apiErr := taskSubmissionAPIError(taskErr)
+		assert.Equal(t, tc.want, decideTaskRetry(c, taskErr, apiErr, 1).Action, tc.status)
+		assert.Equal(t, "stop", decideTaskRetry(c, taskErr, apiErr, 0).Action, tc.status)
 	}
 }
 
 func TestAcceptedSubmitStreamNeverRetries(t *testing.T) {
 	c := taskSubmissionTestContext()
-	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "task_accepted", Source: "system"}, decideTaskRetry(c, &dto.TaskError{StatusCode: 502, LocalError: true, NoRetry: true}, 3))
+	taskErr := &dto.TaskError{StatusCode: 502, LocalError: true, NoRetry: true}
+	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "task_accepted", Source: "system"}, decideTaskRetry(c, taskErr, taskSubmissionAPIError(taskErr), 3))
+}
+
+func TestTaskRetryStopsAndRecordsAppliedQuotaCooldown(t *testing.T) {
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	previousMemoryCache, previousMaster := common.MemoryCacheEnabled, common.IsMasterNode
+	db, dialect := openTaskDialectDatabase(t, &model.Channel{}, &model.Ability{}, &model.SystemTask{})
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(dialect, dialect)
+	common.MemoryCacheEnabled = false
+	common.IsMasterNode = true
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetDatabaseTypes(previousMainType, previousLogType)
+		common.MemoryCacheEnabled, common.IsMasterNode = previousMemoryCache, previousMaster
+	})
+
+	channel := &model.Channel{Type: 1, Name: "task-quota-cooldown", Key: "provider-secret", Status: common.ChannelStatusEnabled, Group: "default", Models: "plugin-model"}
+	channel.SetOtherSettings(dto.ChannelOtherSettings{QuotaCooldown: &dto.ChannelQuotaCooldown{
+		Enabled: true, Mode: dto.ChannelQuotaCooldownModeFixed, DurationSeconds: 3600,
+	}})
+	require.NoError(t, channel.ValidateSettings())
+	require.NoError(t, db.Create(channel).Error)
+
+	c := taskSubmissionTestContext()
+	c.Set("group", "default")
+	c.Set("original_model", "plugin-model")
+	taskErr := &dto.TaskError{StatusCode: http.StatusTooManyRequests, Upstream: &dto.TaskUpstreamError{Status: http.StatusTooManyRequests}}
+	apiErr := types.NewOpenAIError(errors.New("daily limit reached"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests)
+	relayInfo := &relaycommon.RelayInfo{
+		OriginModelName: "plugin-model",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "plugin-model", ApiKey: channel.Key},
+	}
+	channelError := *types.NewChannelError(channel.Id, channel.Type, channel.Name, false, channel.Key, false)
+	require.True(t, service.ApplyQuotaCooldown(c, channelError, apiErr, relayInfo))
+	decision := decideTaskRetry(c, taskErr, apiErr, 2)
+	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "quota_cooldown", Source: "upstream"}, decision)
+	service.RecordPolicyFailure(c, channel.Id, apiErr, decision)
+	events := service.RequestPolicy(c).Events()
+	require.Len(t, events, 2)
+	assert.Equal(t, "quota_cooldown_requested", events[1].Health)
 }
 
 // Local task rejections carry a message but no cause; the response and the
@@ -915,7 +958,8 @@ func TestRespondTaskSubmissionErrorWithoutCause(t *testing.T) {
 	require.Len(t, events, 1)
 	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "request_failed", Source: "system"}, events[0].Decision)
 	assert.Equal(t, http.StatusServiceUnavailable, events[0].Status)
-	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "local_rejection", Source: "system"}, decideTaskRetry(c, &dto.TaskError{StatusCode: http.StatusForbidden, LocalError: true, Message: "billing"}, 2), "local errors stop once the status rules do not force a retry")
+	localTaskError := &dto.TaskError{StatusCode: http.StatusForbidden, LocalError: true, Message: "billing"}
+	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "local_rejection", Source: "system"}, decideTaskRetry(c, localTaskError, taskSubmissionAPIError(localTaskError), 2), "local errors stop once the status rules do not force a retry")
 }
 
 func TestRespondTaskErrorPreservesLocalRateLimitMessageAndMasksUpstream(t *testing.T) {

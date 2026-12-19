@@ -384,14 +384,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			continue
 		}
 
+		var channelError *hosttypes.ChannelError
 		if newAPIError.GetErrorCode() != hosttypes.ErrorCodeClientDisconnected {
-			processChannelError(c, *hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
+			channelError = hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan())
+			service.ApplyQuotaCooldown(c, *channelError, newAPIError, relayInfo)
 		}
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
 		if c.Writer.Written() {
 			decision = service.PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}
 		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
+		if channelError != nil {
+			processChannelError(c, *channelError, newAPIError, relayInfo)
+		}
 
 		if decision.Action != "retry" {
 			break
@@ -1180,14 +1185,16 @@ func executeTaskSubmissionWith(
 
 		taskAPIError := taskSubmissionAPIError(taskErr)
 		relayInfo.LastError = taskAPIError
-		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
-		service.RecordPolicyFailure(c, channel.Id, taskAPIError, decision)
+		var channelError *hosttypes.ChannelError
 		if !taskErr.LocalError {
-			processChannelError(c,
-				*hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
-					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
-				taskAPIError,
-				relayInfo)
+			channelError = hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
+				common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan())
+			service.ApplyQuotaCooldown(c, *channelError, taskAPIError, relayInfo)
+		}
+		decision := decideTaskRetry(c, taskErr, taskAPIError, common.RetryTimes-retryParam.GetRetry())
+		service.RecordPolicyFailure(c, channel.Id, taskAPIError, decision)
+		if channelError != nil {
+			processChannelError(c, *channelError, taskAPIError, relayInfo)
 		} else if requestplugin.Stopped(taskErr) {
 			// A request plugin stopped the attempt; its error log shows what
 			// the plugins did.
@@ -1478,12 +1485,14 @@ func taskSubmissionAPIError(taskErr *taskdto.TaskError) *hosttypes.NewAPIError {
 
 // decideTaskRetry is the single retry decision for task submissions. The
 // reason is recorded in the request policy decision events of the log details.
-func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int) service.PolicyDecision {
+func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, apiErr *hosttypes.NewAPIError, retryTimes int) service.PolicyDecision {
 	stop := service.PolicyDecision{Action: "stop", Source: "system"}
 	retry := service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "system"}
 	switch {
 	case taskErr == nil:
 		stop.Reason = "request_completed"
+	case service.QuotaCooldownApplied(c, apiErr):
+		stop.Reason, stop.Source = "quota_cooldown", "upstream"
 	case taskErr.NoRetry:
 		stop.Reason = "task_accepted"
 	case requestplugin.Stopped(taskErr):

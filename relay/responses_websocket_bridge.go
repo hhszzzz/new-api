@@ -186,9 +186,11 @@ func (s *responsesWSSession) runHTTPBridgeCall(c *gin.Context, state *responsesW
 			continue
 		}
 		apiErr = service.NormalizeViolationFeeError(apiErr)
+		channelError := *hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, state.info.ApiKey, channel.GetAutoBan())
+		service.ApplyQuotaCooldown(c, channelError, apiErr, state.info)
 		decision := service.DecideRelayRetry(c, apiErr, common.RetryTimes-retry.GetRetry())
 		service.RecordPolicyFailure(c, channel.Id, apiErr, decision)
-		service.ProcessChannelError(c, *hosttypes.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, state.info.ApiKey, channel.GetAutoBan()), apiErr, state.info)
+		service.ProcessChannelError(c, channelError, apiErr, state.info)
 		if decision.Action != "retry" {
 			return apiErr
 		}

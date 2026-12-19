@@ -3,6 +3,7 @@ package dto
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"strings"
@@ -124,6 +125,11 @@ type ClientAccessPolicy struct {
 	Clients []string `json:"clients"`
 }
 
+type ChannelModelConcurrencyLimit struct {
+	ModelName        string `json:"model_name"`
+	ConcurrencyLimit int    `json:"concurrency_limit"`
+}
+
 type ChannelOtherSettings struct {
 	AzureResponsesVersion                 string                `json:"azure_responses_version,omitempty"`
 	VertexKeyType                         VertexKeyType         `json:"vertex_key_type,omitempty"`    // "json" or "api_key"
@@ -156,12 +162,13 @@ type ChannelOtherSettings struct {
 	// ToolLossPolicy is a channel-level opt-in for request-phase conversion
 	// rejection. Empty follows the default allow policy. Accepted values:
 	// "", "allow", "safe", "strict".
-	ToolLossPolicy       string                   `json:"tool_loss_policy,omitempty"`
-	ProtocolCapabilities *ProtocolCapabilities    `json:"protocol_capabilities,omitempty"`
-	ProtocolPolicy       *ProtocolPolicy          `json:"protocol_policy,omitempty"`
-	ClientPolicy         ClientAccessPolicy       `json:"client_policy,omitempty"`
-	AdmissionControl     *ChannelAdmissionControl `json:"admission_control,omitempty"`
-	QuotaCooldown        *ChannelQuotaCooldown    `json:"quota_cooldown,omitempty"`
+	ToolLossPolicy         string                         `json:"tool_loss_policy,omitempty"`
+	ProtocolCapabilities   *ProtocolCapabilities          `json:"protocol_capabilities,omitempty"`
+	ProtocolPolicy         *ProtocolPolicy                `json:"protocol_policy,omitempty"`
+	ClientPolicy           ClientAccessPolicy             `json:"client_policy,omitempty"`
+	AdmissionControl       *ChannelAdmissionControl       `json:"admission_control,omitempty"`
+	ModelConcurrencyLimits []ChannelModelConcurrencyLimit `json:"model_concurrency_limits,omitempty"`
+	QuotaCooldown          *ChannelQuotaCooldown          `json:"quota_cooldown,omitempty"`
 	// DisableModelOnError narrows automatic disabling from the whole channel to
 	// the (group, model) that actually failed. Default false keeps the legacy
 	// channel-level behavior.
@@ -438,6 +445,33 @@ func (settings *ChannelOtherSettings) ValidateAdmissionControl() error {
 		return nil
 	}
 	return settings.AdmissionControl.Validate()
+}
+
+func (settings *ChannelOtherSettings) ValidateModelConcurrencyLimits() error {
+	if settings == nil || len(settings.ModelConcurrencyLimits) == 0 {
+		return nil
+	}
+	if len(settings.ModelConcurrencyLimits) > 500 {
+		return fmt.Errorf("at most 500 model concurrency limits can be configured")
+	}
+	seen := make(map[string]struct{}, len(settings.ModelConcurrencyLimits))
+	for _, limit := range settings.ModelConcurrencyLimits {
+		modelName := strings.TrimSpace(limit.ModelName)
+		if modelName == "" {
+			return fmt.Errorf("model_name is required")
+		}
+		if modelName != limit.ModelName {
+			return fmt.Errorf("model_name %q must not include surrounding whitespace", limit.ModelName)
+		}
+		if _, exists := seen[modelName]; exists {
+			return fmt.Errorf("duplicate model_name %q", modelName)
+		}
+		seen[modelName] = struct{}{}
+		if limit.ConcurrencyLimit < 1 || int64(limit.ConcurrencyLimit) > math.MaxInt32 {
+			return fmt.Errorf("concurrency_limit for model %q must be between 1 and %d", modelName, math.MaxInt32)
+		}
+	}
+	return nil
 }
 
 // ChannelContextLimitRule declares the context window for the models matching

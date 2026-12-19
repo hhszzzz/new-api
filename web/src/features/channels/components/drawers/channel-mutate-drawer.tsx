@@ -110,6 +110,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
+import { ChannelModelConcurrencyLimitEditor } from '@/features/channels/components/channel-model-concurrency-limit-editor'
 import { ChannelUserRateLimitEditor } from '@/features/channels/components/channel-user-rate-limit-editor'
 import {
   inheritedProtocolPolicy,
@@ -5924,6 +5925,22 @@ export function ChannelMutateDrawer({
                     <FormLabel>{t('Per-user limits')}</FormLabel>
                     <FormControl>
                       <ChannelUserRateLimitEditor
+                        value={field.value ?? []}
+                        onChange={field.onChange}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='model_concurrency_limits'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Per-model concurrency limits')}</FormLabel>
+                    <FormControl>
+                      <ChannelModelConcurrencyLimitEditor
                         value={field.value ?? []}
                         onChange={field.onChange}
                       />

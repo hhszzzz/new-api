@@ -1919,6 +1919,9 @@ func (channel *Channel) ValidateSettings() error {
 	if err := channelOtherSettings.ValidateAdmissionControl(); err != nil {
 		return err
 	}
+	if err := channelOtherSettings.ValidateModelConcurrencyLimits(); err != nil {
+		return err
+	}
 	if err := channelOtherSettings.QuotaCooldown.Validate(); err != nil {
 		return err
 	}

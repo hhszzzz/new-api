@@ -2,6 +2,7 @@ package dto
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/MoeForge/moego/regexp"
@@ -40,6 +41,30 @@ func TestChannelAdmissionControlDefaultsValidationAndRoundTrip(t *testing.T) {
 
 	invalid := &ChannelAdmissionControl{MaxWaitingTotal: 2, MaxWaitingPerUser: 3}
 	assert.ErrorContains(t, invalid.Validate(), "max_waiting_per_user")
+}
+
+func TestChannelModelConcurrencyLimitsValidation(t *testing.T) {
+	settings := ChannelOtherSettings{ModelConcurrencyLimits: []ChannelModelConcurrencyLimit{
+		{ModelName: "gpt-4.1", ConcurrencyLimit: 2},
+	}}
+	assert.NoError(t, settings.ValidateModelConcurrencyLimits())
+
+	settings.ModelConcurrencyLimits = []ChannelModelConcurrencyLimit{
+		{ModelName: "gpt-4.1", ConcurrencyLimit: 1},
+		{ModelName: "gpt-4.1", ConcurrencyLimit: 2},
+	}
+	assert.ErrorContains(t, settings.ValidateModelConcurrencyLimits(), "duplicate model_name")
+
+	settings.ModelConcurrencyLimits = []ChannelModelConcurrencyLimit{{ModelName: "gpt-4.1"}}
+	assert.ErrorContains(t, settings.ValidateModelConcurrencyLimits(), "concurrency_limit")
+
+	settings.ModelConcurrencyLimits = make([]ChannelModelConcurrencyLimit, 500)
+	for i := range settings.ModelConcurrencyLimits {
+		settings.ModelConcurrencyLimits[i] = ChannelModelConcurrencyLimit{ModelName: fmt.Sprintf("model-%d", i), ConcurrencyLimit: 1}
+	}
+	assert.NoError(t, settings.ValidateModelConcurrencyLimits())
+	settings.ModelConcurrencyLimits = append(settings.ModelConcurrencyLimits, ChannelModelConcurrencyLimit{ModelName: "model-500", ConcurrencyLimit: 1})
+	assert.ErrorContains(t, settings.ValidateModelConcurrencyLimits(), "at most 500")
 }
 
 func TestProtocolCapabilitiesValidate(t *testing.T) {

@@ -22,7 +22,7 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if err == nil {
 		return PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}
 	}
-	if quotaReasonAppliesToChannel(c) {
+	if QuotaCooldownApplied(c, err) {
 		return PolicyDecision{Action: "stop", Reason: "quota_cooldown", Source: "upstream"}
 	}
 	if ShouldSkipRetryAfterChannelAffinityFailure(c) {
@@ -73,6 +73,7 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	if err == nil {
 		return
 	}
+	defer clearQuotaCooldownAttempt(c, err)
 	maskedError := common.MaskSensitiveInfo(err.MaskSensitiveErrorWithStatusCode(), common.UpstreamAddresses(c)...)
 	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(maskedError)))
 	quotaCooldown := ApplyQuotaCooldown(c, channelError, err, relayInfo)

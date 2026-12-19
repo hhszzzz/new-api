@@ -193,3 +193,90 @@ describe('channel per-user limit form contract', () => {
     }
   })
 })
+
+describe('channel per-model concurrency form contract', () => {
+  const limits = [
+    { model_name: 'gpt-4.1', concurrency_limit: 2 },
+    { model_name: 'claude-sonnet-4', concurrency_limit: 1 },
+  ]
+
+  test('loads model caps from settings and saves them back with the channel', () => {
+    const channel = channelWithUserRateLimits([])
+    channel.settings = JSON.stringify({ model_concurrency_limits: limits })
+    const defaults = transformChannelToFormDefaults(channel)
+    expect(defaults.model_concurrency_limits).toEqual(limits)
+
+    const created = transformFormDataToCreatePayload({
+      ...defaults,
+      model_concurrency_limits: limits,
+    })
+    expect(JSON.parse(created.channel.settings || '{}')).toMatchObject({
+      model_concurrency_limits: limits,
+    })
+
+    const updated = transformFormDataToUpdatePayload(
+      { ...defaults, model_concurrency_limits: limits },
+      9
+    )
+    expect(JSON.parse(updated.settings || '{}')).toMatchObject({
+      model_concurrency_limits: limits,
+    })
+  })
+
+  test('rejects blank names, duplicate models, and invalid concurrency caps', () => {
+    for (const value of [
+      [{ model_name: '', concurrency_limit: 1 }],
+      [
+        { model_name: 'gpt-4.1', concurrency_limit: 1 },
+        { model_name: 'gpt-4.1', concurrency_limit: 2 },
+      ],
+      [{ model_name: 'gpt-4.1', concurrency_limit: 0 }],
+    ]) {
+      expect(
+        channelFormSchema.safeParse({
+          ...BASE_CHANNEL_FORM,
+          model_concurrency_limits: value,
+        }).success
+      ).toBe(false)
+    }
+
+    const duplicateModels = channelFormSchema.safeParse({
+      ...BASE_CHANNEL_FORM,
+      model_concurrency_limits: [
+        { model_name: 'gpt-4.1', concurrency_limit: 1 },
+        { model_name: 'gpt-4.1', concurrency_limit: 2 },
+      ],
+    })
+    expect(duplicateModels.success).toBe(false)
+    if (!duplicateModels.success) {
+      expect(
+        duplicateModels.error.issues.map((issue) => issue.message)
+      ).toContain(
+        'Model concurrency limits must not contain duplicate model names'
+      )
+    }
+  })
+
+  test('limits model concurrency configuration to 500 entries', () => {
+    const modelLimit = { model_name: 'gpt-4.1', concurrency_limit: 1 }
+
+    expect(
+      channelFormSchema.safeParse({
+        ...BASE_CHANNEL_FORM,
+        model_concurrency_limits: Array.from({ length: 500 }, (_, index) => ({
+          ...modelLimit,
+          model_name: `model-${index}`,
+        })),
+      }).success
+    ).toBe(true)
+    expect(
+      channelFormSchema.safeParse({
+        ...BASE_CHANNEL_FORM,
+        model_concurrency_limits: Array.from({ length: 501 }, (_, index) => ({
+          ...modelLimit,
+          model_name: `model-${index}`,
+        })),
+      }).success
+    ).toBe(false)
+  })
+})

@@ -64,6 +64,8 @@ export function policyLabel(t: TFunction, value: string): string {
       return t('Unchanged')
     case 'channel_disable_requested':
       return t('Channel disable requested')
+    case 'quota_cooldown_requested':
+      return t('Quota cooldown requested')
     case 'key_disable_requested':
       return t('Current key disable requested')
     case 'off':

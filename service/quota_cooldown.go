@@ -17,6 +17,12 @@ import (
 
 const quotaCooldownAppliedContextKey = "quota_cooldown_applied"
 
+type quotaCooldownAttemptResult struct {
+	channelID int
+	err       *types.NewAPIError
+	applied   bool
+}
+
 var hardQuotaErrorPhrases = []string{
 	"daily limit reached",
 	"daily limit exceeded",
@@ -72,6 +78,21 @@ func IsHardQuotaExhaustion(err *types.NewAPIError, settings *hostdto.ChannelQuot
 // ApplyQuotaCooldown records only clear upstream quota exhaustion. It returns
 // true when the request must stop retrying this hard-quota failure.
 func ApplyQuotaCooldown(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, info *relaycommon.RelayInfo) bool {
+	if c != nil {
+		if value, ok := c.Get(quotaCooldownAppliedContextKey); ok {
+			if result, valid := value.(quotaCooldownAttemptResult); valid && result.channelID == channelError.ChannelId && result.err == err {
+				return result.applied
+			}
+		}
+	}
+	applied := applyQuotaCooldown(c, channelError, err, info)
+	if c != nil {
+		c.Set(quotaCooldownAppliedContextKey, quotaCooldownAttemptResult{channelID: channelError.ChannelId, err: err, applied: applied})
+	}
+	return applied
+}
+
+func applyQuotaCooldown(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, info *relaycommon.RelayInfo) bool {
 	channel, loadErr := model.GetChannelById(channelError.ChannelId, false)
 	if loadErr != nil || channel == nil {
 		return false
@@ -133,9 +154,6 @@ func ApplyQuotaCooldown(c *gin.Context, channelError types.ChannelError, err *ty
 	if _, err := model.AddChannelQuotaCooldown(channel.Id, state); err != nil {
 		common.SysLog(common.LogText("failed to record channel quota cooldown: channel_id=%d, error=%v", channel.Id, err))
 		return false
-	}
-	if c != nil {
-		c.Set(quotaCooldownAppliedContextKey, true)
 	}
 	common.SysLog(common.LogText("channel quota cooldown applied: channel_id=%d, scope=%s, model=%q, until=%d", channel.Id, scope, common.LocalLogPreview(publicModel), until))
 	return true
@@ -263,6 +281,28 @@ func upstreamQuotaResetHeaders(c *gin.Context) map[string]string {
 	return headers
 }
 
-func quotaReasonAppliesToChannel(c *gin.Context) bool {
-	return c != nil && c.GetBool(quotaCooldownAppliedContextKey)
+func QuotaCooldownApplied(c *gin.Context, err *types.NewAPIError) bool {
+	if c == nil || err == nil {
+		return false
+	}
+	value, ok := c.Get(quotaCooldownAppliedContextKey)
+	if !ok {
+		return false
+	}
+	result, ok := value.(quotaCooldownAttemptResult)
+	return ok && result.err == err && result.applied
+}
+
+func clearQuotaCooldownAttempt(c *gin.Context, err *types.NewAPIError) {
+	if c == nil || err == nil {
+		return
+	}
+	value, ok := c.Get(quotaCooldownAppliedContextKey)
+	if !ok {
+		return
+	}
+	result, ok := value.(quotaCooldownAttemptResult)
+	if ok && result.err == err {
+		c.Set(quotaCooldownAppliedContextKey, nil)
+	}
 }

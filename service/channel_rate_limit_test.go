@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/alicebob/miniredis/v2"
@@ -55,9 +56,26 @@ func TestChannelRateLimitErrorDistinguishesRPMFromConcurrency(t *testing.T) {
 	assert.Equal(t, "Request rate or concurrency limit reached. Please try again later", NewChannelRateLimitError(mixedContext).Error())
 }
 
+func TestModelConcurrencySaturationDoesNotPinFallbackToTheSameChannel(t *testing.T) {
+	c := newUserRateLimitTestContext(t.Context())
+	observation := channelRateLimitObservation(c)
+	observation.noteRejectedInScope(1, 80, "concurrency", "model", "model")
+	assert.False(t, ChannelRateLimitWasConcurrencyBlocked(c, 1))
+	assert.Equal(t, "Concurrency limit reached. Please try again later", NewChannelRateLimitError(c).Error())
+
+	observation.noteRejected(1, 80, "concurrency", "total")
+	assert.True(t, ChannelRateLimitWasConcurrencyBlocked(c, 1))
+}
+
 func channelRateLimitTestContextForUser(ctx context.Context, userId int) *gin.Context {
 	c := newUserRateLimitTestContext(ctx)
 	c.Set("id", userId)
+	return c
+}
+
+func channelRateLimitTestContextForModel(ctx context.Context, userId int, modelName string) *gin.Context {
+	c := channelRateLimitTestContextForUser(ctx, userId)
+	c.Set(string(constant.ContextKeyOriginalModel), modelName)
 	return c
 }
 
@@ -93,6 +111,37 @@ func TestChannelUserRateLimitOverridesAreIsolatedPerUser(t *testing.T) {
 	if unconfigured != nil {
 		unconfigured.Release()
 	}
+}
+
+func TestChannelModelConcurrencyLimitsAreIsolatedByModel(t *testing.T) {
+	useChannelRateLimitMiniRedis(t)
+	channel := &model.Channel{
+		Id:               630,
+		ConcurrencyLimit: channelLimitInt(2),
+		OtherSettings:    `{"model_concurrency_limits":[{"model_name":"gpt-4.1","concurrency_limit":1},{"model_name":"claude-sonnet-4","concurrency_limit":1}]}`,
+	}
+
+	firstModel, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForModel(t.Context(), 80, "gpt-4.1"), channel)
+	require.True(t, allowed)
+	require.NotNil(t, firstModel)
+
+	blockedModelContext := channelRateLimitTestContextForModel(t.Context(), 81, "gpt-4.1")
+	blockedModel, allowed := TryAcquireChannelRateLimit(blockedModelContext, channel)
+	assert.False(t, allowed, "the same model must share its channel-specific cap across users")
+	assert.Nil(t, blockedModel)
+	assert.False(t, ChannelRateLimitWasConcurrencyBlocked(blockedModelContext, channel.Id), "model saturation must not pin the candidate as channel-wide congestion")
+
+	otherModel, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForModel(t.Context(), 82, "claude-sonnet-4"), channel)
+	assert.True(t, allowed, "a different model must use an independent channel pool")
+	require.NotNil(t, otherModel)
+
+	firstModel.Release()
+	retry, allowed := TryAcquireChannelRateLimit(channelRateLimitTestContextForModel(t.Context(), 83, "gpt-4.1"), channel)
+	assert.True(t, allowed, "releasing a model lease must free only that model's pool")
+	if retry != nil {
+		retry.Release()
+	}
+	otherModel.Release()
 }
 
 func TestChannelUserRateLimitStillHonorsChannelTotal(t *testing.T) {
@@ -1188,17 +1237,18 @@ func TestChannelRateLimitKeysShareRedisClusterHashTag(t *testing.T) {
 func TestChannelRateLimitAcquireKeysIncludeNestedChildKeysInOneHashTag(t *testing.T) {
 	aggregateID := 940
 	channel := &model.Channel{Id: 941, AggregateId: &aggregateID}
-	keys := channelRateLimitKeysForAcquire(channel, 7)
-	require.Len(t, keys, 19, "the 13 primary keys plus 6 nested child keys")
+	keys := channelRateLimitKeysForAcquire(channel, 7, "model-a")
+	require.Len(t, keys, 20, "the 13 primary keys, 6 nested child keys, and model key")
 	for _, key := range keys {
 		assert.Contains(t, key, "{aggregate:940}", "every key must hash to the same cluster slot")
 	}
-	for index, key := range keys[13:] {
+	for index, key := range keys[13:19] {
 		assert.Contains(t, key, ":channel:941:", "child keys are scoped to the member channel, index %d", index)
 	}
-	// A standalone channel still lists all 19 keys so the script can index them.
-	standaloneKeys := channelRateLimitKeysForAcquire(&model.Channel{Id: 942}, 7)
-	require.Len(t, standaloneKeys, 19)
+	assert.Contains(t, keys[19], ":channel:941:active:model:")
+	// A standalone channel still lists all 20 keys so the script can index them.
+	standaloneKeys := channelRateLimitKeysForAcquire(&model.Channel{Id: 942}, 7, "model-a")
+	require.Len(t, standaloneKeys, 20)
 	for _, key := range standaloneKeys {
 		assert.Contains(t, key, "{channel:942}")
 	}

@@ -144,10 +144,16 @@ func TestApplyQuotaCooldownPersistsOnlySecretFreeModelScope(t *testing.T) {
 		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "provider-model-a", ApiKey: "secret-provider-key"},
 	}
 	assert.True(t, ApplyQuotaCooldown(ctx, types.ChannelError{ChannelId: channel.Id, UsingKey: info.ApiKey}, apiErr, info))
-	assert.True(t, quotaReasonAppliesToChannel(ctx))
+	assert.True(t, ApplyQuotaCooldown(ctx, types.ChannelError{ChannelId: channel.Id, UsingKey: info.ApiKey}, apiErr, info), "one relay attempt should apply a quota cooldown only once")
+	assert.True(t, QuotaCooldownApplied(ctx, apiErr))
+	assert.False(t, QuotaCooldownApplied(ctx, types.NewOpenAIError(errors.New("other failure"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests)), "the cached result belongs only to the error that triggered it")
 	decision := DecideRelayRetry(ctx, apiErr, 3)
 	assert.Equal(t, "stop", decision.Action)
 	assert.Equal(t, "quota_cooldown", decision.Reason)
+	RecordPolicyFailure(ctx, channel.Id, apiErr, decision)
+	events := RequestPolicy(ctx).Events()
+	require.Len(t, events, 2)
+	assert.Equal(t, "quota_cooldown_requested", events[1].Health)
 
 	stored, err := model.GetChannelById(channel.Id, true)
 	require.NoError(t, err)
@@ -163,6 +169,11 @@ func TestApplyQuotaCooldownPersistsOnlySecretFreeModelScope(t *testing.T) {
 
 	apiKeyErr := types.NewOpenAIError(errors.New("API key limit exceeded"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests)
 	assert.True(t, ApplyQuotaCooldown(ctx, types.ChannelError{ChannelId: channel.Id, UsingKey: info.ApiKey}, apiKeyErr, info))
+	apiKeyDecision := DecideRelayRetry(ctx, apiKeyErr, 3)
+	assert.Equal(t, PolicyDecision{Action: "stop", Reason: "quota_cooldown", Source: "upstream"}, apiKeyDecision)
+	RecordPolicyFailure(ctx, channel.Id, apiKeyErr, apiKeyDecision)
+	events = RequestPolicy(ctx).Events()
+	assert.Equal(t, "quota_cooldown_requested", events[len(events)-1].Health, "credential-scoped cooldowns use the same health event")
 	stored, err = model.GetChannelById(channel.Id, true)
 	require.NoError(t, err)
 	states := stored.QuotaCooldowns()

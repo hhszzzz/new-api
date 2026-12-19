@@ -53,9 +53,10 @@ func TestShouldRetryHonorsPinRetryMode(t *testing.T) {
 
 func TestShouldRetryTaskRelayHonorsPinRetryMode(t *testing.T) {
 	taskErr := &dto.TaskError{StatusCode: http.StatusInternalServerError}
+	apiErr := taskSubmissionAPIError(taskErr)
 
 	c := newPinRetryContext()
-	assert.Equal(t, "retry", decideTaskRetry(c, taskErr, 1).Action)
+	assert.Equal(t, "retry", decideTaskRetry(c, taskErr, apiErr, 1).Action)
 
 	origin := newPinRetryContext()
 	service.GetChannelConstraints(origin).AddPin(dto.ChannelPin{
@@ -64,7 +65,7 @@ func TestShouldRetryTaskRelayHonorsPinRetryMode(t *testing.T) {
 		Rank:      dto.PinRankOriginTask,
 		RetryMode: dto.PinRetrySameChannel,
 	})
-	assert.Equal(t, "retry", decideTaskRetry(origin, taskErr, 1).Action)
+	assert.Equal(t, "retry", decideTaskRetry(origin, taskErr, apiErr, 1).Action)
 
 	token := newPinRetryContext()
 	service.GetChannelConstraints(token).AddPin(dto.ChannelPin{
@@ -73,7 +74,7 @@ func TestShouldRetryTaskRelayHonorsPinRetryMode(t *testing.T) {
 		Rank:      dto.PinRankToken,
 		RetryMode: dto.PinRetrySingleAttempt,
 	})
-	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}, decideTaskRetry(token, taskErr, 1))
+	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}, decideTaskRetry(token, taskErr, apiErr, 1))
 }
 
 func TestSameChannelPinsMergeToStricterRetryMode(t *testing.T) {

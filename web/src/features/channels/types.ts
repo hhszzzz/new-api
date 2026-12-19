@@ -448,10 +448,16 @@ export interface ChannelOtherSettings {
   sensitive_words_replace?: Record<string, string>
   sensitive_patterns_replace?: SensitivePromptPatternReplacement[]
   context_limits?: ChannelContextLimitRule[]
+  model_concurrency_limits?: ChannelModelConcurrencyLimit[]
   client_policy?: {
     mode?: 'unrestricted' | 'allow' | 'deny'
     clients?: string[]
   }
+}
+
+export interface ChannelModelConcurrencyLimit {
+  model_name: string
+  concurrency_limit: number
 }
 
 /** Ordered Go RE2 replacement applied to upstream system/developer prompt text. */

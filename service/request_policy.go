@@ -138,7 +138,9 @@ func RecordPolicyFailure(c *gin.Context, channelID int, err *types.NewAPIError, 
 	}
 	state.AddEvent(event)
 	event.Decision, event.Health = decision, "unchanged"
-	if c.GetBool("auto_ban") && ShouldDisableChannel(err) {
+	if QuotaCooldownApplied(c, err) {
+		event.Health = "quota_cooldown_requested"
+	} else if c.GetBool("auto_ban") && ShouldDisableChannel(err) {
 		event.Health = "channel_disable_requested"
 		if common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey) {
 			event.Health = "key_disable_requested"

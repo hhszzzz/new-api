@@ -300,6 +300,24 @@ export const channelFormSchema = z
           ),
         'Each user override needs RPM, concurrency, or a non-zero priority'
       ),
+    model_concurrency_limits: z
+      .array(
+        z.object({
+          model_name: z.string().trim().min(1),
+          concurrency_limit: z.number().int().min(1).max(2_147_483_647),
+        })
+      )
+      .optional()
+      .refine(
+        (limits) => (limits ?? []).length <= 500,
+        'No more than 500 model concurrency limits'
+      )
+      .refine(
+        (limits) =>
+          new Set((limits ?? []).map((limit) => limit.model_name)).size ===
+          (limits ?? []).length,
+        'Model concurrency limits must not contain duplicate model names'
+      ),
     test_model: z.string().optional(),
     auto_ban: z.number().optional(),
     status: z.number(),
@@ -704,6 +722,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   rpm_limit: null,
   concurrency_limit: null,
   user_rate_limits: [],
+  model_concurrency_limits: [],
   test_model: '',
   auto_ban: 1,
   status: CHANNEL_STATUS.ENABLED,
@@ -893,6 +912,10 @@ export function transformChannelToFormDefaults(
   let protocolModelOverrides = '[]'
   let protocolPolicyJSON: string | undefined
   let contextLimits = '[]'
+  let modelConcurrencyLimits: {
+    model_name: string
+    concurrency_limit: number
+  }[] = []
   let sensitiveWordsReplace = ''
   let sensitivePatternsReplace = ''
   let admissionControl: Record<string, unknown> = {}
@@ -964,6 +987,19 @@ export function transformChannelToFormDefaults(
         clientPolicyClients = parsed.client_policy.clients.join(', ')
       }
       contextLimits = formatContextLimits(parsed.context_limits)
+      modelConcurrencyLimits = Array.isArray(parsed.model_concurrency_limits)
+        ? parsed.model_concurrency_limits.filter(
+            (
+              limit: unknown
+            ): limit is { model_name: string; concurrency_limit: number } =>
+              typeof limit === 'object' &&
+              limit !== null &&
+              'model_name' in limit &&
+              typeof limit.model_name === 'string' &&
+              'concurrency_limit' in limit &&
+              typeof limit.concurrency_limit === 'number'
+          )
+        : []
       if (
         parsed.admission_control &&
         typeof parsed.admission_control === 'object' &&
@@ -1035,6 +1071,7 @@ export function transformChannelToFormDefaults(
     rpm_limit: channel.rpm_limit ?? null,
     concurrency_limit: channel.concurrency_limit ?? null,
     user_rate_limits: channel.user_rate_limits ?? [],
+    model_concurrency_limits: modelConcurrencyLimits,
     test_model: channel.test_model || '',
     auto_ban: channel.auto_ban ?? 1,
     status: channel.status,
@@ -1402,6 +1439,18 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     }
   } else if ('advanced_custom' in settingsObj) {
     delete settingsObj.advanced_custom
+  }
+
+  const modelConcurrencyLimits = (formData.model_concurrency_limits ?? [])
+    .map((limit) => ({
+      model_name: limit.model_name.trim(),
+      concurrency_limit: limit.concurrency_limit,
+    }))
+    .filter((limit) => limit.model_name !== '')
+  if (modelConcurrencyLimits.length > 0) {
+    settingsObj.model_concurrency_limits = modelConcurrencyLimits
+  } else {
+    delete settingsObj.model_concurrency_limits
   }
 
   if (

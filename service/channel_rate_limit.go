@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/QuantumNous/new-api/i18n"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -61,6 +64,7 @@ type channelRateLimitSnapshot struct {
 	ChannelUserRPMLimit      int
 	ChannelUserConcurrency   int
 	ChannelPriority          int
+	ModelConcurrencyLimit    int
 }
 
 type channelRateLimitRejection struct {
@@ -215,7 +219,7 @@ func ChannelRateLimitWasConcurrencyBlocked(c *gin.Context, channelID int) bool {
 	observation.mu.Lock()
 	defer observation.mu.Unlock()
 	for _, rejection := range observation.skipped {
-		if rejection.ChannelID == channelID && rejection.Layer == "concurrency" {
+		if rejection.ChannelID == channelID && rejection.Layer == "concurrency" && rejection.Pool != "model" {
 			return true
 		}
 	}
@@ -298,6 +302,9 @@ func AppendChannelRateLimitAdminInfo(c *gin.Context, other *model.LogOther) {
 			if snapshot.ChannelPriority != 0 {
 				entry["priority"] = snapshot.ChannelPriority
 			}
+			if snapshot.ModelConcurrencyLimit > 0 {
+				entry["model_concurrency_limit"] = snapshot.ModelConcurrencyLimit
+			}
 			if snapshot.AggregatePriority != 0 {
 				entry["aggregate_priority"] = snapshot.AggregatePriority
 			}
@@ -377,6 +384,8 @@ type ChannelRateLimitGuard struct {
 	// for either a child-wide cap or a child per-user concurrency cap.
 	childActiveLease bool
 	childUserLease   bool
+	modelLease       bool
+	modelName        string
 	observation      *ChannelRateLimitObservation
 	stop             chan struct{}
 	done             chan struct{}
@@ -418,14 +427,16 @@ type channelRateLimitLayer struct {
 	UserConcurrencyLimit  int
 	Priority              int
 	UserConcurrencyLimits map[int]int
+	ModelConcurrencyLimit int
 	Enabled               bool
 }
 
-func newChannelRateLimitLayer(rpmLimit, concurrencyLimit int, limits model.ChannelUserRateLimits, userId int) channelRateLimitLayer {
+func newChannelRateLimitLayer(rpmLimit, concurrencyLimit int, limits model.ChannelUserRateLimits, modelConcurrencyLimit, userId int) channelRateLimitLayer {
 	layer := channelRateLimitLayer{
 		RPMLimit:              rpmLimit,
 		ConcurrencyLimit:      concurrencyLimit,
 		UserConcurrencyLimits: make(map[int]int, len(limits)),
+		ModelConcurrencyLimit: modelConcurrencyLimit,
 	}
 	if override, ok := limits.ForUser(userId); ok {
 		layer.UserRPMLimit = configuredLimit(override.RPMLimit)
@@ -435,8 +446,20 @@ func newChannelRateLimitLayer(rpmLimit, concurrencyLimit int, limits model.Chann
 	for _, override := range limits {
 		layer.UserConcurrencyLimits[override.UserId] = configuredLimit(override.ConcurrencyLimit)
 	}
-	layer.Enabled = rpmLimit > 0 || concurrencyLimit > 0 || layer.UserRPMLimit > 0 || layer.UserConcurrencyLimit > 0
+	layer.Enabled = rpmLimit > 0 || concurrencyLimit > 0 || layer.UserRPMLimit > 0 || layer.UserConcurrencyLimit > 0 || modelConcurrencyLimit > 0
 	return layer
+}
+
+func configuredModelConcurrencyLimit(channel *model.Channel, modelName string) int {
+	if channel == nil || modelName == "" {
+		return 0
+	}
+	for _, limit := range channel.GetOtherSettings().ModelConcurrencyLimits {
+		if limit.ModelName == modelName {
+			return limit.ConcurrencyLimit
+		}
+	}
+	return 0
 }
 
 // channelRateLimitLayers splits the channel's effective limits into the
@@ -445,17 +468,17 @@ func newChannelRateLimitLayer(rpmLimit, concurrencyLimit int, limits model.Chann
 // channel keeps its limits entirely on the aggregate layer, which is the
 // primary counter scope for it, so existing channel-only behaviour is
 // unchanged; only an aggregate member gains a distinct child layer.
-func channelRateLimitLayers(channel *model.Channel, userId int) (aggregateLayer, ownLayer channelRateLimitLayer) {
+func channelRateLimitLayers(channel *model.Channel, userId int, modelName string) (aggregateLayer, ownLayer channelRateLimitLayer) {
 	// Always build fully initialized layers: their concurrency maps must
 	// marshal as {} rather than null so the Lua script can index them.
 	if channel.AggregateId == nil || *channel.AggregateId <= 0 {
-		return newChannelRateLimitLayer(configuredLimit(channel.RpmLimit), configuredLimit(channel.ConcurrencyLimit), channel.UserRateLimits, userId),
-			newChannelRateLimitLayer(0, 0, nil, userId)
+		return newChannelRateLimitLayer(configuredLimit(channel.RpmLimit), configuredLimit(channel.ConcurrencyLimit), channel.UserRateLimits, configuredModelConcurrencyLimit(channel, modelName), userId),
+			newChannelRateLimitLayer(0, 0, nil, 0, userId)
 	}
-	ownLayer = newChannelRateLimitLayer(configuredLimit(channel.RpmLimit), configuredLimit(channel.ConcurrencyLimit), channel.UserRateLimits, userId)
-	aggregateLayer = newChannelRateLimitLayer(0, 0, nil, userId)
+	ownLayer = newChannelRateLimitLayer(configuredLimit(channel.RpmLimit), configuredLimit(channel.ConcurrencyLimit), channel.UserRateLimits, configuredModelConcurrencyLimit(channel, modelName), userId)
+	aggregateLayer = newChannelRateLimitLayer(0, 0, nil, 0, userId)
 	if policy := channel.AggregateRateLimits; policy != nil {
-		aggregateLayer = newChannelRateLimitLayer(policy.RPMLimit, policy.ConcurrencyLimit, policy.UserRateLimits, userId)
+		aggregateLayer = newChannelRateLimitLayer(policy.RPMLimit, policy.ConcurrencyLimit, policy.UserRateLimits, 0, userId)
 	}
 	return aggregateLayer, ownLayer
 }
@@ -465,7 +488,8 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 		return nil, true
 	}
 	userId := c.GetInt("id")
-	aggregateLayer, ownLayer := channelRateLimitLayers(channel, userId)
+	modelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	aggregateLayer, ownLayer := channelRateLimitLayers(channel, userId, modelName)
 	if !aggregateLayer.Enabled && !ownLayer.Enabled {
 		return nil, true
 	}
@@ -484,6 +508,7 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 		ChannelUserRPMLimit:      ownLayer.UserRPMLimit,
 		ChannelUserConcurrency:   ownLayer.UserConcurrencyLimit,
 		ChannelPriority:          ownLayer.Priority,
+		ModelConcurrencyLimit:    max(aggregateLayer.ModelConcurrencyLimit, ownLayer.ModelConcurrencyLimit),
 	}
 	observation.noteSnapshot(snapshot)
 
@@ -539,7 +564,7 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 				refreshWarned = true
 			}
 		}
-		currentAggregateLayer, currentOwnLayer := channelRateLimitLayers(currentChannel, userId)
+		currentAggregateLayer, currentOwnLayer := channelRateLimitLayers(currentChannel, userId, modelName)
 		// A queued request whose channel moved to another aggregate (or was
 		// detached) must abandon the old queue; otherwise it would hold a stale
 		// entry until the wait TTL and be audited against the wrong scope.
@@ -560,14 +585,15 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 			return nil, true
 		}
 		ctx := c.Request.Context()
-		resultValue, err := client.Eval(ctx, channelAdmissionAcquireScript, channelRateLimitKeysForAcquire(currentChannel, userId),
+		modelConcurrencyLimit := max(currentAggregateLayer.ModelConcurrencyLimit, currentOwnLayer.ModelConcurrencyLimit)
+		resultValue, err := client.Eval(ctx, channelAdmissionAcquireScript, channelRateLimitKeysForAcquire(currentChannel, userId, modelName),
 			leaseID, currentAggregateLayer.RPMLimit, currentAggregateLayer.ConcurrencyLimit, currentAggregateLayer.UserRPMLimit, currentAggregateLayer.UserConcurrencyLimit,
 			channelConcurrencyLeaseTTL.Milliseconds(), currentAggregateLayer.Priority, userId,
 			policy.MaxWaitingTotal, policy.MaxWaitingPerUser, channelAdmissionWaitTTL.Milliseconds(),
 			policy.SoupMode, *policy.SoupAfterMs, policy.SoupIntervalMs, policy.SoupRatioPercent,
 			boolInt(options.NoWait), "channel_rate_limit:{"+currentScopeKey+"}", channelAdmissionMetricsTTL.Milliseconds(), channelAdmissionMaximumPrunes, string(userConcurrencyLimitsJSON),
 			channel.Id, currentOwnLayer.RPMLimit, currentOwnLayer.ConcurrencyLimit, currentOwnLayer.UserRPMLimit, currentOwnLayer.UserConcurrencyLimit,
-			currentOwnLayer.Priority, string(ownUserConcurrencyLimitsJSON)).Result()
+			currentOwnLayer.Priority, string(ownUserConcurrencyLimitsJSON), modelConcurrencyLimit).Result()
 		result, validResult := resultValue.([]any)
 		if err != nil || !validResult || len(result) != 7 {
 			if ctx.Err() != nil {
@@ -603,9 +629,11 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 				userLease:        currentAggregateLayer.UserConcurrencyLimit > 0,
 				childActiveLease: currentOwnLayer.ConcurrencyLimit > 0 || currentOwnLayer.UserConcurrencyLimit > 0,
 				childUserLease:   currentOwnLayer.UserConcurrencyLimit > 0,
+				modelLease:       modelConcurrencyLimit > 0,
+				modelName:        modelName,
 				observation:      observation,
 			}
-			if guard.totalLease || guard.childActiveLease {
+			if guard.totalLease || guard.childActiveLease || guard.modelLease {
 				guard.leaseID = leaseID
 				guard.stop = make(chan struct{})
 				guard.done = make(chan struct{})
@@ -627,6 +655,12 @@ func AcquireChannelRateLimit(c *gin.Context, channel *model.Channel, options Cha
 		case -2:
 			setChannelAdmissionRetryAfter(c, policy)
 			observation.noteRejected(channel.Id, userId, "concurrency", "queue_full")
+			return nil, false
+		case -3:
+			if queued {
+				removeChannelAdmissionWaiter(client, channel, userId, leaseID, queueMember, "model_concurrency")
+			}
+			observation.noteRejectedInScope(channel.Id, userId, "concurrency", "model", "model")
 			return nil, false
 		case 0:
 			if options.NoWait {
@@ -782,6 +816,7 @@ local child_user_rpm_limit = tonumber(ARGV[24])
 local child_user_limit = tonumber(ARGV[25])
 local child_priority = tonumber(ARGV[26])
 local child_user_concurrency_limits = cjson.decode(ARGV[27])
+local model_limit = tonumber(ARGV[28]) or 0
 local child_enabled = (child_rpm_limit > 0) or (child_channel_limit > 0) or (child_user_rpm_limit > 0) or (child_user_limit > 0)
 local queue_priority = math.max(priority, child_priority)
 local active_user_key = prefix .. ':active:user:' .. user_id
@@ -830,7 +865,8 @@ for _, id in ipairs(expired) do
 end
 redis.call('ZREMRANGEBYSCORE', active_user_key, '-inf', now_ms - lease_ttl)
 local existing_active = redis.call('ZSCORE', KEYS[2], lease_id)
-if existing_active then return {1, 0, 0, 0, 0, 0, 0} end
+local existing_model_active = model_limit > 0 and redis.call('ZSCORE', KEYS[20], lease_id)
+if existing_active or existing_model_active then return {1, 0, 0, 0, 0, 0, 0} end
 -- Repair stale queue entries; legacy wait meta has four fields, new meta six.
 local stale_members = redis.call('ZRANGE', KEYS[5], 0, -1)
 for _, member in ipairs(stale_members) do
@@ -1021,6 +1057,19 @@ if not winner or winner.id ~= lease_id then
   if child_enabled and child_total_blocked then mask = mask + 32 end
   return {0, 0, 0, 0, waiting_count, waiting_member or '', mask}
 end
+if model_limit > 0 then
+  redis.call('ZREMRANGEBYSCORE', KEYS[20], '-inf', now_ms - lease_ttl)
+  if tonumber(redis.call('ZCARD', KEYS[20])) >= model_limit then
+    if waiting_member then
+      redis.call('ZREM', KEYS[5], waiting_member)
+      redis.call('ZREM', waiting_user_key, waiting_member)
+      redis.call('HDEL', KEYS[6], lease_id)
+    end
+    return {-3, 0, 0, 0, waiting_count, waiting_member or '', 0}
+  end
+  redis.call('ZADD', KEYS[20], now_ms, lease_id)
+  redis.call('PEXPIRE', KEYS[20], lease_ttl * 2)
+end
 local elapsed = math.max(0, now_ms - (wait_enqueued or now_ms))
 -- Only configured layers consume counters; child counters are independent.
 if rpm_limit > 0 then
@@ -1145,7 +1194,8 @@ redis.call('HDEL', KEYS[3], ARGV[1])
 if tonumber(ARGV[4]) == 1 then redis.call('ZREM', KEYS[4], ARGV[1]) end
 if tonumber(ARGV[5]) == 1 then redis.call('ZREM', KEYS[5], ARGV[1]) end
 redis.call('HDEL', KEYS[6], ARGV[1])
-return 1`, channelRateLimitReleaseKeysForGuard(g), g.leaseID, boolInt(g.totalLease), boolInt(g.userLease), boolInt(g.childActiveLease), boolInt(g.childUserLease)).Err(); err != nil {
+if tonumber(ARGV[6]) == 1 then redis.call('ZREM', KEYS[7], ARGV[1]) end
+return 1`, channelRateLimitReleaseKeysForGuard(g), g.leaseID, boolInt(g.totalLease), boolInt(g.userLease), boolInt(g.childActiveLease), boolInt(g.childUserLease), boolInt(g.modelLease)).Err(); err != nil {
 			g.observation.noteRedisFailOpen("release")
 			common.SysError(fmt.Sprintf("failed to release channel concurrency lease: channel=%d user=%d request=%s error=%s", g.channelID, g.userId, g.requestID, err.Error()))
 			return
@@ -1174,6 +1224,7 @@ if tonumber(ARGV[3]) == 1 and not redis.call('ZSCORE', KEYS[1], ARGV[1]) then re
 if tonumber(ARGV[4]) == 1 and not redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end
 if tonumber(ARGV[5]) == 1 and not redis.call('ZSCORE', KEYS[4], ARGV[1]) then return 0 end
 if tonumber(ARGV[6]) == 1 and not redis.call('ZSCORE', KEYS[5], ARGV[1]) then return 0 end
+	if tonumber(ARGV[7]) == 1 and not redis.call('ZSCORE', KEYS[7], ARGV[1]) then return 0 end
 local now = redis.call('TIME')
 local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
 if tonumber(ARGV[3]) == 1 then
@@ -1192,7 +1243,11 @@ if tonumber(ARGV[6]) == 1 then
   redis.call('ZADD', KEYS[5], now_ms, ARGV[1])
   redis.call('PEXPIRE', KEYS[5], tonumber(ARGV[2]) * 2)
 end
-return 1`, channelRateLimitReleaseKeysForGuard(g), g.leaseID, g.leaseTTL.Milliseconds(), boolInt(g.totalLease), boolInt(g.userLease), boolInt(g.childActiveLease), boolInt(g.childUserLease)).Int()
+	if tonumber(ARGV[7]) == 1 then
+	  redis.call('ZADD', KEYS[7], now_ms, ARGV[1])
+	  redis.call('PEXPIRE', KEYS[7], tonumber(ARGV[2]) * 2)
+	end
+	return 1`, channelRateLimitReleaseKeysForGuard(g), g.leaseID, g.leaseTTL.Milliseconds(), boolInt(g.totalLease), boolInt(g.userLease), boolInt(g.childActiveLease), boolInt(g.childUserLease), boolInt(g.modelLease)).Int()
 				cancel()
 				if err != nil || result != 1 {
 					g.observation.noteRedisFailOpen("renew")
@@ -1295,14 +1350,20 @@ func channelRateLimitChildKeysForScope(scopeKey string, channelID, userId int) [
 // scope keys followed by the 6 nested child keys. The child keys are always
 // present so the Lua script can index them unconditionally; a standalone
 // channel simply never receives child limits and never touches them.
-func channelRateLimitKeysForAcquire(channel *model.Channel, userId int) []string {
+func channelRateLimitKeysForAcquire(channel *model.Channel, userId int, modelName string) []string {
 	if channel == nil {
 		return nil
 	}
 	scopeKey := channelRateLimitScopeKey(channel)
 	keys := channelRateLimitKeysForScope(scopeKey, userId)
 	keys = append(keys, channelRateLimitChildKeysForScope(scopeKey, channel.Id, userId)...)
+	keys = append(keys, channelRateLimitModelKey(scopeKey, channel.Id, modelName))
 	return keys
+}
+
+func channelRateLimitModelKey(scopeKey string, channelID int, modelName string) string {
+	modelHash := sha256.Sum256([]byte(modelName))
+	return fmt.Sprintf("channel_rate_limit:{%s}:channel:%d:active:model:%s", scopeKey, channelID, hex.EncodeToString(modelHash[:]))
 }
 
 func channelConcurrencyKey(channelID int) string {
@@ -1341,5 +1402,6 @@ func channelRateLimitReleaseKeysForGuard(g *ChannelRateLimitGuard) []string {
 	scopeKey := g.rateLimitScopeKey()
 	childKeys := channelRateLimitChildKeysForScope(scopeKey, g.channelID, g.userId)
 	keys := channelRateLimitActiveKeysForScope(scopeKey, g.userId)
-	return append(keys, childKeys[1], childKeys[3], childKeys[4])
+	keys = append(keys, childKeys[1], childKeys[3], childKeys[4])
+	return append(keys, channelRateLimitModelKey(scopeKey, g.channelID, g.modelName))
 }
