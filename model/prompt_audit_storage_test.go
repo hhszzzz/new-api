@@ -489,7 +489,9 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	assert.True(t, inputEviction.ToResponse(false).RawRequestBodyAvailable, "shared eviction retains the request through its verified archive")
 	var originalCount int64
 	require.NoError(t, db.Model(&PromptAudit{}).Count(&originalCount).Error)
-	_, err = ImportPromptAuditArchiveContentCache(db, bytes.NewReader(secondBytes))
+	_, err = ImportPromptAuditArchiveContentCache(db, bytes.NewReader(secondBytes), second.ID, strings.Repeat("f", 64))
+	assert.Error(t, err, "content cache import must match a previously verified archive digest")
+	_, err = ImportPromptAuditArchiveContentCache(db, bytes.NewReader(secondBytes), second.ID, second.Digest)
 	require.NoError(t, err)
 	var contentOnlyRecords int64
 	require.NoError(t, db.Model(&PromptAuditImportedRecord{}).Count(&contentOnlyRecords).Error)

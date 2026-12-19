@@ -314,7 +314,7 @@ def decrypt_process(config, paths):
     return source, decrypt
 
 
-def import_encrypted(config, paths, expected_digest, content_only=False):
+def import_encrypted(config, paths, expected_digest, content_only=False, archive_id=""):
     # Validate the entire age stream before any viewing-cache transaction can
     # commit. No decrypted archive is written to disk, even for large day packs.
     source, decrypt = decrypt_process(config, paths)
@@ -329,7 +329,9 @@ def import_encrypted(config, paths, expected_digest, content_only=False):
     with tempfile.TemporaryFile() as output:
         arguments = ["import"]
         if content_only:
-            arguments.append("--content-only")
+            if not re.fullmatch(r"[a-f0-9]{32}", archive_id) or not re.fullmatch(r"[a-f0-9]{64}", expected_digest):
+                raise RuntimeError("content-only import requires a verified archive identity")
+            arguments.extend(["--content-only", "--id", archive_id, "--digest", expected_digest])
         arguments.append("/dev/stdin")
         imported = subprocess.run(audit_command(config, *arguments, input_stream=True), stdin=decrypt.stdout, stdout=output, stderr=output)
         decrypt.stdout.close()
@@ -353,7 +355,7 @@ def replenish_previous_packages(config, work):
         with tempfile.TemporaryDirectory(prefix="previous-", dir=work) as directory:
             for volume in item["volumes"]:
                 paths.append(remote_download(config, volume["remote_path"], directory, volume["name"], volume["bytes"], volume["sha256"]))
-            import_encrypted(config, paths, item["archive"]["digest"], content_only=True)
+            import_encrypted(config, paths, item["archive"]["digest"], content_only=True, archive_id=item["archive"]["id"])
 
 
 def resume_archive(config, work, resume, stage=None, remote_first=False):

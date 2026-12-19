@@ -205,7 +205,7 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 			if *contentCacheOnly && *restore {
 				err = errors.New("content-only archive import cannot be combined with restore")
 			} else if *contentCacheOnly {
-				result, err = model.ImportPromptAuditArchiveContentCache(db, io.MultiReader(readers...))
+				result, err = model.ImportPromptAuditArchiveContentCache(db, io.MultiReader(readers...), *id, *digest)
 			} else {
 				result, err = model.ImportPromptAuditArchive(db, io.MultiReader(readers...), *restore)
 			}

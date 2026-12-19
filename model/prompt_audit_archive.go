@@ -335,9 +335,43 @@ func validatePromptAuditManifest(manifest promptAuditContentManifest) error {
 	if manifest.Version != 1 {
 		return errors.New("unsupported prompt audit manifest version")
 	}
-	for _, hash := range promptAuditManifestRefs(manifest) {
-		if err := validatePromptAuditHash(hash); err != nil {
-			return err
+	for _, payload := range []promptAuditStoredPayload{manifest.Raw, manifest.Scan} {
+		for _, segment := range payload.Segments {
+			if segment.TextRef != "" {
+				if err := validatePromptAuditHash(segment.TextRef); err != nil {
+					return err
+				}
+			}
+		}
+		for _, hash := range []string{payload.OutputRef, payload.OpaqueRef} {
+			if hash != "" {
+				if err := validatePromptAuditHash(hash); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if manifest.Snapshot != nil {
+		for _, segment := range manifest.Snapshot.Segments {
+			if segment.TextRef != "" {
+				if err := validatePromptAuditHash(segment.TextRef); err != nil {
+					return err
+				}
+			}
+		}
+		for _, hash := range []string{manifest.Snapshot.OutputRef, manifest.Snapshot.OpaqueRef} {
+			if hash != "" {
+				if err := validatePromptAuditHash(hash); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, hash := range []string{manifest.FullTextRef, manifest.LegacyFullRef, manifest.RawRequestRef} {
+		if hash != "" {
+			if err := validatePromptAuditHash(hash); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -374,28 +408,46 @@ func promptAuditCompressedContentSize(hash string, data []byte) (int64, error) {
 	return count, nil
 }
 
-// Validation and import use the same parser. Until the final checksum manifest
-// and all references are checked, the transaction remains uncommitted.
+// Archive imports validate their embedded checksums before the transaction
+// commits. Content-cache imports require a matching externally verified digest.
 func ImportPromptAuditArchive(db *gorm.DB, reader io.Reader, restore bool) (PromptAuditArchiveImport, error) {
-	return importPromptAuditArchive(db, reader, restore, false)
+	return importPromptAuditArchive(db, reader, restore, false, "", "")
 }
 
 // ImportPromptAuditArchiveContentCache loads verified body blocks without copying
-// archived event metadata into the viewing cache. Backup recovery only needs
-// these bodies because current event metadata remains in the primary audit table.
-func ImportPromptAuditArchiveContentCache(db *gorm.DB, reader io.Reader) (PromptAuditArchiveImport, error) {
-	return importPromptAuditArchive(db, reader, false, true)
+// archived event metadata into the viewing cache. The caller supplies the
+// verified catalog identity so large record manifests can be validated without
+// retaining every entry and reference in memory.
+func ImportPromptAuditArchiveContentCache(db *gorm.DB, reader io.Reader, archiveID, archiveDigest string) (PromptAuditArchiveImport, error) {
+	return importPromptAuditArchive(db, reader, false, true, archiveID, archiveDigest)
 }
 
-func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCacheOnly bool) (PromptAuditArchiveImport, error) {
+func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCacheOnly bool, archiveID, archiveDigest string) (PromptAuditArchiveImport, error) {
 	var result PromptAuditArchiveImport
 	if restore && contentCacheOnly {
 		return result, errors.New("archive content cache import cannot restore a database")
+	}
+	if contentCacheOnly {
+		if archiveID == "" {
+			return result, errors.New("verified archive identity is required for content cache import")
+		}
+		if err := validatePromptAuditHash(archiveDigest); err != nil {
+			return result, err
+		}
 	}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var state PromptAuditStorageState
 		if err := lockForUpdate(tx).First(&state, 1).Error; err != nil {
 			return err
+		}
+		var verifiedArchive PromptAuditArchive
+		if contentCacheOnly {
+			if err := tx.Select("id", "source_id", "status", "digest", "sequence").Where("id = ?", archiveID).First(&verifiedArchive).Error; err != nil {
+				return err
+			}
+			if verifiedArchive.Status != "verified" || verifiedArchive.Digest != archiveDigest || verifiedArchive.SourceID != state.SourceID {
+				return errors.New("content cache import requires a verified archive from this database")
+			}
 		}
 		now, expires := common.GetTimestamp(), common.GetTimestamp()+PromptAuditImportTTL
 		if !restore {
@@ -411,20 +463,36 @@ func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCac
 				return err
 			}
 		}
+		archiveDigestHash := sha256.New()
+		if contentCacheOnly {
+			reader = io.TeeReader(reader, archiveDigestHash)
+		}
 		decoder, err := zstd.NewReader(reader, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(128<<20))
 		if err != nil {
 			return err
 		}
 		defer decoder.Close()
 		pack := tar.NewReader(decoder)
-		entries := make(map[string]promptAuditArchiveEntry)
-		records := make(map[int64]bool)
-		referencedHashes := make(map[string]bool)
+		var entries map[string]promptAuditArchiveEntry
+		var records map[int64]bool
+		if !contentCacheOnly {
+			entries = make(map[string]promptAuditArchiveEntry)
+			records = make(map[int64]bool)
+		}
 		var recordCount int64
-		// Stage record metadata in the uncommitted transaction. Retaining every
-		// record in memory can exhaust a small host when several days are imported.
+		// Normal imports stage event metadata in the uncommitted transaction. The
+		// backup cache path retains only body bytes and a small manifest header.
 		stagingSource := "import-" + common.GetUUID()
 		var manifest promptAuditArchiveManifest
+		var contentCacheHeader struct {
+			Version          int    `json:"version"`
+			ID               string `json:"id"`
+			SourceID         string `json:"source_id"`
+			Day              string `json:"day"`
+			Sequence         int64  `json:"sequence"`
+			RecoveryComplete bool   `json:"recovery_complete"`
+		}
+		manifestSeen := false
 		var readBytes int64
 		for {
 			header, err := pack.Next()
@@ -443,17 +511,32 @@ func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCac
 					return errors.New("archive exceeds the 2 GiB viewing cache limit")
 				}
 			}
-			if _, exists := entries[header.Name]; exists || manifest.ID != "" {
+			if manifestSeen {
 				return errors.New("duplicate entry or trailing data in archive")
+			}
+			if !contentCacheOnly {
+				if _, exists := entries[header.Name]; exists {
+					return errors.New("duplicate entry or trailing data in archive")
+				}
 			}
 			data, err := io.ReadAll(io.LimitReader(pack, header.Size+1))
 			if err != nil || int64(len(data)) != header.Size {
 				return errors.New("truncated archive entry")
 			}
-			entry := promptAuditArchiveEntry{Name: header.Name, Bytes: header.Size, SHA256: promptAuditContentHash(data)}
+			var entry promptAuditArchiveEntry
+			if !contentCacheOnly {
+				entry = promptAuditArchiveEntry{Name: header.Name, Bytes: header.Size, SHA256: promptAuditContentHash(data)}
+			}
 			if header.Name == "manifest.json" {
-				if err := common.Unmarshal(data, &manifest); err != nil {
-					return err
+				manifestSeen = true
+				if contentCacheOnly {
+					if err := common.Unmarshal(data, &contentCacheHeader); err != nil {
+						return err
+					}
+				} else {
+					if err := common.Unmarshal(data, &manifest); err != nil {
+						return err
+					}
 				}
 				continue
 			}
@@ -475,11 +558,7 @@ func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCac
 					return err
 				}
 				recordCount++
-				if contentCacheOnly {
-					for _, hash := range promptAuditManifestRefs(content) {
-						referencedHashes[hash] = true
-					}
-				} else {
+				if !contentCacheOnly {
 					if err := tx.Create(&PromptAuditImportedRecord{SourceID: stagingSource, AuditID: id, Record: LongText(data), ExpiresAt: now}).Error; err != nil {
 						return err
 					}
@@ -534,15 +613,31 @@ func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCac
 			} else {
 				return errors.New("unexpected archive path")
 			}
-			entries[header.Name] = entry
+			if !contentCacheOnly {
+				entries[header.Name] = entry
+			}
 		}
 		if trailing, err := io.Copy(io.Discard, decoder); err != nil || trailing != 0 {
 			return errors.New("truncated compression frame or trailing archive data")
 		}
-		if manifest.Version != 1 || !manifest.RecoveryComplete || manifest.ID == "" || manifest.SourceID == "" || manifest.Sequence <= 0 || len(manifest.Entries) != len(entries) {
+		if contentCacheOnly {
+			// The catalog digest authenticates this previously verified package. A
+			// complete entry/reference index would duplicate the package's large
+			// manifest in memory, so content-only imports validate the catalog header
+			// and each compressed body hash while streaming.
+			if !manifestSeen || contentCacheHeader.Version != 1 || !contentCacheHeader.RecoveryComplete || contentCacheHeader.ID != verifiedArchive.ID || contentCacheHeader.SourceID != verifiedArchive.SourceID || contentCacheHeader.Sequence != verifiedArchive.Sequence {
+				return errors.New("content archive does not match its verified catalog entry")
+			}
+			if hex.EncodeToString(archiveDigestHash.Sum(nil)) != archiveDigest {
+				return errors.New("content archive digest does not match its verified catalog entry")
+			}
+		} else if manifest.Version != 1 || !manifest.RecoveryComplete || manifest.ID == "" || manifest.SourceID == "" || manifest.Sequence <= 0 || len(manifest.Entries) != len(entries) {
 			return errors.New("missing or invalid archive checksum manifest")
 		}
-		seen := make(map[string]bool)
+		var seen map[string]bool
+		if !contentCacheOnly {
+			seen = make(map[string]bool)
+		}
 		var existingEvents int64
 		if restore {
 			if err := tx.Model(&PromptAudit{}).Count(&existingEvents).Error; err != nil {
@@ -567,13 +662,6 @@ func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCac
 				hash, _ := strings.CutSuffix(value, ".zst")
 				if actual.RawBytes != expected.RawBytes {
 					return fmt.Errorf("archive content length mismatch: %s", hash)
-				}
-			}
-		}
-		if contentCacheOnly {
-			for hash := range referencedHashes {
-				if !seen["blobs/"+hash+".zst"] {
-					return errors.New("archive is not independently recoverable: a referenced body is missing")
 				}
 			}
 		}
@@ -639,7 +727,11 @@ func importPromptAuditArchive(db *gorm.DB, reader io.Reader, restore, contentCac
 				}
 			}
 		}
-		result = PromptAuditArchiveImport{ID: manifest.ID, SourceID: manifest.SourceID, Day: manifest.Day, RecordCount: recordCount, ImportedAt: now, ExpiresAt: expires}
+		archiveImportID, archiveSourceID, archiveDay := manifest.ID, manifest.SourceID, manifest.Day
+		if contentCacheOnly {
+			archiveImportID, archiveSourceID, archiveDay = contentCacheHeader.ID, contentCacheHeader.SourceID, contentCacheHeader.Day
+		}
+		result = PromptAuditArchiveImport{ID: archiveImportID, SourceID: archiveSourceID, Day: archiveDay, RecordCount: recordCount, ImportedAt: now, ExpiresAt: expires}
 		if !contentCacheOnly {
 			if err := tx.Where("source_id = ?", stagingSource).Delete(&PromptAuditImportedRecord{}).Error; err != nil {
 				return err

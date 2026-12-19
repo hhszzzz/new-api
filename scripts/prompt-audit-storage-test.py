@@ -309,7 +309,7 @@ class PromptAuditHostContracts(unittest.TestCase):
             work.mkdir()
             config = dict(storage.DEFAULTS, HOST_ROOT=directory)
             item = {
-                "archive": {"digest": "a"*64},
+                "archive": {"id": "d"*32, "digest": "a"*64},
                 "volumes": [{"name": "previous.age", "bytes": 7, "sha256": "b"*64,
                              "remote_path": config["REMOTE_ROOT"]+"/previous.age"}],
             }
@@ -330,6 +330,7 @@ class PromptAuditHostContracts(unittest.TestCase):
             self.assertEqual(Path(arguments[1][0]).name, "previous.age")
             self.assertEqual(arguments[2], "a"*64)
             self.assertTrue(options["content_only"])
+            self.assertEqual(options["archive_id"], "d"*32)
 
     def test_archive_only_backup_option_skips_full_database_dump(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -357,6 +358,7 @@ class PromptAuditHostContracts(unittest.TestCase):
 
         config = dict(storage.DEFAULTS)
         processes = [(Process(), Process()), (Process(), Process())]
+        archive_digest = storage.hashlib.sha256(b"encrypted archive").hexdigest()
 
         def failed_import(*arguments, **kwargs):
             kwargs["stdout"].write(b"ignored="+b"x"*10000+b"\narchive exceeds cache limit token=private-value")
@@ -366,13 +368,14 @@ class PromptAuditHostContracts(unittest.TestCase):
                 patch.object(storage, "audit_command", return_value=["new-api"]) as command, \
                 patch.object(storage.subprocess, "run", side_effect=failed_import):
             with self.assertRaises(RuntimeError) as raised:
-                storage.import_encrypted(config, [Path("archive.age")], storage.hashlib.sha256(b"encrypted archive").hexdigest(), content_only=True)
+                storage.import_encrypted(config, [Path("archive.age")], archive_digest, content_only=True, archive_id="a"*32)
 
         self.assertIn("archive import rejected", str(raised.exception))
         self.assertIn("archive exceeds cache limit", str(raised.exception))
         self.assertNotIn("private-value", str(raised.exception))
         self.assertLess(len(str(raised.exception)), 2200)
-        command.assert_called_once_with(config, "import", "--content-only", "/dev/stdin", input_stream=True)
+        command.assert_called_once_with(config, "import", "--content-only", "--id", "a"*32,
+                                        "--digest", archive_digest, "/dev/stdin", input_stream=True)
 
     def test_pending_archive_resume_keeps_encrypted_parts_until_verified(self):
         with tempfile.TemporaryDirectory() as directory:
