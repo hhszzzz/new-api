@@ -331,6 +331,19 @@ class PromptAuditHostContracts(unittest.TestCase):
             self.assertEqual(arguments[2], "a"*64)
             self.assertTrue(options["content_only"])
 
+    def test_archive_only_backup_option_skips_full_database_dump(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            stage = str(Path(directory)/"stage")
+            with patch.object(storage, "configuration", return_value=config), \
+                    patch.object(storage, "cleanup_workers"), \
+                    patch.object(storage, "maintenance_resources_available", return_value=True), \
+                    patch.object(storage, "backup") as backup, \
+                    patch("sys.argv", ["maintenance", "backup", "--stage", stage, "--archive-only"]):
+                storage.main()
+
+            backup.assert_called_once_with(config, stage, False, True)
+
     def test_archive_import_reports_bounded_child_error_and_content_only_flag(self):
         class Process:
             def __init__(self):

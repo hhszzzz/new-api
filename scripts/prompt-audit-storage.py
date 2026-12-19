@@ -443,7 +443,7 @@ def export_log_tail(path):
         return ""
 
 
-def backup(config, stage, defer_cleanup=False):
+def backup(config, stage, defer_cleanup=False, archive_only=False):
     root = Path(config["HOST_ROOT"])
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     resume_pending_archives(config)
@@ -454,7 +454,7 @@ def backup(config, stage, defer_cleanup=False):
     try:
         replenish_previous_packages(config, work)
         if shutil.disk_usage(root).free < (1536 << 20):
-            raise RuntimeError("insufficient space for a verified archive volume and database metadata dump")
+            raise RuntimeError("insufficient space for a verified prompt audit archive volume")
         os.mkfifo(fifo, 0o600)
         day = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
         prefix = "audit-"+day+"-"+uuid.uuid4().hex
@@ -508,13 +508,14 @@ def backup(config, stage, defer_cleanup=False):
                 snapshot = json.loads(state.read_text())
             if snapshot["status"] != "ready" or not snapshot["recovery_complete"] or not snapshot["snapshot"]:
                 raise RuntimeError("archive recovery coverage is incomplete")
-            exclusions = ["--exclude-table-data="+table for table in snapshot["exclude_table_data"]]
-            dump = Path(stage)/"newapi-postgres.dump"
-            with dump.open("wb") as file:
-                os.chmod(dump, 0o600)
-                result = subprocess.run(maintenance_command(config, "pg-dump", "--snapshot="+snapshot["snapshot"], *exclusions), stdout=file, stderr=subprocess.DEVNULL)
-            if result.returncode or not dump.stat().st_size:
-                raise RuntimeError("consistent database snapshot backup failed")
+            if not archive_only:
+                exclusions = ["--exclude-table-data="+table for table in snapshot["exclude_table_data"]]
+                dump = Path(stage)/"newapi-postgres.dump"
+                with dump.open("wb") as file:
+                    os.chmod(dump, 0o600)
+                    result = subprocess.run(maintenance_command(config, "pg-dump", "--snapshot="+snapshot["snapshot"], *exclusions), stdout=file, stderr=subprocess.DEVNULL)
+                if result.returncode or not dump.stat().st_size:
+                    raise RuntimeError("consistent database snapshot backup failed")
             release.touch(mode=0o600)
             if exporter.wait(timeout=60):
                 raise RuntimeError("archive catalog could not be recorded")
@@ -685,9 +686,12 @@ def main():
     parser.add_argument("command", choices=["backup", "import-jobs", "disk-check", "stats", "cleanup", "worker", "cleanup-workers", "database-backup"])
     parser.add_argument("--stage")
     parser.add_argument("--defer-cleanup", action="store_true", help="retain local bodies while validating the initial recovery backup")
+    parser.add_argument("--archive-only", action="store_true", help="upload a verified prompt audit archive without a full database dump")
     parser.add_argument("--role", choices=["cli", "pg-dump"])
     parser.add_argument("--worker-config")
     args, arguments = parser.parse_known_args()
+    if args.archive_only and args.command != "backup":
+        parser.error("--archive-only requires backup")
     config = configuration()
     if args.command == "worker" and args.worker_config:
         values = json.loads(Path(args.worker_config).read_text())
@@ -767,7 +771,7 @@ def main():
             if args.command == "backup":
                 if not args.stage:
                     parser.error("backup requires --stage")
-                backup(config, args.stage, args.defer_cleanup)
+                backup(config, args.stage, args.defer_cleanup, args.archive_only)
             elif args.command == "import-jobs":
                 import_jobs(config)
                 resume_pending_archives(config)
