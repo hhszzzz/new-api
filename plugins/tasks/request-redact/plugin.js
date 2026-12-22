@@ -6,16 +6,17 @@ const MAX_REPLY_MATCH_LENGTH = MAX_REPLY_HOLD;
 const MAX_REPLY_MASKS = 1024;
 const MAX_PLUGIN_EFFECTS = 32;
 const MAX_STREAM_API_KEY_LENGTH = 1024;
+const MAX_SERIALIZED_JSON_DEPTH = 128;
 
 export const meta = {
   apiVersion: 1,
   key: "request-redact",
   name: { en: "Request redaction", zh: "请求脱敏" },
   description: {
-    en: "Redacts personal data and keys in requests, with optional reply masking",
-    zh: "替换请求中的个人信息和密钥，并可选遮盖模型回复",
+    en: "Redacts personal data and keys in readable requests, with optional reply masking",
+    zh: "脱敏可读取请求内容中的个人信息和密钥，并可选遮盖模型回复",
   },
-  version: "1.0.0",
+  version: "1.0.1",
   author: { name: "QuantumNous" },
   configSchema: {
     type: "object",
@@ -75,8 +76,8 @@ export const meta = {
               type: "string",
               title: { en: "Replacement text", zh: "替换文本" },
               description: {
-                en: "Leave empty to use the default replacement text",
-                zh: "留空时使用默认替换文本",
+                en: "When final check is on, the result must not match an active rule",
+                zh: "启用发送前检查时，替换结果不能再次命中启用的规则",
               },
               maxLength: 64,
               examples: ["[EMPLOYEE_ID]"],
@@ -98,8 +99,8 @@ export const meta = {
         type: "string",
         title: { en: "Default replacement text", zh: "默认替换文本" },
         description: {
-          en: "Text that replaces each match",
-          zh: "替换每处匹配的文本",
+          en: "When final check is on, replacement text must not match an active rule",
+          zh: "启用发送前检查时，替换文本不能再次命中启用的规则",
         },
         default: "[REDACTED]",
         minLength: 1,
@@ -109,8 +110,8 @@ export const meta = {
         type: "string",
         title: { en: "Check before sending", zh: "发送前检查" },
         description: {
-          en: "Action when the request to be sent still contains such information",
-          zh: "即将发送的请求仍含此类信息时的处理方式",
+          en: "Action when checked content still matches or cannot be safely rewritten",
+          zh: "已检查内容仍有命中或无法安全改写时的处理方式",
         },
         enum: ["reject", "off"],
         enumTitles: [
@@ -252,7 +253,25 @@ const BUILT_IN_REPLY_WINDOW = {
 };
 
 const TEXT_PART_TYPES = ["text", "input_text", "output_text"];
-const MEDIA_PLACEHOLDER = /^\[media:\d+(?::[0-9a-f]{32})?\]$/;
+const MEDIA_PLACEHOLDER = /^\[media:[0-9]{1,6}(?::[0-9a-f]{32})?\]$/;
+const MEDIA_REFERENCE = /\[media:[0-9]{1,6}(?::[0-9a-f]{32})?\]/;
+const SUPPORTED_FORMATS = [
+  "openai",
+  "openai_responses",
+  "openai_responses_compaction",
+  "claude",
+  "gemini",
+  "embedding",
+  "rerank",
+  "openai_image",
+  "openai_audio",
+  "openai_realtime",
+  "openai_alpha_search",
+  "deepseek_tools",
+  "task",
+  "mj_proxy",
+];
+const SUPPORTED_REPLY_FORMATS = ["openai", "openai_responses", "claude", "gemini", "openai_realtime"];
 
 function escapePointerSegment(value) {
   return String(value).replace(/~/g, "~0").replace(/\//g, "~1");
@@ -297,47 +316,164 @@ function collectJSONText(fields, path, value) {
   }
 }
 
+const TOOL_RESULT_CONTROL_KEYS = new Set(["type", "id", "tool_use_id", "call_id", "role", "status"]);
+
+function collectToolResultText(fields, path, value) {
+  if (typeof value === "string") {
+    pushText(fields, path, value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) collectToolResultText(fields, path + "/" + i, value[i]);
+    return;
+  }
+  if (!isObject(value)) return;
+  for (const key of Object.keys(value)) {
+    if (!TOOL_RESULT_CONTROL_KEYS.has(key)) {
+      collectToolResultText(fields, path + "/" + escapePointerSegment(key), value[key]);
+    }
+  }
+}
+
 function collectSerializedJSONText(fields, path, value) {
   if (typeof value !== "string") {
     collectJSONText(fields, path, value);
     return;
   }
   try {
-    fields.push({ path: path, text: value, serializedJSON: JSON.parse(value) });
+    JSON.parse(value);
+    fields.push({ path: path, text: value, serializedJSON: value });
   } catch {
-    pushText(fields, path, value);
+    const first = value.trimStart()[0];
+    if ((first === "{" || first === "[" || first === '"') && /\\u[0-9a-fA-F]{4}/.test(value)) {
+      fields.push({ path: path, text: value, serializedJSONInvalid: true });
+    } else {
+      pushText(fields, path, value);
+    }
   }
 }
 
-function redactJSONValues(rules, value) {
-  if (typeof value === "string") {
-    const result = redact(rules, value);
-    return { value: result.text, changed: result.text !== value };
+// Rewrites only JSON string value tokens inside serialized tool arguments or
+// outputs. Sensitive keys and number tokens are reported as unrewritable. This
+// leaves numeric tokens, duplicate object keys and other source formatting
+// byte-for-byte intact while a sensitive string is redacted.
+function redactSerializedJSON(rules, source, checkRemaining) {
+  JSON.parse(source);
+  const edits = [];
+  let firstRule = "";
+  let unrewritableRule = "";
+  let remainingRule = "";
+  let index = 0;
+
+  function skipWhitespace() {
+    while (index < source.length && /[\t\n\r ]/.test(source[index])) index++;
   }
-  if (Array.isArray(value)) {
-    let changed = false;
-    const redacted = value.map((item) => {
-      const result = redactJSONValues(rules, item);
-      changed ||= result.changed;
-      return result.value;
-    });
-    return { value: redacted, changed: changed };
+
+  function parseString(isKey) {
+    const start = index++;
+    while (index < source.length) {
+      if (source[index] === "\\") {
+        index += 2;
+        continue;
+      }
+      if (source[index] === '"') {
+        index++;
+        const raw = source.slice(start, index);
+        const value = JSON.parse(raw);
+        if (isKey) {
+          const keyResult = redact(rules, value);
+          if (unrewritableRule === "") unrewritableRule = keyResult.ruleId;
+          if (firstRule === "" && keyResult.ruleId !== "") firstRule = keyResult.ruleId;
+          return;
+        }
+        const result = redact(rules, value);
+        if (firstRule === "" && result.ruleId !== "") firstRule = result.ruleId;
+        if (checkRemaining && remainingRule === "") remainingRule = firstRemainingMatch(rules, result.text);
+        if (result.text !== value) edits.push({ start: start, end: index, text: JSON.stringify(result.text) });
+        return;
+      }
+      index++;
+    }
+    throw new Error("Invalid serialized JSON string");
   }
-  if (!isObject(value)) return { value: value, changed: false };
-  let changed = false;
-  const redacted = Object.create(null);
-  for (const key of Object.keys(value)) {
-    const result = redactJSONValues(rules, value[key]);
-    changed ||= result.changed;
-    redacted[key] = result.value;
+
+  function parseValue(depth) {
+    if (depth > MAX_SERIALIZED_JSON_DEPTH) throw new Error("Serialized JSON is nested too deeply to redact safely");
+    skipWhitespace();
+    const character = source[index];
+    if (character === '"') {
+      parseString(false);
+      return;
+    }
+    if (character === "{") {
+      index++;
+      skipWhitespace();
+      if (source[index] === "}") {
+        index++;
+        return;
+      }
+      while (index < source.length) {
+        skipWhitespace();
+        parseString(true);
+        skipWhitespace();
+        index++;
+        parseValue(depth + 1);
+        skipWhitespace();
+        if (source[index] === "}") {
+          index++;
+          return;
+        }
+        index++;
+      }
+      throw new Error("Invalid serialized JSON object");
+    }
+    if (character === "[") {
+      index++;
+      skipWhitespace();
+      if (source[index] === "]") {
+        index++;
+        return;
+      }
+      while (index < source.length) {
+        parseValue(depth + 1);
+        skipWhitespace();
+        if (source[index] === "]") {
+          index++;
+          return;
+        }
+        index++;
+      }
+      throw new Error("Invalid serialized JSON array");
+    }
+    const start = index;
+    while (index < source.length && !/[\t\n\r ,}\]]/.test(source[index])) index++;
+    const token = source.slice(start, index);
+    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(token)) {
+      const result = redact(rules, token);
+      if (unrewritableRule === "") unrewritableRule = result.ruleId;
+      if (firstRule === "" && result.ruleId !== "") firstRule = result.ruleId;
+    }
   }
-  return { value: redacted, changed: changed };
+
+  parseValue(0);
+  skipWhitespace();
+  if (index !== source.length) throw new Error("Invalid serialized JSON trailing data");
+  if (edits.length === 0) return { text: source, changed: false, ruleId: firstRule, unrewritableRule: unrewritableRule, remainingRule: remainingRule };
+  const fragments = [];
+  let sourcePosition = 0;
+  for (const edit of edits) {
+    fragments.push(source.slice(sourcePosition, edit.start), edit.text);
+    sourcePosition = edit.end;
+  }
+  fragments.push(source.slice(sourcePosition));
+  const text = fragments.join("");
+  return { text: text, changed: true, ruleId: firstRule, unrewritableRule: unrewritableRule, remainingRule: remainingRule };
 }
 
 // Message content: a string, or parts in the OpenAI, Responses, Claude or
 // Gemini shape. Claude tool results nest their own content, and a Claude
 // document may carry its text in the body.
-function collectContent(fields, path, content) {
+function collectContent(fields, path, content, inToolResult) {
   if (typeof content === "string") {
     pushText(fields, path, content);
     return;
@@ -354,7 +490,7 @@ function collectContent(fields, path, content) {
     if (typeof part.text === "string" && (part.type === undefined || TEXT_PART_TYPES.includes(part.type))) {
       pushText(fields, partPath + "/text", part.text);
     } else if (part.type === "tool_result") {
-      collectContent(fields, partPath + "/content", part.content);
+      collectContent(fields, partPath + "/content", part.content, true);
     } else if (part.type === "tool_use") {
       collectJSONText(fields, partPath + "/input", part.input);
     } else if (isObject(part.functionCall) || isObject(part.function_call)) {
@@ -365,9 +501,15 @@ function collectContent(fields, path, content) {
       const responseKey = isObject(part.functionResponse) ? "functionResponse" : "function_response";
       const response = part[responseKey];
       collectJSONText(fields, partPath + "/" + responseKey + "/response", response.response);
+    } else if (isObject(part.executableCode)) {
+      pushText(fields, partPath + "/executableCode/code", part.executableCode.code);
+    } else if (isObject(part.codeExecutionResult)) {
+      pushText(fields, partPath + "/codeExecutionResult/output", part.codeExecutionResult.output);
     } else if (part.type === "document" && isObject(part.source)) {
       if (part.source.type === "text") pushText(fields, partPath + "/source/data", part.source.data);
       else if (part.source.type === "content") collectContent(fields, partPath + "/source/content", part.source.content);
+    } else if (inToolResult && part.type !== "image") {
+      collectToolResultText(fields, partPath, part);
     }
   }
 }
@@ -390,6 +532,10 @@ function collectTexts(body) {
       const message = body.messages[i];
       if (isObject(message)) {
         collectContent(fields, "/messages/" + i + "/content", message.content);
+        pushText(fields, "/messages/" + i + "/refusal", message.refusal);
+        if (isObject(message.function_call)) {
+          collectSerializedJSONText(fields, "/messages/" + i + "/function_call/arguments", message.function_call.arguments);
+        }
         if (Array.isArray(message.tool_calls)) {
           for (let j = 0; j < message.tool_calls.length; j++) {
             const call = message.tool_calls[j];
@@ -434,6 +580,12 @@ function collectTexts(body) {
       else if (item.type === "custom_tool_call") collectJSONText(fields, itemPath + "/input", item.input);
       else if (item.type === "function_call_output" || item.type === "custom_tool_call_output" || item.type === "local_shell_call_output") {
         collectSerializedJSONText(fields, itemPath + "/output", item.output);
+      } else if (item.type === "reasoning" && Array.isArray(item.summary)) {
+        for (let j = 0; j < item.summary.length; j++) {
+          if (isObject(item.summary[j])) pushText(fields, itemPath + "/summary/" + j + "/text", item.summary[j].text);
+        }
+      } else if (item.type === "refusal") {
+        pushText(fields, itemPath + "/refusal", item.refusal);
       } else if (TEXT_PART_TYPES.includes(item.type)) pushText(fields, itemPath + "/text", item.text);
     }
   }
@@ -445,6 +597,15 @@ function collectTexts(body) {
   }
   for (const key of ["systemInstruction", "system_instruction"]) {
     if (isObject(body[key])) collectContent(fields, "/" + key + "/parts", body[key].parts);
+  }
+  if (isObject(body.content)) collectContent(fields, "/content/parts", body.content.parts);
+  if (Array.isArray(body.requests)) {
+    for (let i = 0; i < body.requests.length; i++) {
+      const request = body.requests[i];
+      if (isObject(request) && isObject(request.content)) {
+        collectContent(fields, "/requests/" + i + "/content/parts", request.content.parts);
+      }
+    }
   }
   for (const key of TASK_TEXT_KEYS) collectContent(fields, "/" + key, body[key]);
   if (isObject(body.input)) {
@@ -478,7 +639,7 @@ function collectTexts(body) {
   // The search endpoints may put additional user text under protocol-specific
   // fields. Keep URLs as a whole text value, but do not rewrite model IDs or
   // other routing fields.
-  for (const key of ["url", "text", "metadata", "tool_choice", "tools", "functions", "function_call", "response_format"]) {
+  for (const key of ["url", "text", "metadata", "ref_text", "tool_choice", "tools", "functions", "function_call", "response_format"]) {
     if (body[key] !== undefined) collectJSONText(fields, "/" + key, body[key]);
   }
   if (Array.isArray(body.messages)) {
@@ -498,6 +659,9 @@ function collectTexts(body) {
 // patterns often start with (?i); JavaScript takes it as a flag.
 function activeRules(config) {
   const defaultReplacement = config.replacement || "[REDACTED]";
+  if (MEDIA_REFERENCE.test(defaultReplacement)) {
+    throw new Error("Replacement text must not contain a media reference");
+  }
   const categories = config.categories || DEFAULT_CATEGORIES;
   const rules = [];
   for (const category of BUILT_IN_ORDER) {
@@ -520,6 +684,10 @@ function activeRules(config) {
     const rule = customRules[i];
     if (!isObject(rule) || !rule.pattern) continue;
     const id = rule.id || "rule-" + (i + 1);
+    const replacement = rule.replacement || defaultReplacement;
+    if (MEDIA_REFERENCE.test(replacement)) {
+      throw new Error('Replacement for rule "' + id + '" must not contain a media reference');
+    }
     let source = rule.pattern;
     let flags = "g";
     if (source.startsWith("(?i)")) {
@@ -538,7 +706,7 @@ function activeRules(config) {
       category: "custom",
       regex: regex,
       keepPrefix: false,
-      replacement: rule.replacement || defaultReplacement,
+      replacement: replacement,
       count: 0,
       replyWindow: replyWindow.replyWindow,
       replyWindowFinite: replyWindow.replyWindowFinite,
@@ -728,6 +896,16 @@ function redact(rules, text) {
   return { text: text, ruleId: first };
 }
 
+function firstRemainingMatch(rules, text) {
+  for (const rule of rules) {
+    const regex = new RegExp(rule.regex.source, rule.regex.flags);
+    for (const match of text.matchAll(regex)) {
+      if (match[0] !== "" && (!rule.valid || rule.valid(match[0]))) return rule.id;
+    }
+  }
+  return "";
+}
+
 // Documents go by the same rules: text, PDF and DOCX files, as far as the
 // host reads them. A whole, rewritable text file takes the new text. Other
 // matched documents cannot be rewritten and fail the final check. With that
@@ -754,7 +932,15 @@ function redactAttachments(rules, finalCheck, effects) {
     if (typeof read.text !== "string") continue;
     const redacted = redact(rules, read.text);
     if (redacted.ruleId === "") continue;
+    if (finalCheck !== "off") {
+      const remainingRule = firstRemainingMatch(rules, redacted.text);
+      if (remainingRule !== "") return remainingRule;
+    }
     if (finalCheck !== "off" && attachment.rewritable !== true) return redacted.ruleId;
+    if (MEDIA_REFERENCE.test(redacted.text)) {
+      if (finalCheck !== "off") return redacted.ruleId;
+      continue;
+    }
     if (effects.length >= MAX_PLUGIN_EFFECTS) {
       if (finalCheck !== "off") return redacted.ruleId;
       continue;
@@ -795,7 +981,7 @@ function checkRedactedAttachments(rules) {
 // The host takes at most this many json.patch operations from one result.
 const MAX_PATCH_OPS = 512;
 // A json.patch value must not hold a file reference.
-const FILE_REF = /\[media:\d+(?::[0-9a-f]{32})?\]/;
+const FILE_REF = /\[media:[0-9]{1,6}(?::[0-9a-f]{32})?\]/;
 // The body member that holds an array while its file items are moved into
 // it.
 const SCRATCH = "__request_redact";
@@ -842,18 +1028,54 @@ function foldedOps(path, value, changed, inObject) {
 }
 
 export function ingress(ctx, req) {
+  if (!SUPPORTED_FORMATS.includes(ctx.format)) return { action: "continue" };
   const config = ctx.config || {};
   const rules = activeRules(config);
   if (rules.length === 0) return { action: "continue" };
   const changes = [];
   for (const field of collectTexts(req.body)) {
-    if (Object.prototype.hasOwnProperty.call(field, "serializedJSON")) {
-      const result = redactJSONValues(rules, field.serializedJSON);
-      if (result.changed) changes.push({ path: field.path, text: JSON.stringify(result.value) });
+    if (field.serializedJSONInvalid === true) {
+      if (config.finalCheck !== "off") return { action: "reject", code: "sensitive_content", ruleId: "serialized_json_unchecked" };
+      const result = redact(rules, field.text);
+      if (result.text !== field.text && !MEDIA_REFERENCE.test(result.text)) changes.push({ path: field.path, text: result.text });
       continue;
     }
-    const text = redact(rules, field.text).text;
-    if (text !== field.text) changes.push({ path: field.path, text: text });
+    if (Object.prototype.hasOwnProperty.call(field, "serializedJSON")) {
+      let result;
+      try {
+        result = redactSerializedJSON(rules, field.serializedJSON, config.finalCheck !== "off");
+      } catch {
+        if (config.finalCheck !== "off") return { action: "reject", code: "sensitive_content", ruleId: "serialized_json_unchecked" };
+        continue;
+      }
+      if (result.unrewritableRule !== "" && config.finalCheck !== "off") {
+        return { action: "reject", code: "sensitive_content", ruleId: result.unrewritableRule };
+      }
+      if (result.remainingRule !== "") return { action: "reject", code: "sensitive_content", ruleId: result.remainingRule };
+      if (result.changed) {
+        if (MEDIA_REFERENCE.test(result.text)) {
+          if (config.finalCheck !== "off") {
+            return { action: "reject", code: "sensitive_content", ruleId: result.ruleId };
+          }
+          continue;
+        }
+        changes.push({ path: field.path, text: result.text });
+      }
+      continue;
+    }
+    const result = redact(rules, field.text);
+    if (config.finalCheck !== "off") {
+      const ruleId = firstRemainingMatch(rules, result.text);
+      if (ruleId !== "") return { action: "reject", code: "sensitive_content", ruleId: ruleId };
+    }
+    if (result.text === field.text) continue;
+    if (MEDIA_REFERENCE.test(result.text)) {
+      if (config.finalCheck !== "off") {
+        return { action: "reject", code: "sensitive_content", ruleId: result.ruleId };
+      }
+      continue;
+    }
+    changes.push({ path: field.path, text: result.text });
   }
   let ops = changes.map((change) => ({
     op: "replace",
@@ -916,11 +1138,25 @@ export function ingress(ctx, req) {
 // parameter override, or come from a channel whose instance never ran at
 // ingress.
 export function egress(ctx, req) {
+  if (!SUPPORTED_FORMATS.includes(ctx.format)) return { action: "continue" };
   const config = ctx.config || {};
   if (config.finalCheck === "off") return { action: "continue" };
   const rules = activeRules(config);
   if (rules.length === 0) return { action: "continue" };
   for (const field of collectTexts(req.body)) {
+    if (field.serializedJSONInvalid === true) return { action: "reject", code: "sensitive_content", ruleId: "serialized_json_unchecked" };
+    if (Object.prototype.hasOwnProperty.call(field, "serializedJSON")) {
+      let result;
+      try {
+        result = redactSerializedJSON(rules, field.serializedJSON, true);
+      } catch {
+        return { action: "reject", code: "sensitive_content", ruleId: "serialized_json_unchecked" };
+      }
+      if (result.ruleId !== "" || result.unrewritableRule !== "" || result.remainingRule !== "") {
+        return { action: "reject", code: "sensitive_content", ruleId: result.ruleId || result.unrewritableRule || result.remainingRule };
+      }
+      continue;
+    }
     for (const rule of rules) {
       if (applyRule(field.text, rule).count > 0) {
         return { action: "reject", code: "sensitive_content", ruleId: rule.id };
@@ -936,6 +1172,7 @@ export function egress(ctx, req) {
 
 // With replies on, the same types and rules are masked in the reply.
 export function reply(ctx, res) {
+  if (!SUPPORTED_REPLY_FORMATS.includes(ctx.format)) return { action: "pass" };
   const config = ctx.config || {};
   if (config.replies !== true) return { action: "pass" };
   const rules = activeRules(config);

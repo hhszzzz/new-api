@@ -149,9 +149,26 @@ export const meta = {
 };
 
 const TEXT_PART_TYPES = ["text", "input_text", "output_text"];
-const MEDIA_PLACEHOLDER = /^\[media:\d+\]$/;
+const MEDIA_PLACEHOLDER = /^\[media:[0-9]{1,6}(?::[0-9a-f]{32})?\]$/;
 const MAX_REPLY_HOLD = 8192;
 const MAX_REPLY_MATCH_LENGTH = MAX_REPLY_HOLD;
+const SUPPORTED_FORMATS = [
+  "openai",
+  "openai_responses",
+  "openai_responses_compaction",
+  "claude",
+  "gemini",
+  "embedding",
+  "rerank",
+  "openai_image",
+  "openai_audio",
+  "openai_realtime",
+  "openai_alpha_search",
+  "deepseek_tools",
+  "task",
+  "mj_proxy",
+];
+const SUPPORTED_REPLY_FORMATS = ["openai", "openai_responses", "claude", "gemini", "openai_realtime"];
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -161,11 +178,103 @@ function pushText(texts, value) {
   if (typeof value === "string" && value !== "" && !MEDIA_PLACEHOLDER.test(value)) texts.push(value);
 }
 
+function collectSerializedJSONValues(texts, source) {
+  const first = source.trimStart()[0];
+  if (first !== "{" && first !== "[" && first !== '"') return true;
+  try {
+    JSON.parse(source);
+  } catch {
+    return !/\\u[0-9a-fA-F]{4}/.test(source);
+  }
+  let index = 0;
+
+  function skipWhitespace() {
+    while (index < source.length && /[\t\n\r ]/.test(source[index])) index++;
+  }
+
+  function parseString() {
+    const start = index++;
+    while (index < source.length) {
+      if (source[index] === "\\") {
+        index += 2;
+        continue;
+      }
+      if (source[index] === '"') {
+        index++;
+        pushText(texts, JSON.parse(source.slice(start, index)));
+        return true;
+      }
+      index++;
+    }
+    return false;
+  }
+
+  function parseValue(depth) {
+    if (depth > 128) return false;
+    skipWhitespace();
+    const character = source[index];
+    if (character === '"') {
+      return parseString();
+    }
+    if (character === "{") {
+      index++;
+      skipWhitespace();
+      if (source[index] === "}") {
+        index++;
+        return true;
+      }
+      while (index < source.length) {
+        skipWhitespace();
+        if (!parseString()) return false;
+        skipWhitespace();
+        index++;
+        if (!parseValue(depth + 1)) return false;
+        skipWhitespace();
+        if (source[index] === "}") {
+          index++;
+          return true;
+        }
+        index++;
+      }
+      return false;
+    }
+    if (character === "[") {
+      index++;
+      skipWhitespace();
+      if (source[index] === "]") {
+        index++;
+        return true;
+      }
+      while (index < source.length) {
+        if (!parseValue(depth + 1)) return false;
+        skipWhitespace();
+        if (source[index] === "]") {
+          index++;
+          return true;
+        }
+        index++;
+      }
+      return false;
+    }
+    const start = index;
+    while (index < source.length && !/[\t\n\r ,}\]]/.test(source[index])) index++;
+    const token = source.slice(start, index);
+    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(token)) pushText(texts, token);
+    return index > 0;
+  }
+
+  const complete = parseValue(0);
+  skipWhitespace();
+  return complete && index === source.length;
+}
+
 // pushJSON adds a string as it is and any other value, such as a parameter
 // schema or the arguments of a tool call, as its JSON text.
 function pushJSON(texts, value) {
-  if (typeof value === "string") pushText(texts, value);
-  else if (value !== undefined && value !== null) pushText(texts, JSON.stringify(value));
+  if (typeof value === "string") {
+    pushText(texts, value);
+    if (!collectSerializedJSONValues(texts, value)) texts.unchecked = true;
+  } else if (value !== undefined && value !== null) pushText(texts, JSON.stringify(value));
 }
 
 function pushJSONValues(texts, value) {
@@ -179,6 +288,28 @@ function pushJSONValues(texts, value) {
   }
   if (isObject(value)) {
     for (const item of Object.values(value)) pushJSONValues(texts, item);
+  }
+}
+
+const TOOL_RESULT_CONTROL_KEYS = new Set(["type", "id", "tool_use_id", "call_id", "role", "status"]);
+
+function pushToolResultText(texts, value) {
+  if (typeof value === "string") {
+    pushText(texts, value);
+    return;
+  }
+  if (typeof value === "number") {
+    pushText(texts, String(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) pushToolResultText(texts, item);
+    return;
+  }
+  if (isObject(value)) {
+    for (const [key, item] of Object.entries(value)) {
+      if (!TOOL_RESULT_CONTROL_KEYS.has(key)) pushToolResultText(texts, item);
+    }
   }
 }
 
@@ -218,8 +349,12 @@ function collectContent(texts, content, inToolResult) {
       if (isObject(response.response)) {
         for (const value of Object.values(response.response)) pushJSON(texts, value);
       }
+    } else if (isObject(part.executableCode)) {
+      pushText(texts, part.executableCode.code);
+    } else if (isObject(part.codeExecutionResult)) {
+      pushText(texts, part.codeExecutionResult.output);
     } else if (inToolResult && part.type !== "image") {
-      pushJSON(texts, part);
+      pushToolResultText(texts, part);
     }
   }
 }
@@ -239,8 +374,13 @@ function collectInputItems(texts, items) {
     if (item.content !== undefined) collectContent(texts, item.content);
     else if (item.type === "function_call") pushJSON(texts, item.arguments);
     else if (item.type === "custom_tool_call") pushJSON(texts, item.input);
-    else if (OUTPUT_ITEM_TYPES.includes(item.type)) collectContent(texts, item.output);
-    else if (TEXT_PART_TYPES.includes(item.type)) pushText(texts, item.text);
+    else if (OUTPUT_ITEM_TYPES.includes(item.type)) {
+      if (typeof item.output === "string") pushJSON(texts, item.output);
+      else collectContent(texts, item.output);
+    } else if (TEXT_PART_TYPES.includes(item.type)) pushText(texts, item.text);
+    else if (item.type === "reasoning" && Array.isArray(item.summary)) {
+      for (const summary of item.summary) if (isObject(summary)) pushText(texts, summary.text);
+    } else if (item.type === "refusal") pushText(texts, item.refusal);
   }
 }
 
@@ -249,10 +389,6 @@ function collectInputItems(texts, items) {
 const TASK_TEXT_KEYS = ["negative_prompt", "negativePrompt", "lyrics", "gpt_description_prompt"];
 // Members of a Responses request that hold text as JSON.
 const RESPONSES_JSON_KEYS = ["metadata", "text", "tool_choice"];
-// Formats whose whole body is text to check: Codex web search, and DeepSeek
-// search and fetch.
-const WHOLE_BODY_FORMATS = ["openai_alpha_search", "deepseek_tools"];
-
 // The text of a request in any format: chat messages with their names and
 // tool calls, Claude system, Responses instructions and input items, Gemini
 // contents and system instruction, tool declarations, the prompt of image
@@ -263,10 +399,6 @@ const WHOLE_BODY_FORMATS = ["openai_alpha_search", "deepseek_tools"];
 function collectTexts(body, format) {
   const texts = [];
   if (!isObject(body)) return texts;
-  if (WHOLE_BODY_FORMATS.includes(format)) {
-    pushJSON(texts, body);
-    return texts;
-  }
   if (format === "openai_responses_compaction") {
     pushJSON(texts, body.instructions);
     pushJSON(texts, body.input);
@@ -277,6 +409,8 @@ function collectTexts(body, format) {
       if (!isObject(message)) continue;
       collectContent(texts, message.content);
       pushText(texts, message.name);
+      pushText(texts, message.refusal);
+      if (isObject(message.function_call)) pushJSON(texts, message.function_call.arguments);
       // Tools a message declares count as top-level tools do.
       pushJSON(texts, message.tools);
       if (!Array.isArray(message.tool_calls)) continue;
@@ -319,7 +453,16 @@ function collectTexts(body, format) {
     }
   }
   pushText(texts, body.query);
-  if (isObject(body.commands)) pushJSONValues(texts, body.commands.search_query);
+  if (format === "openai_audio") pushJSONValues(texts, body.ref_text);
+  if (format === "deepseek_tools") {
+    pushText(texts, body.ori_question);
+    pushText(texts, body.url);
+  }
+  if (format === "openai_alpha_search" && isObject(body.commands) && Array.isArray(body.commands.search_query)) {
+    for (const query of body.commands.search_query) {
+      if (isObject(query)) pushText(texts, query.q);
+    }
+  }
   if (Array.isArray(body.documents)) {
     for (const document of body.documents) pushJSON(texts, document);
   }
@@ -611,10 +754,20 @@ function attachmentTexts() {
 // check reads the attachments only when the JSON text passed. Ingress and
 // egress both inspect them because an outbound hook may rewrite a document.
 function check(ctx, req, attachments) {
+  if (!SUPPORTED_FORMATS.includes(ctx.format)) return { action: "continue" };
   const config = ctx.config || {};
   const rules = compileRules(config);
   if (rules.length === 0 && !hasKeywords(config)) return { action: "continue" };
-  let ruleId = firstMatch(config, rules, collectTexts(req.body, ctx.format));
+  const texts = collectTexts(req.body, ctx.format);
+  if (texts.unchecked) {
+    return {
+      action: "reject",
+      code: "request_filter_unchecked",
+      ruleId: "serialized_json_unchecked",
+      message: "A serialized JSON request value could not be fully checked by the request filter",
+    };
+  }
+  let ruleId = firstMatch(config, rules, texts);
   if (ruleId === "" && attachments) {
     const documents = attachmentTexts();
     ruleId = firstMatch(config, rules, documents.texts);
@@ -653,6 +806,7 @@ export function egress(ctx, req) {
 // With replies checked, a reply that matches a rule or the keyword list is
 // stopped after the complete bounded input window has arrived.
 export function reply(ctx, res) {
+  if (!SUPPORTED_REPLY_FORMATS.includes(ctx.format)) return { action: "pass" };
   const config = ctx.config || {};
   if (config.replies !== true) return { action: "pass" };
   const rules = compileRules(config);

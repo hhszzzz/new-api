@@ -17,8 +17,8 @@ export const meta = {
         type: "string",
         title: { en: "Compression mode", zh: "压缩方式" },
         description: {
-          en: "Lossless keeps every pixel and turns PNG and GIF images into WebP, so the upstream must accept WebP",
-          zh: "无损模式保留全部像素，把 PNG 和 GIF 图片转为 WebP，上游需要支持 WebP",
+          en: "Lossless preserves decoded PNG pixels and leaves GIF and other formats unchanged",
+          zh: "无损模式保留 PNG 解码后的像素，并保留 GIF 和其他格式的原编码",
         },
         enum: ["lossless", "lossy"],
         enumTitles: [
@@ -111,11 +111,9 @@ export const meta = {
 };
 
 const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"];
-// Lossless WebP of a JPEG or WebP image comes out larger, so the host would
-// do the work and keep the original: the pixels of a lossy image carry its
-// coding noise, and a lossless WebP is already as small as the host's
-// encoder makes it.
-const LOSSLESS_TYPES = ["image/png", "image/gif"];
+// Keep the input MIME type in lossless mode so the upstream sees a format it
+// already accepted. PNG can be recompressed without changing decoded pixels.
+const LOSSLESS_TYPES = ["image/png"];
 // The host takes at most 32 effects from one call; later images stay as sent.
 const MAX_EFFECTS = 32;
 
@@ -127,27 +125,28 @@ export function outbound(ctx, req) {
     if (effects.length >= MAX_EFFECTS) break;
     const mimeType = String(media.mimeType || "").toLowerCase();
     if (!IMAGE_TYPES.includes(mimeType)) continue;
-    // Lossless never resizes, so only the file size qualifies an image there.
+    // Lossless never changes MIME type or resizes, so only PNG size qualifies.
     // The host keeps an image whose new encoding is not smaller.
     if (lossless) {
       if (LOSSLESS_TYPES.includes(mimeType) && media.bytes >= config.minBytes) {
         effects.push({
           type: "media.reencode",
           media: media.index,
-          format: "webp",
+          format: "png",
         });
       }
       continue;
     }
     const longerSide = Math.max(media.width || 0, media.height || 0);
     if (media.bytes < config.minBytes && longerSide <= config.maxSide) continue;
-    effects.push({
+    const effect = {
       type: "media.reencode",
       media: media.index,
       format: config.format,
-      quality: config.quality,
       maxSide: config.maxSide,
-    });
+    };
+    if (config.format !== "png") effect.quality = config.quality;
+    effects.push(effect);
   }
   return { action: "continue", effects: effects };
 }

@@ -329,6 +329,48 @@ func taskPluginOptionsHasKey(t *testing.T, key string) bool {
 	return false
 }
 
+func TestBuiltInRequestPluginsAreImportedIntoPluginOptions(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/task_plugin_options", nil)
+	GetTaskPluginOptions(context)
+
+	var response struct {
+		Success bool `json:"success"`
+		Data    []struct {
+			Key            string   `json:"key"`
+			Transform      bool     `json:"transform"`
+			Task           bool     `json:"task"`
+			Provider       bool     `json:"provider"`
+			TransformHooks []string `json:"transform_hooks"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success)
+
+	wantHooks := map[string][]string{
+		"auto-reasoning": {"request"},
+		"image-compress": {"outbound"},
+		"param-override": {"outbound"},
+		"request-filter": {"ingress", "egress", "reply"},
+		"request-redact": {"ingress", "egress", "reply"},
+	}
+	for _, option := range response.Data {
+		hooks, wanted := wantHooks[option.Key]
+		if !wanted {
+			continue
+		}
+		assert.True(t, option.Transform, option.Key)
+		assert.False(t, option.Task, option.Key)
+		assert.False(t, option.Provider, option.Key)
+		assert.Equal(t, hooks, option.TransformHooks, option.Key)
+		delete(wantHooks, option.Key)
+	}
+	assert.Empty(t, wantHooks, "every built-in request plugin must be listed for import and configuration")
+}
+
 func TestDisableFactoryPluginPersistsOptionAndHidesFromBindOptions(t *testing.T) {
 	setupTaskPluginFactoryDisableTest(t)
 	const key = "kling"

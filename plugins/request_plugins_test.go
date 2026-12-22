@@ -33,6 +33,10 @@ func runRequestPlugin(t *testing.T, key, stage, config string, req jsplugin.Tran
 }
 
 func runRequestPluginWithMedia(t *testing.T, key, stage, config string, req jsplugin.TransformRequest, media jsplugin.MediaSource) jsplugin.TransformResult {
+	return runRequestPluginWithFormatAndMedia(t, key, stage, "openai", config, req, media)
+}
+
+func runRequestPluginWithFormatAndMedia(t *testing.T, key, stage, format, config string, req jsplugin.TransformRequest, media jsplugin.MediaSource) jsplugin.TransformResult {
 	t.Helper()
 	plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
 	require.True(t, found, key)
@@ -40,7 +44,7 @@ func runRequestPluginWithMedia(t *testing.T, key, stage, config string, req jspl
 	require.NoError(t, err)
 	result, err := plugin.CallTransform(t.Context(), jsplugin.TransformContext{
 		Stage:         stage,
-		Format:        "openai",
+		Format:        format,
 		Path:          "/v1/chat/completions",
 		Model:         "gpt-test",
 		UpstreamModel: "gpt-test",
@@ -153,6 +157,25 @@ func TestRequestFilterPlugin(t *testing.T) {
 		})
 	}
 
+	t.Run("audio reference text", func(t *testing.T) {
+		result := runRequestPluginWithFormatAndMedia(t, "request-filter", "ingress", "openai_audio", config,
+			jsplugin.TransformRequest{Body: json.RawMessage(`{"model":"voice","input":"hello","ref_text":["Project Falcon","world"]}`)}, nil)
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "falcon", result.RuleID)
+	})
+
+	t.Run("placeholder matching follows the host index contract", func(t *testing.T) {
+		for _, ref := range []string{"[media:0]", "[media:0:0123456789abcdef0123456789abcdef]"} {
+			result := runRequestPlugin(t, "request-filter", "ingress", `{"keywords":"media:0"}`,
+				jsplugin.TransformRequest{Body: json.RawMessage(`{"messages":[{"role":"user","content":"` + ref + `"}]}`)})
+			assert.Equal(t, "continue", result.Action, ref)
+		}
+
+		result := runRequestPlugin(t, "request-filter", "ingress", `{"keywords":"4111111111111111"}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(`{"messages":[{"role":"user","content":"[media:4111111111111111]"}]}`)})
+		assert.Equal(t, "reject", result.Action)
+	})
+
 	t.Run("saving compiles every regular expression rule", func(t *testing.T) {
 		plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-filter")
 		require.True(t, found)
@@ -187,6 +210,40 @@ func TestRequestFilterPlugin(t *testing.T) {
 		assert.Equal(t, "reject", result.Action)
 		assert.Equal(t, "k", result.RuleID)
 		assert.Empty(t, result.Message)
+	})
+	t.Run("checks legacy chat function call arguments", func(t *testing.T) {
+		body := `{"messages":[{"role":"assistant","function_call":{"name":"lookup","arguments":"{\"email\":\"alice@example.com\"}"}}]}`
+		result := runRequestPlugin(t, "request-filter", "ingress", `{"rules":[{"pattern":"alice@example.com"}]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "rule-1", result.RuleID)
+	})
+	t.Run("checks decoded strings and numbers in serialized Responses tool JSON", func(t *testing.T) {
+		for _, tc := range []struct {
+			body, keyword string
+		}{
+			{`{"input":[{"type":"function_call","arguments":"{\"email\":\"alice\\u0040example.com\"}"}]}`, "alice@example.com"},
+			{`{"input":[{"type":"function_call_output","output":"{\"phone\":13812345678}"}]}`, "13812345678"},
+		} {
+			result := runRequestPluginWithFormatAndMedia(t, "request-filter", "ingress", "openai_responses",
+				`{"keywords":"`+tc.keyword+`"}`, jsplugin.TransformRequest{Body: json.RawMessage(tc.body)}, nil)
+			assert.Equal(t, "reject", result.Action, tc.body)
+			assert.Equal(t, "keywords", result.RuleID, tc.body)
+		}
+	})
+	t.Run("fails closed on malformed serialized tool JSON", func(t *testing.T) {
+		body := `{"input":[{"type":"function_call","arguments":"{\"email\":\"alice\\u0040example.com\",}"}]}`
+		result := runRequestPluginWithFormatAndMedia(t, "request-filter", "ingress", "openai_responses",
+			`{"keywords":"alice@example.com"}`, jsplugin.TransformRequest{Body: json.RawMessage(body)}, nil)
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "request_filter_unchecked", result.Code)
+		assert.Equal(t, "serialized_json_unchecked", result.RuleID)
+	})
+	t.Run("passes ordinary bracketed tool output", func(t *testing.T) {
+		body := `{"input":[{"type":"function_call_output","output":"[DEBUG] ready"}]}`
+		result := runRequestPluginWithFormatAndMedia(t, "request-filter", "ingress", "openai_responses",
+			`{"keywords":"forbidden"}`, jsplugin.TransformRequest{Body: json.RawMessage(body)}, nil)
+		assert.Equal(t, "continue", result.Action)
 	})
 
 	t.Run("a rule without an id is named by its position", func(t *testing.T) {
@@ -298,12 +355,12 @@ func TestRequestRedactPlugin(t *testing.T) {
 				]}
 			],
 			"input": [{"role": "user", "content": [{"type": "input_text", "text": "b@example.com"}]}, {"type": "function_call_output", "call_id": "c1", "output": "c@example.com"}],
-			"contents": [{"parts": [{"text": "d@example.com"}, {"inline_data": {"mime_type": "image/png", "data": "[media:1]"}}]}],
+			"contents": [{"parts": [{"text": "d@example.com"}, {"inline_data": {"mime_type": "image/png", "data": "[media:1]"}}, {"executableCode": {"language": "PYTHON", "code": "f@example.com"}}, {"codeExecutionResult": {"output": "g@example.com"}}]}],
 			"systemInstruction": {"parts": [{"text": "13812345678"}]}
 		}`
 		result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
 		assert.Equal(t, []jsplugin.TransformFinding{
-			{Rule: "email", Category: "email", Count: 4},
+			{Rule: "email", Category: "email", Count: 6},
 			{Rule: "phone", Category: "phone", Count: 2},
 		}, result.Findings)
 		patched, _ := applyEffects(t, body, result)
@@ -317,7 +374,7 @@ func TestRequestRedactPlugin(t *testing.T) {
 				]}
 			],
 			"input": [{"role": "user", "content": [{"type": "input_text", "text": "[REDACTED]"}]}, {"type": "function_call_output", "call_id": "c1", "output": "[REDACTED]"}],
-			"contents": [{"parts": [{"text": "[REDACTED]"}, {"inline_data": {"mime_type": "image/png", "data": "[media:1]"}}]}],
+			"contents": [{"parts": [{"text": "[REDACTED]"}, {"inline_data": {"mime_type": "image/png", "data": "[media:1]"}}, {"executableCode": {"language": "PYTHON", "code": "[REDACTED]"}}, {"codeExecutionResult": {"output": "[REDACTED]"}}]}],
 			"systemInstruction": {"parts": [{"text": "[REDACTED]"}]}
 		}`, patched)
 	})
@@ -348,6 +405,44 @@ func TestRequestRedactPlugin(t *testing.T) {
 			}`, patched)
 	})
 
+	t.Run("redacts text in Gemini embedding requests", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, body, path string
+		}{
+			{"single embedding", `{"content":{"parts":[{"text":"alice@example.com"}]}}`, "/v1beta/models/e:embedContent"},
+			{"batch embedding", `{"requests":[{"model":"models/e","content":{"parts":[{"text":"alice@example.com"}]}}]}`, "/v1beta/models/e:batchEmbedContents"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				result := dryRunBuiltInAs(t, "request-redact", "gemini", tc.path, map[string]any{"categories": []string{"email"}}, tc.body)
+				require.Nil(t, result.Rejected)
+				textPath := "content.parts.0.text"
+				if tc.name == "batch embedding" {
+					textPath = "requests.0.content.parts.0.text"
+				}
+				assert.Equal(t, "[REDACTED]", gjson.GetBytes(result.Body, textPath).Str)
+			})
+		}
+	})
+
+	t.Run("redacts text in unknown Claude tool-result blocks", func(t *testing.T) {
+		body := `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":[{"type":"search_result","title":"alice@example.com","content":"result"}]}]}]}`
+		result := dryRunBuiltInAs(t, "request-redact", "claude", "/v1/messages", map[string]any{"categories": []string{"email"}}, body)
+		require.Nil(t, result.Rejected)
+		assert.Equal(t, "[REDACTED]", gjson.GetBytes(result.Body, "messages.0.content.0.content.0.title").Str)
+
+		typeMatch := runRequestPlugin(t, "request-redact", "ingress", `{"categories":[],"rules":[{"pattern":"search_result"}]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, "continue", typeMatch.Action, "protocol type labels are not text to redact")
+		assert.JSONEq(t, `[]`, string(typeMatch.Effects))
+	})
+
+	t.Run("redacts audio reference text", func(t *testing.T) {
+		body := `{"input":"hello","ref_text":"alice@example.com"}`
+		result := dryRunBuiltInAs(t, "request-redact", "openai_audio", "/v1/audio/speech", map[string]any{"categories": []string{"email"}}, body)
+		require.Nil(t, result.Rejected)
+		assert.Equal(t, "[REDACTED]", gjson.GetBytes(result.Body, "ref_text").Str)
+	})
+
 	t.Run("redacts task negativePrompt alias", func(t *testing.T) {
 		body := `{"input":{"negativePrompt":"negative@example.com"}}`
 		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
@@ -360,9 +455,6 @@ func TestRequestRedactPlugin(t *testing.T) {
 		assert.Equal(t, "reject", result.Action)
 		assert.Equal(t, "rule-1", result.RuleID)
 
-		result = runRequestPlugin(t, "request-filter", "ingress", `{"rules":[{"pattern":"blocked search"}]}`,
-			jsplugin.TransformRequest{Body: json.RawMessage(`{"commands":{"search_query":[{"q":"blocked search","recency":1}]}}`)})
-		assert.Equal(t, "reject", result.Action, "Alpha Search queries are checked before relay")
 	})
 
 	t.Run("folds many redactions with escaped and prototype-sensitive keys", func(t *testing.T) {
@@ -462,6 +554,70 @@ func TestRequestRedactPlugin(t *testing.T) {
 		assert.Equal(t, `"hidden"`, values["email"])
 	})
 
+	t.Run("redacts serialized JSON without rounding numbers or merging duplicate keys", func(t *testing.T) {
+		body := `{"input":[{"type":"function_call","arguments":"{\"large\":9007199254740993,\"email\":\"first@example.com\",\"email\":\"second@example.com\"}"}]}`
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		require.Equal(t, "continue", result.Action)
+		arguments := gjson.GetBytes(result.Effects, "0.ops.0.value").Str
+		assert.Equal(t, `{"large":9007199254740993,"email":"[REDACTED]","email":"[REDACTED]"}`, arguments)
+		patched, _ := applyEffects(t, body, result)
+		assert.Equal(t, `{"large":9007199254740993,"email":"[REDACTED]","email":"[REDACTED]"}`, gjson.Get(patched, "input.0.arguments").Str)
+	})
+	t.Run("fails closed on serialized tool JSON nested too deeply to inspect", func(t *testing.T) {
+		nested := strings.Repeat("[", 130) + `"alice@example.com"` + strings.Repeat("]", 130)
+		bodyBytes, err := common.Marshal(map[string]any{"input": []any{map[string]any{"type": "function_call_output", "output": nested}}})
+		require.NoError(t, err)
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`, jsplugin.TransformRequest{Body: bodyBytes})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "sensitive_content", result.Code)
+		assert.Equal(t, "serialized_json_unchecked", result.RuleID)
+	})
+	t.Run("fails closed on malformed serialized JSON with escaped sensitive text", func(t *testing.T) {
+		body := `{"input":[{"type":"function_call_output","output":"{\"email\":\"alice\\u0040example.com\",}"}]}`
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "serialized_json_unchecked", result.RuleID)
+	})
+	t.Run("treats ordinary bracketed tool output as text", func(t *testing.T) {
+		body := `{"input":[{"type":"function_call_output","output":"[DEBUG] ready"}]}`
+		result := runRequestPlugin(t, "request-redact", "ingress", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, "continue", result.Action)
+	})
+	t.Run("fails closed on sensitive JSON keys and numeric values", func(t *testing.T) {
+		for _, tc := range []struct {
+			config, arguments, rule string
+		}{
+			{`{"categories":["email"]}`, `{"alice@example.com":"safe"}`, "email"},
+			{`{"categories":["phone"]}`, `{"phone":13812345678}`, "phone"},
+			{`{"categories":["bank_card"]}`, `{"card":4111111111111111}`, "bank_card"},
+		} {
+			bodyBytes, err := common.Marshal(map[string]any{"input": []any{map[string]any{"type": "function_call_output", "output": tc.arguments}}})
+			require.NoError(t, err)
+			result := runRequestPlugin(t, "request-redact", "ingress", tc.config, jsplugin.TransformRequest{Body: bodyBytes})
+			assert.Equal(t, "reject", result.Action, tc.arguments)
+			assert.Equal(t, tc.rule, result.RuleID, tc.arguments)
+		}
+	})
+	t.Run("redacts legacy chat function call arguments", func(t *testing.T) {
+		body := `{"messages":[{"role":"assistant","function_call":{"name":"lookup","arguments":"{\"email\":\"alice@example.com\"}"}}]}`
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		require.Equal(t, "continue", result.Action)
+		patched, _ := applyEffects(t, body, result)
+		assert.Equal(t, `{"email":"[REDACTED]"}`, gjson.Get(patched, "messages.0.function_call.arguments").Str)
+	})
+	t.Run("redacts replayed Responses reasoning and refusal text", func(t *testing.T) {
+		body := `{"input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"alice@example.com"}]},{"type":"refusal","refusal":"also alice@example.com"}]}`
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		require.Equal(t, "continue", result.Action)
+		patched, _ := applyEffects(t, body, result)
+		assert.Equal(t, "[REDACTED]", gjson.Get(patched, "input.0.summary.0.text").Str)
+		assert.Equal(t, "also [REDACTED]", gjson.Get(patched, "input.1.refusal").Str)
+	})
+
 	t.Run("saving compiles every custom rule", func(t *testing.T) {
 		plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
 		require.True(t, found)
@@ -480,6 +636,10 @@ func TestRequestRedactPlugin(t *testing.T) {
 		require.NoError(t, err, "bounded quantifiers use the pattern's maximum match window")
 		_, err = plugin.ValidateConfig(json.RawMessage(`{"replies":true,"rules":[{"pattern":"a{8193}"}]}`))
 		require.ErrorContains(t, err, "8192-character stream window")
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"replacement":"[media:0]"}`))
+		require.ErrorContains(t, err, "must not contain a media reference")
+		_, err = plugin.ValidateConfig(json.RawMessage(`{"categories":[],"rules":[{"pattern":"x","replacement":"prefix [media:2:0123456789abcdef0123456789abcdef]"}]}`))
+		require.ErrorContains(t, err, "must not contain a media reference")
 	})
 
 	t.Run("a custom rule without an id is named by its position", func(t *testing.T) {
@@ -493,6 +653,25 @@ func TestRequestRedactPlugin(t *testing.T) {
 		assert.Equal(t, "continue", result.Action)
 		assert.JSONEq(t, `[]`, string(result.Effects))
 		assert.Empty(t, result.Findings)
+	})
+
+	t.Run("only valid host media references are skipped as inline media", func(t *testing.T) {
+		plainRef := `[media:0]`
+		collisionSafeRef := `[media:0:0123456789abcdef0123456789abcdef]`
+		for _, ref := range []string{plainRef, collisionSafeRef} {
+			result := runRequestPlugin(t, "request-redact", "ingress", `{"rules":[{"pattern":"media:0"}]}`,
+				jsplugin.TransformRequest{Body: json.RawMessage(`{"messages":[{"role":"user","content":"` + ref + `"}]}`)})
+			assert.Equal(t, "continue", result.Action, ref)
+			assert.Empty(t, result.Findings, ref)
+		}
+
+		body := `{"messages":[{"role":"user","content":"[media:4111111111111111]"}]}`
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["bank_card"]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, "continue", result.Action)
+		assert.Equal(t, []jsplugin.TransformFinding{{Rule: "bank_card", Category: "bank_card", Count: 1}}, result.Findings)
+		patched, _ := applyEffects(t, body, result)
+		assert.Equal(t, "[media:[REDACTED]]", gjson.Get(patched, "messages.0.content").Str)
 	})
 
 	egress := []struct {
@@ -518,36 +697,68 @@ func TestRequestRedactPlugin(t *testing.T) {
 			assert.Equal(t, tc.ruleID, result.RuleID)
 		})
 	}
+
+	t.Run("egress checks values decoded from serialized tool JSON", func(t *testing.T) {
+		body := `{"input":[{"type":"function_call_output","output":"{\"email\":\"alice\\u0040example.com\"}"}]}`
+		result := runRequestPlugin(t, "request-redact", "egress", `{"categories":["email"]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "sensitive_content", result.Code)
+		assert.Equal(t, "email", result.RuleID)
+	})
+	t.Run("egress rejects a matching value even if replacement leaves it unchanged", func(t *testing.T) {
+		body := `{"input":[{"type":"function_call_output","output":"{\"email\":\"alice@example.com\"}"}]}`
+		result := runRequestPlugin(t, "request-redact", "egress", `{"categories":["email"],"replacement":"alice@example.com"}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "email", result.RuleID)
+	})
+	t.Run("egress rejects numeric personal data in serialized tool output", func(t *testing.T) {
+		body := `{"input":[{"type":"function_call_output","output":"{\"phone\":13812345678}"}]}`
+		result := runRequestPlugin(t, "request-redact", "egress", `{"categories":["phone"]}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "phone", result.RuleID)
+	})
+	t.Run("a sensitive replacement cannot turn a media reference into an invalid patch", func(t *testing.T) {
+		for _, body := range []string{
+			`{"messages":[{"role":"user","content":"mail alice@example.com [media:0]"}]}`,
+			`{"input":[{"type":"function_call_output","output":"{\"email\":\"alice@example.com\",\"ref\":\"[media:0]\"}"}]}`,
+		} {
+			result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`,
+				jsplugin.TransformRequest{Body: json.RawMessage(body)})
+			assert.Equal(t, "reject", result.Action, body)
+			assert.Equal(t, "sensitive_content", result.Code, body)
+
+			result = runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"],"finalCheck":"off"}`,
+				jsplugin.TransformRequest{Body: json.RawMessage(body)})
+			assert.Equal(t, "continue", result.Action, body)
+			assert.JSONEq(t, `[]`, string(result.Effects), body)
+		}
+	})
+	t.Run("ingress rejects sensitive text that remains after replacement", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, config, body string
+		}{
+			{"text input", `{"categories":["email"],"replacement":"alice@example.com"}`, `{"messages":[{"role":"user","content":"alice@example.com"}]}`},
+			{"serialized tool output", `{"categories":["email"],"replacement":"alice@example.com"}`, `{"input":[{"type":"function_call_output","output":"{\"email\":\"alice@example.com\"}"}]}`},
+			{"replacement introduces another sensitive value", `{"categories":["email"],"rules":[{"pattern":"safe","replacement":"alice@example.com"}]}`, `{"messages":[{"role":"user","content":"safe"}]}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				result := runRequestPlugin(t, "request-redact", "ingress", tc.config,
+					jsplugin.TransformRequest{Body: json.RawMessage(tc.body)})
+				assert.Equal(t, "reject", result.Action)
+				assert.Equal(t, "sensitive_content", result.Code)
+				assert.Equal(t, "email", result.RuleID)
+			})
+		}
+	})
 }
 
 func TestParamOverridePlugin(t *testing.T) {
-	// The host adapter in miniature: the channel parameter override with a
-	// condition context built from the hook's ctx.
-	calls := 0
-	jsplugin.SetParamOverrideFunc(func(tctx jsplugin.TransformContext, body, override json.RawMessage) (json.RawMessage, error) {
-		calls++
-		var overrideMap map[string]any
-		if err := common.Unmarshal(override, &overrideMap); err != nil {
-			return nil, err
-		}
-		conditionContext := map[string]any{
-			"model":           tctx.UpstreamModel,
-			"original_model":  tctx.Model,
-			"header_override": map[string]any{},
-		}
-		result, err := relaycommon.ApplyParamOverride(body, overrideMap, conditionContext)
-		if returnErr, ok := relaycommon.AsParamOverrideReturnError(err); ok {
-			return common.Marshal(map[string]any{"reject": map[string]any{"code": returnErr.Code, "message": returnErr.Message}})
-		}
-		if err != nil {
-			return nil, err
-		}
-		reply := map[string]any{"body": json.RawMessage(result)}
-		if headers, _ := conditionContext["header_override"].(map[string]any); len(headers) > 0 {
-			reply["headers"] = map[string]any{"set": headers}
-		}
-		return common.Marshal(reply)
-	})
+	// Use the production adapter so the test covers the same host helper,
+	// condition context and error-code normalization as a live request.
+	jsplugin.SetParamOverrideFunc(requestplugin.ParamOverride)
 	t.Cleanup(func() { jsplugin.SetParamOverrideFunc(nil) })
 
 	const body = `{"model": "gpt-test", "temperature": 1, "metadata": {"user": "u1"}, "messages": [
@@ -612,7 +823,7 @@ func TestParamOverridePlugin(t *testing.T) {
 	}{
 		{"return_error with its code", `{"operations": [{"mode": "return_error", "value": {"message": "Model not allowed", "code": "Model_Blocked"}}]}`, "model_blocked", "Model not allowed"},
 		{"return_error with the default code", `{"operations": [{"mode": "return_error", "value": "Not allowed"}]}`, "invalid_request", "Not allowed"},
-		{"a code the result cannot carry", `{"operations": [{"mode": "return_error", "value": {"message": "No", "code": "blocked by policy!"}}]}`, "param_override_rejected", "No"},
+		{"a code the result cannot carry", `{"operations": [{"mode": "return_error", "value": {"message": "No", "code": "blocked by policy!"}}]}`, "param_override", "No"},
 	}
 	for _, tc := range rejects {
 		t.Run(tc.name, func(t *testing.T) {
@@ -624,11 +835,131 @@ func TestParamOverridePlugin(t *testing.T) {
 	}
 
 	t.Run("an empty override does nothing", func(t *testing.T) {
-		calls = 0
 		result := runRequestPlugin(t, "param-override", "outbound", `{}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
 		assert.Equal(t, "continue", result.Action)
 		assert.Nil(t, result.Effects)
-		assert.Zero(t, calls)
+	})
+	t.Run("allows exactly 512 JSON patch operations", func(t *testing.T) {
+		metadata := make(map[string]any, 512)
+		operations := make([]any, 0, 512)
+		for index := range 512 {
+			key := fmt.Sprintf("field_%03d", index)
+			metadata[key] = "before"
+			operations = append(operations, map[string]any{"path": "metadata." + key, "mode": "set", "value": "after"})
+		}
+		bodyBytes, err := common.Marshal(map[string]any{
+			"metadata": metadata,
+			"messages": []any{map[string]any{"content": []any{"[media:0]"}}},
+		})
+		require.NoError(t, err)
+		overrideBytes, err := common.Marshal(map[string]any{"operations": operations})
+		require.NoError(t, err)
+		result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+string(overrideBytes)+`}`, jsplugin.TransformRequest{Body: bodyBytes})
+		require.Equal(t, "continue", result.Action)
+		effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectJSONPatch)
+		require.NoError(t, err)
+		require.Len(t, effects, 1)
+		assert.Len(t, effects[0].Ops, 512)
+	})
+
+	t.Run("folds more than 512 changes without rewriting media", func(t *testing.T) {
+		metadata := make(map[string]any, 513)
+		operations := make([]any, 0, 513)
+		for index := range 513 {
+			key := fmt.Sprintf("field_%03d", index)
+			metadata[key] = "before"
+			operations = append(operations, map[string]any{
+				"path":  "metadata." + key,
+				"mode":  "set",
+				"value": "after",
+			})
+		}
+		bodyValue := map[string]any{
+			"model":    "gpt-test",
+			"metadata": metadata,
+			"messages": []any{map[string]any{"role": "user", "content": []any{"[media:0]"}}},
+		}
+		bodyBytes, err := common.Marshal(bodyValue)
+		require.NoError(t, err)
+		overrideBytes, err := common.Marshal(map[string]any{"operations": operations})
+		require.NoError(t, err)
+		result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+string(overrideBytes)+`}`, jsplugin.TransformRequest{Body: bodyBytes})
+		require.Equal(t, "continue", result.Action)
+		effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectJSONPatch)
+		require.NoError(t, err)
+		require.Len(t, effects, 1)
+		assert.LessOrEqual(t, len(effects[0].Ops), 512)
+		assert.NotContains(t, string(result.Effects), "[media:")
+		patched, _ := applyEffects(t, string(bodyBytes), result)
+		assert.Equal(t, "[media:0]", gjson.Get(patched, "messages.0.content.0").Str)
+		assert.Equal(t, "after", gjson.Get(patched, "metadata.field_512").Str)
+	})
+	t.Run("rejects changes that cannot be folded around media references", func(t *testing.T) {
+		items := make([]any, 513)
+		operations := make([]any, 0, 513)
+		for index := range items {
+			items[index] = map[string]any{"image": "[media:0:0123456789abcdef0123456789abcdef]", "value": "before"}
+			operations = append(operations, map[string]any{
+				"path":  fmt.Sprintf("metadata.items.%d.value", index),
+				"mode":  "set",
+				"value": "after",
+			})
+		}
+		bodyBytes, err := common.Marshal(map[string]any{"metadata": map[string]any{"items": items}})
+		require.NoError(t, err)
+		overrideBytes, err := common.Marshal(map[string]any{"operations": operations})
+		require.NoError(t, err)
+		result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+string(overrideBytes)+`}`, jsplugin.TransformRequest{Body: bodyBytes})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "param_override_too_many_changes", result.Code)
+	})
+	t.Run("does not fold a large subtree containing an unsafe integer", func(t *testing.T) {
+		metadata := make(map[string]any, 514)
+		operations := make([]any, 0, 513)
+		metadata["large"] = json.Number("9007199254740993")
+		for index := range 513 {
+			key := fmt.Sprintf("field_%03d", index)
+			metadata[key] = "before"
+			operations = append(operations, map[string]any{"path": "metadata." + key, "mode": "set", "value": "after"})
+		}
+		bodyBytes, err := common.Marshal(map[string]any{"metadata": metadata})
+		require.NoError(t, err)
+		overrideBytes, err := common.Marshal(map[string]any{"operations": operations})
+		require.NoError(t, err)
+		result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+string(overrideBytes)+`}`, jsplugin.TransformRequest{Body: bodyBytes})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "param_override_too_many_changes", result.Code)
+	})
+	t.Run("bounds the combined header patch count", func(t *testing.T) {
+		for _, count := range []int{64, 65} {
+			operations := make([]any, count)
+			for index := range operations {
+				operations[index] = map[string]any{
+					"path":  fmt.Sprintf("X-Plugin-Test-%02d", index),
+					"mode":  "set_header",
+					"value": "ok",
+				}
+			}
+			overrideBytes, err := common.Marshal(map[string]any{"operations": operations})
+			require.NoError(t, err)
+			result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+string(overrideBytes)+`}`,
+				jsplugin.TransformRequest{Body: json.RawMessage(`{"model":"gpt-test"}`)})
+			if count == 64 {
+				assert.Equal(t, "continue", result.Action)
+				_, header := applyEffects(t, `{"model":"gpt-test"}`, result)
+				assert.Len(t, header, 64)
+				continue
+			}
+			assert.Equal(t, "reject", result.Action)
+			assert.Equal(t, "param_override_too_many_headers", result.Code)
+		}
+	})
+
+	t.Run("rejects an override that injects a media placeholder", func(t *testing.T) {
+		result := runRequestPlugin(t, "param-override", "outbound", `{"override":{"image":"[media:0]"}}`,
+			jsplugin.TransformRequest{Body: json.RawMessage(`{"model":"gpt-test"}`)})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "param_override_media_reference", result.Code)
 	})
 }
 
@@ -653,8 +984,12 @@ func TestAutoReasoningPlugin(t *testing.T) {
 		{"no default leaves the request alone", `{"rules": ` + rules + `}`, jsplugin.TransformSummary{MessageCount: 1}, "", false},
 		{"the request's own effort is kept", `{"rules": ` + rules + `}`, jsplugin.TransformSummary{ToolCount: 2, ReasoningEffort: "low"}, "", false},
 		{"the request's own effort is replaced when asked", `{"rules": ` + rules + `, "overrideClient": true}`, jsplugin.TransformSummary{ToolCount: 2, ReasoningEffort: "low"}, "high", true},
+		{"legacy hasImages false remains unrestricted", `{"rules":[{"hasImages":false,"effort":"low"}]}`, jsplugin.TransformSummary{HasImages: true}, "low", false},
+		{"minimum does not replace client effort by itself", `{"minEffort":"high","rules":[{"effort":"low"}]}`, jsplugin.TransformSummary{ReasoningEffort: "low"}, "", false},
 		{"the highest effort caps a rule", `{"rules": [{"effort": "max"}], "maxEffort": "high"}`, jsplugin.TransformSummary{}, "high", false},
 		{"the lowest effort raises the default", `{"defaultEffort": "none", "minEffort": "low"}`, jsplugin.TransformSummary{}, "low", false},
+		{"a rule can target requests without images", `{"rules":[{"hasNoImages":true,"effort":"minimal"}]}`, jsplugin.TransformSummary{HasImages: false}, "minimal", false},
+		{"a no-image rule skips requests with images", `{"rules":[{"hasNoImages":true,"effort":"minimal"}]}`, jsplugin.TransformSummary{HasImages: true}, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -692,20 +1027,17 @@ func TestImageCompressPlugin(t *testing.T) {
 		effects []requestpatch.Effect
 	}{
 		{
-			// Lossless WebP of a JPEG or WebP image comes out larger.
-			name:   "lossless by default: PNG and GIF to WebP, no quality, no resizing",
+			name:   "lossless by default: same-format PNG, no quality or resizing",
 			config: `{}`,
 			effects: []requestpatch.Effect{
-				{Type: requestpatch.EffectMediaReencode, Media: 0, Format: "webp"},
-				{Type: requestpatch.EffectMediaReencode, Media: 5, Format: "webp"},
+				{Type: requestpatch.EffectMediaReencode, Media: 0, Format: "png"},
 			},
 		},
 		{
-			name:   "lossless qualifies PNG and GIF images by size only",
+			name:   "lossless qualifies PNG images by size only",
 			config: `{"mode": "lossless", "minBytes": 50000, "maxSide": 512}`,
 			effects: []requestpatch.Effect{
-				{Type: requestpatch.EffectMediaReencode, Media: 0, Format: "webp"},
-				{Type: requestpatch.EffectMediaReencode, Media: 5, Format: "webp"},
+				{Type: requestpatch.EffectMediaReencode, Media: 0, Format: "png"},
 			},
 		},
 		{
@@ -729,6 +1061,16 @@ func TestImageCompressPlugin(t *testing.T) {
 			},
 		},
 		{
+			name:   "lossy PNG output omits JPEG quality",
+			config: `{"mode":"lossy","format":"png","quality":70}`,
+			effects: []requestpatch.Effect{
+				{Type: requestpatch.EffectMediaReencode, Media: 0, Format: "png", MaxSide: 2048},
+				{Type: requestpatch.EffectMediaReencode, Media: 1, Format: "png", MaxSide: 2048},
+				{Type: requestpatch.EffectMediaReencode, Media: 4, Format: "png", MaxSide: 2048},
+				{Type: requestpatch.EffectMediaReencode, Media: 5, Format: "png", MaxSide: 2048},
+			},
+		},
+		{
 			name:    "lossy with higher thresholds",
 			config:  `{"mode": "lossy", "minBytes": 1000000, "maxSide": 4096}`,
 			effects: []requestpatch.Effect{},
@@ -748,9 +1090,29 @@ func TestImageCompressPlugin(t *testing.T) {
 	}
 }
 
+func TestImageCompressEffectLimitAndThreshold(t *testing.T) {
+	media := make([]jsplugin.TransformMedia, 34)
+	for index := range media {
+		media[index] = jsplugin.TransformMedia{Index: index, MimeType: "image/jpeg", Bytes: 100, Width: 2048, Height: 1024}
+	}
+	media[0].Bytes = 99
+	result := runRequestPlugin(t, "image-compress", "outbound", `{"mode":"lossy","minBytes":100,"maxSide":2048}`,
+		jsplugin.TransformRequest{Body: json.RawMessage(`{"model":"gpt-test"}`), Media: media})
+	require.Equal(t, "continue", result.Action)
+	effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectMediaReencode)
+	require.NoError(t, err)
+	require.Len(t, effects, 32)
+	assert.Equal(t, 1, effects[0].Media, "the image just below minBytes is skipped")
+	assert.Equal(t, 32, effects[len(effects)-1].Media, "the 32-effect limit counts eligible images")
+}
+
 // runReplyHook validates config as the host does when an instance is saved
 // and calls the reply hook of a built-in plugin on one output.
 func runReplyHook(t *testing.T, key, config string, stream, final bool, text string) jsplugin.ReplyResult {
+	return runReplyHookWithFormat(t, key, "openai", config, stream, final, text)
+}
+
+func runReplyHookWithFormat(t *testing.T, key, format, config string, stream, final bool, text string) jsplugin.ReplyResult {
 	t.Helper()
 	plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
 	require.True(t, found, key)
@@ -758,7 +1120,7 @@ func runReplyHook(t *testing.T, key, config string, stream, final bool, text str
 	require.NoError(t, err)
 	ctx := jsplugin.WithFetcher(t.Context(), service.RequestPluginFetcher(plugin, validated))
 	result, err := plugin.CallReply(ctx, jsplugin.TransformContext{
-		Format:   "openai",
+		Format:   format,
 		Path:     "/v1/chat/completions",
 		Model:    "gpt-test",
 		Group:    "default",
@@ -1005,9 +1367,11 @@ func TestAutoReasoningDefaultRules(t *testing.T) {
 	require.True(t, found)
 	_, err := plugin.ValidateConfig(json.RawMessage(`{"minEffort":"high","maxEffort":"low"}`))
 	require.ErrorContains(t, err, "Lowest effort must not exceed highest effort")
+	_, err = plugin.ValidateConfig(json.RawMessage(`{"rules":[{"hasImages":true,"hasNoImages":true,"effort":"high"}]}`))
+	require.ErrorContains(t, err, "cannot require and exclude images")
 	config, err := plugin.ValidateConfig(nil)
 	require.NoError(t, err)
-	assert.JSONEq(t, `[{"minTools":1,"effort":"high"},{"minTotalChars":4000,"effort":"high"}]`, gjson.GetBytes(config, "rules").Raw)
+	assert.JSONEq(t, `[{"minTools":1,"effort":"high","hasNoImages":false},{"minTotalChars":4000,"effort":"high","hasNoImages":false}]`, gjson.GetBytes(config, "rules").Raw)
 	assert.Equal(t, "", gjson.GetBytes(config, "defaultEffort").Str)
 	for _, tc := range []struct {
 		summary jsplugin.TransformSummary
@@ -1169,6 +1533,26 @@ func dryRunBuiltInAs(t *testing.T, key, format, path string, config map[string]a
 	return result
 }
 
+func TestRequestPluginsIgnoreUnknownFormats(t *testing.T) {
+	body := `{"messages":[{"role":"user","content":"alice@example.com contains falcon"}]}`
+	for _, tc := range []struct {
+		plugin      string
+		config      map[string]any
+		replyConfig string
+	}{
+		{"request-filter", map[string]any{"keywords": "falcon"}, `{"replies":true,"keywords":"falcon"}`},
+		{"request-redact", map[string]any{"categories": []string{"email"}}, `{"replies":true,"categories":["email"]}`},
+	} {
+		t.Run(tc.plugin, func(t *testing.T) {
+			result := dryRunBuiltInAs(t, tc.plugin, "future_protocol", "/v2/messages", tc.config, body)
+			assert.Nil(t, result.Rejected)
+			assert.JSONEq(t, body, string(result.Body))
+			reply := runReplyHookWithFormat(t, tc.plugin, "future_protocol", tc.replyConfig, true, false, body)
+			assert.Equal(t, "pass", reply.Action)
+		})
+	}
+}
+
 func userContent(parts ...string) string {
 	return `{"model":"gpt","messages":[{"role":"user","content":[{"type":"text","text":"Please read."},` + strings.Join(parts, ",") + `]}]}`
 }
@@ -1274,15 +1658,15 @@ func TestRequestFilterKeywords(t *testing.T) {
 	assert.Equal(t, jsplugin.ReplyResult{Action: "continue", Hold: len("Forbidden") - 1}, runReplyHook(t, "request-filter", replies, true, false, "fine"))
 }
 
-// A migrated sensitive-word list checks at least the text the gateway's own
-// check read: tool declarations, replayed tool calls and their results, chat
-// message names, embedding and rerank inputs, and the whole body of the
-// formats it read whole.
+// A migrated sensitive-word list checks the protocol's text inputs, including
+// tool declarations and calls, embedding and rerank inputs, and search queries.
 func TestRequestFilterLegacyCheckedText(t *testing.T) {
 	const (
-		chat      = "/v1/chat/completions"
-		responses = "/v1/responses"
-		gemini    = "/v1beta/models/gemini:generateContent"
+		chat           = "/v1/chat/completions"
+		responses      = "/v1/responses"
+		gemini         = "/v1beta/models/gemini:generateContent"
+		alphaSearch    = "/v1/alpha/search"
+		deepseekSearch = "/v1/tools/search"
 	)
 	user := `{"role":"user","content":"hi"}`
 	cases := []struct {
@@ -1306,24 +1690,33 @@ func TestRequestFilterLegacyCheckedText(t *testing.T) {
 		{"responses metadata", "openai_responses", responses, `{"input":"hi","metadata":{"topic":"falcon"}}`},
 		{"responses prompt template", "openai_responses", responses, `{"prompt":{"id":"pmpt_1","variables":{"topic":"falcon"}}}`},
 		{"responses compaction input", "openai_responses_compaction", "/v1/responses/compact", `{"input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"falcon"}]}]}`},
+		{"responses reasoning replay", "openai_responses", responses, `{"input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"falcon"}]}]}`},
+		{"responses refusal replay", "openai_responses", responses, `{"input":[{"type":"refusal","refusal":"falcon"}]}`},
 		{"claude tool use input", "claude", "/v1/messages", `{"messages":[` + user + `,{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"lookup","input":{"q":"falcon"}}]}]}`},
 		{"claude tool use name", "claude", "/v1/messages", `{"messages":[` + user + `,{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"falcon","input":{}}]}]}`},
 		{"claude tool result block", "claude", "/v1/messages", `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"search_result","source":"s","title":"falcon","content":[]}]}]}]}`},
 		{"claude tools", "claude", "/v1/messages", `{"messages":[` + user + `],"tools":[{"name":"lookup","description":"x","input_schema":{"type":"object","properties":{"falcon":{"type":"string"}}}}]}`},
-		{"gemini function call", "gemini", gemini, `{"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"q":"falcon"}}}]}]}`},
-		{"gemini function response", "gemini", gemini, `{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"result":"falcon"}}}]}]}`},
+		{"gemini function call with full provider fields", "gemini", gemini, `{"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"q":"falcon"}}}]}]}`},
+		{"gemini function call", "gemini", gemini, `{"contents":[{"parts":[{"functionCall":{"args":"falcon"}}]}]}`},
+		{"gemini function response with full provider fields", "gemini", gemini, `{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"result":"falcon"}}}]}]}`},
+		{"gemini function response", "gemini", gemini, `{"contents":[{"parts":[{"functionResponse":{"response":{"result":"falcon"}}}]}]}`},
+		{"gemini executable code", "gemini", gemini, `{"contents":[{"role":"user","parts":[{"executableCode":{"language":"PYTHON","code":"print('falcon')"}}]}]}`},
+		{"gemini code execution output", "gemini", gemini, `{"contents":[{"role":"user","parts":[{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"falcon"}}]}]}`},
 		{"gemini function declarations", "gemini", gemini, `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"lookup","description":"falcon"}]}]}`},
 		{"gemini embedding", "gemini", "/v1beta/models/e:embedContent", `{"content":{"parts":[{"text":"falcon"}]}}`},
 		{"gemini batch embedding", "gemini", "/v1beta/models/e:batchEmbedContents", `{"requests":[{"model":"models/e","content":{"parts":[{"text":"falcon"}]}}]}`},
 		{"rerank query", "rerank", "/v1/rerank", `{"query":"falcon","documents":["a"]}`},
 		{"rerank document", "rerank", "/v1/rerank", `{"query":"q","documents":["a","falcon"]}`},
 		{"rerank document object", "rerank", "/v1/rerank", `{"query":"q","documents":[{"text":"falcon"}]}`},
-		{"codex web search", "openai_alpha_search", "/v1/alpha/search", `{"id":"req_1","commands":{"search_query":[{"q":"falcon"}]}}`},
-		{"deepseek search", "deepseek_tools", "/v1/tools/search", `{"query":"falcon","count":2}`},
+		{"codex web search", "openai_alpha_search", alphaSearch, `{"id":"req_1","commands":{"search_query":[{"q":"falcon"}]}}`},
+		{"deepseek search", "deepseek_tools", deepseekSearch, `{"query":"falcon","count":2}`},
+		{"deepseek original question", "deepseek_tools", deepseekSearch, `{"query":"harbor","ori_question":"falcon","count":2}`},
+		{"deepseek fetched URL", "deepseek_tools", "/v1/tools/fetch", `{"url":"https://example.test/falcon"}`},
 	}
 	config := map[string]any{"keywords": "falcon"}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			require.True(t, gjson.Valid(tc.body), "test body must be valid JSON")
 			result := dryRunBuiltInAs(t, "request-filter", tc.format, tc.path, config, tc.body)
 			require.NotNil(t, result.Rejected, tc.body)
 			assert.Equal(t, "request_filtered", result.Rejected.Code)
@@ -1331,6 +1724,15 @@ func TestRequestFilterLegacyCheckedText(t *testing.T) {
 			assert.Nil(t, dryRunBuiltInAs(t, "request-filter", tc.format, tc.path, config, clean).Rejected, clean)
 		})
 	}
+
+	// Structural field names are not user text. A rule that matches only the
+	// name of a search field must not block an otherwise clean request.
+	assert.Nil(t, dryRunBuiltInAs(t, "request-filter", "openai_alpha_search", alphaSearch,
+		map[string]any{"keywords": "search_query"}, `{"commands":{"search_query":[{"q":"harbor"}]}}`).Rejected)
+	assert.Nil(t, dryRunBuiltInAs(t, "request-filter", "deepseek_tools", deepseekSearch,
+		map[string]any{"keywords": "query"}, `{"query":"harbor","count":2}`).Rejected)
+	assert.Nil(t, dryRunBuiltInAs(t, "request-filter", "claude", "/v1/messages",
+		map[string]any{"keywords": "search_result"}, `{"messages":[{"role":"user","content":[{"type":"tool_result","content":[{"type":"search_result","title":"safe"}]}]}]}`).Rejected)
 
 	// Ids and the model name were never checked.
 	result := dryRunBuiltInAs(t, "request-filter", "openai", chat, config,
@@ -1368,7 +1770,17 @@ func TestRequestRedactAttachments(t *testing.T) {
 	assert.Equal(t, "sensitive_content", result.Rejected.Code)
 	assert.Equal(t, "attachment_truncated", result.Steps[0].RuleID)
 
-	body := userContent(pdf)
+	result = dryRunBuiltIn(t, "request-redact", map[string]any{"replacement": "jane.doe@example.com"}, userContent(text))
+	require.NotNil(t, result.Rejected)
+	assert.Equal(t, "sensitive_content", result.Rejected.Code)
+
+	fileWithPlaceholder := fileAttachment("notes.txt", "text/plain", []byte("mail jane.doe@example.com [media:0]"))
+	body := userContent(fileWithPlaceholder)
+	result = dryRunBuiltIn(t, "request-redact", map[string]any{"finalCheck": "off"}, body)
+	require.Nil(t, result.Rejected)
+	assert.JSONEq(t, body, string(result.Body), "a skipped media-reference replacement must not produce an invalid media.text effect")
+
+	body = userContent(pdf)
 	result = dryRunBuiltIn(t, "request-redact", map[string]any{"finalCheck": "off"}, body)
 	require.Nil(t, result.Rejected)
 	assert.JSONEq(t, body, string(result.Body))

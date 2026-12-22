@@ -98,6 +98,15 @@ export const meta = {
                 zh: "是否仅在请求含图片时命中",
               },
             },
+            hasNoImages: {
+              type: "boolean",
+              title: { en: "Requests without images only", zh: "仅限不含图片" },
+              description: {
+                en: "Whether only requests without images match",
+                zh: "是否仅在请求不含图片时命中",
+              },
+              default: false,
+            },
             effort: {
               type: "string",
               title: { en: "Reasoning effort", zh: "推理强度" },
@@ -126,8 +135,8 @@ export const meta = {
         type: "string",
         title: { en: "Lowest effort", zh: "最低推理强度" },
         description: {
-          en: "Lower efforts are raised to this one",
-          zh: "低于此强度时提高到此强度",
+          en: "Raises lower efforts selected by this plugin to this level",
+          zh: "将此插件选出的较低强度提高到此级别",
         },
         enum: [""].concat(EFFORTS),
         enumTitles: [NOT_SET_TITLE].concat(EFFORT_TITLES),
@@ -137,8 +146,8 @@ export const meta = {
         type: "string",
         title: { en: "Highest effort", zh: "最高推理强度" },
         description: {
-          en: "Higher efforts are lowered to this one",
-          zh: "高于此强度时降低到此强度",
+          en: "Lowers higher efforts selected by this plugin to this level",
+          zh: "将此插件选出的较高强度降低到此级别",
         },
         enum: [""].concat(EFFORTS),
         enumTitles: [NOT_SET_TITLE].concat(EFFORT_TITLES),
@@ -239,18 +248,23 @@ export const meta = {
   ],
 };
 
-// Each condition must hold, and a rule without conditions always
-// matches. hasImages only narrows: false and absent both match any request.
+// Each condition must hold, and a rule without conditions always matches.
 function ruleMatches(rule, summary) {
   if (rule.minMessages !== undefined && (summary.messageCount || 0) < rule.minMessages) return false;
   if (rule.minTools !== undefined && (summary.toolCount || 0) < rule.minTools) return false;
   if (rule.minLastUserChars !== undefined && (summary.lastUserTextLength || 0) < rule.minLastUserChars) return false;
   if (rule.minTotalChars !== undefined && (summary.totalTextLength || 0) < rule.minTotalChars) return false;
   if (rule.hasImages === true && summary.hasImages !== true) return false;
+  if (rule.hasNoImages === true && summary.hasImages !== false) return false;
   return true;
 }
 
 export function validateConfig(config) {
+  for (const rule of config.rules || []) {
+    if (rule && rule.hasImages === true && rule.hasNoImages === true) {
+      throw new Error("A rule cannot require and exclude images at the same time");
+    }
+  }
   const minLevel = EFFORTS.indexOf(config.minEffort || "");
   const maxLevel = EFFORTS.indexOf(config.maxEffort || "");
   if (minLevel >= 0 && maxLevel >= 0 && minLevel > maxLevel) {
