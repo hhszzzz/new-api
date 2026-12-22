@@ -191,6 +191,61 @@ class PromptAuditHostContracts(unittest.TestCase):
             imported.assert_called_once_with(config)
             resumed.assert_called_once_with(config)
 
+    def test_cleanup_waits_for_shared_lock_and_reports_a_bounded_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            with patch.object(storage, "configuration", return_value=config), \
+                    patch.object(storage, "maintenance_resources_available", return_value=True), \
+                    patch.object(storage, "acquire_host_lock") as acquire, \
+                    patch.object(storage, "verify_prompt_audit_content_integrity") as integrity, \
+                    patch.object(storage, "cli") as command, \
+                    patch("sys.argv", ["maintenance", "cleanup"]):
+                storage.main()
+            acquire.assert_called_once()
+            self.assertEqual(acquire.call_args.args[1], storage.HOST_LOCK_WAIT_SECONDS)
+            integrity.assert_called_once_with(config)
+            command.assert_called_once_with(config, "cleanup")
+
+            with patch.object(storage, "configuration", return_value=config), \
+                    patch.object(storage, "acquire_host_lock", side_effect=BlockingIOError), \
+                    patch.object(storage, "notify") as notify, \
+                    patch("sys.argv", ["maintenance", "cleanup"]):
+                with self.assertRaisesRegex(RuntimeError, "could not acquire the maintenance locks"):
+                    storage.main()
+            notify.assert_called_once()
+            self.assertIn("cleanup", notify.call_args.args[2])
+
+    def test_host_lock_waits_until_the_existing_job_releases_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory)/"host-backup.lock"
+            held = lock_path.open("w")
+            storage.fcntl.flock(held, storage.fcntl.LOCK_EX | storage.fcntl.LOCK_NB)
+            waiting = lock_path.open("w")
+            released_after = []
+
+            def release_existing_lock(seconds):
+                released_after.append(seconds)
+                storage.fcntl.flock(held, storage.fcntl.LOCK_UN)
+
+            with patch.object(storage.time, "sleep", side_effect=release_existing_lock):
+                storage.acquire_host_lock(waiting, 15)
+            self.assertEqual(released_after, [5])
+            storage.fcntl.flock(waiting, storage.fcntl.LOCK_UN)
+            held.close()
+            waiting.close()
+
+    def test_maintenance_blocks_missing_live_prompt_audit_bodies(self):
+        config = dict(storage.DEFAULTS)
+        with patch.object(storage, "run", return_value=b"0") as command:
+            storage.verify_prompt_audit_content_integrity(config)
+        self.assertIn("data IS NULL AND ref_count > 0", command.call_args.args[0][-1])
+        with patch.object(storage, "run", return_value=b"1"):
+            with self.assertRaisesRegex(RuntimeError, "referenced content blocks with missing bodies"):
+                storage.verify_prompt_audit_content_integrity(config)
+        with patch.object(storage, "run", return_value=b"not a count"):
+            with self.assertRaisesRegex(RuntimeError, "integrity check returned an invalid count"):
+                storage.verify_prompt_audit_content_integrity(config)
+
     def test_alert_threshold_daily_limit_and_recovery(self):
         state = {}
         cases = [(79, 100, 0), (80, 200, 1), (89, 300, 0), (92, 400, 2),
@@ -494,6 +549,8 @@ suffix
         self.assertIn("other service backup", patched)
         self.assertIn("newapi-postgres.dump", patched)
         self.assertIn("/opt/new-api/docker-compose.override.yml", patched)
+        self.assertIn("/usr/local/bin/pa-weekly-compact.sh", patched)
+        self.assertIn("/usr/local/bin/pa-delete-evicted.sh", patched)
         self.assertIn("/etc/ccs-prompt-audit-baidu", patched)
         self.assertIn('cp -a --parents "$path" "$STAGE/prompt-audit-host/"', patched)
         self.assertIn('[ -f /etc/ccs-prompt-audit-storage.enabled ] && [ -x /usr/local/bin/ccs-prompt-audit-baidu ]', patched)
@@ -502,7 +559,8 @@ suffix
         self.assertIn('mapfile -t OLD < <("${BPC_DIRECT[@]}" "$BPC" ls', patched)
         self.assertIn('&& "${BPC_DIRECT[@]}" "$BPC" rm', patched)
         self.assertIn("exec 9>/opt/new-api/data/prompt-audit-maintenance/host-backup.lock", patched)
-        self.assertIn("flock -n 9", patched)
+        self.assertIn('flock -w "${PROMPT_AUDIT_BACKUP_LOCK_WAIT_SECONDS:-10800}" 9', patched)
+        self.assertIn("CCS backup failed: prompt audit maintenance remained busy", patched)
         self.assertEqual(installer.patch_backup(patched), patched)
         with self.assertRaises(RuntimeError):
             installer.patch_backup("unreviewed script")
@@ -515,11 +573,27 @@ suffix
         self.assertEqual(installer.patch_compose(patched), patched)
 
     def test_cleanup_unit_is_hourly_and_bounded(self):
-        service = installer.unit("cleanup", 900)
+        service = installer.unit("cleanup", 14400)
         timer = installer.timer("cleanup", 60)
         self.assertIn("ExecStart=/usr/local/bin/ccs-prompt-audit-storage.py cleanup", service)
-        self.assertIn("TimeoutStartSec=900", service)
+        self.assertIn("TimeoutStartSec=14400", service)
+        self.assertIn("Restart=on-failure", service)
+        self.assertIn("StartLimitBurst=3", service)
         self.assertIn("OnUnitActiveSec=60min", timer)
+        self.assertIn("Persistent=true", installer.timer("cleanup", 60))
+        self.assertIn("OnCalendar=*-*-* 19:30:00 UTC", installer.timer("cleanup", 60, 30, 19))
+
+    def test_weekly_compaction_uses_shared_lock_and_current_schema(self):
+        script = Path(__file__).with_name("pa-weekly-compact.sh").read_text()
+        self.assertIn('flock -w "$LOCK_WAIT_SECONDS" 9', script)
+        self.assertIn("prompt_audit_contents", script)
+        self.assertIn("WHERE data IS NULL AND ref_count > 0", script)
+        self.assertIn("to_regclass", script)
+        self.assertNotIn("prompt_audit_content_refs", script)
+        self.assertIn("exit 2", script)
+        self.assertIn("PA_COMPACT_DRY_RUN", script)
+        self.assertIn("OnFailure=ccs-backup-notify@%n.service", installer.compact_unit())
+        self.assertIn("Persistent=true", installer.compact_timer())
 
     def test_installer_disables_legacy_retention_before_enabling_current_timers(self):
         replies = [Mock(returncode=0), Mock(returncode=0, stdout="/etc/systemd/system/ccs-prompt-audit-retention.timer\n"),
@@ -530,6 +604,7 @@ suffix
         self.assertEqual(calls[0], ["systemctl", "daemon-reload"])
         self.assertEqual(calls[2], ["systemctl", "disable", "--now", "ccs-prompt-audit-retention.timer"])
         self.assertEqual(calls[3][0:2], ["systemctl", "enable"])
+        self.assertIn("ccs-prompt-audit-compact.timer", calls[3])
 
     def test_installer_skips_missing_legacy_retention_unit(self):
         replies = [Mock(returncode=0), Mock(returncode=0, stdout=""), Mock(returncode=0)]
@@ -540,11 +615,13 @@ suffix
         self.assertFalse(any("disable" in call for call in calls))
 
     def test_storage_jobs_have_hourly_timers_and_own_timeouts(self):
-        commands = ("stats", "disk-check", "cleanup")
-        self.assertEqual(len(commands), 3)
+        commands = ("stats", "disk-check")
         self.assertTrue(all("OnUnitActiveSec=60min" in installer.timer(command, 60) for command in commands))
         self.assertTrue(all("TimeoutStartSec=900" in installer.unit(command, 900) for command in commands))
+        self.assertIn("TimeoutStartSec=14400", installer.unit("cleanup", 14400))
         self.assertIn("fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)", Path(__file__).with_name("prompt-audit-storage.py").read_text())
+        self.assertIn("acquire_host_lock(host_lock, HOST_LOCK_WAIT_SECONDS)", Path(__file__).with_name("prompt-audit-storage.py").read_text())
+
 
 
 if __name__ == "__main__":

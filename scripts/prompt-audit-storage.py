@@ -33,6 +33,7 @@ VOLUME_BYTES = 512 << 20
 MAINTENANCE_FREE_BYTES = 768 << 20
 DIAGNOSTIC_BYTES = 2048
 SPACE_CHECK_BYTES = 64 << 20
+HOST_LOCK_WAIT_SECONDS = 3 * 60 * 60
 PROXY_ENVIRONMENT = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 
@@ -659,6 +660,20 @@ def disk_check(config):
     write_json(state_path, state)
 
 
+def verify_prompt_audit_content_integrity(config):
+    query = "SELECT count(*) FROM prompt_audit_contents WHERE data IS NULL AND ref_count > 0"
+    output = run([
+        "docker", "exec", config["DB_CONTAINER"], "psql", "-X", "-v", "ON_ERROR_STOP=1",
+        "-qAt", "-U", config["DB_USER"], "-d", config["DB_NAME"], "-c", query,
+    ]).decode("utf-8", "replace").strip()
+    try:
+        missing = int(output)
+    except ValueError as error:
+        raise RuntimeError("prompt audit content integrity check returned an invalid count") from error
+    if missing:
+        raise RuntimeError(f"prompt audit storage has {missing} referenced content blocks with missing bodies; restore a verified archive before maintenance")
+
+
 def maintenance_resources_available():
     memory = Path("/proc/meminfo")
     if memory.exists():
@@ -669,10 +684,9 @@ def maintenance_resources_available():
 
 
 def acquire_host_lock(host_lock, wait_seconds):
-    # Stats only reads, so it waits for cleanup or a backup to release the shared
-    # maintenance lock instead of skipping the whole hour and leaving the cached
-    # measurement to expire.
+    # Maintenance jobs wait instead of reporting success after skipping work.
     deadline = time.monotonic()+wait_seconds
+    waiting = False
     while True:
         try:
             fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -680,6 +694,9 @@ def acquire_host_lock(host_lock, wait_seconds):
         except BlockingIOError:
             if time.monotonic() >= deadline:
                 raise
+            if not waiting:
+                print("shared prompt-audit maintenance lock is busy; waiting", file=sys.stderr, flush=True)
+                waiting = True
             time.sleep(5)
 
 
@@ -749,7 +766,9 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.command == "stats":
                 acquire_host_lock(host_lock, 300)
-            elif args.command in ("cleanup", "compact-manifests"):
+            elif args.command == "cleanup":
+                acquire_host_lock(host_lock, HOST_LOCK_WAIT_SECONDS)
+            elif args.command == "compact-manifests":
                 fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.command == "import-jobs":
                 # The core backup holds this lock through its final upload;
@@ -758,6 +777,10 @@ def main():
         except BlockingIOError:
             if args.command == "backup":
                 raise RuntimeError("audit body maintenance is already running; backup postponed")
+            if args.command == "cleanup":
+                message = "prompt-audit cleanup could not acquire the maintenance locks after waiting"
+                notify(config, "fail", message)
+                raise RuntimeError(message)
             return
         try:
             if args.command != "disk-check":
@@ -769,7 +792,11 @@ def main():
             if args.command in ("backup", "import-jobs", "stats", "cleanup", "compact-manifests") and not maintenance_resources_available():
                 if args.command == "backup":
                     raise RuntimeError("host memory or load has insufficient headroom; original bodies retained")
+                if args.command == "cleanup":
+                    raise RuntimeError("host memory or load has insufficient headroom; cleanup will retry on the next timer")
                 return
+            if args.command in ("backup", "stats", "cleanup", "compact-manifests"):
+                verify_prompt_audit_content_integrity(config)
             if args.command == "backup":
                 if not args.stage:
                     parser.error("backup requires --stage")
@@ -786,7 +813,7 @@ def main():
             else:
                 disk_check(config)
         except Exception as error:
-            if args.command in ("backup", "import-jobs", "stats", "cleanup"):
+            if args.command in ("backup", "import-jobs", "stats", "cleanup", "compact-manifests"):
                 notify(config, "fail", "提示词存储维护失败："+str(error))
             raise
 

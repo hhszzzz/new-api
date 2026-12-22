@@ -75,6 +75,7 @@ if [ -f /etc/ccs-prompt-audit-storage.conf ]; then
   for path in /opt/new-api/docker-compose.override.yml \\
     /usr/local/bin/ccs-backup.sh /usr/local/bin/ccs-backup-notify.sh \\
     /usr/local/bin/ccs-prompt-audit-storage.py /usr/local/bin/ccs-prompt-audit-baidu \\
+    /usr/local/bin/pa-delete-evicted.sh /usr/local/bin/pa-weekly-compact.sh \\
     /etc/ccs-prompt-audit-storage.conf /etc/ccs-prompt-audit-storage.enabled \\
     /etc/ccs-prompt-audit-baidu /etc/systemd/system/ccs-prompt-audit-* \\
     /etc/systemd/system/ccs-backup.service.d /etc/systemd/system/ccs-backup.timer; do
@@ -90,9 +91,12 @@ fi
 if [ -f /etc/ccs-prompt-audit-storage.conf ]; then
   mkdir -p /opt/new-api/data/prompt-audit-maintenance
   exec 9>/opt/new-api/data/prompt-audit-maintenance/host-backup.lock
-  if ! flock -n 9; then
-    echo "CCS backup postponed: prompt audit maintenance is running" >&2
-    exit 0
+  if ! flock -w "${PROMPT_AUDIT_BACKUP_LOCK_WAIT_SECONDS:-10800}" 9; then
+    echo "CCS backup failed: prompt audit maintenance remained busy" >&2
+    if [ -x /usr/local/bin/ccs-backup-notify.sh ]; then
+      /usr/local/bin/ccs-backup-notify.sh fail "提示词维护锁持续占用，备份未完成，将由 systemd 重试" || true
+    fi
+    exit 1
   fi
 fi
 '''+transfer)
@@ -115,9 +119,12 @@ def patch_compose(text):
 
 
 def unit(command, timeout=7200):
+    start_limits = "StartLimitIntervalSec=6h\nStartLimitBurst=3\n" if command == "cleanup" else ""
+    restart = "Restart=on-failure\nRestartSec=10min\n" if command == "cleanup" else ""
     return f'''[Unit]
 Description=New-API prompt audit {command}
 After=docker.service
+{start_limits}
 
 [Service]
 Type=oneshot
@@ -128,22 +135,64 @@ MemoryHigh=384M
 MemoryMax=512M
 MemorySwapMax=0
 CPUQuota=50%
+{restart}
 ExecStart=/usr/local/bin/ccs-prompt-audit-storage.py {command}
 ExecStopPost=/usr/local/bin/ccs-prompt-audit-storage.py cleanup-workers
 TimeoutStartSec={timeout}
 '''
 
 
-def timer(command, interval, minute=None):
+def timer(command, interval, minute=None, hour=None):
     # Two hourly jobs that share the maintenance lock must not fire in the same
-    # second: the loser exits silently and its work is skipped for the hour.
-    schedule = f"OnCalendar=*-*-* *:{minute:02d}:00" if minute is not None else f"OnBootSec={interval}min\nOnUnitActiveSec={interval}min"
+    # second. Cleanup records and alerts on a wait timeout instead of silently skipping.
+    if hour is not None:
+        schedule = f"OnCalendar=*-*-* {hour:02d}:{minute:02d}:00 UTC"
+    elif minute is not None:
+        schedule = f"OnCalendar=*-*-* *:{minute:02d}:00"
+    else:
+        schedule = f"OnBootSec={interval}min\nOnUnitActiveSec={interval}min"
+    persistent = "Persistent=true\n" if command == "cleanup" else ""
     return f'''[Unit]
 Description=New-API prompt audit {command} every {interval} minutes
 
 [Timer]
 {schedule}
-Unit=ccs-prompt-audit-{command}.service
+{persistent}Unit=ccs-prompt-audit-{command}.service
+
+[Install]
+WantedBy=timers.target
+'''
+
+
+def compact_unit():
+    return '''[Unit]
+Description=New-API prompt audit weekly compaction (delete evicted rows, VACUUM FULL)
+After=docker.service
+Wants=docker.service
+OnFailure=ccs-backup-notify@%n.service
+
+[Service]
+Type=oneshot
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+MemoryHigh=768M
+MemoryMax=1024M
+MemorySwapMax=0
+CPUQuota=80%
+ExecStart=/usr/local/bin/pa-weekly-compact.sh
+TimeoutStartSec=14400
+'''
+
+
+def compact_timer():
+    return '''[Unit]
+Description=New-API prompt audit weekly compaction (Sunday 05:00 Asia/Shanghai)
+
+[Timer]
+OnCalendar=Sun *-*-* 21:00:00 UTC
+Persistent=true
+Unit=ccs-prompt-audit-compact.service
 
 [Install]
 WantedBy=timers.target
@@ -158,7 +207,7 @@ def activate_systemd_timers():
         subprocess.run(["systemctl", "disable", "--now", "ccs-prompt-audit-retention.timer"], check=True)
     subprocess.run(["systemctl", "enable", "--now", "ccs-prompt-audit-import-jobs.timer",
                     "ccs-prompt-audit-stats.timer", "ccs-prompt-audit-disk-check.timer",
-                    "ccs-prompt-audit-cleanup.timer"], check=True)
+                    "ccs-prompt-audit-cleanup.timer", "ccs-prompt-audit-compact.timer"], check=True)
 
 
 def main():
@@ -172,14 +221,18 @@ def main():
         "usr/local/bin/ccs-backup.sh": patch_backup((root/"usr/local/bin/ccs-backup.sh").read_text()),
         "opt/new-api/docker-compose.override.yml": patch_compose((root/"opt/new-api/docker-compose.override.yml").read_text()),
         "usr/local/bin/ccs-prompt-audit-storage.py": Path(__file__).with_name("prompt-audit-storage.py").read_text(),
+        "usr/local/bin/pa-delete-evicted.sh": Path(__file__).with_name("pa-delete-evicted.sh").read_text(),
+        "usr/local/bin/pa-weekly-compact.sh": Path(__file__).with_name("pa-weekly-compact.sh").read_text(),
+        "etc/systemd/system/ccs-prompt-audit-compact.service": compact_unit(),
+        "etc/systemd/system/ccs-prompt-audit-compact.timer": compact_timer(),
     }
     config = "etc/ccs-prompt-audit-storage.conf"
     if not (root/config).exists():
         changes[config] = "HOST_ROOT=/opt/new-api/data/prompt-audit-maintenance\nCONTAINER_ROOT=/data/prompt-audit-maintenance\nREMOTE_ROOT=/ccs-backup/prompt-audit\nAGE_KEY=/root/.config/age/keys.txt\n"
-    for command, interval, timeout, minute in (("import-jobs", 1, 7200, None), ("stats", 60, 900, 5), ("disk-check", 60, 900, None), ("cleanup", 60, 900, 35)):
+    for command, interval, timeout, minute, hour in (("import-jobs", 1, 7200, None, None), ("stats", 60, 900, 5, None), ("disk-check", 60, 900, None, None), ("cleanup", 60, 14400, 30, 19)):
         changes[f"etc/systemd/system/ccs-prompt-audit-{command}.service"] = unit(command, timeout)
-        changes[f"etc/systemd/system/ccs-prompt-audit-{command}.timer"] = timer(command, interval, minute)
-    changes["etc/systemd/system/ccs-backup.service.d/prompt-audit.conf"] = "[Service]\nMemoryHigh=384M\nMemoryMax=512M\nMemorySwapMax=0\nCPUQuota=50%\nNice=15\nIOSchedulingClass=idle\nTimeoutStartSec=7200\nExecStopPost=/usr/local/bin/ccs-prompt-audit-storage.py cleanup-workers\n"
+        changes[f"etc/systemd/system/ccs-prompt-audit-{command}.timer"] = timer(command, interval, minute, hour)
+    changes["etc/systemd/system/ccs-backup.service.d/prompt-audit.conf"] = "[Unit]\nStartLimitIntervalSec=6h\nStartLimitBurst=3\n\n[Service]\nMemoryHigh=384M\nMemoryMax=512M\nMemorySwapMax=0\nCPUQuota=50%\nNice=15\nIOSchedulingClass=idle\nTimeoutStartSec=7200\nRestart=on-failure\nRestartSec=10min\nExecStopPost=/usr/local/bin/ccs-prompt-audit-storage.py cleanup-workers\n"
     subprocess.run(["bash", "-n"], input=changes["usr/local/bin/ccs-backup.sh"], text=True, capture_output=True, check=True)
     if args.activate:
         if root != Path("/") or not args.apply:
