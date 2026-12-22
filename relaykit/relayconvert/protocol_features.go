@@ -223,6 +223,9 @@ func ExtractRequestFeatureSet(protocol Protocol, body []byte) (RequestFeatureSet
 	historicalHostedSeen := make(map[string]struct{})
 	contentSeen := make(map[string]struct{})
 	inspectRequestContentTypes(protocol, request, &features, contentSeen, historicalHostedSeen)
+	if protocol == ProtocolMessages {
+		inspectClaudeInlineToolDefinitions(request["messages"], &features, declaredHostedSeen)
+	}
 	features.HasAdditionalTools = inspectRequestInput(
 		protocol,
 		request["input"],
@@ -241,6 +244,53 @@ func ExtractRequestFeatureSet(protocol Protocol, body []byte) (RequestFeatureSet
 	}
 	inspectTools(protocol, tools, &features, declaredHostedSeen)
 	return features, nil
+}
+
+func inspectClaudeInlineToolDefinitions(messages any, features *RequestFeatureSet, declaredHostedSeen map[string]struct{}) {
+	items, ok := messages.([]any)
+	if !ok {
+		return
+	}
+	for _, rawMessage := range items {
+		message, ok := rawMessage.(map[string]any)
+		if !ok {
+			continue
+		}
+		inspectClaudeInlineToolContentBlocks(message["content"], features, declaredHostedSeen)
+	}
+}
+
+func inspectClaudeInlineToolContentBlocks(value any, features *RequestFeatureSet, declaredHostedSeen map[string]struct{}) {
+	blocks, ok := value.([]any)
+	if !ok {
+		if block, blockOK := value.(map[string]any); blockOK {
+			blocks = []any{block}
+		} else {
+			return
+		}
+	}
+	for _, rawBlock := range blocks {
+		block, ok := rawBlock.(map[string]any)
+		if !ok {
+			continue
+		}
+		blockType, _ := block["type"].(string)
+		if blockType == "tool_addition" || blockType == "tool_removal" {
+			tool, _ := block["tool"].(map[string]any)
+			toolType, _ := tool["type"].(string)
+			if blockType == "tool_addition" && toolType == "tool_definition" && tool["definition"] != nil {
+				definition, _ := tool["definition"].(map[string]any)
+				if toolType, _ := definition["type"].(string); toolType != "" && !strings.HasPrefix(toolType, "web_search") {
+					addUniqueToolType(toolType, &features.DeclaredHostedTools, declaredHostedSeen)
+				} else {
+					inspectTools(ProtocolMessages, []any{definition}, features, declaredHostedSeen)
+				}
+			} else if toolType != "tool_reference" {
+				addUniqueToolType("unsupported_tool_change:"+blockType+":"+toolType, &features.DeclaredHostedTools, declaredHostedSeen)
+			}
+		}
+		inspectClaudeInlineToolContentBlocks(block["content"], features, declaredHostedSeen)
+	}
 }
 
 func inspectRequestContentTypes(protocol Protocol, request map[string]any, features *RequestFeatureSet, contentSeen, historicalHostedSeen map[string]struct{}) {
@@ -451,7 +501,8 @@ func inspectContentBlocks(protocol Protocol, value any, features *RequestFeature
 			if contentType == "thinking" || contentType == "redacted_thinking" {
 				features.HasThinking = true
 			}
-			if protocol == ProtocolMessages && (contentType == "server_tool_use" || isMessagesServerTool(contentType)) {
+			if protocol == ProtocolMessages && !isClaudeCodeToolDiscoveryBlock(contentType) &&
+				(contentType == "server_tool_use" || isMessagesServerTool(contentType)) {
 				addUniqueToolType(contentType, &features.HistoricalHostedTools, historicalHostedSeen)
 			}
 		}
@@ -509,6 +560,9 @@ func inspectTools(protocol Protocol, tools []any, features *RequestFeatureSet, d
 }
 
 func isMessagesServerTool(toolType string) bool {
+	if isClaudeCodeToolDiscoveryBlock(toolType) {
+		return false
+	}
 	for _, marker := range []string{
 		"web_search",
 		"web_fetch",
@@ -524,6 +578,15 @@ func isMessagesServerTool(toolType string) bool {
 		}
 	}
 	return false
+}
+
+func isClaudeCodeToolDiscoveryBlock(contentType string) bool {
+	switch contentType {
+	case "tool_reference", "tool_addition", "tool_removal", "tool_search_tool_result":
+		return true
+	default:
+		return false
+	}
 }
 
 func inspectRequestInput(
@@ -758,6 +821,9 @@ func AnalyzeConversionFeatures(protocol, upstream Protocol, features RequestFeat
 		return fmt.Sprintf("server tool %q has no verified mapping to %s", tool, upstream), nil
 	}
 	if protocol == ProtocolMessages {
+		if upstream == ProtocolChat && features.HasCustomTools {
+			return "Messages custom or freeform tools have no verified mapping to Chat Completions", nil
+		}
 		if features.HasContextManagement {
 			// Gateway context edits use estimated token thresholds. Lossy
 			// conversion must be enabled both for those estimates and for edits
@@ -779,6 +845,13 @@ func AnalyzeConversionFeatures(protocol, upstream Protocol, features RequestFeat
 	var lossyContentTypes []string
 	for _, contentType := range features.ContentTypes {
 		if convertedContentTypeSupported(protocol, upstream, contentType) {
+			continue
+		}
+		if protocol == ProtocolMessages && upstream == ProtocolChat && isClaudeCodeToolDiscoveryBlock(contentType) {
+			// The Claude-to-Chat request converter materializes the active tools
+			// into Chat's top-level tools list and applies removals in history order.
+			// Chat has no deferred-loading cache behavior, but the current turn's
+			// callable tool set and ordinary conversation content are preserved.
 			continue
 		}
 		unsupportedContentTypes = append(unsupportedContentTypes, contentType)

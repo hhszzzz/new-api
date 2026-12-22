@@ -446,6 +446,12 @@ func extractClaudeRequest(request any) (any, Set, error) {
 		source = &value
 	}
 
+	normalizedSource := *source
+	if err := materializeClaudeDeferredTools(&normalizedSource); err != nil {
+		return nil, Set{}, err
+	}
+	source = &normalizedSource
+
 	set := Set{Source: types.RelayFormatClaude}
 	if source.ToolChoice != nil {
 		rawChoice, rawErr := rawJSON(source.ToolChoice)

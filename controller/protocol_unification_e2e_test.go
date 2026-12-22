@@ -185,6 +185,74 @@ func TestUnifiedProtocolHTTPRejectsSemanticLossBeforeCallingUpstream(t *testing.
 	}
 }
 
+func TestUnifiedProtocolHTTPClaudeCodeDeferredToolsReachChatUpstream(t *testing.T) {
+	db, user, gateway, finished := protocolHTTPFixture(t)
+	type capturedRequest struct {
+		path string
+		body []byte
+	}
+	captured := make(chan capturedRequest, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		captured <- capturedRequest{path: r.URL.Path, body: body}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, protocolUpstreamReply(relayconvert.ProtocolChat, false))
+	}))
+	t.Cleanup(upstream.Close)
+	policy := hostdto.DefaultProtocolPolicy()
+	policy.StateScope = hostdto.ProtocolStateDisabled
+	policy.Conversion = hostdto.ProtocolConversionLossy
+	channel := &model.Channel{
+		Type:         constant.ChannelTypeAdvancedCustom,
+		Key:          "provider-test-key",
+		Status:       common.ChannelStatusEnabled,
+		Name:         "claude-deferred-tools-chat",
+		BaseURL:      &upstream.URL,
+		Models:       protocolTestModel,
+		Group:        "default",
+		AutoBan:      common.GetPointer(0),
+		ModelMapping: common.GetPointer(`{"protocol-public":"protocol-upstream"}`),
+	}
+	channel.SetOtherSettings(hostdto.ChannelOtherSettings{
+		ProtocolPolicy: &policy,
+		AdvancedCustom: &hostdto.AdvancedCustomConfig{Routes: []hostdto.AdvancedCustomRoute{{
+			IncomingPath:   "/v1/messages",
+			UpstreamPath:   "/v1/chat/completions",
+			TargetProtocol: string(relayconvert.ProtocolChat),
+		}}},
+	})
+	require.NoError(t, channel.Insert())
+
+	requestBody := `{
+		"model":"protocol-public",
+		"max_tokens":64,
+		"tools":[{"name":"mcp__git__status","description":"Old git status definition","input_schema":{"type":"object","properties":{"legacy":{"type":"boolean"}}},"defer_loading":true}],
+		"messages":[
+			{"role":"user","content":"Check the repository status."},
+			{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"mcp__git__status","description":"Get git status","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}}}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"toolu_status","name":"mcp__git__status","input":{"path":"."}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_status","content":[{"type":"text","text":"working tree clean"}]}]}
+		]
+	}`
+	status, _, body := protocolHTTPPost(t, gateway, finished, "/v1/messages", requestBody)
+	require.Equal(t, http.StatusOK, status, string(body))
+	assert.Contains(t, string(body), "hello")
+
+	var sent capturedRequest
+	select {
+	case sent = <-captured:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Chat upstream did not receive the converted request")
+	}
+	assert.Equal(t, "/v1/chat/completions", sent.path)
+	assert.Equal(t, "protocol-upstream", gjson.GetBytes(sent.body, "model").String())
+	assert.Equal(t, "mcp__git__status", gjson.GetBytes(sent.body, "tools.0.function.name").String())
+	assert.Equal(t, "Get git status", gjson.GetBytes(sent.body, "tools.0.function.description").String())
+	assert.JSONEq(t, `{"type":"object","properties":{"path":{"type":"string"}}}`, gjson.GetBytes(sent.body, "tools.0.function.parameters").Raw)
+	assertProtocolHTTPAccounting(t, db, user.Id, 5, 1)
+}
+
 func TestUnifiedProtocolHTTPStreamFailureAndLateUsage(t *testing.T) {
 	const first = "data: {\"id\":\"chatcmpl-boundary\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"visible\"}}]}\n\n"
 	const terminal = "data: {\"id\":\"chatcmpl-boundary\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"

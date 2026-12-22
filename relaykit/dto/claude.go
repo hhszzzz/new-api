@@ -44,13 +44,15 @@ type ClaudeMediaMessage struct {
 	ErrorCode string `json:"error_code,omitempty"`
 
 	// Tool-use and tool-result blocks.
-	Id        string `json:"id,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Input     any    `json:"input,omitempty"`
-	Content   any    `json:"content,omitempty"`
-	ToolUseId string `json:"tool_use_id,omitempty"`
-	Title     string `json:"title,omitempty"`
-	Filename  string `json:"filename,omitempty"`
+	Id        string          `json:"id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	ToolName  string          `json:"tool_name,omitempty"`
+	Tool      json.RawMessage `json:"tool,omitempty"`
+	Input     any             `json:"input,omitempty"`
+	Content   any             `json:"content,omitempty"`
+	ToolUseId string          `json:"tool_use_id,omitempty"`
+	Title     string          `json:"title,omitempty"`
+	Filename  string          `json:"filename,omitempty"`
 }
 
 func (c *ClaudeMediaMessage) SetText(s string) {
