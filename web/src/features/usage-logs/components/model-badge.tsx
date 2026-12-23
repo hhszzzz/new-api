@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { AlertTriangle, Route } from 'lucide-react'
+import { Fragment } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -34,6 +35,7 @@ import { cn } from '@/lib/utils'
 
 import { isResponseModelMismatch } from '../lib/response-model'
 import type { LogOtherData } from '../types'
+import { DetailRow } from './dialogs/log-detail-layout'
 
 interface ModelBadgeProps {
   modelName: string
@@ -175,7 +177,7 @@ export function ModelBadge(props: ModelBadgeProps) {
         )}
       >
         {props.responseModel ? (
-          <ResponseModelDetails observation={props.responseModel} />
+          <ResponseModelDetails observation={props.responseModel} compact />
         ) : (
           <div className='space-y-2'>
             <div className='flex items-start justify-between gap-3'>
@@ -203,51 +205,74 @@ export function ModelBadge(props: ModelBadgeProps) {
 
 export function ResponseModelDetails(props: {
   observation: NonNullable<LogOtherData['response_model']>
+  compact?: boolean
 }) {
   const { t } = useTranslation()
   const mismatch = isResponseModelMismatch(props.observation)
+  const rows = [
+    { label: t('Request Model'), value: props.observation.requested_model },
+    {
+      label: t('Upstream Model'),
+      value:
+        props.observation.upstream_model || props.observation.requested_model,
+    },
+    { label: t('Response Model'), value: props.observation.returned_model },
+  ]
+  const warningIcon = (
+    <AlertTriangle
+      className='mt-px size-3.5 shrink-0 text-amber-600 dark:text-amber-400'
+      aria-hidden='true'
+    />
+  )
+  const warningText = (
+    <span className='line-clamp-2 min-w-0 break-normal [overflow-wrap:anywhere] text-amber-600 dark:text-amber-400'>
+      {t('Response model: {{model}}', {
+        model: props.observation.returned_model,
+      })}
+    </span>
+  )
 
   return (
-    <div className='min-w-0'>
-      <div
-        data-slot='response-model-grid'
-        className='grid min-w-0 grid-cols-[max-content_minmax(0,1fr)] items-start gap-x-3 gap-y-2 text-xs sm:grid-cols-[max-content_max-content]'
-      >
-        {mismatch && (
-          <>
-            <span className='flex text-amber-600 dark:text-amber-400'>
-              <AlertTriangle
-                className='mt-px size-3.5 shrink-0'
-                aria-hidden='true'
-              />
+    <div
+      data-slot='response-model-grid'
+      className={cn(
+        'min-w-0 text-xs',
+        props.compact
+          ? 'grid grid-cols-[max-content_minmax(0,1fr)] items-start gap-x-3 gap-y-2'
+          : 'space-y-1'
+      )}
+    >
+      {mismatch &&
+        (props.compact ? (
+          <div className='col-span-2 flex min-w-0 items-start gap-2'>
+            {warningIcon}
+            {warningText}
+          </div>
+        ) : (
+          <DetailRow label={warningIcon} value={warningText} />
+        ))}
+      {rows.map((row) =>
+        props.compact ? (
+          <Fragment key={row.label}>
+            <span className='text-muted-foreground whitespace-nowrap'>
+              {row.label}
             </span>
-            <span className='line-clamp-2 min-w-0 [overflow-wrap:anywhere] text-amber-600 dark:text-amber-400'>
-              {t('Response model: {{model}}', {
-                model: props.observation.returned_model,
-              })}
+            <span className='max-w-80 min-w-0 font-mono break-normal [overflow-wrap:anywhere]'>
+              {row.value}
             </span>
-          </>
-        )}
-        <span className='text-muted-foreground whitespace-nowrap'>
-          {t('Request Model')}
-        </span>
-        <span className='max-w-80 min-w-0 font-mono [overflow-wrap:anywhere] break-words'>
-          {props.observation.requested_model}
-        </span>
-        <span className='text-muted-foreground whitespace-nowrap'>
-          {t('Upstream Model')}
-        </span>
-        <span className='max-w-80 min-w-0 font-mono [overflow-wrap:anywhere] break-words'>
-          {props.observation.upstream_model ||
-            props.observation.requested_model}
-        </span>
-        <span className='text-muted-foreground whitespace-nowrap'>
-          {t('Response Model')}
-        </span>
-        <span className='max-w-80 min-w-0 font-mono [overflow-wrap:anywhere] break-words'>
-          {props.observation.returned_model}
-        </span>
-      </div>
+          </Fragment>
+        ) : (
+          <DetailRow
+            key={row.label}
+            label={row.label}
+            value={
+              <span className='font-mono break-normal [overflow-wrap:anywhere]'>
+                {row.value}
+              </span>
+            }
+          />
+        )
+      )}
     </div>
   )
 }

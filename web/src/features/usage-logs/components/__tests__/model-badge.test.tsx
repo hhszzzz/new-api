@@ -26,7 +26,7 @@ import {
 } from '@/features/channels/lib/model-categories'
 import { getLobeIconNames } from '@/lib/lobe-icon'
 
-import { ModelBadge } from '../model-badge'
+import { ModelBadge, ResponseModelDetails } from '../model-badge'
 
 const providers = [
   {
@@ -356,6 +356,8 @@ it('opens the mismatch evidence with the keyboard and shows all three models', a
   expect(popover).toHaveClass('w-max', 'max-w-[calc(100vw-2rem)]')
   expect(popover).not.toHaveClass('min-w-72')
   expect(popover).not.toHaveClass('w-96')
+  const warningText = screen.getByText(`Response model: ${returned}`)
+  expect(warningText.parentElement).toHaveClass('col-span-2', 'flex', 'gap-2')
 })
 
 it('keeps long request, upstream and response models aligned without hard character breaks', async () => {
@@ -379,21 +381,36 @@ it('keeps long request, upstream and response models aligned without hard charac
   const grid = screen
     .getByText('Request Model')
     .closest('[data-slot="response-model-grid"]')
-  expect(grid).toHaveClass(
-    'grid-cols-[max-content_minmax(0,1fr)]',
-    'sm:grid-cols-[max-content_max-content]',
-    'gap-x-3'
-  )
+  expect(grid).toHaveClass('grid-cols-[max-content_minmax(0,1fr)]', 'gap-x-3')
   for (const label of ['Request Model', 'Upstream Model', 'Response Model']) {
     expect(screen.getByText(label)).toHaveClass('whitespace-nowrap')
   }
   for (const value of screen.getAllByText(upstream)) {
     expect(value).toHaveClass(
       'max-w-80',
-      'break-words',
+      'break-normal',
       '[overflow-wrap:anywhere]'
     )
     expect(value).not.toHaveClass('break-all')
+  }
+})
+
+it('keeps model values aligned with the shared rows in full log details', () => {
+  render(
+    <ResponseModelDetails
+      observation={{
+        requested_model: 'requested-model',
+        upstream_model: 'mapped-model',
+        returned_model: 'returned-model',
+      }}
+    />
+  )
+
+  for (const label of ['Request Model', 'Upstream Model', 'Response Model']) {
+    expect(screen.getByText(label).closest('div.grid')).toHaveClass(
+      'grid-cols-[5.25rem_minmax(0,1fr)]',
+      'sm:grid-cols-[7rem_minmax(0,1fr)]'
+    )
   }
 })
 
