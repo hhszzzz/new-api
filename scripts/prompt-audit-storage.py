@@ -476,6 +476,7 @@ def backup(config, stage, defer_cleanup=False, archive_only=False):
     work.mkdir(mode=0o700)
     release, state, fifo = work/"release", work/"snapshot.json", work/"archive.pipe"
     exporter = encrypt = None
+    failure_detail = None
     try:
         replenish_previous_packages(config, work)
         if shutil.disk_usage(root).free < (1536 << 20):
@@ -554,6 +555,7 @@ def backup(config, stage, defer_cleanup=False, archive_only=False):
         result.pop("manifest", None)
         print(json.dumps(result))
     except Exception as error:
+        failure_detail = str(error)
         detail = export_log_tail(work/"export.log")
         if detail:
             raise RuntimeError(f"{error}; exporter: {detail}") from error
@@ -575,7 +577,14 @@ def backup(config, stage, defer_cleanup=False, archive_only=False):
         cleanup_workers(config)
         resume_path = work/"resume.json"
         if work.exists() and (not resume_path.is_file() or resume_path.is_symlink()):
-            shutil.rmtree(work)
+            if failure_detail and (work/"export.log").exists():
+                write_json(work/"failure.json", {"error": failure_detail, "created_at": int(time.time())})
+                for part in work.glob("*.tar.zst.age.part-*"):
+                    part.unlink(missing_ok=True)
+                (work/"release").unlink(missing_ok=True)
+                (work/"archive.pipe").unlink(missing_ok=True)
+            else:
+                shutil.rmtree(work)
 
 
 def import_jobs(config):
