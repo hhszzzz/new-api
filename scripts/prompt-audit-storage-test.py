@@ -308,6 +308,55 @@ class PromptAuditHostContracts(unittest.TestCase):
             self.assertEqual(len(set(destinations)), 3)
             self.assertTrue(all(not path.exists() for path in destinations))
 
+    def test_r2_download_uses_rclone_and_verifies_size_and_checksum(self):
+        with tempfile.TemporaryDirectory() as directory:
+            expected = Path(directory)/"expected.age"
+            expected.write_bytes(b"verified R2 archive volume")
+            config = dict(storage.DEFAULTS, REMOTE_ROOT="r2:ccs-backups/prompt-audit")
+            remote = config["REMOTE_ROOT"]+"/archive.age"
+            calls = []
+
+            def copy(arguments, **kwargs):
+                calls.append(arguments)
+                self.assertEqual(arguments[0:2], ["rclone", "copyto"])
+                self.assertEqual(arguments[2], remote)
+                payload = b"incomplete R2 volume" if len(calls) == 1 else expected.read_bytes()
+                Path(arguments[3]).write_bytes(payload)
+                return b""
+
+            with patch.object(storage, "run", side_effect=copy):
+                result = storage.remote_download(config, remote, directory, "archive.age", expected.stat().st_size,
+                                                 storage.file_digest(expected))
+            self.assertEqual(result.read_bytes(), expected.read_bytes())
+            self.assertEqual(len(calls), 2)
+
+    def test_r2_upload_requires_verified_rclone_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory)/"archive.age"
+            archive.write_bytes(b"complete encrypted R2 archive")
+            config = dict(storage.DEFAULTS, REMOTE_ROOT="r2:ccs-backups/prompt-audit")
+            remote = config["REMOTE_ROOT"]+"/"+archive.name
+            remote_content = None
+            calls = []
+
+            def copy(arguments, **kwargs):
+                nonlocal remote_content
+                calls.append(arguments)
+                self.assertEqual(arguments[0:2], ["rclone", "copyto"])
+                if arguments[2] == str(archive):
+                    remote_content = archive.read_bytes()
+                else:
+                    self.assertEqual(arguments[2], remote)
+                    Path(arguments[3]).write_bytes(remote_content)
+                return b""
+
+            with patch.object(storage, "run", side_effect=copy):
+                proof = storage.upload_verified(config, archive, remote)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(proof["name"], archive.name)
+            self.assertEqual(proof["bytes"], archive.stat().st_size)
+            self.assertEqual(proof["sha256"], storage.file_digest(archive))
+
     def test_upload_timeout_requires_remote_proof_and_can_resume(self):
         for committed_before_timeout in (False, True):
             with self.subTest(committed_before_timeout=committed_before_timeout), tempfile.TemporaryDirectory() as directory:
@@ -394,6 +443,7 @@ class PromptAuditHostContracts(unittest.TestCase):
             with patch.object(storage, "configuration", return_value=config), \
                     patch.object(storage, "cleanup_workers"), \
                     patch.object(storage, "maintenance_resources_available", return_value=True), \
+                    patch.object(storage, "verify_prompt_audit_content_integrity"), \
                     patch.object(storage, "backup") as backup, \
                     patch("sys.argv", ["maintenance", "backup", "--stage", stage, "--archive-only"]):
                 storage.main()
@@ -406,6 +456,7 @@ class PromptAuditHostContracts(unittest.TestCase):
             with patch.object(storage, "configuration", return_value=config), \
                     patch.object(storage, "cleanup_workers"), \
                     patch.object(storage, "maintenance_resources_available", return_value=True), \
+                    patch.object(storage, "verify_prompt_audit_content_integrity"), \
                     patch.object(storage, "cli") as command, \
                     patch("sys.argv", ["maintenance", "compact-manifests"]):
                 storage.main()

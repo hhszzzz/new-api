@@ -257,6 +257,24 @@ def notify(config, level, message):
 def remote_download(config, remote, directory, name, size, checksum):
     if not remote.startswith(config["REMOTE_ROOT"].rstrip("/")+"/") or not NAME.fullmatch(name):
         raise RuntimeError("invalid archive remote path")
+    if remote.startswith("r2:"):
+        destination = Path(directory)/name
+        last_error = None
+        for attempt in range(3):
+            try:
+                run(["rclone", "copyto", remote, str(destination), "--retries", "3", "--low-level-retries", "10"],
+                    timeout=max(900, size//(2 << 20)+900))
+                if destination.is_file() and destination.stat().st_size == size and file_digest(destination) == checksum:
+                    return destination
+                last_error = RuntimeError("R2 archive volume size or checksum did not match")
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                last_error = error
+            destination.unlink(missing_ok=True)
+            if attempt < 2:
+                time.sleep(2*(attempt+1))
+        detail = ": "+str(last_error) if last_error else ""
+        raise RuntimeError("R2 volume verification failed after three attempts"+detail)
+
     # The client can return success when metadata lookup queued no downloads.
     # Each retry gets a fresh directory so an incomplete file cannot be skipped.
     last_error = None
@@ -291,7 +309,11 @@ def upload_verified(config, path, remote, remote_first=False):
                 last_error = error
 
         try:
-            run([config["BAIDU_CLI"], "upload", "-p", "1", "-l", "1", "--norapid", "--policy", "overwrite", str(path), remote.rsplit("/", 1)[0]+"/"], timeout=max(900, size//(2 << 20)+900))
+            if remote.startswith("r2:"):
+                run(["rclone", "copyto", str(path), remote, "--retries", "3", "--low-level-retries", "10"],
+                    timeout=max(900, size//(2 << 20)+900))
+            else:
+                run([config["BAIDU_CLI"], "upload", "-p", "1", "-l", "1", "--norapid", "--policy", "overwrite", str(path), remote.rsplit("/", 1)[0]+"/"], timeout=max(900, size//(2 << 20)+900))
         except (RuntimeError, subprocess.SubprocessError) as error:
             # A timed-out final response can follow a committed remote upload.
             # Only downloading the expected bytes can prove it completed.
