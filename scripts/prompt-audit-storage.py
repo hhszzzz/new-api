@@ -28,7 +28,7 @@ DEFAULTS = {
     "NOTIFY": "/usr/local/bin/ccs-backup-notify.sh", "DISK_PATH": "/opt/new-api",
 }
 NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}$")
-LIMIT = 6 << 30
+LIMIT = 8 << 30
 VOLUME_BYTES = 512 << 20
 MAINTENANCE_FREE_BYTES = 768 << 20
 DIAGNOSTIC_BYTES = 2048
@@ -517,7 +517,7 @@ def backup(config, stage, defer_cleanup=False, archive_only=False):
                         path.unlink(); break
                     total_bytes += count
                     if total_bytes > LIMIT:
-                        raise RuntimeError("encrypted audit archive exceeds the 6 GiB resumable limit")
+                        raise RuntimeError("encrypted audit archive exceeds the 8 GiB resumable limit")
                     if shutil.disk_usage(root).free < (1536 << 20):
                         raise RuntimeError("insufficient disk headroom to stage encrypted archive parts; original bodies retained")
                     volumes.append({"name": path.name, "bytes": count, "sha256": file_digest(path)})
@@ -611,7 +611,7 @@ def import_jobs(config):
                 raise RuntimeError("the downloaded volume manifest is required")
             total = sum(entry["bytes"] for entry in files.values())
             if total > LIMIT:
-                raise RuntimeError("archive upload exceeds 6 GiB")
+                raise RuntimeError("archive upload exceeds 8 GiB")
             for name, entry in files.items():
                 path = directory/name
                 if not NAME.fullmatch(name) or path.is_symlink() or path.stat().st_size != entry["bytes"] or file_digest(path) != entry["sha256"]:
