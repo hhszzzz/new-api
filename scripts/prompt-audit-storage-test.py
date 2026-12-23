@@ -83,7 +83,7 @@ class PromptAuditHostContracts(unittest.TestCase):
                     memory = "512m" if role == "cli" else "256m"
                     self.assertEqual(arguments[arguments.index("--memory")+1], memory)
                     self.assertEqual(arguments[arguments.index("--memory-swap")+1], memory)
-                    self.assertEqual(arguments[arguments.index("--log-driver")+1], "none")
+                    self.assertEqual(arguments[arguments.index("--log-driver")+1], "json-file")
                     self.assertEqual(arguments[arguments.index("--network")+1], "shared")
                     self.assertIn("/host/data:/data:"+("rw" if role == "cli" else "ro"), arguments)
                     if role == "pg-dump":

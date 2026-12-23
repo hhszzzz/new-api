@@ -197,7 +197,7 @@ def maintenance_worker(config, role, arguments):
         file.write("".join(key+"="+value+"\n" for key, value in values.items()))
     invocation = os.environ.get("INVOCATION_ID", "")
     write_json(marker, {"pid": os.getpid(), "invocation": invocation})
-    arguments = ["docker", "run", "--rm", "--log-driver", "none", "--name", name,
+    arguments = ["docker", "run", "--log-driver", "json-file", "--name", name,
                  "--label", "new-api.prompt-audit-worker="+name, "--cpus", "0.35",
                  "--memory", memory, "--memory-swap", memory, "--network", networks[0],
                  "--env-file", str(environment_file), "-e", "GOMAXPROCS=1", "-e", "GOMEMLIMIT=256MiB"]
@@ -216,12 +216,17 @@ def maintenance_worker(config, role, arguments):
 
     previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGINT)}
     process = None
+    status = None
     try:
         process = subprocess.Popen(arguments)
         status = process.wait()
         if status:
             raise RuntimeError("bounded maintenance container failed")
     finally:
+        if process is not None and status:
+            failure_log = Path(config["HOST_ROOT"])/(name+"-failure.log")
+            with failure_log.open("wb") as file:
+                subprocess.run(["docker", "logs", name], check=False, stdout=file, stderr=subprocess.STDOUT, timeout=60)
         if process is not None and process.poll() is None:
             process.terminate()
             try:
