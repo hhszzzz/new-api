@@ -268,6 +268,10 @@ class PromptAuditHostContracts(unittest.TestCase):
                 self.assertIn(f"{usage}%", notify.call_args.args[2])
                 self.assertIn("正文统计暂不可用", notify.call_args.args[2])
 
+    def test_installer_allows_large_archive_backup_to_finish(self):
+        installer_source = Path(installer.__file__).read_text()
+        self.assertIn("TimeoutStartSec=21600", installer_source)
+
     def test_upload_download_checksum_failure_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory)/"day.part-000001"

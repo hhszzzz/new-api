@@ -232,7 +232,7 @@ def main():
     for command, interval, timeout, minute, hour in (("import-jobs", 1, 7200, None, None), ("stats", 60, 900, 5, None), ("disk-check", 60, 900, None, None), ("cleanup", 60, 14400, 30, 19)):
         changes[f"etc/systemd/system/ccs-prompt-audit-{command}.service"] = unit(command, timeout)
         changes[f"etc/systemd/system/ccs-prompt-audit-{command}.timer"] = timer(command, interval, minute, hour)
-    changes["etc/systemd/system/ccs-backup.service.d/prompt-audit.conf"] = "[Unit]\nStartLimitIntervalSec=6h\nStartLimitBurst=3\n\n[Service]\nMemoryHigh=384M\nMemoryMax=512M\nMemorySwapMax=0\nCPUQuota=50%\nNice=15\nIOSchedulingClass=idle\nTimeoutStartSec=7200\nRestart=on-failure\nRestartSec=10min\nExecStopPost=/usr/local/bin/ccs-prompt-audit-storage.py cleanup-workers\n"
+    changes["etc/systemd/system/ccs-backup.service.d/prompt-audit.conf"] = "[Unit]\nStartLimitIntervalSec=6h\nStartLimitBurst=3\n\n[Service]\nMemoryHigh=384M\nMemoryMax=512M\nMemorySwapMax=0\nCPUQuota=50%\nNice=15\nIOSchedulingClass=idle\nTimeoutStartSec=21600\nRestart=on-failure\nRestartSec=10min\nExecStopPost=/usr/local/bin/ccs-prompt-audit-storage.py cleanup-workers\n"
     subprocess.run(["bash", "-n"], input=changes["usr/local/bin/ccs-backup.sh"], text=True, capture_output=True, check=True)
     if args.activate:
         if root != Path("/") or not args.apply:
