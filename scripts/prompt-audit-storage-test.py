@@ -83,7 +83,7 @@ class PromptAuditHostContracts(unittest.TestCase):
                     memory = "512m" if role == "cli" else "256m"
                     self.assertEqual(arguments[arguments.index("--memory")+1], memory)
                     self.assertEqual(arguments[arguments.index("--memory-swap")+1], memory)
-                    self.assertEqual(arguments[arguments.index("--log-driver")+1], "json-file")
+                    self.assertEqual(arguments[arguments.index("--log-driver")+1], "none")
                     self.assertEqual(arguments[arguments.index("--network")+1], "shared")
                     self.assertIn("/host/data:/data:"+("rw" if role == "cli" else "ro"), arguments)
                     if role == "pg-dump":
@@ -452,7 +452,7 @@ class PromptAuditHostContracts(unittest.TestCase):
                     patch("sys.argv", ["maintenance", "backup", "--stage", stage, "--archive-only"]):
                 storage.main()
 
-            backup.assert_called_once_with(config, stage, False, True)
+            backup.assert_called_once_with(config, stage, False, True, 900)
 
     def test_manifest_compaction_command_uses_the_locked_maintenance_cli(self):
         with tempfile.TemporaryDirectory() as directory:
