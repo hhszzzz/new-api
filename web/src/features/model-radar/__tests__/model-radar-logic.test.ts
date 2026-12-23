@@ -21,7 +21,7 @@ import { describe, expect, test } from 'vitest'
 import {
   createModelRadarIconRegistry,
   DEFAULT_RADAR_SETTINGS,
-  fourTaskEffortCandidates,
+  fiveTaskEffortCandidates,
   getModelIconKey,
   getVendorMeta,
   isRadarAutoEffortAllowed,
@@ -31,22 +31,22 @@ import {
   resolveRadarSettings,
   splitRadarAliases,
 } from '../lib/model-radar'
-import type { ModelRadarFourTaskCell } from '../types'
+import type { ModelRadarFiveTaskCell } from '../types'
 
-function fourTaskCell(
+function fiveTaskCell(
   effort: string,
   score: number | null,
-  gradedTasks = 4,
+  gradedTasks = 5,
   cost: number | null = null
-): ModelRadarFourTaskCell {
+): ModelRadarFiveTaskCell {
   return {
     model: 'gpt-a',
     effort,
     score,
     graded_tasks: gradedTasks,
-    required_tasks: 4,
-    rank: null,
-    components: {},
+    required_tasks: 5,
+    task_scores: {},
+    nailong_rubric: { scores: {} },
     cost_usd: cost,
     duration_minutes: null,
   }
@@ -149,13 +149,14 @@ describe('model radar settings and model resolution', () => {
 
 describe('model radar automatic reasoning tiers', () => {
   test('keeps expressible, well-covered tiers, converts the display scale and orders by IQ', () => {
-    const candidates = fourTaskEffortCandidates([
-      fourTaskCell('ultra', 150),
-      fourTaskCell('max', 148, 2),
-      fourTaskCell('low', 105),
-      fourTaskCell('medium', 135, 4, 2),
-      fourTaskCell('High', 135),
-      fourTaskCell('xhigh', 120),
+    const candidates = fiveTaskEffortCandidates([
+      fiveTaskCell('persistent', 150),
+      fiveTaskCell('ultra', 150),
+      fiveTaskCell('max', 148, 2),
+      fiveTaskCell('low', 105),
+      fiveTaskCell('medium', 135, 4, 2),
+      fiveTaskCell('High', 135),
+      fiveTaskCell('xhigh', 120),
     ])
 
     expect(candidates.map((item) => [item.effort, item.iq])).toEqual([
@@ -168,14 +169,14 @@ describe('model radar automatic reasoning tiers', () => {
   })
 
   test('skips a selection without a score', () => {
-    expect(fourTaskEffortCandidates([fourTaskCell('high', null)])).toEqual([])
+    expect(fiveTaskEffortCandidates([fiveTaskCell('high', null)])).toEqual([])
   })
 
   test('picks the best tier, the best value tier, or keeps a close client tier', () => {
-    const candidates = fourTaskEffortCandidates([
-      fourTaskCell('low', 105, 4, 1),
-      fourTaskCell('medium', 135, 4, 4),
-      fourTaskCell('high', 150, 4, 10),
+    const candidates = fiveTaskEffortCandidates([
+      fiveTaskCell('low', 105, 4, 1),
+      fiveTaskCell('medium', 135, 4, 4),
+      fiveTaskCell('high', 150, 4, 10),
     ])
 
     expect(pickAutoEffort(candidates, 'highest_iq', 5)).toMatchObject({

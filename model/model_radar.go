@@ -10,9 +10,8 @@ import (
 
 const modelRadarSnapshotID = 1
 
-// ModelRadarSnapshot stores the latest validated Codex Radar payload. The
-// upstream payload already contains its 48-hour history, so only one row is
-// retained.
+// ModelRadarSnapshot stores the latest validated Codex Radar score boards. One
+// row is retained so a failed sync leaves the last valid snapshot available.
 type ModelRadarSnapshot struct {
 	ID              int    `json:"id" gorm:"primaryKey;autoIncrement:false"`
 	SchemaVersion   int    `json:"schema_version" gorm:"not null"`

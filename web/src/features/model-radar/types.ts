@@ -22,51 +22,35 @@ export type ModelRadarSource = {
   attribution: string
 }
 
-export type ModelRadarFourTaskComponent = {
-  /** Component result on its 0-100 scale; null when the component was not graded. */
-  score: number | null
-  /** Share of the 150-point total. */
-  weight: number
-  /** Weight * score / 100. */
-  contribution: number | null
-  cost_usd: number | null
-  duration_minutes: number | null
-  state: string
-  missing_reason?: string
+export type ModelRadarFiveTaskNailongRubric = {
+  scores: Record<string, number>
 }
 
-export type ModelRadarFourTaskCell = {
+export type ModelRadarFiveTaskCell = {
   model: string
   effort: string
-  /** Weighted total; null unless every component was graded. */
   score: number | null
   graded_tasks: number
   required_tasks: number
-  /** Place among the published totals, highest first; null without a total. */
-  rank: number | null
-  components: Record<string, ModelRadarFourTaskComponent>
+  task_scores: Record<string, number>
   cost_usd: number | null
   duration_minutes: number | null
+  nailong_rubric: ModelRadarFiveTaskNailongRubric
 }
 
-export type ModelRadarFourTask = {
-  protocol: string
+export type ModelRadarFiveTask = {
   round_id: string
   score_max: number
-  source_sha256: string
-  publication_status: string
   verified_at: number
   test_started_at: number
   test_completed_at: number
   graded: number
   expected: number
-  ungraded: number
-  valid_totals: number
   task_weights: Record<string, number>
   model_names: Record<string, string>
   model_order: string[]
-  read_at: number
-  cells: ModelRadarFourTaskCell[]
+  results_url: string
+  cells: ModelRadarFiveTaskCell[]
 }
 
 export type ModelRadarData = {
@@ -78,7 +62,7 @@ export type ModelRadarData = {
   source: ModelRadarSource
   model_count: number
   configuration_count: number
-  four_task: ModelRadarFourTask | null
+  five_task: ModelRadarFiveTask | null
 }
 
 export type ModelRadarModelOverride = {

@@ -16,22 +16,18 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 )
 
-// The station replaced the 64-task RadarBench board in November 2026 with the
-// four-task weighted board it now presents as the degradation radar. That board
-// is the only machine-readable score feed for the live round: every configured
-// model/effort pair is published in one results document and one score summary.
-// The older RadarBench and the distributed intelligence-efficiency pipeline are
-// frozen archives, so the radar no longer reads or stores them.
+// The station publishes the current five-task board. Its results link is
+// discovered from the station page because the source publishes versioned
+// round filenames.
 const (
-	modelRadarSchemaVersion     = 3
+	modelRadarSchemaVersion     = 5
 	modelRadarSourceURL         = "https://codexradar.com"
 	modelRadarAttribution       = "数据来自 Codex 雷达 codexradar.com"
+	modelRadarFiveTaskPageURL   = "https://codexradar.com/en/?station=codex"
 	modelRadarDefaultInterval   = 10 * time.Minute
 	modelRadarMinimumInterval   = 10 * time.Minute
 	modelRadarMinimumStaleAfter = 30 * time.Minute
-	// One sync reads two documents; the system task runs every 10 minutes, so
-	// this stays far below the task interval.
-	modelRadarFourTaskSyncTimeout = 3 * time.Minute
+	modelRadarSyncTimeout       = 3 * time.Minute
 )
 
 var ErrModelRadarUnavailable = errors.New("model radar data unavailable")
@@ -51,21 +47,20 @@ type ModelRadarData struct {
 	Source             ModelRadarSource            `json:"source"`
 	ModelCount         int                         `json:"model_count"`
 	ConfigurationCount int                         `json:"configuration_count"`
-	// FourTask is the only scored section: the station's live four-task board.
-	FourTask *ModelRadarFourTask `json:"four_task"`
+	// FiveTask is the station's current five-task score board. Older snapshots
+	// may still contain a four_task JSON member, which common.Unmarshal ignores.
+	FiveTask *ModelRadarFiveTask `json:"five_task"`
 }
 
 // modelRadarSources carries the upstream endpoints one sync reads. Tests
 // redirect them to a local server.
 type modelRadarSources struct {
-	FourTaskResults string
-	FourTaskSummary string
+	FiveTaskPage string
 }
 
 func defaultModelRadarSources() modelRadarSources {
 	return modelRadarSources{
-		FourTaskResults: modelRadarFourTaskResultsURL,
-		FourTaskSummary: modelRadarFourTaskSummaryURL,
+		FiveTaskPage: modelRadarFiveTaskPageURL,
 	}
 }
 
@@ -113,21 +108,49 @@ func SyncModelRadar(ctx context.Context) (*ModelRadarSyncResult, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return syncModelRadar(ctx, client, defaultModelRadarSources(), common.GetTimestamp())
+	result, err := syncModelRadar(ctx, client, defaultModelRadarSources(), common.GetTimestamp())
+	if err != nil {
+		markModelRadarSnapshotStale(ctx)
+	}
+	return result, err
+}
+
+// markModelRadarSnapshotStale preserves the last valid five-task board when a
+// later source fetch or validation fails, while making that state visible on the
+// next read instead of waiting for the normal age threshold.
+func markModelRadarSnapshotStale(ctx context.Context) {
+	snapshot, err := model.GetModelRadarSnapshot(ctx)
+	if err != nil || snapshot == nil {
+		return
+	}
+	var data ModelRadarData
+	if err := common.Unmarshal(snapshot.Payload, &data); err != nil {
+		return
+	}
+	if data.Stale {
+		return
+	}
+	data.Stale = true
+	payload, err := common.Marshal(data)
+	if err != nil {
+		return
+	}
+	snapshot.Payload = payload
+	_ = model.SaveModelRadarSnapshot(ctx, snapshot)
 }
 
 func syncModelRadar(ctx context.Context, client *http.Client, sources modelRadarSources, fetchedAt int64) (*ModelRadarSyncResult, error) {
 	if client == nil {
 		return nil, errors.New("model radar HTTP client is required")
 	}
-	if sources.FourTaskResults == "" || sources.FourTaskSummary == "" {
-		return nil, errors.New("model radar four-task sources are not configured")
+	if sources.FiveTaskPage == "" {
+		return nil, errors.New("model radar sources are not configured")
 	}
-	boardCtx, cancel := context.WithTimeout(ctx, modelRadarFourTaskSyncTimeout)
+	boardCtx, cancel := context.WithTimeout(ctx, modelRadarSyncTimeout)
 	defer cancel()
-	board, err := fetchModelRadarFourTask(boardCtx, client, sources, fetchedAt)
+	fiveTask, err := fetchModelRadarFiveTask(boardCtx, client, sources.FiveTaskPage)
 	if err != nil {
-		return nil, fmt.Errorf("model radar four-task: %w", err)
+		return nil, fmt.Errorf("model radar five-task: %w", err)
 	}
 
 	data := &ModelRadarData{
@@ -135,9 +158,9 @@ func syncModelRadar(ctx context.Context, client *http.Client, sources modelRadar
 		FetchedAt:     fetchedAt,
 		Stale:         false,
 		Source:        ModelRadarSource{Name: "Codex Radar", URL: modelRadarSourceURL, Attribution: modelRadarAttribution},
-		FourTask:      board,
+		FiveTask:      fiveTask,
 	}
-	applyModelRadarFourTaskSummary(data)
+	applyModelRadarSummary(data)
 	payload, err := common.Marshal(data)
 	if err != nil {
 		return nil, fmt.Errorf("marshal model radar snapshot: %w", err)
@@ -163,14 +186,16 @@ func syncModelRadar(ctx context.Context, client *http.Client, sources modelRadar
 	}, nil
 }
 
-// applyModelRadarFourTaskSummary derives the snapshot summary from the board.
-func applyModelRadarFourTaskSummary(data *ModelRadarData) {
-	if data == nil || data.FourTask == nil {
+// applyModelRadarSummary derives the snapshot summary from the newest score board.
+func applyModelRadarSummary(data *ModelRadarData) {
+	if data == nil {
 		return
 	}
-	data.ModelCount = len(data.FourTask.ModelOrder)
-	data.ConfigurationCount = len(data.FourTask.Cells)
-	data.SourceUpdatedAt = data.FourTask.VerifiedAt
+	if data.FiveTask != nil {
+		data.ModelCount = len(data.FiveTask.ModelOrder)
+		data.ConfigurationCount = len(data.FiveTask.Cells)
+		data.SourceUpdatedAt = data.FiveTask.VerifiedAt
+	}
 }
 
 func GetModelRadar(ctx context.Context) (*ModelRadarData, error) {
@@ -191,15 +216,21 @@ func GetModelRadar(ctx context.Context) (*ModelRadarData, error) {
 	data.Settings = &settings
 	data.FetchedAt = snapshot.FetchedAt
 	data.SourceUpdatedAt = snapshot.SourceUpdatedAt
-	data.Stale = IsModelRadarStale(
+	data.Stale = data.Stale || IsModelRadarStale(
 		common.GetTimestamp(),
 		snapshot.FetchedAt,
 		ModelRadarStaleAfter(),
 	)
-	// Applied last: the summary must follow the four-task board, not the stored
-	// columns written by a build that still served the legacy archive.
-	applyModelRadarFourTaskSummary(&data)
-	if data.FourTask != nil {
+	applyModelRadarSummary(&data)
+	if data.FiveTask == nil {
+		// A legacy snapshot may still carry four_task JSON, which is intentionally
+		// ignored after the five-task cutover. Keep the row readable until the next
+		// successful sync, but make the page treat it as expired and empty.
+		data.ModelCount = 0
+		data.ConfigurationCount = 0
+		data.Stale = true
+	}
+	if data.FiveTask != nil {
 		// The served shape is current even when the stored payload predates it.
 		data.SchemaVersion = max(data.SchemaVersion, modelRadarSchemaVersion)
 	}
@@ -236,6 +267,10 @@ func fetchModelRadarJSONWithHeaders(ctx context.Context, client *http.Client, so
 // fetchModelRadarSource requests one source document, hands its body to decode,
 // and returns how many body bytes decode consumed.
 func fetchModelRadarSource(ctx context.Context, client *http.Client, sourceURL string, maxBytes int64, headers map[string]string, decode func(io.Reader) error) (int64, error) {
+	return fetchModelRadarSourceWithContentType(ctx, client, sourceURL, maxBytes, headers, "application/json", decode)
+}
+
+func fetchModelRadarSourceWithContentType(ctx context.Context, client *http.Client, sourceURL string, maxBytes int64, headers map[string]string, expectedContentType string, decode func(io.Reader) error) (int64, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
 	if err != nil {
 		return 0, fmt.Errorf("create model radar request: %w", err)
@@ -256,8 +291,8 @@ func fetchModelRadarSource(ctx context.Context, client *http.Client, sourceURL s
 	}
 	if contentType := response.Header.Get("Content-Type"); contentType != "" {
 		mediaType, _, parseErr := mime.ParseMediaType(contentType)
-		if parseErr != nil || mediaType != "application/json" {
-			return 0, fmt.Errorf("fetch %s: expected JSON response", request.URL.Host)
+		if parseErr != nil || mediaType != expectedContentType {
+			return 0, fmt.Errorf("fetch %s: expected %s response", request.URL.Host, expectedContentType)
 		}
 	}
 	body := &modelRadarCountingReader{reader: io.LimitReader(response.Body, maxBytes+1)}

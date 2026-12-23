@@ -17,14 +17,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { PricingData } from '@/features/pricing/types'
-import type { RadarAutoEffortPolicy } from '@/features/profile/types'
+import type {
+  RadarAutoEffortPolicy,
+  RadarAutoEffortSetting,
+} from '@/features/profile/types'
 import {
   resolveDefaultProviderIconKey,
   resolveProviderIconKey,
 } from '@/lib/provider-icon'
 
 import type {
-  ModelRadarFourTaskCell,
+  ModelRadarFiveTaskCell,
   ModelRadarModelOverride,
   ModelRadarSettings,
 } from '../types'
@@ -414,11 +417,8 @@ export const GATEWAY_EFFORT_ORDER = [
   'max',
 ] as const
 
-// Radar workflow tiers (ultra: xhigh plus spawned sub-agents) are not reasoning
-// efforts the gateway can send, so they are never eligible for automatic
-// selection. Excluded by name so a same-named gateway tier could not quietly
-// start being selected.
-const AUTO_EFFORT_EXCLUDED_RADAR_TIERS = new Set(['ultra'])
+// Workflow-only radar tiers cannot be sent as gateway reasoning efforts.
+const AUTO_EFFORT_EXCLUDED_RADAR_TIERS = new Set(['ultra', 'persistent'])
 
 export function isAutoEffortExcludedRadarTier(effort: string): boolean {
   return AUTO_EFFORT_EXCLUDED_RADAR_TIERS.has(effort.trim().toLowerCase())
@@ -480,8 +480,11 @@ function asGatewayEffort(effort: string): GatewayEffort | null {
 
 // Orders the tiers a radar model may be switched to: descending IQ, and on
 // equal IQ the weaker tier first so a tie resolves to the cheaper tier.
-export function fourTaskEffortCandidates(
-  cells: ModelRadarFourTaskCell[],
+export function fiveTaskEffortCandidates(
+  cells: Pick<
+    ModelRadarFiveTaskCell,
+    'effort' | 'score' | 'graded_tasks' | 'cost_usd'
+  >[],
   minGradedTasks = AUTO_EFFORT_MIN_GRADED_TASKS
 ): RadarAutoEffortCandidate[] {
   const byEffort = new Map<GatewayEffort, RadarAutoEffortCandidate>()
@@ -572,4 +575,45 @@ export function isRadarAutoEffortAllowed(
   model: string
 ): boolean {
   return settings?.models[model]?.auto_effort === true
+}
+
+export type RadarAutoEffortRowState = {
+  setting: RadarAutoEffortSetting
+  isSaving: boolean
+  userModels: string[]
+  onToggle: (model: string, enabled: boolean) => void
+}
+
+export function resolveRadarRowAutoEffort(
+  row: {
+    model: string
+    cells: Pick<
+      ModelRadarFiveTaskCell,
+      'effort' | 'score' | 'graded_tasks' | 'cost_usd'
+    >[]
+  },
+  settings: ModelRadarSettings | undefined,
+  autoEffort: RadarAutoEffortRowState | undefined
+) {
+  if (!autoEffort) return null
+  const pick = pickAutoEffort(
+    fiveTaskEffortCandidates(row.cells),
+    autoEffort.setting.policy ?? 'highest_iq',
+    autoEffort.setting.min_iq_delta ?? 5
+  )
+  return {
+    enabled:
+      autoEffort.setting.models?.[row.model.trim().toLowerCase()]?.enabled ===
+      true,
+    available:
+      isRadarAutoEffortAllowed(settings, row.model) &&
+      matchRadarModelToUserModels(
+        row.model,
+        settings?.models[row.model]?.aliases,
+        autoEffort.userModels
+      ),
+    targetEffort: pick?.effort ?? null,
+    isSaving: autoEffort.isSaving,
+    onToggle: (enabled: boolean) => autoEffort.onToggle(row.model, enabled),
+  }
 }

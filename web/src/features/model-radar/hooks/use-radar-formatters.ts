@@ -32,11 +32,36 @@ export function useRadarFormatters() {
     const decimalFormatter = new Intl.NumberFormat(locale, {
       maximumFractionDigits: 2,
     })
+    const runtimeFormatter = new Intl.NumberFormat(locale, {
+      maximumFractionDigits: 0,
+    })
     const currencyFormatter = new Intl.NumberFormat(locale, {
       style: 'currency',
       currency: 'USD',
+      currencyDisplay: 'narrowSymbol',
       minimumFractionDigits: 2,
       maximumFractionDigits: 4,
+    })
+    const compactCurrencyFormatter = new Intl.NumberFormat(locale, {
+      style: 'currency',
+      currency: 'USD',
+      currencyDisplay: 'narrowSymbol',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })
+    const smallCurrencyFormatter = new Intl.NumberFormat(locale, {
+      style: 'currency',
+      currency: 'USD',
+      currencyDisplay: 'narrowSymbol',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 4,
+    })
+    const preciseCurrencyFormatter = new Intl.NumberFormat(locale, {
+      style: 'currency',
+      currency: 'USD',
+      currencyDisplay: 'narrowSymbol',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 8,
     })
     const dateTimeFormatter = new Intl.DateTimeFormat(locale, {
       month: 'short',
@@ -52,8 +77,20 @@ export function useRadarFormatters() {
         value === null ? null : decimalFormatter.format(value),
       integer: (value: number | null) =>
         value === null ? null : integerFormatter.format(value),
+      runtime: (value: number | null) =>
+        value === null ? null : runtimeFormatter.format(value),
       usd: (value: number | null) =>
         value === null ? null : currencyFormatter.format(value),
+      usdCompact: (value: number | null) => {
+        if (value === null) return null
+        return (
+          Math.abs(value) < 1
+            ? smallCurrencyFormatter
+            : compactCurrencyFormatter
+        ).format(value)
+      },
+      usdPrecise: (value: number | null) =>
+        value === null ? null : preciseCurrencyFormatter.format(value),
     }
   }, [locale])
 }

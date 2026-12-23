@@ -43,7 +43,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { getModelRadar } from './api'
 import { AutoEffortControls } from './components/auto-effort-controls'
-import { FourTaskPanel } from './components/four-task-panel'
+import { FiveTaskPanel } from './components/five-task-panel'
 import { useRadarAutoEffort } from './hooks/use-radar-auto-effort'
 import { useRadarFormatters } from './hooks/use-radar-formatters'
 import {
@@ -82,8 +82,7 @@ export function ModelRadar() {
   )
   const snapshot = radarQuery.data?.data
   const settings = resolveRadarSettings(snapshot?.settings)
-  const fourTask = snapshot?.four_task ?? null
-  const hasFourTask = Boolean(fourTask && fourTask.cells.length > 0)
+  const fiveTask = snapshot?.five_task ?? null
   const updatedAt = snapshot
     ? format.dateTime(snapshot.source_updated_at)
     : null
@@ -105,15 +104,15 @@ export function ModelRadar() {
         onRetry={() => void radarQuery.refetch()}
       />
     )
-  } else if (!snapshot || !fourTask || fourTask.cells.length === 0) {
+  } else if (!snapshot || !fiveTask || fiveTask.cells.length === 0) {
     content = <RadarEmpty />
   } else {
     content = (
       <>
-        {snapshot.stale ? <StaleNotice sourceUpdatedAt={updatedAt} /> : null}
+        {snapshot.stale ? <StaleNotice /> : null}
         {radarQuery.isError ? <RefreshFailureNotice /> : null}
-        <FourTaskPanel
-          board={fourTask}
+        <FiveTaskPanel
+          board={fiveTask}
           settings={snapshot.settings}
           iconRegistry={iconRegistry}
           autoEffort={
@@ -136,38 +135,21 @@ export function ModelRadar() {
     <PublicLayout showMainContainer={false}>
       <PageTransition className='mx-auto w-full max-w-6xl px-3 pt-20 pb-10 sm:px-6 sm:pt-24 sm:pb-12 xl:px-8'>
         <main aria-busy={radarQuery.isFetching}>
-          <header className='border-border/70 flex flex-col gap-4 border-b pb-5 sm:flex-row sm:items-end sm:justify-between'>
-            <div className='min-w-0'>
+          <header className='flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between'>
+            <div className='max-w-2xl min-w-0'>
               <div className='flex flex-wrap items-center gap-2.5'>
-                <h1 className='text-xl font-semibold tracking-tight sm:text-2xl'>
+                <h1 className='text-2xl font-semibold tracking-tight sm:text-3xl'>
                   {t('Model Radar')}
                 </h1>
                 {snapshot?.stale ? (
                   <Badge variant='destructive'>{t('Stale data')}</Badge>
                 ) : null}
               </div>
-              <p className='text-muted-foreground mt-1.5 max-w-2xl text-sm'>
-                {t(
-                  'Four-task radar scores, cost and runtime across reasoning tiers.'
-                )}
-              </p>
               {snapshot ? (
                 <p
-                  className='text-muted-foreground mt-2 text-xs tabular-nums'
+                  className='text-muted-foreground mt-4 text-xs tabular-nums'
                   aria-live='polite'
                 >
-                  {hasFourTask
-                    ? t(
-                        '{{models}} models, {{configurations}} configurations',
-                        {
-                          models: snapshot.model_count,
-                          configurations: snapshot.configuration_count,
-                        }
-                      )
-                    : t('No model radar data')}
-                  <span className='mx-1.5' aria-hidden='true'>
-                    ·
-                  </span>
                   {t('Updated {{time}}', { time: updatedAt })}
                   <span className='mx-1.5' aria-hidden='true'>
                     ·
@@ -183,14 +165,21 @@ export function ModelRadar() {
                 </p>
               ) : null}
             </div>
-            {autoEffortEnabled ? (
-              <AutoEffortControls
-                setting={autoEffort.setting}
-                isSaving={autoEffort.isSaving}
-                onPolicyChange={autoEffort.setPolicy}
-                onMinIQDeltaChange={autoEffort.setMinIQDelta}
-              />
-            ) : null}
+            <div className='flex flex-wrap items-center gap-3 lg:justify-end'>
+              {autoEffortEnabled ? (
+                <div className='bg-muted/25 rounded-lg border p-3'>
+                  <p className='text-muted-foreground mb-2 text-[11px] font-medium'>
+                    {t('Automatic reasoning effort')}
+                  </p>
+                  <AutoEffortControls
+                    setting={autoEffort.setting}
+                    isSaving={autoEffort.isSaving}
+                    onPolicyChange={autoEffort.setPolicy}
+                    onMinIQDeltaChange={autoEffort.setMinIQDelta}
+                  />
+                </div>
+              ) : null}
+            </div>
           </header>
 
           {content}
@@ -200,7 +189,7 @@ export function ModelRadar() {
   )
 }
 
-function StaleNotice(props: { sourceUpdatedAt: string | null }) {
+function StaleNotice() {
   const { t } = useTranslation()
   return (
     <div
@@ -209,12 +198,7 @@ function StaleNotice(props: { sourceUpdatedAt: string | null }) {
     >
       <p className='text-sm font-medium'>{t('This data is outdated')}</p>
       <p className='mt-0.5 text-xs opacity-80'>
-        {t(
-          'The last source update was {{time}}. Showing the latest valid data.',
-          {
-            time: props.sourceUpdatedAt ?? t('unknown'),
-          }
-        )}
+        {t('Showing the latest valid five-task snapshot.')}
       </p>
     </div>
   )
@@ -319,7 +303,7 @@ function RadarEmpty() {
         <EmptyTitle>{t('No model radar data')}</EmptyTitle>
         <EmptyDescription>
           {t(
-            'The current snapshot does not contain any four-task radar configurations.'
+            'The current snapshot does not contain any five-task radar configurations.'
           )}
         </EmptyDescription>
       </EmptyHeader>

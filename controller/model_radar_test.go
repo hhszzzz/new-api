@@ -38,6 +38,10 @@ func TestGetModelRadarReturnsStoredSnapshot(t *testing.T) {
 			Name: "Codex Radar", URL: "https://codexradar.com", Attribution: "数据来自 Codex 雷达 codexradar.com",
 		},
 		ModelCount: 1, ConfigurationCount: 1,
+		FiveTask: &service.ModelRadarFiveTask{
+			ModelOrder: []string{"gpt-test"},
+			Cells:      []service.ModelRadarFiveTaskCell{{Model: "gpt-test", Effort: "high"}},
+		},
 	})
 	require.NoError(t, err)
 	require.NoError(t, model.SaveModelRadarSnapshot(t.Context(), &model.ModelRadarSnapshot{
@@ -103,9 +107,9 @@ func TestModelRadarManagementDatabaseMatrix(t *testing.T) {
 			score := 100.0
 			payload, err := common.Marshal(service.ModelRadarData{
 				ModelCount: 2, ConfigurationCount: 3,
-				FourTask: &service.ModelRadarFourTask{
+				FiveTask: &service.ModelRadarFiveTask{
 					ModelOrder: []string{"gpt-a", "k3"},
-					Cells: []service.ModelRadarFourTaskCell{
+					Cells: []service.ModelRadarFiveTaskCell{
 						{Model: "k3", Effort: "high", Score: &score, GradedTasks: 4},
 						{Model: "gpt-a", Effort: "low", Score: &score, GradedTasks: 4},
 						{Model: "gpt-a", Effort: "high", Score: &score, GradedTasks: 4},

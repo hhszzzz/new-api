@@ -72,7 +72,7 @@ func TestFetchModelRadarRejectsNonJSONContentType(t *testing.T) {
 
 	var payload struct{}
 	err := fetchModelRadarJSON(context.Background(), server.Client(), server.URL, 1024, &payload)
-	require.ErrorContains(t, err, "expected JSON response")
+	require.ErrorContains(t, err, "expected application/json response")
 }
 
 func TestFetchModelRadarJSONUnwrapsDataEnvelope(t *testing.T) {
@@ -92,7 +92,14 @@ func TestFetchModelRadarJSONUnwrapsDataEnvelope(t *testing.T) {
 func TestGetModelRadarTreatsFreshFetchAsCurrentWhenSourceHasNotChanged(t *testing.T) {
 	setupModelRadarServiceTestDB(t)
 	t.Setenv("MODEL_RADAR_SYNC_INTERVAL_MINUTES", "10")
-	payload, err := common.Marshal(ModelRadarData{SchemaVersion: modelRadarSchemaVersion})
+	payload, err := common.Marshal(ModelRadarData{
+		SchemaVersion: modelRadarSchemaVersion,
+		FiveTask: &ModelRadarFiveTask{
+			VerifiedAt: 1,
+			ModelOrder: []string{"gpt-test"},
+			Cells:      []ModelRadarFiveTaskCell{{Model: "gpt-test", Effort: "high"}},
+		},
+	})
 	require.NoError(t, err)
 	require.NoError(t, model.SaveModelRadarSnapshot(context.Background(), &model.ModelRadarSnapshot{
 		SchemaVersion:   modelRadarSchemaVersion,
@@ -106,23 +113,22 @@ func TestGetModelRadarTreatsFreshFetchAsCurrentWhenSourceHasNotChanged(t *testin
 	assert.False(t, data.Stale)
 }
 
-func TestGetModelRadarDerivesSummaryFromFourTask(t *testing.T) {
+func TestGetModelRadarIgnoresLegacyFourTaskSnapshot(t *testing.T) {
 	setupModelRadarServiceTestDB(t)
-	// A snapshot written by the legacy build still carries its own counts, update
-	// time and archive. The page only shows the four-task board, so the summary
-	// must describe that board instead.
+	// A snapshot written by the legacy build may still carry four_task. The
+	// five-task-only API ignores it and waits for the next successful sync.
 	payload, err := common.Marshal(map[string]any{
 		"schema_version":      1,
 		"model_count":         24,
 		"configuration_count": 89,
 		"source_updated_at":   100,
-		"four_task": ModelRadarFourTask{
-			VerifiedAt: 900,
-			ModelOrder: []string{"gpt-a", "gpt-b"},
-			Cells: []ModelRadarFourTaskCell{
-				{Model: "gpt-a", Effort: "low"},
-				{Model: "gpt-a", Effort: "high"},
-				{Model: "gpt-b", Effort: "low"},
+		"four_task": map[string]any{
+			"verified_at": 900,
+			"model_order": []string{"gpt-a", "gpt-b"},
+			"cells": []map[string]any{
+				{"model": "gpt-a", "effort": "low"},
+				{"model": "gpt-a", "effort": "high"},
+				{"model": "gpt-b", "effort": "low"},
 			},
 		},
 	})
@@ -136,10 +142,35 @@ func TestGetModelRadarDerivesSummaryFromFourTask(t *testing.T) {
 
 	data, err := GetModelRadar(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, 2, data.ModelCount)
-	assert.Equal(t, 3, data.ConfigurationCount)
-	assert.Equal(t, int64(900), data.SourceUpdatedAt)
-	assert.Equal(t, modelRadarSchemaVersion, data.SchemaVersion)
+	assert.Zero(t, data.ModelCount)
+	assert.Zero(t, data.ConfigurationCount)
+	assert.True(t, data.Stale)
+	assert.Nil(t, data.FiveTask)
+	assert.Equal(t, 1, data.SchemaVersion)
+}
+
+func TestMarkModelRadarSnapshotStalePreservesFiveTaskBoard(t *testing.T) {
+	setupModelRadarServiceTestDB(t)
+	payload, err := common.Marshal(ModelRadarData{
+		FiveTask: &ModelRadarFiveTask{
+			VerifiedAt: 900,
+			ModelOrder: []string{"gpt-test"},
+			Cells:      []ModelRadarFiveTaskCell{{Model: "gpt-test", Effort: "high"}},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, model.SaveModelRadarSnapshot(context.Background(), &model.ModelRadarSnapshot{
+		SchemaVersion: modelRadarSchemaVersion,
+		Payload:       payload,
+		FetchedAt:     common.GetTimestamp(),
+	}))
+
+	markModelRadarSnapshotStale(context.Background())
+	data, err := GetModelRadar(context.Background())
+	require.NoError(t, err)
+	assert.True(t, data.Stale)
+	require.NotNil(t, data.FiveTask)
+	assert.Equal(t, "gpt-test", data.FiveTask.Cells[0].Model)
 }
 
 func TestIsModelRadarStaleUsesLastSuccessfulFetch(t *testing.T) {
@@ -174,8 +205,11 @@ func TestSyncModelRadarLiveSource(t *testing.T) {
 	snapshot, err := GetModelRadar(ctx)
 	require.NoError(t, err)
 	require.NotNil(t, snapshot)
-	require.NotNil(t, snapshot.FourTask)
-	assert.NotEmpty(t, snapshot.FourTask.Cells)
+	require.NotNil(t, snapshot.FiveTask)
+	assert.Equal(t, 53, snapshot.FiveTask.Expected)
+	assert.Equal(t, 53, snapshot.FiveTask.Graded)
+	assert.Equal(t, 53, len(snapshot.FiveTask.Cells))
+	assert.Contains(t, snapshot.FiveTask.ResultsURL, "/data/codex-nailong-")
 	assert.Equal(t, modelRadarSourceURL, snapshot.Source.URL)
 }
 
@@ -185,7 +219,7 @@ func TestBuildModelRadarAutoEffortIndexFiltersAndOrders(t *testing.T) {
 	score := func(value float64) *float64 { return &value }
 	data := &ModelRadarData{
 		FetchedAt: 1700000000,
-		FourTask: &ModelRadarFourTask{Cells: []ModelRadarFourTaskCell{
+		FiveTask: &ModelRadarFiveTask{Cells: []ModelRadarFiveTaskCell{
 			{Model: "gpt-test", Effort: "high", Score: score(135), GradedTasks: 4,
 				CostUSD: float64Pointer(2)},
 			{Model: "gpt-test", Effort: "medium", Score: score(135), GradedTasks: 4},
@@ -241,18 +275,40 @@ func TestBuildModelRadarAutoEffortIndexFiltersAndOrders(t *testing.T) {
 	assert.False(t, hidden, "a hidden model never reaches auto-effort")
 }
 
-func TestBuildModelRadarAutoEffortIndexRequiresFourTaskScores(t *testing.T) {
+func TestBuildModelRadarAutoEffortIndexRequiresFiveTaskScores(t *testing.T) {
 	settings := setting.ModelRadarSettings{AutoEffortEnabled: true}
 	index := buildModelRadarAutoEffortIndex(&ModelRadarData{FetchedAt: 1}, settings, `{}`)
 	assert.Empty(t, index.byModel, "there is no other score source to fall back to")
 
 	index = buildModelRadarAutoEffortIndex(&ModelRadarData{
 		FetchedAt: 1,
-		FourTask: &ModelRadarFourTask{Cells: []ModelRadarFourTaskCell{
-			{Model: "gpt-test", Effort: "high", GradedTasks: 4},
+		FiveTask: &ModelRadarFiveTask{Cells: []ModelRadarFiveTaskCell{
+			{Model: "gpt-test", Effort: "high", GradedTasks: 5},
 		}},
 	}, settings, `{}`)
 	assert.Empty(t, index.byModel, "a tier without a score cannot be selected")
+}
+
+func TestBuildModelRadarAutoEffortIndexUsesFiveTaskScoresAndSkipsWorkflowTiers(t *testing.T) {
+	settings := setting.ModelRadarSettings{AutoEffortEnabled: true}
+	persistentScore := 149.0
+	highScore := 135.0
+	data := &ModelRadarData{
+		FetchedAt: 1_800_000_000,
+		FiveTask: &ModelRadarFiveTask{Cells: []ModelRadarFiveTaskCell{
+			{Model: "gpt-test", Effort: "persistent", Score: &persistentScore, GradedTasks: 5, CostUSD: float64Pointer(5)},
+			{Model: "gpt-test", Effort: "high", Score: &highScore, GradedTasks: 5, CostUSD: float64Pointer(2)},
+		}},
+	}
+
+	index := buildModelRadarAutoEffortIndex(data, settings, `{}`)
+
+	candidates, ok := index.byModel["gpt-test"]
+	require.True(t, ok)
+	assert.Equal(t, int64(1_800_000_000), candidates.FetchedAt)
+	require.Len(t, candidates.Candidates, 1)
+	assert.Equal(t, kitreasoning.EffortHigh, candidates.Candidates[0].Effort)
+	assert.Equal(t, 90.0, candidates.Candidates[0].IQ)
 }
 
 func TestLookupModelRadarCandidatesResolvesNames(t *testing.T) {
@@ -260,8 +316,8 @@ func TestLookupModelRadarCandidatesResolvesNames(t *testing.T) {
 	score := 120.0
 	RebuildModelRadarAutoEffortIndex(&ModelRadarData{
 		FetchedAt: common.GetTimestamp(),
-		FourTask: &ModelRadarFourTask{Cells: []ModelRadarFourTaskCell{
-			{Model: "GPT-Test", Effort: "high", Score: &score, GradedTasks: 4},
+		FiveTask: &ModelRadarFiveTask{Cells: []ModelRadarFiveTaskCell{
+			{Model: "GPT-Test", Effort: "high", Score: &score, GradedTasks: 5},
 		}},
 	})
 

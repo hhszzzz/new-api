@@ -20,7 +20,7 @@ import (
 // read, replacing whatever the previous test left in the process-wide index.
 // Radar auto-effort is opt-in per model, so the snapshot's models are also
 // allowed by the administrator unless a test overrides the allowlist.
-func rebuildRadarAutoEffortIndex(t *testing.T, cells ...service.ModelRadarFourTaskCell) {
+func rebuildRadarAutoEffortIndex(t *testing.T, cells ...service.ModelRadarFiveTaskCell) {
 	t.Helper()
 	models := make([]string, 0, len(cells))
 	for _, cell := range cells {
@@ -31,13 +31,13 @@ func rebuildRadarAutoEffortIndex(t *testing.T, cells ...service.ModelRadarFourTa
 	allowRadarModels(t, models...)
 	service.RebuildModelRadarAutoEffortIndex(&service.ModelRadarData{
 		FetchedAt: common.GetTimestamp(),
-		FourTask:  &service.ModelRadarFourTask{Cells: cells},
+		FiveTask:  &service.ModelRadarFiveTask{Cells: cells},
 	})
 }
 
-func radarAutoEffortCell(model, effort string, iq float64, gradedTasks int, cost *float64) service.ModelRadarFourTaskCell {
+func radarAutoEffortCell(model, effort string, iq float64, gradedTasks int, cost *float64) service.ModelRadarFiveTaskCell {
 	score := iq * 1.5
-	return service.ModelRadarFourTaskCell{
+	return service.ModelRadarFiveTaskCell{
 		Model:         model,
 		Effort:        effort,
 		Score:         &score,
@@ -157,7 +157,7 @@ func TestResolveRadarAutoEffortIgnoresModelsTheAdministratorDidNotAllow(t *testi
 	allowRadarModels(t, "other-model")
 	service.RebuildModelRadarAutoEffortIndex(&service.ModelRadarData{
 		FetchedAt: common.GetTimestamp(),
-		FourTask: &service.ModelRadarFourTask{Cells: []service.ModelRadarFourTaskCell{
+		FiveTask: &service.ModelRadarFiveTask{Cells: []service.ModelRadarFiveTaskCell{
 			radarAutoEffortCell("gpt-test", "high", 90, 10, nil),
 		}},
 	})
@@ -189,7 +189,7 @@ func TestResolveRadarAutoEffortSkipsStaleSnapshot(t *testing.T) {
 	allowRadarModels(t, "gpt-test")
 	service.RebuildModelRadarAutoEffortIndex(&service.ModelRadarData{
 		FetchedAt: common.GetTimestamp() - int64(service.ModelRadarStaleAfter().Seconds()) - 1,
-		FourTask: &service.ModelRadarFourTask{Cells: []service.ModelRadarFourTaskCell{
+		FiveTask: &service.ModelRadarFiveTask{Cells: []service.ModelRadarFiveTaskCell{
 			radarAutoEffortCell("gpt-test", "high", 90, 10, nil),
 		}},
 	})

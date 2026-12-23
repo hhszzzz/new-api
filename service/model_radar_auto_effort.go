@@ -27,7 +27,8 @@ const (
 	// agents), not a reasoning effort the gateway can send, so it is never
 	// eligible for automatic selection. Excluded by name so that even an effort
 	// that ever shares the name cannot quietly start being picked.
-	modelRadarAutoEffortExcludedTier = "ultra"
+	modelRadarAutoEffortExcludedTier           = "ultra"
+	modelRadarAutoEffortExcludedPersistentTier = "persistent"
 )
 
 // ModelRadarEffortCandidate is one graded radar tier mapped onto a gateway
@@ -115,20 +116,19 @@ func RebuildModelRadarAutoEffortIndex(data *ModelRadarData) {
 	modelRadarAutoEffortIndexCache.Unlock()
 }
 
-// buildModelRadarAutoEffortIndex maps every usable four-task configuration onto
-// a gateway reasoning effort. The four-task board is the radar's only score
-// source, so a model the board does not grade simply has no automatic choice.
+// buildModelRadarAutoEffortIndex uses only the current five-task scores.
 func buildModelRadarAutoEffortIndex(data *ModelRadarData, settings setting.ModelRadarSettings, settingsRaw string) *modelRadarAutoEffortIndex {
 	byModel := make(map[string]ModelRadarCandidates)
-	if data == nil || data.FourTask == nil {
+	if data == nil || data.FiveTask == nil {
 		return &modelRadarAutoEffortIndex{byModel: byModel, settingsRaw: settingsRaw, loadedAt: common.GetTimestamp()}
 	}
-	for _, cell := range data.FourTask.Cells {
+	for _, cell := range data.FiveTask.Cells {
 		if settings.Models[cell.Model].Hidden || cell.Score == nil ||
 			cell.GradedTasks < modelRadarAutoEffortMinValidTasks {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(cell.Effort), modelRadarAutoEffortExcludedTier) {
+		if strings.EqualFold(strings.TrimSpace(cell.Effort), modelRadarAutoEffortExcludedTier) ||
+			strings.EqualFold(strings.TrimSpace(cell.Effort), modelRadarAutoEffortExcludedPersistentTier) {
 			continue
 		}
 		effort, err := kitreasoning.ParseEffort(cell.Effort)
@@ -137,7 +137,7 @@ func buildModelRadarAutoEffortIndex(data *ModelRadarData, settings setting.Model
 		}
 		// The published score uses the 150-point display scale; auto-effort
 		// keeps the 0-100 radar IQ scale so configured IQ deltas stay meaningful.
-		iq := *cell.Score / modelRadarFourTaskDisplayMultiplier
+		iq := *cell.Score / modelRadarFiveTaskDisplayMultiplier
 		if !isFiniteInRange(iq, 0, math.MaxFloat64) {
 			continue
 		}
