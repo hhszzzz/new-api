@@ -28,7 +28,7 @@ DEFAULTS = {
     "NOTIFY": "/usr/local/bin/ccs-backup-notify.sh", "DISK_PATH": "/opt/new-api",
 }
 NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}$")
-LIMIT = 2 << 30
+LIMIT = 16 << 30
 VOLUME_BYTES = 512 << 20
 MAINTENANCE_FREE_BYTES = 768 << 20
 DIAGNOSTIC_BYTES = 2048
@@ -197,7 +197,7 @@ def maintenance_worker(config, role, arguments):
         file.write("".join(key+"="+value+"\n" for key, value in values.items()))
     invocation = os.environ.get("INVOCATION_ID", "")
     write_json(marker, {"pid": os.getpid(), "invocation": invocation})
-    arguments = ["docker", "run", "--rm", "--log-driver", "none", "--name", name,
+    arguments = ["docker", "run", "--log-driver", "json-file", "--name", name,
                  "--label", "new-api.prompt-audit-worker="+name, "--cpus", "0.35",
                  "--memory", memory, "--memory-swap", memory, "--network", networks[0],
                  "--env-file", str(environment_file), "-e", "GOMAXPROCS=1", "-e", "GOMEMLIMIT=256MiB"]
@@ -216,12 +216,17 @@ def maintenance_worker(config, role, arguments):
 
     previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGINT)}
     process = None
+    status = None
     try:
         process = subprocess.Popen(arguments)
         status = process.wait()
         if status:
             raise RuntimeError("bounded maintenance container failed")
     finally:
+        if process is not None and status:
+            failure_log = Path(config["HOST_ROOT"])/(name+"-failure.log")
+            with failure_log.open("wb") as file:
+                subprocess.run(["docker", "logs", name], check=False, stdout=file, stderr=subprocess.STDOUT, timeout=60)
         if process is not None and process.poll() is None:
             process.terminate()
             try:
@@ -257,6 +262,24 @@ def notify(config, level, message):
 def remote_download(config, remote, directory, name, size, checksum):
     if not remote.startswith(config["REMOTE_ROOT"].rstrip("/")+"/") or not NAME.fullmatch(name):
         raise RuntimeError("invalid archive remote path")
+    if remote.startswith("r2:"):
+        destination = Path(directory)/name
+        last_error = None
+        for attempt in range(3):
+            try:
+                run(["rclone", "copyto", remote, str(destination), "--retries", "3", "--low-level-retries", "10"],
+                    timeout=max(900, size//(2 << 20)+900))
+                if destination.is_file() and destination.stat().st_size == size and file_digest(destination) == checksum:
+                    return destination
+                last_error = RuntimeError("R2 archive volume size or checksum did not match")
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                last_error = error
+            destination.unlink(missing_ok=True)
+            if attempt < 2:
+                time.sleep(2*(attempt+1))
+        detail = ": "+str(last_error) if last_error else ""
+        raise RuntimeError("R2 volume verification failed after three attempts"+detail)
+
     # The client can return success when metadata lookup queued no downloads.
     # Each retry gets a fresh directory so an incomplete file cannot be skipped.
     last_error = None
@@ -291,7 +314,11 @@ def upload_verified(config, path, remote, remote_first=False):
                 last_error = error
 
         try:
-            run([config["BAIDU_CLI"], "upload", "-p", "1", "-l", "1", "--norapid", "--policy", "overwrite", str(path), remote.rsplit("/", 1)[0]+"/"], timeout=max(900, size//(2 << 20)+900))
+            if remote.startswith("r2:"):
+                run(["rclone", "copyto", str(path), remote, "--retries", "3", "--low-level-retries", "10"],
+                    timeout=max(900, size//(2 << 20)+900))
+            else:
+                run([config["BAIDU_CLI"], "upload", "-p", "1", "-l", "1", "--norapid", "--policy", "overwrite", str(path), remote.rsplit("/", 1)[0]+"/"], timeout=max(900, size//(2 << 20)+900))
         except (RuntimeError, subprocess.SubprocessError) as error:
             # A timed-out final response can follow a committed remote upload.
             # Only downloading the expected bytes can prove it completed.
@@ -454,6 +481,7 @@ def backup(config, stage, defer_cleanup=False, archive_only=False):
     work.mkdir(mode=0o700)
     release, state, fifo = work/"release", work/"snapshot.json", work/"archive.pipe"
     exporter = encrypt = None
+    failure_detail = None
     try:
         replenish_previous_packages(config, work)
         if shutil.disk_usage(root).free < (1536 << 20):
@@ -495,7 +523,7 @@ def backup(config, stage, defer_cleanup=False, archive_only=False):
                         path.unlink(); break
                     total_bytes += count
                     if total_bytes > LIMIT:
-                        raise RuntimeError("encrypted audit archive exceeds the 2 GiB resumable limit")
+                        raise RuntimeError("encrypted audit archive exceeds the 16 GiB resumable limit")
                     if shutil.disk_usage(root).free < (1536 << 20):
                         raise RuntimeError("insufficient disk headroom to stage encrypted archive parts; original bodies retained")
                     volumes.append({"name": path.name, "bytes": count, "sha256": file_digest(path)})
@@ -532,6 +560,7 @@ def backup(config, stage, defer_cleanup=False, archive_only=False):
         result.pop("manifest", None)
         print(json.dumps(result))
     except Exception as error:
+        failure_detail = str(error)
         detail = export_log_tail(work/"export.log")
         if detail:
             raise RuntimeError(f"{error}; exporter: {detail}") from error
@@ -553,7 +582,14 @@ def backup(config, stage, defer_cleanup=False, archive_only=False):
         cleanup_workers(config)
         resume_path = work/"resume.json"
         if work.exists() and (not resume_path.is_file() or resume_path.is_symlink()):
-            shutil.rmtree(work)
+            if failure_detail and (work/"export.log").exists():
+                write_json(work/"failure.json", {"error": failure_detail, "created_at": int(time.time())})
+                for part in work.glob("*.tar.zst.age.part-*"):
+                    part.unlink(missing_ok=True)
+                (work/"release").unlink(missing_ok=True)
+                (work/"archive.pipe").unlink(missing_ok=True)
+            else:
+                shutil.rmtree(work)
 
 
 def import_jobs(config):
@@ -589,7 +625,7 @@ def import_jobs(config):
                 raise RuntimeError("the downloaded volume manifest is required")
             total = sum(entry["bytes"] for entry in files.values())
             if total > LIMIT:
-                raise RuntimeError("archive upload exceeds 2 GiB")
+                raise RuntimeError("archive upload exceeds 16 GiB")
             for name, entry in files.items():
                 path = directory/name
                 if not NAME.fullmatch(name) or path.is_symlink() or path.stat().st_size != entry["bytes"] or file_digest(path) != entry["sha256"]:
