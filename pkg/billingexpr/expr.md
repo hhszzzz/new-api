@@ -217,10 +217,10 @@ does not incur a fixed fee per chunk. Realtime and task usage expressions reject
 
 The amount must be a finite, non-negative numeric literal whose v1 scaled value
 is finite. Explicit `fixed(0)` is valid and stays free. Expressions using `fixed`
-must consist of a conditional pricing tree and the standard request multiplier
-factors described below, with each leaf wrapped in `tier()`. Adding fixed and
-token charges in one leaf, adding multiple tiers together, or multiplying a
-fixed price by tokens is rejected. Validation examines the original AST,
+must consist of a conditional pricing tree and supported model/request
+multipliers, with each leaf wrapped in `tier()`. Adding fixed and token charges
+in one leaf, adding multiple tiers together, or multiplying a fixed price by
+tokens is rejected. Validation examines the original AST,
 including branches that optimization or short-circuiting would skip. Existing
 expressions without `fixed()` retain their original grammar and behavior.
 
@@ -239,6 +239,18 @@ carry `estimated_billing_unit` and `estimated_fixed_price`; consume logs append
 the actual values to `other`. An explicit zero price is present in these fields.
 Older snapshots and logs need no migration. The expression remains the sole
 pricing configuration.
+
+### Model-Level Multiplier
+
+A finite, non-negative numeric literal may multiply a complete pricing
+expression to apply one model-wide factor across every selected tier. For
+example, `(tier("base", p * 2.5 + c * 15)) * 1.5` prices input at $3.75 and
+output at $22.50 per million tokens. The factor is stored in the expression,
+so editing it replaces the current model multiplier instead of compounding the
+individual price coefficients. It does not alter tier conditions, the requested
+image count, or request-rule factors. Setting it to `1` removes the wrapper.
+Fixed-price and task-usage expressions support the same outer numeric factor.
+Task usage expressions also apply the factor to the complete USD result.
 
 ### Request Rules (appended after `|||`)
 

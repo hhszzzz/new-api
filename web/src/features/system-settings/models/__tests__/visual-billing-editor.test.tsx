@@ -1128,6 +1128,145 @@ test('preserves explicit cache zero in the document form even for an otherwise l
   )
 })
 
+test('shows and replaces the model multiplier while preserving request rules', () => {
+  const onBillingExprChange = vi.fn()
+  const onRequestRuleExprChange = vi.fn()
+  render(
+    <TieredPricingEditor
+      billingExpr='len <= 32000 ? tier("short", p * 2 + c * 8) : tier("long", fixed(0.01))'
+      requestRuleExpr='(header("x-plan") == "fast" ? 2 : 1)'
+      onBillingExprChange={onBillingExprChange}
+      onRequestRuleExprChange={onRequestRuleExprChange}
+    />
+  )
+
+  const multiplier = screen.getByRole('spinbutton', {
+    name: 'Model multiplier',
+  })
+  const apply = screen.getByRole('button', { name: 'Set multiplier' })
+  expect(multiplier).toHaveValue(1)
+  expect(apply).toBeDisabled()
+  fireEvent.change(multiplier, { target: { value: '1.5' } })
+  expect(apply).toBeEnabled()
+  fireEvent.click(apply)
+
+  const scaledExpression =
+    '(len <= 32000 ? tier("short", p * 2 + c * 8) : tier("long", fixed(0.01))) * 1.5'
+  expect(onBillingExprChange).toHaveBeenLastCalledWith(scaledExpression)
+  expect(onRequestRuleExprChange).not.toHaveBeenCalled()
+  expect(
+    evaluateBillingExpression(scaledExpression, {
+      tokens: { p: 100, c: 0, len: 100 },
+    })
+  ).toMatchObject({ status: 'success', matchedTier: 'short', cost: 300 })
+  expect(
+    evaluateBillingExpression(scaledExpression, {
+      tokens: { p: 40000, c: 0, len: 40000 },
+    })
+  ).toMatchObject({
+    status: 'success',
+    matchedTier: 'long',
+    billingUnit: 'request',
+    fixedPrice: 0.01,
+  })
+})
+
+test('rejects negative model multipliers without changing the expression', () => {
+  const onBillingExprChange = vi.fn()
+  render(
+    <TieredPricingEditor
+      billingExpr='tier("base", p * 2 + c * 8)'
+      requestRuleExpr=''
+      onBillingExprChange={onBillingExprChange}
+      onRequestRuleExprChange={vi.fn()}
+    />
+  )
+  const multiplier = screen.getByRole('spinbutton', {
+    name: 'Model multiplier',
+  })
+  const apply = screen.getByRole('button', { name: 'Set multiplier' })
+
+  fireEvent.change(multiplier, { target: { value: '-1' } })
+  expect(apply).toBeDisabled()
+  expect(onBillingExprChange).not.toHaveBeenCalled()
+})
+
+test('replaces the multiplier on a per-image price while preserving image count', () => {
+  const onBillingExprChange = vi.fn()
+  render(
+    <TieredPricingEditor
+      billingExpr='tier("image", fixed(0.04)) * image_count'
+      requestRuleExpr=''
+      onBillingExprChange={onBillingExprChange}
+      onRequestRuleExprChange={vi.fn()}
+    />
+  )
+
+  fireEvent.change(
+    screen.getByRole('spinbutton', { name: 'Model multiplier' }),
+    { target: { value: '2.5' } }
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Set multiplier' }))
+
+  expect(onBillingExprChange).toHaveBeenLastCalledWith(
+    '(tier("image", fixed(0.04)) * image_count) * 2.5'
+  )
+})
+
+test('loads and edits an existing model multiplier without compounding it', () => {
+  const onBillingExprChange = vi.fn()
+  render(
+    <TieredPricingEditor
+      billingExpr='2.5 * tier("base", p * 2 + c * 8)'
+      requestRuleExpr=''
+      onBillingExprChange={onBillingExprChange}
+      onRequestRuleExprChange={vi.fn()}
+    />
+  )
+
+  const multiplier = screen.getByRole('spinbutton', {
+    name: 'Model multiplier',
+  })
+  expect(multiplier).toHaveValue(2.5)
+  fireEvent.change(multiplier, { target: { value: '3.5' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Set multiplier' }))
+
+  expect(onBillingExprChange).toHaveBeenLastCalledWith(
+    '(tier("base", p * 2 + c * 8)) * 3.5'
+  )
+
+  fireEvent.change(screen.getByRole('textbox', { name: 'Input price' }), {
+    target: { value: '4' },
+  })
+  expect(onBillingExprChange).toHaveBeenLastCalledWith(
+    '(tier("base", p * 4 + c * 8)) * 3.5'
+  )
+})
+
+test('clears an existing model multiplier by setting it to one', () => {
+  const onBillingExprChange = vi.fn()
+  render(
+    <TieredPricingEditor
+      billingExpr='tier("base", p * 2 + c * 8) * 2.5'
+      requestRuleExpr=''
+      onBillingExprChange={onBillingExprChange}
+      onRequestRuleExprChange={vi.fn()}
+    />
+  )
+
+  fireEvent.change(
+    screen.getByRole('spinbutton', { name: 'Model multiplier' }),
+    {
+      target: { value: '1' },
+    }
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Set multiplier' }))
+
+  expect(onBillingExprChange).toHaveBeenLastCalledWith(
+    'tier("base", p * 2 + c * 8)'
+  )
+})
+
 test.each([
   'hour("UTC") >= 9 ? max(p * 2, 100) : tier("off", p * 1)',
   'v2:tier("base", p * 3 + c * 9)',

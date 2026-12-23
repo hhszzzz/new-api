@@ -447,6 +447,16 @@ function validateFixedPricingTree(
         validateFixedPricingTree(pricing, rules)
         return
       }
+      if (
+        factor.kind === 'literal' &&
+        typeof factor.value === 'number' &&
+        Number.isFinite(factor.value) &&
+        factor.value >= 0 &&
+        containsPricingMarker(pricing)
+      ) {
+        validateFixedPricingTree(pricing, rules)
+        return
+      }
       const rule = rules.find((candidate) => candidate.node === factor)
       if (
         rule &&
@@ -479,7 +489,7 @@ function validateFixedPricingTree(
   throw new BillingExpressionError({
     code: 'type',
     detail:
-      'Use tier(name, fixed(amount)) with a finite, non-negative numeric literal; combine pricing branches only with conditions and request multipliers.',
+      'Use tier(name, fixed(amount)) with a finite, non-negative numeric literal; combine pricing branches only with conditions, model multipliers, and request multipliers.',
     position: node.start,
   })
 }

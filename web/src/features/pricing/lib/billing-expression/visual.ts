@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { flattenBinary } from './display'
+import { modelMultiplierParts } from './model-multiplier'
 import { compileBillingExpression } from './parser'
 import {
   TIME_FUNCTIONS,
@@ -61,6 +62,7 @@ export type VisualBillingDocument = {
   source: string
   root: VisualPricingNode
   imageCount?: boolean
+  multiplier?: number
 }
 export type VisualBillingIssue = { id: string; message: string }
 export type VisualBillingSerialization =
@@ -221,10 +223,16 @@ export function parseVisualBillingDocument(
 ): VisualBillingDocument | null {
   const compiled = compileBillingExpression(source)
   if (compiled.status !== 'ready') return null
-  const pricing = imageCountPricingRoot(compiled.ast) ?? compiled.ast
+  const modelPricing = modelMultiplierParts(compiled.ast)
+  const pricing = imageCountPricingRoot(modelPricing.base) ?? modelPricing.base
   const root = readVisualPricing(pricing)
   if (!root) return null
-  const document = { source, root, imageCount: pricing !== compiled.ast }
+  const document = {
+    source,
+    root,
+    imageCount: pricing !== modelPricing.base,
+    multiplier: modelPricing.multiplier,
+  }
   return serializeVisualBillingDocument(document).ok ? document : null
 }
 
@@ -490,6 +498,18 @@ export function serializeVisualBillingDocument(
     body = `(${body})`
   }
   if (issues.length > 0) return { ok: false, issues }
+  const multiplier = document.multiplier ?? 1
+  if (!Number.isFinite(multiplier) || multiplier < 0) {
+    return {
+      ok: false,
+      issues: [
+        {
+          id: `${document.root.id}:multiplier`,
+          message: 'Enter a valid multiplier.',
+        },
+      ],
+    }
+  }
   const original = compileBillingExpression(document.source)
   if (original.status !== 'ready') {
     return {
@@ -503,9 +523,10 @@ export function serializeVisualBillingDocument(
       ],
     }
   }
+  const pricingRoot = modelMultiplierParts(original.ast).base
   const pricingOrigin = document.imageCount
-    ? imageCountPricingRoot(original.ast)
-    : original.ast
+    ? imageCountPricingRoot(pricingRoot)
+    : pricingRoot
   if (!pricingOrigin) {
     return {
       ok: false,
@@ -518,10 +539,16 @@ export function serializeVisualBillingDocument(
       ],
     }
   }
-  const source =
-    document.source.slice(0, pricingOrigin.start) +
+  const baseExpression =
+    document.source.slice(pricingRoot.start, pricingOrigin.start) +
     body +
-    document.source.slice(pricingOrigin.end)
+    document.source.slice(pricingOrigin.end, pricingRoot.end)
+  const scaledExpression =
+    multiplier === 1 ? baseExpression : `(${baseExpression}) * ${multiplier}`
+  const source =
+    document.source.slice(0, original.ast.start) +
+    scaledExpression +
+    document.source.slice(original.ast.end)
   if (compileBillingExpression(source).status !== 'ready') {
     return {
       ok: false,

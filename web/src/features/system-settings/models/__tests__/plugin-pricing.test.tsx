@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createRef } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -417,6 +424,47 @@ it('opens task expression pricing when only provider metadata supplies a schema'
     )
   )
   expect(screen.getByRole('textbox', { name: 'seconds' })).toBeVisible()
+})
+
+it('shows and replaces the model multiplier for usage-priced task expressions', async () => {
+  const expression = 'tier("base", u("seconds") * 0.4) * 2'
+  const { ref } = renderEditor(
+    {
+      name: 'video-model',
+      billingMode: 'tiered_expr',
+      billingExpr: expression,
+    },
+    [
+      {
+        plugin_key: 'alpha',
+        plugin_name: 'Alpha',
+        usage_schema: { seconds: { type: 'number', unit: 'second' } },
+        configured: '',
+        effective: expression,
+        compatible: true,
+      },
+    ]
+  )
+
+  await waitFor(() =>
+    expect(
+      screen.getByRole('spinbutton', { name: 'Model multiplier' })
+    ).toHaveValue(2)
+  )
+  fireEvent.change(
+    screen.getByRole('spinbutton', { name: 'Model multiplier' }),
+    {
+      target: { value: '3' },
+    }
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Set multiplier' }))
+  fireEvent.change(screen.getByRole('textbox', { name: 'seconds' }), {
+    target: { value: '0.5' },
+  })
+
+  expect(await ref.current?.commitDraft()).toMatchObject({
+    billingExpr: '(tier("base", u("seconds") * 0.5)) * 3',
+  })
 })
 
 it('configures ordinary pricing while preserving inherited and saved plugin prices', async () => {

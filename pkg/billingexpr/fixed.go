@@ -39,6 +39,11 @@ func isRequestPriceMultiplier(node ast.Node) bool {
 	return multiplierOK && fallbackOK && fallback == 1 && multiplier >= 0 && !math.IsNaN(multiplier) && !math.IsInf(multiplier, 0)
 }
 
+func isModelPriceMultiplier(node ast.Node) bool {
+	multiplier, ok := requestRuleNumber(node)
+	return ok && multiplier >= 0 && !math.IsNaN(multiplier) && !math.IsInf(multiplier, 0)
+}
+
 // validateFixedPricingTree enforces one pricing leaf per execution. Without
 // this invariant, adding two tiers or multiplying a fixed price by tokens
 // would make both the request charge and its billing-unit trace ambiguous.
@@ -62,6 +67,12 @@ func validateFixedPricingTree(node ast.Node) error {
 		if isRequestPriceMultiplier(part.Left) {
 			return validateFixedPricingTree(part.Right)
 		}
+		if isModelPriceMultiplier(part.Right) && containsPricingMarker(part.Left) {
+			return validateFixedPricingTree(part.Left)
+		}
+		if isModelPriceMultiplier(part.Left) && containsPricingMarker(part.Right) {
+			return validateFixedPricingTree(part.Right)
+		}
 	case *ast.CallNode:
 		callee, ok := part.Callee.(*ast.IdentifierNode)
 		if !ok || callee.Value != "tier" || len(part.Arguments) != 2 || containsPricingMarker(part.Arguments[0]) {
@@ -83,5 +94,5 @@ func validateFixedPricingTree(node ast.Node) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("fixed pricing requires tier(name, fixed(amount)) leaves, conditional tiers and request multipliers; token and fixed charges cannot be combined in one leaf")
+	return fmt.Errorf("fixed pricing requires tier(name, fixed(amount)) leaves, conditional tiers, model multipliers and request multipliers; token and fixed charges cannot be combined in one leaf")
 }

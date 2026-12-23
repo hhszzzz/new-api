@@ -52,6 +52,7 @@ import {
   type CachePricingMode,
 } from '@/features/pricing/lib/cache-pricing'
 
+import { ModelMultiplierControl } from './model-multiplier-control'
 import { TierPriceFields } from './tier-price-fields'
 import { VisualConditionTree } from './visual-condition-tree'
 
@@ -432,8 +433,15 @@ export function VisualBillingDocumentEditor(props: {
   onChange: (document: VisualBillingDocument) => void
 }) {
   const { t } = useTranslation()
+
   return (
     <div className='space-y-3'>
+      <ModelMultiplierControl
+        value={props.document.multiplier ?? 1}
+        onApply={(multiplier) =>
+          props.onChange({ ...props.document, multiplier })
+        }
+      />
       {props.document.root.kind === 'branch' && (
         <p className='text-muted-foreground text-xs'>
           {t(

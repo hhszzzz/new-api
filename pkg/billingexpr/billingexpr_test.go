@@ -39,6 +39,22 @@ func TestFixedPriceBranches(t *testing.T) {
 		_, _, err := billingexpr.RunExprWithRequest(`tier("image", fixed(0.04)) * image_count`, billingexpr.TokenParams{}, billingexpr.RequestInput{ImageCount: &count})
 		require.ErrorContains(t, err, "image_count")
 	}
+
+	cost, trace, err := billingexpr.RunExpr(`tier("request", fixed(0.01)) * 1.5`, billingexpr.TokenParams{})
+	require.NoError(t, err)
+	assert.Equal(t, 15000.0, cost)
+	assert.Equal(t, billingexpr.BillingUnitRequest, trace.BillingUnit)
+	assert.Equal(t, 0.01, *trace.FixedPrice)
+
+	imageCount := 3
+	cost, trace, err = billingexpr.RunExprWithRequest(
+		`tier("image", fixed(0.04)) * image_count * 2`,
+		billingexpr.TokenParams{},
+		billingexpr.RequestInput{ImageCount: &imageCount},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 240000.0, cost)
+	assert.Equal(t, billingexpr.BillingUnitRequest, trace.BillingUnit)
 }
 
 func TestRequestInputDependencies(t *testing.T) {

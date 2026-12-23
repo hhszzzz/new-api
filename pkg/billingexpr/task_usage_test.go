@@ -16,4 +16,13 @@ func TestTaskUsageExpressionUsesFactsAndTaskQuotaConversion(t *testing.T) {
 	result, err := ComputeTieredQuotaWithRequest(&BillingSnapshot{ExprString: expression, ExprHash: ExprHashString(expression), GroupRatio: 2, QuotaPerUnit: 500000, ExprVersion: 1, TaskUsageBilling: true}, TokenParams{}, RequestInput{Usage: map[string]any{"seconds": 10.0, "resolution": "1080p"}})
 	require.NoError(t, err)
 	assert.Equal(t, 4_000_000, result.ActualQuotaAfterGroup)
+
+	multiplied := `(` + expression + `) * 1.5`
+	cost, trace, err = RunExprWithRequest(multiplied, TokenParams{}, RequestInput{Usage: map[string]any{"seconds": 10.0, "resolution": "1080p"}})
+	require.NoError(t, err)
+	assert.Equal(t, 6.0, cost)
+	assert.Equal(t, "1080p", trace.MatchedTier)
+	result, err = ComputeTieredQuotaWithRequest(&BillingSnapshot{ExprString: multiplied, ExprHash: ExprHashString(multiplied), GroupRatio: 2, QuotaPerUnit: 500000, ExprVersion: 1, TaskUsageBilling: true}, TokenParams{}, RequestInput{Usage: map[string]any{"seconds": 10.0, "resolution": "1080p"}})
+	require.NoError(t, err)
+	assert.Equal(t, 6_000_000, result.ActualQuotaAfterGroup)
 }

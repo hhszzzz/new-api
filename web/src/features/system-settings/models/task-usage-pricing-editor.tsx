@@ -47,6 +47,11 @@ import {
   splitBillingExprAndRequestRules,
 } from '@/features/pricing/lib/billing-expr'
 import {
+  getModelMultiplier,
+  withModelMultiplier,
+  withoutModelMultiplier,
+} from '@/features/pricing/lib/billing-expression/model-multiplier'
+import {
   getTaskUsagePriceUnitLabelKey,
   getTaskUsageQuantityUnitLabelKey,
 } from '@/features/pricing/lib/dynamic-price'
@@ -74,6 +79,7 @@ import type {
   BillingUsageSchema,
 } from '@/features/pricing/types'
 
+import { ModelMultiplierControl } from './model-multiplier-control'
 import { formatPricingNumber } from './pricing-format'
 import { RequestSimulation } from './request-simulation'
 import { TaskPricingMatrix } from './task-pricing-matrix'
@@ -93,6 +99,7 @@ type EditorMode = 'visual' | 'raw'
 type TaskBillingPreviewProps = {
   currency?: PricingCurrency
   config: TaskVisualConfig | null
+  modelMultiplier: number
   requestRuleExpr: string
   sample: Record<string, number | string>
   usageSchema: BillingUsageSchema
@@ -108,6 +115,7 @@ function TaskBillingPreview(props: TaskBillingPreviewProps) {
   const result = props.config
     ? evaluateTaskVisualConfig(props.config, props.sample, props.usageSchema)
     : null
+  const total = (result?.total ?? 0) * props.modelMultiplier
 
   const formulaParts = (result?.parts ?? []).map((part) => {
     if (part.kind === 'constant') {
@@ -137,7 +145,10 @@ function TaskBillingPreview(props: TaskBillingPreviewProps) {
     formulaParts.length > 0
       ? formulaParts.join(' + ')
       : formatPricingAmount(0, props.currency)
-  const formula = `${formulaLeft} = ${formatPricingAmount(result?.total ?? 0, props.currency)}`
+  const formula =
+    props.modelMultiplier === 1
+      ? `${formulaLeft} = ${formatPricingAmount(total, props.currency)}`
+      : `(${formulaLeft}) × ${formatPricingNumber(props.modelMultiplier)} = ${formatPricingAmount(total, props.currency)}`
 
   return (
     <div className='bg-muted/30 flex flex-col gap-3 rounded-md border p-3'>
@@ -280,17 +291,18 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
   props: TaskUsagePricingEditorProps
 ) {
   const { t, i18n } = useTranslation()
+  const baseBillingExpr =
+    withoutModelMultiplier(props.billingExpr) ?? props.billingExpr
+  const parsedModelMultiplier = getModelMultiplier(props.billingExpr)
+  const modelMultiplier = parsedModelMultiplier ?? 1
   const [editorMode, setEditorMode] = useState<EditorMode>(() =>
-    props.billingExpr &&
-    !tryParseTaskMatrixConfig(props.billingExpr, props.usageSchema)
+    baseBillingExpr &&
+    !tryParseTaskMatrixConfig(baseBillingExpr, props.usageSchema)
       ? 'raw'
       : 'visual'
   )
   const [matrixRows, setMatrixRows] = useState<TaskMatrixRow[]>(() => {
-    const parsed = tryParseTaskMatrixConfig(
-      props.billingExpr,
-      props.usageSchema
-    )
+    const parsed = tryParseTaskMatrixConfig(baseBillingExpr, props.usageSchema)
     return (parsed ?? createDefaultTaskMatrixConfig(props.usageSchema)).rows
   })
   const [confirmVisualSwitch, setConfirmVisualSwitch] = useState(false)
@@ -316,16 +328,19 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
   const numberFields = getTaskNumberFields(props.usageSchema)
   const combinations = getTaskEnumCombinations(props.usageSchema)
   const visualTiers = taskMatrixToTiers({ rows: matrixRows }, props.usageSchema)
+  const generatedVisualExpression = generateTaskExprFromConfig(
+    { tiers: visualTiers },
+    props.usageSchema
+  )
+  const visualExpression =
+    withModelMultiplier(generatedVisualExpression, modelMultiplier) ??
+    generatedVisualExpression
 
   let previewConfig: TaskVisualConfig | null = null
   let previewRequestRuleExpr = props.requestRuleExpr
   let matchedRowIndex: number | null = null
   if (editorMode === 'visual') {
-    const generatedExpression = generateTaskExprFromConfig(
-      { tiers: visualTiers },
-      props.usageSchema
-    )
-    if (generatedExpression) previewConfig = { tiers: visualTiers }
+    if (generatedVisualExpression) previewConfig = { tiers: visualTiers }
     const nextMatchedRowIndex = combinations.findIndex((combination) =>
       Object.entries(combination).every(
         ([field, value]) => previewSample[field] === value
@@ -337,7 +352,7 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
   } else {
     const split = splitBillingExprAndRequestRules(rawExpr)
     previewConfig = tryParseTaskVisualConfig(
-      split.billingExpr,
+      withoutModelMultiplier(split.billingExpr) ?? split.billingExpr,
       props.usageSchema
     )
     previewRequestRuleExpr = split.requestRuleExpr
@@ -345,13 +360,14 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
 
   const publishRows = (nextRows: TaskMatrixRow[]) => {
     setMatrixRows(nextRows)
+    const expression = generateTaskExprFromConfig(
+      {
+        tiers: taskMatrixToTiers({ rows: nextRows }, props.usageSchema),
+      },
+      props.usageSchema
+    )
     props.onBillingExprChange(
-      generateTaskExprFromConfig(
-        {
-          tiers: taskMatrixToTiers({ rows: nextRows }, props.usageSchema),
-        },
-        props.usageSchema
-      )
+      withModelMultiplier(expression, modelMultiplier) ?? expression
     )
   }
 
@@ -381,7 +397,7 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
 
   const rawSplit = splitBillingExprAndRequestRules(rawExpr)
   const rawMatrix = tryParseTaskMatrixConfig(
-    rawSplit.billingExpr,
+    withoutModelMultiplier(rawSplit.billingExpr) ?? rawSplit.billingExpr,
     props.usageSchema
   )
 
@@ -400,11 +416,12 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
       rawMatrix ?? createDefaultTaskMatrixConfig(props.usageSchema)
     ).rows
     setMatrixRows(nextRows)
+    const expression = generateTaskExprFromConfig(
+      { tiers: taskMatrixToTiers({ rows: nextRows }, props.usageSchema) },
+      props.usageSchema
+    )
     props.onBillingExprChange(
-      generateTaskExprFromConfig(
-        { tiers: taskMatrixToTiers({ rows: nextRows }, props.usageSchema) },
-        props.usageSchema
-      )
+      withModelMultiplier(expression, modelMultiplier) ?? expression
     )
     props.onRequestRuleExprChange(rawMatrix ? rawSplit.requestRuleExpr : '')
     setConfirmVisualSwitch(false)
@@ -415,11 +432,13 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
     setPreviewSample((current) => ({ ...current, [field]: value }))
   }
 
-  const allRowsFree = matrixRows.every(
-    (row) =>
-      row.constant === 0 &&
-      numberFields.every(([field]) => !(row.unitPrices[field] > 0))
-  )
+  const allRowsFree =
+    modelMultiplier === 0 ||
+    matrixRows.every(
+      (row) =>
+        row.constant === 0 &&
+        numberFields.every(([field]) => !(row.unitPrices[field] > 0))
+    )
 
   return (
     <div className='space-y-5'>
@@ -469,6 +488,19 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
           </Select>
         </Field>
       </div>
+      {parsedModelMultiplier !== null && (
+        <ModelMultiplierControl
+          value={modelMultiplier}
+          onApply={(value) => {
+            const expression = withModelMultiplier(props.billingExpr, value)
+            if (!expression) return
+            props.onBillingExprChange(expression)
+            if (editorMode === 'raw') {
+              setRawExpr(combineBillingExpr(expression, props.requestRuleExpr))
+            }
+          }}
+        />
+      )}
 
       <Alert>
         <AlertDescription className='text-xs'>
@@ -613,6 +645,7 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
             <TaskBillingPreview
               currency={props.currency}
               config={previewConfig}
+              modelMultiplier={modelMultiplier}
               requestRuleExpr={previewRequestRuleExpr}
               sample={previewSample}
               usageSchema={props.usageSchema}
@@ -676,6 +709,7 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
             <TaskBillingPreview
               currency={props.currency}
               config={previewConfig}
+              modelMultiplier={modelMultiplier}
               requestRuleExpr={previewRequestRuleExpr}
               sample={previewSample}
               usageSchema={props.usageSchema}
@@ -690,13 +724,7 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
         expression={
           editorMode === 'raw'
             ? rawExpr
-            : combineBillingExpr(
-                generateTaskExprFromConfig(
-                  { tiers: visualTiers },
-                  props.usageSchema
-                ),
-                props.requestRuleExpr
-              )
+            : combineBillingExpr(visualExpression, props.requestRuleExpr)
         }
         usage={previewSample}
         usageSchema={props.usageSchema}
