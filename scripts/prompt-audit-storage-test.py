@@ -765,6 +765,16 @@ class PromptAuditHostContracts(unittest.TestCase):
     def test_backup_patch_keeps_other_service_backup_and_is_idempotent(self):
         original = '''#!/bin/bash
 BPC="/usr/local/bin/BaiduPCS-Go"
+if [ shortage ]; then
+  echo "SKIP backup: free insufficient"
+  rm -rf "$WORK"
+  exit 0
+fi
+if [ encryption_shortage ]; then
+  echo "SKIP backup: free insufficient for encryption"
+  rm -rf "$WORK"
+  exit 0
+fi
 if docker ps --format '{{.Names}}' | grep -qx "newapi-postgres"; then
   docker exec newapi-postgres pg_dump -U newapi -d newapi 2>/dev/null | gzip > "$STAGE/newapi-postgres.sql.gz"
 fi
@@ -796,6 +806,8 @@ suffix
         self.assertIn('flock -w "${PROMPT_AUDIT_BACKUP_LOCK_WAIT_SECONDS:-21600}" 9', patched)
         self.assertIn('backup --host-lock-fd 9 --stage "$STAGE"', patched)
         self.assertIn("CCS backup failed: prompt audit maintenance remained busy", patched)
+        self.assertNotIn('echo "SKIP backup: free insufficient"\n  rm -rf "$WORK"\n  exit 0', patched)
+        self.assertEqual(patched.count('  rm -rf "$WORK"\n  exit 1\nfi'), 2)
         self.assertEqual(installer.patch_backup(patched), patched)
         with self.assertRaises(RuntimeError):
             installer.patch_backup("unreviewed script")

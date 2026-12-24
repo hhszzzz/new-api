@@ -37,6 +37,12 @@ def patch_backup(text):
         text = text.replace(invocation, inherited_invocation)
     elif inherited_invocation not in text:
         raise RuntimeError("the prompt audit backup command could not be identified")
+    successful_skip = '  rm -rf "$WORK"\n  exit 0\nfi'
+    failed_skip = '  rm -rf "$WORK"\n  exit 1\nfi'
+    if text.count(successful_skip) == 2:
+        text = text.replace(successful_skip, failed_skip)
+    elif text.count(successful_skip) or text.count(failed_skip) != 2:
+        raise RuntimeError("the low-disk backup skip branches differ from the reviewed version")
     legacy_dump = '    docker exec newapi-postgres pg_dump -U newapi -d newapi 2>/dev/null | gzip > "$STAGE/newapi-postgres.sql.gz"'
     full_dump = '    /usr/local/bin/ccs-prompt-audit-storage.py database-backup --stage "$STAGE" || { rm -rf "$WORK"; exit 1; }'
     if legacy_dump in text:
