@@ -167,8 +167,8 @@ class PromptAuditHostContracts(unittest.TestCase):
                 with patch.object(storage, "configuration", return_value=config), patch.object(storage, "import_jobs") as imported, patch("sys.argv", ["maintenance", "import-jobs"]):
                     storage.main()
                 imported.assert_not_called()
-                with patch.object(storage, "configuration", return_value=config), patch.object(storage, "backup") as backup, patch("sys.argv", ["maintenance", "backup", "--stage", directory]):
-                    with self.assertRaisesRegex(RuntimeError, "already running"):
+                with patch.object(storage, "configuration", return_value=config), patch.object(storage, "HOST_LOCK_WAIT_SECONDS", 0), patch.object(storage, "backup") as backup, patch.object(storage, "notify"), patch("sys.argv", ["maintenance", "backup", "--stage", directory]):
+                    with self.assertRaisesRegex(RuntimeError, "could not acquire the maintenance locks"):
                         storage.main()
                 backup.assert_not_called()
                 with patch.object(storage, "configuration", return_value=config), patch.object(storage, "disk_check") as checked, patch("sys.argv", ["maintenance", "disk-check"]):
@@ -198,13 +198,15 @@ class PromptAuditHostContracts(unittest.TestCase):
                     patch.object(storage, "maintenance_resources_available", return_value=True), \
                     patch.object(storage, "acquire_host_lock") as acquire, \
                     patch.object(storage, "verify_prompt_audit_content_integrity") as integrity, \
-                    patch.object(storage, "cli") as command, \
+                    patch.object(storage, "cli", return_value={"evicted": 3}) as command, \
                     patch("sys.argv", ["maintenance", "cleanup"]):
                 storage.main()
-            acquire.assert_called_once()
-            self.assertEqual(acquire.call_args.args[1], storage.HOST_LOCK_WAIT_SECONDS)
-            integrity.assert_called_once_with(config)
-            command.assert_called_once_with(config, "cleanup")
+            self.assertEqual(acquire.call_count, 2)
+            self.assertEqual(Path(acquire.call_args_list[0].args[0].name).name, "host-backup.lock")
+            self.assertEqual(Path(acquire.call_args_list[1].args[0].name).name, "body-maintenance.lock")
+            self.assertTrue(all(0 < call.args[1] <= storage.HOST_LOCK_WAIT_SECONDS for call in acquire.call_args_list))
+            self.assertEqual(integrity.call_count, 2)
+            command.assert_called_once_with(config, "cleanup", "--batch", "500")
 
             with patch.object(storage, "configuration", return_value=config), \
                     patch.object(storage, "acquire_host_lock", side_effect=BlockingIOError), \
@@ -214,6 +216,68 @@ class PromptAuditHostContracts(unittest.TestCase):
                     storage.main()
             notify.assert_called_once()
             self.assertIn("cleanup", notify.call_args.args[2])
+
+    def test_cleanup_leaves_body_lock_available_while_waiting_for_full_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            with (Path(directory)/"host-backup.lock").open("w") as held:
+                storage.fcntl.flock(held, storage.fcntl.LOCK_EX | storage.fcntl.LOCK_NB)
+
+                def finish_full_backup(seconds):
+                    with (Path(directory)/"body-maintenance.lock").open("w") as body:
+                        storage.fcntl.flock(body, storage.fcntl.LOCK_EX | storage.fcntl.LOCK_NB)
+                    storage.fcntl.flock(held, storage.fcntl.LOCK_UN)
+
+                with patch.object(storage, "configuration", return_value=config), \
+                        patch.object(storage, "maintenance_resources_available", return_value=True), \
+                        patch.object(storage.time, "sleep", side_effect=finish_full_backup) as waiting, \
+                        patch.object(storage, "verify_prompt_audit_content_integrity"), \
+                        patch.object(storage, "cli", return_value={"evicted": 3}) as command, \
+                        patch("sys.argv", ["maintenance", "cleanup"]):
+                    storage.main()
+                waiting.assert_called_once_with(5)
+                command.assert_called_once_with(config, "cleanup", "--batch", "500")
+
+    def test_backup_uses_and_preserves_the_outer_backup_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            for inherited in (False, True):
+                with self.subTest(inherited=inherited), (Path(directory)/"host-backup.lock").open("w") as held:
+                    arguments = ["maintenance", "backup", "--stage", directory]
+                    if inherited:
+                        storage.fcntl.flock(held, storage.fcntl.LOCK_EX | storage.fcntl.LOCK_NB)
+                        arguments.extend(["--host-lock-fd", str(held.fileno())])
+
+                    def backup_while_locked(*args):
+                        for name in ("host-backup.lock", "body-maintenance.lock"):
+                            with (Path(directory)/name).open("w") as competing:
+                                with self.assertRaises(BlockingIOError):
+                                    storage.fcntl.flock(competing, storage.fcntl.LOCK_EX | storage.fcntl.LOCK_NB)
+
+                    with patch.object(storage, "configuration", return_value=config), \
+                            patch.object(storage, "maintenance_resources_available", return_value=True), \
+                            patch.object(storage, "verify_prompt_audit_content_integrity"), \
+                            patch.object(storage, "backup", side_effect=backup_while_locked) as backup, \
+                            patch("sys.argv", arguments):
+                        storage.main()
+                    backup.assert_called_once_with(config, directory, False, False, 900)
+                    with (Path(directory)/"host-backup.lock").open("w") as competing:
+                        if inherited:
+                            with self.assertRaises(BlockingIOError):
+                                storage.fcntl.flock(competing, storage.fcntl.LOCK_EX | storage.fcntl.LOCK_NB)
+                        else:
+                            storage.fcntl.flock(competing, storage.fcntl.LOCK_EX | storage.fcntl.LOCK_NB)
+
+    def test_backup_rejects_an_inherited_lock_for_another_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            with (Path(directory)/"unrelated.lock").open("w") as unrelated:
+                with patch.object(storage, "configuration", return_value=config), \
+                        patch.object(storage, "backup") as backup, \
+                        patch("sys.argv", ["maintenance", "backup", "--stage", directory, "--host-lock-fd", str(unrelated.fileno())]):
+                    with self.assertRaisesRegex(RuntimeError, "does not match"):
+                        storage.main()
+                backup.assert_not_called()
 
     def test_host_lock_waits_until_the_existing_job_releases_it(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -270,7 +334,7 @@ class PromptAuditHostContracts(unittest.TestCase):
 
     def test_installer_allows_large_archive_backup_to_finish(self):
         installer_source = Path(installer.__file__).read_text()
-        self.assertIn("TimeoutStartSec=21600", installer_source)
+        self.assertIn("TimeoutStartSec=43200", installer_source)
 
     def test_upload_download_checksum_failure_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -454,6 +518,121 @@ class PromptAuditHostContracts(unittest.TestCase):
 
             backup.assert_called_once_with(config, stage, False, True, 900)
 
+    def test_backup_cleans_only_after_every_archive_and_snapshot_succeeds(self):
+        for failure in (None, "resume", "replenish", "windows", "snapshot", "cleanup", "integrity"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+                events = []
+
+                def step(name, result=None):
+                    def run(*args, **kwargs):
+                        events.append(name)
+                        if failure == name:
+                            raise RuntimeError(name+" failed")
+                        return result
+                    return run
+
+                with patch.object(storage, "resume_pending_archives", side_effect=step("resume")), \
+                        patch.object(storage, "replenish_previous_packages", side_effect=step("replenish")), \
+                        patch.object(storage, "archive_windows", side_effect=step("windows", {"records": 2})), \
+                        patch.object(storage, "backup_snapshot", side_effect=step("snapshot", {"acknowledged": True})), \
+                        patch.object(storage, "cli", side_effect=step("cleanup", {"evicted": 2})), \
+                        patch.object(storage, "verify_prompt_audit_content_integrity", side_effect=step("integrity")):
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, failure+" failed"):
+                            storage.backup(config, directory)
+                    else:
+                        result = storage.backup(config, directory)
+                        self.assertEqual(result["cleanup"], {"evicted": 2})
+                expected = ["resume", "replenish", "windows", "snapshot", "cleanup", "integrity"]
+                if failure:
+                    expected = expected[:expected.index(failure)+1]
+                self.assertEqual(events, expected)
+
+    def test_window_archives_split_and_retain_encrypted_retry_state(self):
+        for upload_fails in (False, True):
+            with self.subTest(upload_fails=upload_fails), tempfile.TemporaryDirectory() as directory:
+                config = dict(storage.DEFAULTS, HOST_ROOT=directory, CONTAINER_ROOT=directory)
+                exported = []
+                verified = []
+
+                def start(arguments, **kwargs):
+                    process = Mock(returncode=0)
+                    process.poll.return_value = 0
+                    process.wait.return_value = 0
+                    if arguments[0] == "fixture-export":
+                        start = int(arguments[arguments.index("--created-from")+1])
+                        before = int(arguments[arguments.index("--created-before")+1])
+                        exported.append((start, before))
+                        archive_path = Path(arguments[arguments.index("--out")+1])
+                        archive_path.write_bytes(b"x"*((before-start)*16))
+                        archive = {"id": storage.uuid.uuid4().hex, "digest": storage.file_digest(archive_path),
+                                   "record_count": before-start, "bytes": archive_path.stat().st_size}
+                        kwargs["stdout"].write(json.dumps(archive).encode()+b"\n")
+                    else:
+                        self.assertEqual(arguments[0], "age")
+                        process.stdout = io.BytesIO(b"encrypted archive")
+                    return process
+
+                def upload(config, path, remote, remote_first=False):
+                    self.assertFalse((path.parent/"archive.tar.zst").exists())
+                    if upload_fails:
+                        raise RuntimeError("network unavailable")
+                    return {"name": path.name, "bytes": path.stat().st_size,
+                            "sha256": storage.file_digest(path), "remote_path": remote}
+
+                def verify(config, *arguments):
+                    self.assertEqual(arguments[0], "verify")
+                    verified.append(arguments)
+                    return {"verified": True}
+
+                with patch.object(storage, "WINDOW_ARCHIVE_BYTES", 32), \
+                        patch.object(storage, "VOLUME_BYTES", 16), \
+                        patch.object(storage.shutil, "disk_usage", return_value=Mock(free=10 << 30)), \
+                        patch.object(storage, "audit_command", side_effect=lambda config, *args: ["fixture-export", *args]), \
+                        patch.object(storage.subprocess, "Popen", side_effect=start), \
+                        patch.object(storage, "run", return_value=b"age1fixture"), \
+                        patch.object(storage, "cleanup_workers"), \
+                        patch.object(storage, "upload_verified", side_effect=upload), \
+                        patch.object(storage, "cli", side_effect=verify):
+                    if upload_fails:
+                        with self.assertRaisesRegex(RuntimeError, "network unavailable"):
+                            storage.archive_window(config, 100, 104)
+                    else:
+                        result = storage.archive_window(config, 100, 104)
+                        self.assertEqual(result["status"], "split")
+                        self.assertEqual(result["records"], 4)
+                if upload_fails:
+                    self.assertEqual(exported, [(100, 104), (100, 102)])
+                    pending = list(Path(directory).glob("export-*/resume.json"))
+                    self.assertEqual(len(pending), 1)
+                    resume = json.loads(pending[0].read_text())
+                    self.assertEqual(len(resume["volumes"]), 2)
+                    self.assertFalse((pending[0].parent/"archive.tar.zst").exists())
+                    self.assertTrue(all((pending[0].parent/entry["name"]).is_file() for entry in resume["volumes"]))
+                    self.assertEqual(verified, [])
+                else:
+                    self.assertEqual(exported, [(100, 104), (100, 102), (102, 104)])
+                    self.assertEqual(len(verified), 2)
+                    self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_pending_archive_older_than_the_catalog_page_is_still_verified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(storage.DEFAULTS, HOST_ROOT=directory)
+            work = Path(directory)/("export-"+"c"*32)
+            work.mkdir()
+            volume = work/"old.age"
+            volume.write_bytes(b"saved encrypted archive")
+            archive = {"id": "a"*32, "digest": "b"*64}
+            resume = {"archive": archive, "manifest_name": "old.volumes.json",
+                      "volumes": [{"name": volume.name, "bytes": volume.stat().st_size, "sha256": storage.file_digest(volume)}]}
+            storage.write_json(work/"resume.json", resume)
+            with patch.object(storage, "cli", side_effect=[[], {"verified": True}]) as command, \
+                    patch.object(storage, "upload_verified", return_value={}):
+                storage.resume_pending_archives(config)
+            self.assertEqual(command.call_args.args[1:6], ("verify", "--id", archive["id"], "--digest", archive["digest"]))
+            self.assertFalse(work.exists())
+
     def test_manifest_compaction_command_uses_the_locked_maintenance_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             config = dict(storage.DEFAULTS, HOST_ROOT=directory)
@@ -614,7 +793,8 @@ suffix
         self.assertIn('mapfile -t OLD < <("${BPC_DIRECT[@]}" "$BPC" ls', patched)
         self.assertIn('&& "${BPC_DIRECT[@]}" "$BPC" rm', patched)
         self.assertIn("exec 9>/opt/new-api/data/prompt-audit-maintenance/host-backup.lock", patched)
-        self.assertIn('flock -w "${PROMPT_AUDIT_BACKUP_LOCK_WAIT_SECONDS:-10800}" 9', patched)
+        self.assertIn('flock -w "${PROMPT_AUDIT_BACKUP_LOCK_WAIT_SECONDS:-21600}" 9', patched)
+        self.assertIn('backup --host-lock-fd 9 --stage "$STAGE"', patched)
         self.assertIn("CCS backup failed: prompt audit maintenance remained busy", patched)
         self.assertEqual(installer.patch_backup(patched), patched)
         with self.assertRaises(RuntimeError):
@@ -628,10 +808,10 @@ suffix
         self.assertEqual(installer.patch_compose(patched), patched)
 
     def test_cleanup_unit_is_hourly_and_bounded(self):
-        service = installer.unit("cleanup", 14400)
+        service = installer.unit("cleanup", 43200)
         timer = installer.timer("cleanup", 60)
         self.assertIn("ExecStart=/usr/local/bin/ccs-prompt-audit-storage.py cleanup", service)
-        self.assertIn("TimeoutStartSec=14400", service)
+        self.assertIn("TimeoutStartSec=43200", service)
         self.assertIn("Restart=on-failure", service)
         self.assertIn("StartLimitBurst=3", service)
         self.assertIn("OnUnitActiveSec=60min", timer)
@@ -652,30 +832,34 @@ suffix
 
     def test_installer_disables_legacy_retention_before_enabling_current_timers(self):
         replies = [Mock(returncode=0), Mock(returncode=0, stdout="/etc/systemd/system/ccs-prompt-audit-retention.timer\n"),
+                   Mock(returncode=0), Mock(returncode=0, stdout="/etc/systemd/system/ccs-prompt-audit-cleanup.timer\n"),
                    Mock(returncode=0), Mock(returncode=0)]
         with patch.object(installer.subprocess, "run", side_effect=replies) as command:
             installer.activate_systemd_timers()
         calls = [item.args[0] for item in command.call_args_list]
         self.assertEqual(calls[0], ["systemctl", "daemon-reload"])
         self.assertEqual(calls[2], ["systemctl", "disable", "--now", "ccs-prompt-audit-retention.timer"])
-        self.assertEqual(calls[3][0:2], ["systemctl", "enable"])
-        self.assertIn("ccs-prompt-audit-compact.timer", calls[3])
+        self.assertEqual(calls[4], ["systemctl", "disable", "--now", "ccs-prompt-audit-cleanup.timer"])
+        self.assertEqual(calls[5][0:2], ["systemctl", "enable"])
+        self.assertNotIn("ccs-prompt-audit-cleanup.timer", calls[5])
+        self.assertIn("ccs-prompt-audit-compact.timer", calls[5])
 
     def test_installer_skips_missing_legacy_retention_unit(self):
-        replies = [Mock(returncode=0), Mock(returncode=0, stdout=""), Mock(returncode=0)]
+        replies = [Mock(returncode=0), Mock(returncode=0, stdout=""),
+                   Mock(returncode=0, stdout=""), Mock(returncode=0)]
         with patch.object(installer.subprocess, "run", side_effect=replies) as command:
             installer.activate_systemd_timers()
         calls = [item.args[0] for item in command.call_args_list]
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertFalse(any("disable" in call for call in calls))
 
     def test_storage_jobs_have_hourly_timers_and_own_timeouts(self):
         commands = ("stats", "disk-check")
         self.assertTrue(all("OnUnitActiveSec=60min" in installer.timer(command, 60) for command in commands))
         self.assertTrue(all("TimeoutStartSec=900" in installer.unit(command, 900) for command in commands))
-        self.assertIn("TimeoutStartSec=14400", installer.unit("cleanup", 14400))
+        self.assertIn("TimeoutStartSec=43200", installer.unit("cleanup", 43200))
+        self.assertIn("TimeoutStartSec=43200", Path(installer.__file__).read_text())
         self.assertIn("fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)", Path(__file__).with_name("prompt-audit-storage.py").read_text())
-        self.assertIn("acquire_host_lock(host_lock, HOST_LOCK_WAIT_SECONDS)", Path(__file__).with_name("prompt-audit-storage.py").read_text())
 
 
 

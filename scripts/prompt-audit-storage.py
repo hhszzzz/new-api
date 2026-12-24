@@ -34,7 +34,7 @@ VOLUME_BYTES = 512 << 20
 MAINTENANCE_FREE_BYTES = 768 << 20
 DIAGNOSTIC_BYTES = 2048
 SPACE_CHECK_BYTES = 64 << 20
-HOST_LOCK_WAIT_SECONDS = 3 * 60 * 60
+HOST_LOCK_WAIT_SECONDS = 6 * 60 * 60
 WINDOW_SECONDS = 900
 WINDOW_ARCHIVE_BYTES = 512 << 20
 PROXY_ENVIRONMENT = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
@@ -449,11 +449,11 @@ def resume_pending_archives(config):
         resume = json.loads(resume_path.read_text())
         archive_id = (resume.get("archive") or {}).get("id", "")
         archived = known.get(archive_id)
-        if not archived:
-            raise RuntimeError(f"resumable archive {archive_id or work.name} is missing from the catalog; encrypted files retained")
-        if archived.get("digest") != (resume.get("archive") or {}).get("digest"):
+        # The list contains only the newest 400 archives. An older pending
+        # archive is still checked by the transactional verify command below.
+        if archived and archived.get("digest") != (resume.get("archive") or {}).get("digest"):
             raise RuntimeError(f"resumable archive {archive_id} no longer matches the catalog; encrypted files retained")
-        if archived.get("status") == "verified":
+        if archived and archived.get("status") == "verified":
             shutil.rmtree(work)
             continue
         try:
@@ -884,7 +884,7 @@ def acquire_host_lock(host_lock, wait_seconds):
             if time.monotonic() >= deadline:
                 raise
             if not waiting:
-                print("shared prompt-audit maintenance lock is busy; waiting", file=sys.stderr, flush=True)
+                print(f"prompt-audit {Path(host_lock.name).name} is busy; waiting", file=sys.stderr, flush=True)
                 waiting = True
             time.sleep(5)
 
@@ -896,11 +896,14 @@ def main():
     parser.add_argument("--defer-cleanup", action="store_true", help="retain local bodies while validating the initial recovery backup")
     parser.add_argument("--archive-only", action="store_true", help="upload a verified prompt audit archive without a full database dump")
     parser.add_argument("--window-seconds", type=int, default=WINDOW_SECONDS, help="creation window size for independently verified archives")
+    parser.add_argument("--host-lock-fd", type=int, help="backup lock descriptor inherited from the full-server backup")
     parser.add_argument("--role", choices=["cli", "pg-dump"])
     parser.add_argument("--worker-config")
     args, arguments = parser.parse_known_args()
     if args.archive_only and args.command != "backup":
         parser.error("--archive-only requires backup")
+    if args.host_lock_fd is not None and args.command != "backup":
+        parser.error("--host-lock-fd requires backup")
     if not 60 <= args.window_seconds <= 3600:
         parser.error("--window-seconds must be between 60 and 3600")
     config = configuration()
@@ -954,23 +957,25 @@ def main():
     # Backup and viewing imports share one heavy-task lock; disk alerts still run.
     lock_name = "disk-check.lock" if args.command == "disk-check" else "stats.lock" if args.command == "stats" else "body-maintenance.lock"
     with (root/lock_name).open("w") as lock, (root/"host-backup.lock").open("w") as host_lock:
+        wait_seconds = HOST_LOCK_WAIT_SECONDS if args.command in ("backup", "cleanup") else 300 if args.command == "stats" else 0
+        deadline = time.monotonic()+wait_seconds
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if args.command == "stats":
-                acquire_host_lock(host_lock, 300)
-            elif args.command == "cleanup":
-                acquire_host_lock(host_lock, HOST_LOCK_WAIT_SECONDS)
-            elif args.command == "compact-manifests":
-                fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if args.command == "import-jobs":
-                # The core backup holds this lock through its final upload;
-                # its inner archive command already holds the body lock.
-                fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Every task takes the host lock before its own lock. A cleanup
+            # waiting for a full backup must leave the body lock available to
+            # that backup's inner archive process.
+            if args.command != "disk-check":
+                if args.host_lock_fd is not None:
+                    inherited = os.fstat(args.host_lock_fd)
+                    expected = os.fstat(host_lock.fileno())
+                    if (inherited.st_dev, inherited.st_ino) != (expected.st_dev, expected.st_ino):
+                        raise RuntimeError("inherited backup lock does not match the maintenance lock")
+                    fcntl.flock(args.host_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    acquire_host_lock(host_lock, max(0, deadline-time.monotonic()))
+            acquire_host_lock(lock, max(0, deadline-time.monotonic()))
         except BlockingIOError:
-            if args.command == "backup":
-                raise RuntimeError("audit body maintenance is already running; backup postponed")
-            if args.command == "cleanup":
-                message = "prompt-audit cleanup could not acquire the maintenance locks after waiting"
+            if args.command in ("backup", "cleanup"):
+                message = f"prompt-audit {args.command} could not acquire the maintenance locks within {wait_seconds}s"
                 notify(config, "fail", message)
                 raise RuntimeError(message)
             return
@@ -999,7 +1004,9 @@ def main():
             elif args.command == "stats":
                 cli(config, "stats")
             elif args.command == "cleanup":
-                cli(config, "cleanup")
+                result = cli(config, "cleanup", "--batch", "500")
+                verify_prompt_audit_content_integrity(config)
+                print(json.dumps({"cleanup": result}), flush=True)
             elif args.command == "compact-manifests":
                 cli(config, "compact-manifests", "--batch", "500")
             else:
