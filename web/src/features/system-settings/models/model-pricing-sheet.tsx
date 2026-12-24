@@ -80,7 +80,14 @@ import {
 import { PricingCurrencySelector } from '@/features/model-pricing/pricing-currency-selector'
 import { ENDPOINT_TYPES } from '@/features/pricing/constants'
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
-import { combineBillingExpr } from '@/features/pricing/lib/billing-expr'
+import {
+  combineBillingExpr,
+  splitBillingExprAndRequestRules,
+} from '@/features/pricing/lib/billing-expr'
+import {
+  getModelMultiplier,
+  withoutModelMultiplier,
+} from '@/features/pricing/lib/billing-expression/model-multiplier'
 import { pluginExpressionsEqual } from '@/features/pricing/lib/plugin-pricing'
 import {
   createDefaultTaskVisualConfig,
@@ -93,6 +100,7 @@ import { cn } from '@/lib/utils'
 import { usePricingPreferencesStore } from '@/stores/pricing-preferences-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
+import { ModelMultiplierControl } from './model-multiplier-control'
 import {
   EMPTY_LANE_ENABLED,
   EMPTY_LANE_PRICES,
@@ -142,6 +150,42 @@ export type ModelPricingEditorPanelHandle = {
 }
 
 const DEFAULT_TOKEN_BILLING_EXPR = 'tier("base", p * 0 + c * 0)'
+
+function equalNumberMaps(
+  left: Record<string, number> = {},
+  right: Record<string, number> = {}
+): boolean {
+  const keys = Object.keys(left)
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && left[key] === right[key])
+  )
+}
+
+function normalizePluginPricingDraft(
+  expressions: Record<string, string> = {},
+  multipliers: Record<string, number> = {}
+) {
+  const normalizedExpressions = { ...expressions }
+  const normalizedMultipliers = { ...multipliers }
+  for (const [plugin, expression] of Object.entries(expressions)) {
+    const split = splitBillingExprAndRequestRules(expression)
+    const legacyMultiplier = getModelMultiplier(split.billingExpr)
+    if (legacyMultiplier === null) continue
+    const base = withoutModelMultiplier(split.billingExpr) ?? split.billingExpr
+    if (base === split.billingExpr) continue
+    normalizedExpressions[plugin] = combineBillingExpr(
+      base,
+      split.requestRuleExpr
+    )
+    normalizedMultipliers[plugin] =
+      (multipliers[plugin] ?? 1) * legacyMultiplier
+  }
+  return {
+    expressions: normalizedExpressions,
+    multipliers: normalizedMultipliers,
+  }
+}
 
 export const ModelPricingSheet = forwardRef<
   ModelPricingEditorPanelHandle,
@@ -229,6 +273,7 @@ export const ModelPricingEditorPanel = forwardRef<
     ...EMPTY_LANE_ENABLED,
   })
   const [billingExpr, setBillingExpr] = useState(DEFAULT_TOKEN_BILLING_EXPR)
+  const [modelMultiplier, setModelMultiplier] = useState(1)
   const [conversionReason, setConversionReason] = useState('')
   const [wasConverted, setWasConverted] = useState(false)
   const conversionGeneration = useRef(0)
@@ -241,6 +286,9 @@ export const ModelPricingEditorPanel = forwardRef<
   const [requestRuleExpr, setRequestRuleExpr] = useState('')
   const [pluginExpressions, setPluginExpressions] = useState<
     Record<string, string>
+  >({})
+  const [pluginMultipliers, setPluginMultipliers] = useState<
+    Record<string, number>
   >({})
   const [editorReloadToken, setEditorReloadToken] = useState(0)
   const [ordinaryPricingModel, setOrdinaryPricingModel] = useState<
@@ -264,9 +312,29 @@ export const ModelPricingEditorPanel = forwardRef<
   if (editData?.billingMode !== 'tiered_expr' && hasLegacyPricing) {
     initialPricingMode = hasValue(editData?.price) ? 'per-request' : 'per-token'
   }
-  const initialBillingExpr =
+  const rawInitialBillingExpr =
     editData?.billingExpr ||
     (initialPricingMode === 'tiered_expr' ? DEFAULT_TOKEN_BILLING_EXPR : '')
+  const initialBillingParts = splitBillingExprAndRequestRules(
+    rawInitialBillingExpr
+  )
+  const initialBillingExpr =
+    withoutModelMultiplier(initialBillingParts.billingExpr) ??
+    initialBillingParts.billingExpr
+  const legacyModelMultiplier =
+    getModelMultiplier(initialBillingParts.billingExpr) ?? 1
+  const initialModelMultiplier =
+    Number(editData?.modelMultiplier ?? 1) * legacyModelMultiplier
+  const initialRequestRuleExpr =
+    editData?.requestRuleExpr ?? initialBillingParts.requestRuleExpr
+  const initialPluginPricing = useMemo(
+    () =>
+      normalizePluginPricingDraft(
+        editData?.pluginBillingExpr,
+        editData?.pluginBillingMultiplier
+      ),
+    [editData?.pluginBillingExpr, editData?.pluginBillingMultiplier]
+  )
   const { models: pricingModels } = usePricingData()
 
   const form = useForm<ModelPricingFormValues>({
@@ -350,7 +418,13 @@ export const ModelPricingEditorPanel = forwardRef<
     conversionGeneration.current += 1
     // eslint-disable-next-line react/set-state-in-effect -- Hydrating a different model resets its draft and invalidates pending conversion responses together.
     setConversionReason('')
-    setPluginExpressions(editData?.pluginBillingExpr ?? {})
+    const pluginPricing = normalizePluginPricingDraft(
+      editData?.pluginBillingExpr,
+      editData?.pluginBillingMultiplier
+    )
+    setPluginExpressions(pluginPricing.expressions)
+    setPluginMultipliers(pluginPricing.multipliers)
+    setModelMultiplier(initialModelMultiplier)
     setOrdinaryPricingModel(null)
     setWasConverted(false)
     setConversionPreview(null)
@@ -370,7 +444,7 @@ export const ModelPricingEditorPanel = forwardRef<
       })
       setPricingMode(initialPricingMode)
       setBillingExpr(initialBillingExpr)
-      setRequestRuleExpr(editData.requestRuleExpr || '')
+      setRequestRuleExpr(initialRequestRuleExpr)
     } else {
       form.reset({
         name: '',
@@ -385,6 +459,7 @@ export const ModelPricingEditorPanel = forwardRef<
       })
       setPricingMode('tiered_expr')
       setBillingExpr(DEFAULT_TOKEN_BILLING_EXPR)
+      setModelMultiplier(1)
       setRequestRuleExpr('')
     }
 
@@ -393,7 +468,14 @@ export const ModelPricingEditorPanel = forwardRef<
     setLaneEnabled(nextLaneState.enabled)
     setEditorReloadToken((token) => token + 1)
     autoSwitchedForRef.current = null
-  }, [editData, form, initialPricingMode, initialBillingExpr])
+  }, [
+    editData,
+    form,
+    initialBillingExpr,
+    initialModelMultiplier,
+    initialPricingMode,
+    initialRequestRuleExpr,
+  ])
 
   useEffect(() => {
     if (!editData) return
@@ -413,19 +495,28 @@ export const ModelPricingEditorPanel = forwardRef<
       form.formState.isDirty ||
         pricingMode !== initialPricingMode ||
         billingExpr !== initialBillingExpr ||
-        requestRuleExpr !== (editData?.requestRuleExpr ?? '') ||
-        !pluginExpressionsEqual(pluginExpressions, editData?.pluginBillingExpr)
+        modelMultiplier !== initialModelMultiplier ||
+        requestRuleExpr !== initialRequestRuleExpr ||
+        !pluginExpressionsEqual(
+          pluginExpressions,
+          initialPluginPricing.expressions
+        ) ||
+        !equalNumberMaps(pluginMultipliers, initialPluginPricing.multipliers)
     )
   }, [
     onDirtyChange,
     form.formState.isDirty,
     pricingMode,
     billingExpr,
+    modelMultiplier,
     requestRuleExpr,
-    editData,
     initialPricingMode,
     initialBillingExpr,
+    initialModelMultiplier,
+    initialRequestRuleExpr,
+    initialPluginPricing,
     pluginExpressions,
+    pluginMultipliers,
   ])
 
   const setFormValue = (field: keyof ModelPricingFormValues, value: string) => {
@@ -570,7 +661,8 @@ export const ModelPricingEditorPanel = forwardRef<
       t,
       currency,
       effectivePreview?.cacheWriteMode,
-      effectivePreview?.billingDetails
+      effectivePreview?.billingDetails,
+      modelMultiplier
     )
   }, [
     resolvedBillingExpr,
@@ -579,6 +671,7 @@ export const ModelPricingEditorPanel = forwardRef<
     pricingMode,
     promptPrice,
     requestRuleExpr,
+    modelMultiplier,
     t,
     watchedValues,
     currency,
@@ -682,10 +775,18 @@ export const ModelPricingEditorPanel = forwardRef<
         name: values.name.trim(),
         ...(editData?.pluginBillingExpr ||
         pluginVariants?.length ||
-        Object.keys(pluginExpressions).length
+        Object.keys(pluginExpressions).length ||
+        Object.keys(pluginMultipliers).length
           ? { pluginBillingExpr: pluginExpressions }
           : {}),
+        ...(editData?.pluginBillingMultiplier ||
+        pluginVariants?.length ||
+        Object.keys(pluginExpressions).length ||
+        Object.keys(pluginMultipliers).length
+          ? { pluginBillingMultiplier: pluginMultipliers }
+          : {}),
         billingMode: pricingMode,
+        modelMultiplier,
         price: values.price || '',
         ratio: values.ratio || '',
         cacheRatio: values.cacheRatio || '',
@@ -708,6 +809,8 @@ export const ModelPricingEditorPanel = forwardRef<
       requestRuleExpr,
       resolvedBillingExpr,
       pluginExpressions,
+      pluginMultipliers,
+      modelMultiplier,
       editData,
       pluginVariants,
     ]
@@ -839,24 +942,34 @@ export const ModelPricingEditorPanel = forwardRef<
         key={`${editorReloadToken}:${watchedValues.name}`}
         billingExpr={resolvedBillingExpr}
         requestRuleExpr={requestRuleExpr}
+        modelMultiplier={modelMultiplier}
         usageSchema={taskUsageSchema}
         usageExamples={taskUsageExamples}
+        onModelMultiplierChange={setModelMultiplier}
         onBillingExprChange={setBillingExpr}
         onRequestRuleExprChange={setRequestRuleExpr}
       />
     ) : (
-      <TieredPricingEditor
-        currency={currency}
-        key={editorReloadToken}
-        modelName={watchedValues.name}
-        supportsImages={pricingModel?.supported_endpoint_types?.includes(
-          ENDPOINT_TYPES.IMAGE_GENERATION
-        )}
-        billingExpr={billingExpr}
-        requestRuleExpr={requestRuleExpr}
-        onBillingExprChange={setBillingExpr}
-        onRequestRuleExprChange={setRequestRuleExpr}
-      />
+      <div className='space-y-4'>
+        <ModelMultiplierControl
+          value={modelMultiplier}
+          onApply={setModelMultiplier}
+        />
+        <TieredPricingEditor
+          currency={currency}
+          key={editorReloadToken}
+          modelName={watchedValues.name}
+          supportsImages={pricingModel?.supported_endpoint_types?.includes(
+            ENDPOINT_TYPES.IMAGE_GENERATION
+          )}
+          billingExpr={billingExpr}
+          requestRuleExpr={requestRuleExpr}
+          modelMultiplier={modelMultiplier}
+          onModelMultiplierChange={setModelMultiplier}
+          onBillingExprChange={setBillingExpr}
+          onRequestRuleExprChange={setRequestRuleExpr}
+        />
+      </div>
     )
 
   const showActions = Boolean(onSave)
@@ -944,10 +1057,13 @@ export const ModelPricingEditorPanel = forwardRef<
                   variants={pluginVariants ?? []}
                   expressions={pluginExpressions}
                   onChange={setPluginExpressions}
+                  multipliers={pluginMultipliers}
+                  onMultiplierChange={setPluginMultipliers}
                   modelExpression={combineBillingExpr(
                     resolvedBillingExpr,
                     requestRuleExpr
                   )}
+                  modelMultiplier={modelMultiplier}
                   modelBillingMode={
                     pricingMode === 'tiered_expr' ? 'tiered_expr' : 'ratio'
                   }

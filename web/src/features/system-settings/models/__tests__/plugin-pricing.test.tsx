@@ -232,7 +232,10 @@ it('keeps long provider names accessible while allowing the tabs to wrap', () =>
       ]}
       expressions={{}}
       onChange={vi.fn()}
+      multipliers={{}}
+      onMultiplierChange={vi.fn()}
       modelExpression='1'
+      modelMultiplier={1}
       currency={USD_PRICING_CURRENCY}
     >
       <span>Default editor</span>
@@ -300,7 +303,10 @@ it('shows pending server validation for an expression the browser cannot check',
       ]}
       expressions={{}}
       onChange={vi.fn()}
+      multipliers={{}}
+      onMultiplierChange={vi.fn()}
       modelExpression='futureFunction()'
+      modelMultiplier={1}
       currency={USD_PRICING_CURRENCY}
     >
       <span>Default editor</span>
@@ -339,6 +345,70 @@ function renderEditor(
   )
   return { ref, dirty }
 }
+
+it('keeps the ordinary expression clean and saves its multiplier as a setting', async () => {
+  const expression = 'tier("base", p * 2 + c * 8)'
+  const { ref } = renderEditor(
+    {
+      name: 'ratio-model',
+      billingMode: 'tiered_expr',
+      billingExpr: expression,
+    },
+    []
+  )
+  const multiplier = screen.getByRole('spinbutton', {
+    name: 'Model multiplier',
+  })
+  expect(multiplier).toHaveValue(1)
+  fireEvent.change(multiplier, { target: { value: '2.5' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Set multiplier' }))
+
+  expect(await ref.current?.commitDraft()).toMatchObject({
+    billingExpr: expression,
+    modelMultiplier: 2.5,
+  })
+})
+
+it('gives a new provider override its own multiplier setting', async () => {
+  const expression = 'tier("base", u("seconds") * 0.4)'
+  const { ref } = renderEditor(
+    {
+      name: 'shared-task',
+      billingMode: 'tiered_expr',
+      billingExpr: expression,
+      modelMultiplier: 2,
+    },
+    [
+      {
+        plugin_key: 'alpha',
+        plugin_name: 'Alpha',
+        usage_schema: { seconds: { type: 'number', unit: 'second' } },
+        configured: '',
+        effective: expression,
+        compatible: true,
+      },
+    ]
+  )
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('tab', { name: 'Alpha' }))
+  await user.click(
+    screen.getByRole('switch', { name: 'Set separately for this provider' })
+  )
+
+  const multiplier = screen.getByRole('spinbutton', {
+    name: 'Provider multiplier',
+  })
+  await waitFor(() => expect(multiplier).toHaveValue(2))
+  fireEvent.change(multiplier, { target: { value: '3.5' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Set multiplier' }))
+
+  expect(await ref.current?.commitDraft()).toMatchObject({
+    modelMultiplier: 2,
+    billingExpr: expression,
+    pluginBillingExpr: { alpha: expression },
+    pluginBillingMultiplier: { alpha: 3.5 },
+  })
+})
 
 it('shows and removes a single provider override while retaining the per-call default', async () => {
   const expression = 'tier("base", u("seconds") * 0.4)'
@@ -426,7 +496,7 @@ it('opens task expression pricing when only provider metadata supplies a schema'
   expect(screen.getByRole('textbox', { name: 'seconds' })).toBeVisible()
 })
 
-it('shows and replaces the model multiplier for usage-priced task expressions', async () => {
+it('moves a legacy task multiplier into the independent setting', async () => {
   const expression = 'tier("base", u("seconds") * 0.4) * 2'
   const { ref } = renderEditor(
     {
@@ -463,7 +533,8 @@ it('shows and replaces the model multiplier for usage-priced task expressions', 
   })
 
   expect(await ref.current?.commitDraft()).toMatchObject({
-    billingExpr: '(tier("base", u("seconds") * 0.5)) * 3',
+    billingExpr: 'tier("base", u("seconds") * 0.5)',
+    modelMultiplier: 3,
   })
 })
 
@@ -690,7 +761,10 @@ it.each([
         ]}
         expressions={{}}
         onChange={vi.fn()}
+        multipliers={{}}
+        onMultiplierChange={vi.fn()}
         modelExpression={testCase.expression}
+        modelMultiplier={1}
         modelBillingMode='tiered_expr'
         currency={USD_PRICING_CURRENCY}
       >

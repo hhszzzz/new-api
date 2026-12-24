@@ -82,6 +82,7 @@ import {
   formatTaskUsageUnitPrice,
   getDynamicPriceEntries,
   getDynamicPriceUnitLabelKey,
+  getDisplayBillingExpression,
   getDynamicPricingSummary,
   getDynamicPricingTiers,
   getTaskUsageQuantityUnitLabelKey,
@@ -102,7 +103,6 @@ import {
   getTaskEnumFields,
   getTaskNumberFields,
 } from '../lib/task-expr'
-import { getTaskPricingDisplayTiers } from '../lib/task-matrix-display'
 import {
   hasSimpleTaskPricing,
   taskPriceLabel,
@@ -1025,6 +1025,7 @@ function ProviderGroupPricingSection(
 ) {
   const { t, i18n } = useTranslation()
   const showRechargePrice = props.showRechargePrice ?? false
+  const billingTime = useBillingTime(props.model.billing_expr)
 
   const availableGroups = useMemo(
     () => getAvailableGroups(props.model, props.usableGroup || {}),
@@ -1046,7 +1047,10 @@ function ProviderGroupPricingSection(
     const { billingExpr } = splitBillingExprAndRequestRules(
       props.model.billing_expr || ''
     )
-    if (getCurrentTimePricingTiers(billingExpr, new Date()) !== null) {
+    if (
+      billingTime !== undefined &&
+      getCurrentTimePricingTiers(billingExpr, new Date(billingTime)) !== null
+    ) {
       return true
     }
     if (props.model.billing_usage_schema) return false
@@ -1055,7 +1059,7 @@ function ProviderGroupPricingSection(
         !('unitPrices' in tier) &&
         (tier.imageCount || tier.billingUnit === 'request')
     )
-  }, [props.model])
+  }, [billingTime, props.model])
 
   const extraPriceTypes = useMemo(() => {
     const types: { label: string; type: PriceType }[] = []
@@ -1102,12 +1106,10 @@ function ProviderGroupPricingSection(
   )
 
   if (isDynamicPricingModel(props.model)) {
-    const dynamicTiers = props.model.billing_usage_schema
-      ? getTaskPricingDisplayTiers(
-          props.model.billing_expr,
-          props.model.billing_usage_schema
-        )
-      : getDynamicPricingTiers(props.model)
+    const dynamicTiers = getDynamicPricingTiers(props.model)
+    const displayExpression = getDisplayBillingExpression(
+      props.model.billing_expr || ''
+    )
     const hasRequestPrice = dynamicTiers.some(
       (tier) => !('unitPrices' in tier) && tier.billingUnit === 'request'
     )
@@ -1126,7 +1128,7 @@ function ProviderGroupPricingSection(
             <p className='text-muted-foreground mt-1 text-xs'>
               {t(
                 pricingDisplayFallbackKey(
-                  props.model.billing_expr || '',
+                  displayExpression,
                   props.model.billing_usage_schema
                 )
               )}
@@ -1136,7 +1138,7 @@ function ProviderGroupPricingSection(
                 {t('Raw expression')}
               </div>
               <code className='text-muted-foreground bg-background/80 block max-h-28 overflow-auto rounded-md border px-2 py-1.5 font-mono text-xs break-all'>
-                {props.model.billing_expr}
+                {displayExpression}
               </code>
             </div>
           </div>
@@ -1147,7 +1149,8 @@ function ProviderGroupPricingSection(
     const usageExampleRows = evaluateTaskUsageExamples(
       props.model.billing_expr,
       props.model.billing_usage_schema,
-      props.model.billing_usage_examples
+      props.model.billing_usage_examples,
+      props.model.billing_multiplier ?? 1
     )
     const priceFields = getDynamicPriceFields(dynamicTiers, {
       modelName: props.model.model_name,
@@ -1508,10 +1511,7 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
     baseModel.billing_mode === 'tiered_expr' &&
     Boolean(baseModel.billing_expr) &&
     (Boolean(baseModel.billing_usage_schema) || hasVaryingBilling(baseModel))
-  const taskTiers = getTaskPricingDisplayTiers(
-    baseModel.billing_expr,
-    baseModel.billing_usage_schema
-  )
+  const taskTiers = getDynamicPricingTiers(baseModel)
   const showBasePrices =
     !baseModel.billing_usage_schema ||
     simpleTaskPricing ||
@@ -1556,6 +1556,7 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
               <DynamicPricingBreakdown
                 modelName={baseModel.model_name}
                 billingExpr={baseModel.billing_expr}
+                modelMultiplier={baseModel.billing_multiplier}
                 usageSchema={baseModel.billing_usage_schema}
                 taskPriceOptions={{
                   showRechargePrice,

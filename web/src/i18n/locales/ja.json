@@ -7807,6 +7807,7 @@
     "Saved successfully": "保存しました",
     "Saved token (unchanged)": "保存済みトークン（変更なし）",
     "Model multiplier": "モデル倍率",
+    "Provider multiplier": "プロバイダー倍率",
     "Saving permission changes requires security verification": "権限の変更を保存するにはセキュリティ認証が必要です",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_group, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "保存すると、ルート全体がこのJSON配列で置き換えられます。フィールド：source_model、target_model、execution_group、all_groups、groups、channel_ids、inject_prompt、pool_name、enabled。",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_groups, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "保存すると、すべてのルートがこの JSON 配列で置き換えられます。フィールド: source_model、target_model、execution_groups、all_groups、groups、channel_ids、inject_prompt、pool_name、enabled。",

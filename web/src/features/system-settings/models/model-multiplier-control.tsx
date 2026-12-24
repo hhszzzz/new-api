@@ -25,6 +25,7 @@ import { Label } from '@/components/ui/label'
 
 export function ModelMultiplierControl(props: {
   value: number
+  label?: 'Model multiplier' | 'Provider multiplier'
   onApply: (value: number) => void
 }) {
   return <ModelMultiplierControlInput key={props.value} {...props} />
@@ -32,6 +33,7 @@ export function ModelMultiplierControl(props: {
 
 function ModelMultiplierControlInput(props: {
   value: number
+  label?: 'Model multiplier' | 'Provider multiplier'
   onApply: (value: number) => void
 }) {
   const { t } = useTranslation()
@@ -48,7 +50,7 @@ function ModelMultiplierControlInput(props: {
   return (
     <div className='bg-muted/30 flex flex-wrap items-end gap-3 rounded-lg border p-3'>
       <div className='grid min-w-0 gap-1.5'>
-        <Label htmlFor={inputId}>{t('Model multiplier')}</Label>
+        <Label htmlFor={inputId}>{t(props.label ?? 'Model multiplier')}</Label>
         <div className='flex items-center gap-2'>
           <Input
             id={inputId}

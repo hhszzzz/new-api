@@ -36,8 +36,9 @@ func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
 	})
 
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		"billing_setting.billing_mode": `{"tiered-test-model":"tiered_expr"}`,
-		"billing_setting.billing_expr": `{"tiered-test-model":"param(\"stream\") == true ? tier(\"stream\", p * 3) : tier(\"base\", p * 2)"}`,
+		"billing_setting.billing_mode":        `{"tiered-test-model":"tiered_expr"}`,
+		"billing_setting.billing_expr":        `{"tiered-test-model":"param(\"stream\") == true ? tier(\"stream\", p * 3) : tier(\"base\", p * 2)"}`,
+		billing_setting.ModelMultiplierOption: `{"tiered-test-model":2.5}`,
 	}))
 
 	recorder := httptest.NewRecorder()
@@ -64,11 +65,20 @@ func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
 		BillingRatios: map[string]float64{"n": 3},
 	})
 	require.NoError(t, err)
-	require.Equal(t, 1500, priceData.QuotaToPreConsume)
+	require.Equal(t, 3750, priceData.QuotaToPreConsume)
 	require.NotNil(t, info.TieredBillingSnapshot)
 	require.Equal(t, "stream", info.TieredBillingSnapshot.EstimatedTier)
 	require.Equal(t, billing_setting.BillingModeTieredExpr, info.TieredBillingSnapshot.BillingMode)
 	require.Equal(t, common.GetQuotaPerUnit(), info.TieredBillingSnapshot.QuotaPerUnit)
+	require.NotNil(t, info.TieredBillingSnapshot.ModelMultiplier)
+	assert.Equal(t, 2.5, *info.TieredBillingSnapshot.ModelMultiplier)
+	settled, err := billingexpr.ComputeTieredQuotaWithRequest(
+		info.TieredBillingSnapshot,
+		billingexpr.TokenParams{P: 1000, Len: 1000},
+		*info.BillingRequestInput,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 3750, settled.ActualQuotaAfterGroup)
 }
 
 func TestFixedPricePreConsumeAndRealtimeRejection(t *testing.T) {
@@ -79,9 +89,10 @@ func TestFixedPricePreConsumeAndRealtimeRejection(t *testing.T) {
 	}))
 	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		"billing_setting.billing_mode":    `{"fixed-test":"tiered_expr"}`,
-		"billing_setting.billing_expr":    `{"fixed-test":"len <= 32000 ? tier(\"short\", fixed(0.01)) : tier(\"long\", p * 2)"}`,
-		"group_ratio_setting.group_ratio": `{"default":1.5}`,
+		"billing_setting.billing_mode":        `{"fixed-test":"tiered_expr"}`,
+		"billing_setting.billing_expr":        `{"fixed-test":"len <= 32000 ? tier(\"short\", fixed(0.01)) : tier(\"long\", p * 2)"}`,
+		billing_setting.ModelMultiplierOption: `{"fixed-test":2}`,
+		"group_ratio_setting.group_ratio":     `{"default":1.5}`,
 	}))
 	for _, tc := range []struct {
 		name      string
@@ -103,11 +114,11 @@ func TestFixedPricePreConsumeAndRealtimeRejection(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, 7500, price.QuotaToPreConsume)
+			assert.Equal(t, 15000, price.QuotaToPreConsume)
 			require.NotNil(t, info.TieredBillingSnapshot)
 			assert.Equal(t, billingexpr.BillingUnitRequest, info.TieredBillingSnapshot.EstimatedBillingUnit)
 			require.NotNil(t, info.TieredBillingSnapshot.EstimatedFixedPrice)
-			assert.Equal(t, 0.01, *info.TieredBillingSnapshot.EstimatedFixedPrice)
+			assert.Equal(t, 0.02, *info.TieredBillingSnapshot.EstimatedFixedPrice)
 		})
 	}
 }

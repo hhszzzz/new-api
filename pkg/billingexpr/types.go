@@ -68,6 +68,7 @@ type BillingSnapshot struct {
 	ModelName                 string         `json:"model_name"`
 	ExprString                string         `json:"expr_string"`
 	ExprHash                  string         `json:"expr_hash"`
+	ModelMultiplier           *float64       `json:"model_multiplier,omitempty"`
 	GroupRatio                float64        `json:"group_ratio"`
 	EstimatedPromptTokens     int            `json:"estimated_prompt_tokens"`
 	EstimatedCompletionTokens int            `json:"estimated_completion_tokens"`

@@ -83,6 +83,11 @@ import {
   type TimeCondition,
   type TimeFunc,
 } from '@/features/pricing/lib/billing-expr'
+import {
+  getModelMultiplier,
+  withModelMultiplier,
+  withoutModelMultiplier,
+} from '@/features/pricing/lib/billing-expression/model-multiplier'
 import { compileBillingExpression } from '@/features/pricing/lib/billing-expression/parser'
 import {
   parseVisualBillingDocument,
@@ -783,12 +788,14 @@ type EstimatorProps = {
   currency: PricingCurrency
   effectiveExpr: string
   fullExpr: string
+  modelMultiplier: number
 }
 
 function CostEstimator({
   modelName,
   effectiveExpr,
   fullExpr,
+  modelMultiplier,
   currency,
 }: EstimatorProps) {
   const { t } = useTranslation()
@@ -997,7 +1004,10 @@ function CostEstimator({
           <div className='flex items-center gap-2'>
             <span className='font-medium'>
               {t('Estimated cost')}:{' '}
-              {formatPricingAmount(result.cost / 1_000_000, currency)}
+              {formatPricingAmount(
+                (result.cost * modelMultiplier) / 1_000_000,
+                currency
+              )}
               {result.billingUnit === 'request' && `/${t('request')}`}
             </span>
             {result.matchedTier && (
@@ -1179,6 +1189,8 @@ export type TieredPricingEditorProps = {
   supportsImages?: boolean
   billingExpr: string
   requestRuleExpr: string
+  modelMultiplier?: number
+  onModelMultiplierChange?: (next: number) => void
   onBillingExprChange: (next: string) => void
   onRequestRuleExprChange: (next: string) => void
 }
@@ -1197,6 +1209,8 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
   supportsImages,
   billingExpr: currentExpr,
   requestRuleExpr: currentRequestRuleExpr,
+  modelMultiplier = 1,
+  onModelMultiplierChange,
   onBillingExprChange,
   onRequestRuleExprChange,
 }: TieredPricingEditorProps) {
@@ -1265,14 +1279,20 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
 
   const handleRawChange = useCallback(
     (value: string) => {
-      setRawExpr(value)
       const split = splitBillingExprAndRequestRules(value)
-      setBaseExpr(split.billingExpr)
+      const legacyMultiplier = getModelMultiplier(split.billingExpr)
+      const cleanBillingExpr =
+        withoutModelMultiplier(split.billingExpr) ?? split.billingExpr
+      setRawExpr(combineBillingExpr(cleanBillingExpr, split.requestRuleExpr))
+      setBaseExpr(cleanBillingExpr)
       setRuleExpr(split.requestRuleExpr)
-      onBillingExprChange(split.billingExpr)
+      onBillingExprChange(cleanBillingExpr)
       onRequestRuleExprChange(split.requestRuleExpr)
+      if (legacyMultiplier !== null && legacyMultiplier !== 1) {
+        onModelMultiplierChange?.(legacyMultiplier)
+      }
     },
-    [onBillingExprChange, onRequestRuleExprChange]
+    [onBillingExprChange, onModelMultiplierChange, onRequestRuleExprChange]
   )
 
   const handleModeChange = useCallback(
@@ -1482,10 +1502,17 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
         modelName={modelName}
         effectiveExpr={effectiveExpr}
         fullExpr={
-          editorMode === 'raw'
+          withModelMultiplier(
+            editorMode === 'raw'
+              ? rawExpr
+              : combineBillingExpr(effectiveExpr, ruleExpr),
+            modelMultiplier
+          ) ??
+          (editorMode === 'raw'
             ? rawExpr
-            : combineBillingExpr(effectiveExpr, ruleExpr)
+            : combineBillingExpr(effectiveExpr, ruleExpr))
         }
+        modelMultiplier={modelMultiplier}
         currency={currency}
       />
     </div>

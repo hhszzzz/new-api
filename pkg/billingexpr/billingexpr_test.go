@@ -512,6 +512,67 @@ func TestComputeTieredQuota_Basic(t *testing.T) {
 	}
 }
 
+func TestComputeTieredQuotaAppliesFrozenMultiplierToEveryBillingUnit(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		expression     string
+		params         billingexpr.TokenParams
+		request        billingexpr.RequestInput
+		multiplier     float64
+		quotaPerUnit   float64
+		taskUsage      bool
+		wantQuota      int
+		wantFixedPrice *float64
+	}{
+		{
+			name:         "token prices",
+			expression:   `tier("base", p * 2)`,
+			params:       billingexpr.TokenParams{P: 1000, Len: 1000},
+			multiplier:   2,
+			quotaPerUnit: 1_000_000,
+			wantQuota:    4000,
+		},
+		{
+			name:           "fixed request price",
+			expression:     `tier("request", fixed(0.01))`,
+			multiplier:     2,
+			quotaPerUnit:   1_000_000,
+			wantQuota:      20000,
+			wantFixedPrice: common.GetPointer(0.02),
+		},
+		{
+			name:         "task usage price",
+			expression:   `tier("seconds", u("seconds") * 0.5)`,
+			request:      billingexpr.RequestInput{Usage: map[string]any{"seconds": float64(2)}},
+			multiplier:   3,
+			quotaPerUnit: 1000,
+			taskUsage:    true,
+			wantQuota:    3000,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := &billingexpr.BillingSnapshot{
+				BillingMode:      "tiered_expr",
+				ExprString:       tc.expression,
+				ExprHash:         billingexpr.ExprHashString(tc.expression),
+				ModelMultiplier:  common.GetPointer(tc.multiplier),
+				GroupRatio:       1,
+				QuotaPerUnit:     tc.quotaPerUnit,
+				TaskUsageBilling: tc.taskUsage,
+			}
+			result, err := billingexpr.ComputeTieredQuotaWithRequest(snapshot, tc.params, tc.request)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantQuota, result.ActualQuotaAfterGroup)
+			if tc.wantFixedPrice == nil {
+				assert.Nil(t, result.FixedPrice)
+			} else {
+				require.NotNil(t, result.FixedPrice)
+				assert.Equal(t, *tc.wantFixedPrice, *result.FixedPrice)
+			}
+		})
+	}
+}
+
 func TestComputeTieredQuota_SameTier(t *testing.T) {
 	snap := &billingexpr.BillingSnapshot{
 		BillingMode:               "tiered_expr",

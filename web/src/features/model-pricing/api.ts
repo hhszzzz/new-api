@@ -57,6 +57,7 @@ export type ModelPricingPluginVariant = {
   usage_examples?: BillingUsageExample[]
   configured: string
   effective: string
+  billing_multiplier?: number
   compatible: boolean
   // The plugin also relays the model: a model-level price prices its tasks
   // only per call or with u().
@@ -190,11 +191,15 @@ export function buildPricingChanges(
   for (const name of new Set([...previous.keys(), ...next.keys()])) {
     const oldValues = previous.get(name) ?? {}
     const newValues = next.get(name) ?? {}
-    const dirty = PRICING_KEYS.filter((key) =>
-      key === 'billing_setting.plugin_billing_expr'
-        ? !pluginExpressionsEqual(oldValues[key], newValues[key])
-        : oldValues[key] !== newValues[key]
-    )
+    const dirty = PRICING_KEYS.filter((key) => {
+      if (key === 'billing_setting.plugin_billing_expr') {
+        return !pluginExpressionsEqual(oldValues[key], newValues[key])
+      }
+      if (key === 'billing_setting.plugin_billing_multiplier') {
+        return !pluginMultipliersEqual(oldValues[key], newValues[key])
+      }
+      return oldValues[key] !== newValues[key]
+    })
     if (!dirty.length) continue
     const entry = entries.get(name)
     const pricing = { ...entry?.configured }
@@ -216,4 +221,15 @@ export function buildPricingChanges(
     })
   }
   return changes
+}
+
+function pluginMultipliersEqual(
+  left: Record<string, number> = {},
+  right: Record<string, number> = {}
+): boolean {
+  const keys = Object.keys(left)
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && left[key] === right[key])
+  )
 }

@@ -7807,6 +7807,7 @@
     "Saved successfully": "Saved successfully",
     "Saved token (unchanged)": "Saved token (unchanged)",
     "Model multiplier": "Model multiplier",
+    "Provider multiplier": "Provider multiplier",
     "Saving permission changes requires security verification": "Saving permission changes requires security verification",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_group, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_group, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_groups, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_groups, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.",

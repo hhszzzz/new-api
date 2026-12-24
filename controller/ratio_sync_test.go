@@ -24,8 +24,10 @@ func TestPricingSyncExpressionPriority(t *testing.T) {
 		wantFields []string
 	}{
 		{"equal expressions suppress stale ratios", map[string]any{"billing_mode": map[string]string{"m": "tiered_expr"}, "billing_expr": map[string]string{"m": expression}}, map[string]any{"billing_mode": map[string]string{"m": "tiered_expr"}, "billing_expr": map[string]string{"m": expression}, "model_ratio": map[string]float64{"m": 3}, "model_price": map[string]float64{"m": 2}}, nil},
+		{"missing and explicit one multipliers are equivalent", map[string]any{"billing_mode": map[string]string{"m": "tiered_expr"}, "billing_expr": map[string]string{"m": expression}}, map[string]any{"billing_mode": map[string]string{"m": "tiered_expr"}, "billing_expr": map[string]string{"m": expression}, "model_multiplier": map[string]float64{"m": 1}}, nil},
+		{"different model multiplier remains an expression price difference", map[string]any{"billing_mode": map[string]string{"m": "tiered_expr"}, "billing_expr": map[string]string{"m": expression}, "model_multiplier": map[string]float64{"m": 2.5}}, map[string]any{"billing_mode": map[string]string{"m": "tiered_expr"}, "billing_expr": map[string]string{"m": expression}, "model_multiplier": map[string]float64{"m": 3}}, []string{"model_multiplier"}},
 		{"local expression excludes legacy-only source", map[string]any{"billing_mode": map[string]string{"m": "tiered_expr"}, "billing_expr": map[string]string{"m": expression}}, map[string]any{"model_ratio": map[string]float64{"m": 3}, "completion_ratio": map[string]float64{"m": 2}}, nil},
-		{"expression imports without legacy conflicts", map[string]any{"model_ratio": map[string]float64{"m": 1}}, map[string]any{"billing_mode": map[string]string{"m": "tiered_expr"}, "billing_expr": map[string]string{"m": expression}, "model_ratio": map[string]float64{"m": 3}, "model_price": map[string]float64{"m": 2}}, []string{"billing_mode", "billing_expr"}},
+		{"expression imports without legacy conflicts", map[string]any{"model_ratio": map[string]float64{"m": 1}}, map[string]any{"billing_mode": map[string]string{"m": "tiered_expr"}, "billing_expr": map[string]string{"m": expression}, "model_ratio": map[string]float64{"m": 3}, "model_price": map[string]float64{"m": 2}}, []string{"billing_mode", "billing_expr", "model_multiplier"}},
 		{"inactive expression follows explicit ratio mode", map[string]any{"model_ratio": map[string]float64{"m": 1}}, map[string]any{"billing_mode": map[string]string{"m": "ratio"}, "billing_expr": map[string]string{"m": expression}, "model_ratio": map[string]float64{"m": 3}}, []string{"model_ratio"}},
 		{"empty active expression never imports a false free price", map[string]any{}, map[string]any{"billing_mode": map[string]string{"m": "tiered_expr"}, "billing_expr": map[string]string{"m": " "}, "model_ratio": map[string]float64{"m": 0}}, nil},
 	}
@@ -48,10 +50,10 @@ func TestRatioConfigExportsEffectiveExpressions(t *testing.T) {
 	before := config.GlobalConfig.ExportAllConfigs()
 	expose := ratio_setting.IsExposeRatioEnabled()
 	t.Cleanup(func() {
-		config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{"billing_mode": before["billing_setting.billing_mode"], "billing_expr": before["billing_setting.billing_expr"]})
+		config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{"billing_mode": before["billing_setting.billing_mode"], "billing_expr": before["billing_setting.billing_expr"], "model_multiplier": before["billing_setting.model_multiplier"]})
 		ratio_setting.SetExposeRatioEnabled(expose)
 	})
-	config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{"billing_mode": `{"sync-export":"tiered_expr"}`, "billing_expr": `{"sync-export":"tier(\"base\", p * 2)"}`})
+	config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{"billing_mode": `{"sync-export":"tiered_expr"}`, "billing_expr": `{"sync-export":"tier(\"base\", p * 2)"}`, "model_multiplier": `{"sync-export":2.5}`})
 	ratio_setting.SetExposeRatioEnabled(true)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -65,6 +67,7 @@ func TestRatioConfigExportsEffectiveExpressions(t *testing.T) {
 	require.True(t, response.Success)
 	assert.Equal(t, billing_setting.BillingModeTieredExpr, valueMap(response.Data["billing_mode"])["sync-export"])
 	assert.Equal(t, `tier("base", p * 2)`, valueMap(response.Data["billing_expr"])["sync-export"])
+	assert.Equal(t, float64(2.5), valueMap(response.Data[billing_setting.ModelMultiplierField])["sync-export"])
 }
 
 func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
@@ -96,7 +99,7 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 			data = []map[string]any{
 				{"model_name": "sync-already", "model_ratio": 5, "completion_ratio": 3},
 				{"model_name": "sync-expression", "model_ratio": 2, "model_price": 1},
-				{"model_name": "sync-array-expression", "billing_mode": "tiered_expr", "billing_expr": expression, "quota_type": 1, "model_price": 0},
+				{"model_name": "sync-array-expression", "billing_mode": "tiered_expr", "billing_expr": expression, "billing_multiplier": 2.5, "quota_type": 1, "model_price": 0},
 				{"model_name": "sync-unpriced"},
 				{"model_name": "sync-invalid-expression", "billing_mode": "tiered_expr", "billing_expr": "", "model_ratio": 0},
 				{"model_name": "sync-free", "model_ratio": 0, "completion_ratio": 0},
@@ -132,9 +135,9 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 	assert.NotContains(t, response.Data.Differences, "sync-already")
 	assert.NotContains(t, response.Data.Differences, "sync-unpriced")
 	assert.NotContains(t, response.Data.Differences, "sync-invalid-expression")
-	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression}, response.Data.Prices["sync-expression"].Upstreams["Expressions(1)"])
+	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression, "model_multiplier": float64(1)}, response.Data.Prices["sync-expression"].Upstreams["Expressions(1)"])
 	assert.NotContains(t, response.Data.Prices["sync-expression"].Upstreams, "Legacy(2)")
-	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression}, response.Data.Prices["sync-array-expression"].Upstreams["Legacy(2)"])
+	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression, "model_multiplier": float64(2.5)}, response.Data.Prices["sync-array-expression"].Upstreams["Legacy(2)"])
 	assert.Equal(t, float64(1), response.Data.Prices["sync-token"].Upstreams["Expressions(1)"]["model_ratio"], "unchanged base prices are included for a complete price preview")
 	assert.Equal(t, float64(4), response.Data.Prices["sync-token"].Upstreams["Expressions(1)"]["completion_ratio"])
 	assert.Equal(t, float64(0), response.Data.Prices["sync-token"].Upstreams["Expressions(1)"]["cache_ratio"])
@@ -143,7 +146,7 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 	body["include_unchanged"] = true
 	recorder = modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", body, &response)
 	require.True(t, response.Success, recorder.Body.String())
-	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression}, response.Data.Prices["sync-already"].Upstreams["Expressions(1)"])
+	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression, "model_multiplier": float64(1)}, response.Data.Prices["sync-already"].Upstreams["Expressions(1)"])
 	assert.NotContains(t, response.Data.Prices["sync-already"].Upstreams, "Legacy(2)")
 	assert.NotContains(t, response.Data.Prices, "sync-unpriced")
 	assert.NotContains(t, response.Data.Prices, "sync-invalid-expression")

@@ -50,6 +50,7 @@ export type BillingPluginVariant = {
   plugin_name: string
   icon?: string
   billing_expr: string
+  billing_multiplier?: number
   billing_mode?: 'ratio' | 'tiered_expr'
   billing_usage_schema: BillingUsageSchema
   billing_usage_examples?: BillingUsageExample[]
@@ -85,6 +86,7 @@ export type PricingModel = {
   billing_mode?: string
   /** Raw expression describing dynamic / tiered billing */
   billing_expr?: string
+  billing_multiplier?: number
   /** Task-plugin usage facts and their billing units. */
   billing_usage_schema?: BillingUsageSchema
   /** Display-only labeled usage vectors for pricing examples. */

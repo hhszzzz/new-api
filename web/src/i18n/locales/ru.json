@@ -7807,6 +7807,7 @@
     "Saved successfully": "Сохранено успешно",
     "Saved token (unchanged)": "Сохранённый токен (без изменений)",
     "Model multiplier": "Множитель модели",
+    "Provider multiplier": "Множитель провайдера",
     "Saving permission changes requires security verification": "Для сохранения изменений прав требуется проверка безопасности",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_group, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "Сохранение заменяет весь набор маршрутов этим массивом JSON. Поля: source_model, target_model, execution_group, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_groups, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "При сохранении весь набор маршрутов будет заменён этим JSON-массивом. Поля: source_model, target_model, execution_groups, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.",

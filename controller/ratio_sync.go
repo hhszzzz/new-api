@@ -73,6 +73,7 @@ var pricingSyncFields = []string{
 	"model_price",
 	billing_setting.BillingModeField,
 	billing_setting.BillingExprField,
+	billing_setting.ModelMultiplierField,
 }
 
 var numericPricingSyncFields = map[string]bool{
@@ -173,12 +174,26 @@ func effectivePricingSyncData(data map[string]any) map[string]any {
 				continue
 			}
 			expressions[name] = strings.TrimSpace(expression)
+			multipliers := valueMap(result[billing_setting.ModelMultiplierField])
+			multiplier := float64(1)
+			if configured, exists := multipliers[name]; exists {
+				parsed, ok := asFloat64(configured)
+				if !ok || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 {
+					for _, field := range pricingSyncFields {
+						delete(valueMap(result[field]), name)
+					}
+					continue
+				}
+				multiplier = parsed
+			}
+			multipliers[name] = multiplier
 			for field := range numericPricingSyncFields {
 				delete(valueMap(result[field]), name)
 			}
 			continue
 		}
 		delete(expressions, name)
+		delete(valueMap(result[billing_setting.ModelMultiplierField]), name)
 		modes[name] = billing_setting.BillingModeRatio
 		_, fixed := valueMap(result["model_price"])[name]
 		_, token := valueMap(result["model_ratio"])[name]
@@ -464,6 +479,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 				AudioCompletionRatio *float64 `json:"audio_completion_ratio"`
 				BillingMode          string   `json:"billing_mode"`
 				BillingExpr          string   `json:"billing_expr"`
+				BillingMultiplier    *float64 `json:"billing_multiplier"`
 			}
 			if err := common.Unmarshal(body.Data, &pricingItems); err != nil {
 				logger.LogWarn(c.Request.Context(), "unrecognized data format from "+chItem.Name+": "+err.Error())
@@ -481,6 +497,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 			modelPriceMap := make(map[string]float64)
 			billingModeMap := make(map[string]string)
 			billingExprMap := make(map[string]string)
+			billingMultiplierMap := make(map[string]float64)
 
 			for _, item := range pricingItems {
 				if item.ModelName == "" {
@@ -489,6 +506,9 @@ func FetchUpstreamRatios(c *gin.Context) {
 				if item.BillingMode == billing_setting.BillingModeTieredExpr {
 					billingModeMap[item.ModelName] = billing_setting.BillingModeTieredExpr
 					billingExprMap[item.ModelName] = item.BillingExpr
+					if item.BillingMultiplier != nil {
+						billingMultiplierMap[item.ModelName] = *item.BillingMultiplier
+					}
 					continue
 				}
 				if item.QuotaType == 1 {
@@ -565,6 +585,9 @@ func FetchUpstreamRatios(c *gin.Context) {
 			}
 			if len(billingExprMap) > 0 {
 				converted[billing_setting.BillingExprField] = valueMap(billingExprMap)
+			}
+			if len(billingMultiplierMap) > 0 {
+				converted[billing_setting.ModelMultiplierField] = valueMap(billingMultiplierMap)
 			}
 
 			ch <- upstreamResult{Name: uniqueName, Data: converted}

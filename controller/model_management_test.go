@@ -1566,22 +1566,29 @@ func TestSharedModelPluginPricingDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, base, before.Entries[0].PluginVariants[1].Effective)
 			change := model.ModelPricingChange{ModelName: name, ExpectedVersion: before.Entries[0].Version, Pricing: model.PricingValues{
 				"billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": base,
-				billing_setting.PluginBillingExprOption: map[string]any{"matrix-beta": variant},
+				billing_setting.ModelMultiplierOption:         float64(2),
+				billing_setting.PluginBillingExprOption:       map[string]any{"matrix-beta": variant},
+				billing_setting.PluginBillingMultiplierOption: map[string]any{"matrix-beta": float64(3)},
 			}}
 			require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{change}))
 			loaded, err := model.GetModelPricingSnapshot([]string{name})
 			require.NoError(t, err)
 			assert.Equal(t, change.Pricing, loaded.Entries[0].Configured)
+			assert.Equal(t, float64(2), loaded.Entries[0].Effective[billing_setting.ModelMultiplierOption])
 			require.Len(t, loaded.Entries[0].PluginVariants, 2)
 			assert.True(t, loaded.Entries[0].PluginVariants[0].Compatible)
 			assert.Equal(t, base, loaded.Entries[0].PluginVariants[0].Effective)
+			assert.Equal(t, float64(2), loaded.Entries[0].PluginVariants[0].Multiplier)
 			assert.True(t, loaded.Entries[0].PluginVariants[1].Compatible)
 			assert.Equal(t, variant, loaded.Entries[0].PluginVariants[1].Configured)
+			assert.Equal(t, float64(3), loaded.Entries[0].PluginVariants[1].Multiplier)
 			// Ordinary relay pricing and the existing plugin expressions are
 			// saved together without changing either plugin's billing contract.
 			ordinary := model.ModelPricingChange{ModelName: name, ExpectedVersion: loaded.Entries[0].Version, Pricing: model.PricingValues{
 				"billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": `tier("image", fixed(0.04)) * image_count`,
-				billing_setting.PluginBillingExprOption: map[string]any{"matrix-alpha": base, "matrix-beta": variant},
+				billing_setting.ModelMultiplierOption:         float64(2),
+				billing_setting.PluginBillingExprOption:       map[string]any{"matrix-alpha": base, "matrix-beta": variant},
+				billing_setting.PluginBillingMultiplierOption: map[string]any{"matrix-beta": float64(3)},
 			}}
 			require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{ordinary}))
 			separate, err := model.GetModelPricingSnapshot([]string{name})
@@ -1604,6 +1611,7 @@ func TestSharedModelPluginPricingDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, float64(0.75), unrelated.Entries[0].Configured["ModelPrice"])
 			assert.NotContains(t, billing_setting.GetPricingSyncData(map[string]any{}), "plugin_billing_expr")
+			assert.NotContains(t, billing_setting.GetPricingSyncData(map[string]any{}), "plugin_billing_multiplier")
 			assert.NotContains(t, billing_setting.GetPricingSyncData(map[string]any{})["billing_expr"], "matrix-beta::"+name)
 			// Restart/re-read is idempotent; a second save based on its version succeeds.
 			require.NoError(t, db.AutoMigrate(&model.Option{}))

@@ -33,11 +33,14 @@ export type ModelPricingSnapshotInput = {
   audioCompletionRatio: string
   billingMode: string
   billingExpr: string
+  modelMultiplier?: string
   pluginBillingExpr?: string
+  pluginBillingMultiplier?: string
 }
 
 export type ModelPricingSnapshot = {
   pluginBillingExpr?: Record<string, string>
+  pluginBillingMultiplier?: Record<string, number>
   name: string
   price?: string
   ratio?: string
@@ -49,6 +52,7 @@ export type ModelPricingSnapshot = {
   audioCompletionRatio?: string
   billingMode?: string
   billingExpr?: string
+  modelMultiplier?: string
   requestRuleExpr?: string
   hasConflict: boolean
 }
@@ -122,9 +126,13 @@ export const getPriceDetail = (
   t: (key: string) => string
 ) => {
   if (row.billingMode === 'tiered_expr') {
-    return row.requestRuleExpr
-      ? t('Includes request rules')
-      : t('Expression based')
+    const details = [
+      row.requestRuleExpr ? t('Includes request rules') : t('Expression based'),
+      row.modelMultiplier && Number(row.modelMultiplier) !== 1
+        ? `${t('Model multiplier')} × ${row.modelMultiplier}`
+        : undefined,
+    ].filter(Boolean)
+    return details.join(' · ')
   }
   if (row.billingMode === 'per-request') {
     return t('Fixed request price')
@@ -158,7 +166,9 @@ export const buildModelSnapshots = ({
   audioCompletionRatio,
   billingMode,
   billingExpr,
+  modelMultiplier,
   pluginBillingExpr = '{}',
+  pluginBillingMultiplier = '{}',
 }: ModelPricingSnapshotInput): ModelPricingSnapshot[] => {
   const priceMap = safeJsonParse<Record<string, number>>(modelPrice, {
     fallback: {},
@@ -200,12 +210,21 @@ export const buildModelSnapshots = ({
     fallback: {},
     context: 'billing expression',
   })
+  const modelMultiplierMap = safeJsonParse<Record<string, number>>(
+    modelMultiplier,
+    { fallback: {}, context: 'model multipliers' }
+  )
 
   const pluginExprMap = safeJsonParse<Record<string, string>>(
     pluginBillingExpr,
     { fallback: {}, context: 'plugin billing expressions' }
   )
+  const pluginMultiplierMap = safeJsonParse<Record<string, number>>(
+    pluginBillingMultiplier,
+    { fallback: {}, context: 'plugin billing multipliers' }
+  )
   const pluginExpressionsByModel = new Map<string, Record<string, string>>()
+  const pluginMultipliersByModel = new Map<string, Record<string, number>>()
   for (const [key, expression] of Object.entries(pluginExprMap)) {
     const parts = splitPluginBillingExprKey(key)
     if (!parts) continue
@@ -213,6 +232,15 @@ export const buildModelSnapshots = ({
     pluginExpressionsByModel.set(model, {
       ...pluginExpressionsByModel.get(model),
       [plugin]: expression,
+    })
+  }
+  for (const [key, multiplier] of Object.entries(pluginMultiplierMap)) {
+    const parts = splitPluginBillingExprKey(key)
+    if (!parts || !Number.isFinite(multiplier) || multiplier < 0) continue
+    const [plugin, model] = parts
+    pluginMultipliersByModel.set(model, {
+      ...pluginMultipliersByModel.get(model),
+      [plugin]: multiplier,
     })
   }
   const modelNames = new Set([
@@ -227,6 +255,8 @@ export const buildModelSnapshots = ({
     ...Object.keys(audioCompletionMap),
     ...Object.keys(billingModeMap),
     ...Object.keys(billingExprMap),
+    ...Object.keys(modelMultiplierMap),
+    ...pluginMultipliersByModel.keys(),
   ])
 
   return [...modelNames].map((name) => {
@@ -247,8 +277,10 @@ export const buildModelSnapshots = ({
       return {
         name,
         pluginBillingExpr: pluginExpressionsByModel.get(name),
+        pluginBillingMultiplier: pluginMultipliersByModel.get(name),
         billingMode: 'tiered_expr',
         billingExpr: pureExpr,
+        modelMultiplier: modelMultiplierMap[name]?.toString(),
         requestRuleExpr,
         price,
         ratio,
@@ -265,6 +297,8 @@ export const buildModelSnapshots = ({
     return {
       name,
       pluginBillingExpr: pluginExpressionsByModel.get(name),
+      pluginBillingMultiplier: pluginMultipliersByModel.get(name),
+      modelMultiplier: modelMultiplierMap[name]?.toString(),
       price,
       ratio,
       cacheRatio: cache,
@@ -300,10 +334,14 @@ export const getSnapshotSignature = (snapshot?: ModelPricingSnapshot) => {
     audioCompletionRatio: snapshot.audioCompletionRatio || '',
     billingMode: snapshot.billingMode || 'per-token',
     billingExpr: snapshot.billingExpr || '',
+    modelMultiplier: snapshot.modelMultiplier || '',
     requestRuleExpr: snapshot.requestRuleExpr || '',
     pluginBillingExpr: Object.entries(snapshot.pluginBillingExpr ?? {}).sort(
       ([a], [b]) => a.localeCompare(b)
     ),
+    pluginBillingMultiplier: Object.entries(
+      snapshot.pluginBillingMultiplier ?? {}
+    ).sort(([a], [b]) => a.localeCompare(b)),
   })
 }
 

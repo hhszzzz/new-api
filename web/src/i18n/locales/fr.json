@@ -7807,6 +7807,7 @@
     "Saved successfully": "Enregistré avec succès",
     "Saved token (unchanged)": "Jeton enregistré (inchangé)",
     "Model multiplier": "Multiplicateur du modèle",
+    "Provider multiplier": "Multiplicateur du fournisseur",
     "Saving permission changes requires security verification": "L’enregistrement des modifications d’autorisations nécessite une vérification de sécurité",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_group, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "L'enregistrement remplace l'ensemble des routages par ce tableau JSON. Champs : source_model, target_model, execution_group, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_groups, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "L’enregistrement remplace toutes les routes par ce tableau JSON. Champs : source_model, target_model, execution_groups, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.",

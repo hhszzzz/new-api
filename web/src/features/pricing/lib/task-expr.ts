@@ -25,6 +25,10 @@ import {
   parseTaskTiersFromExpr,
   splitBillingExprAndRequestRules,
 } from './billing-expr'
+import {
+  getModelMultiplier,
+  withoutModelMultiplier,
+} from './billing-expression/model-multiplier'
 import { evaluateBillingExpression } from './billing-expression/runtime'
 
 export const TASK_TOKEN_PRICE_SCALE = 1_000_000
@@ -289,17 +293,23 @@ export function evaluateTaskVisualConfig(
 export function evaluateTaskUsageExamples(
   expression: string | null | undefined,
   schema: BillingUsageSchema | null | undefined,
-  examples: BillingUsageExample[] | null | undefined
+  examples: BillingUsageExample[] | null | undefined,
+  modelMultiplier = 1
 ): { label: string; total: number }[] {
   if (!expression || !schema || !examples?.length) return []
   const { billingExpr } = splitBillingExprAndRequestRules(expression)
-  const config = tryParseTaskVisualConfig(billingExpr, schema)
+  const legacyMultiplier = getModelMultiplier(billingExpr) ?? 1
+  const baseExpression = withoutModelMultiplier(billingExpr) ?? billingExpr
+  const config = tryParseTaskVisualConfig(baseExpression, schema)
   if (!config) return []
   const rows: { label: string; total: number }[] = []
   for (const example of examples) {
     const result = evaluateTaskVisualConfig(config, example.facts, schema)
     if (!result) continue
-    rows.push({ label: example.label, total: result.total })
+    rows.push({
+      label: example.label,
+      total: result.total * modelMultiplier * legacyMultiplier,
+    })
   }
   return rows
 }

@@ -102,8 +102,9 @@ func TestPricingAliasCarriesPluginUsageSchemaAndTailExpr(t *testing.T) {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
 	})
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		"billing_setting.billing_mode": `{"pricing-usage-model":"tiered_expr","alias-own-expr":"tiered_expr"}`,
-		"billing_setting.billing_expr": `{"pricing-usage-model":"u(\"seconds\")","alias-own-expr":"u(\"seconds\") * 2"}`,
+		"billing_setting.billing_mode":        `{"pricing-usage-model":"tiered_expr","alias-own-expr":"tiered_expr"}`,
+		"billing_setting.billing_expr":        `{"pricing-usage-model":"u(\"seconds\")","alias-own-expr":"u(\"seconds\") * 2"}`,
+		billing_setting.ModelMultiplierOption: `{"pricing-usage-model":2.5}`,
 	}))
 	InvalidatePricingCache()
 
@@ -116,6 +117,10 @@ func TestPricingAliasCarriesPluginUsageSchemaAndTailExpr(t *testing.T) {
 	assert.Equal(t, `u("seconds")`, pricing["alias-model"].BillingExpr)
 	assert.Equal(t, "tiered_expr", pricing["pricing-usage-model"].BillingMode)
 	assert.Equal(t, `u("seconds")`, pricing["pricing-usage-model"].BillingExpr)
+	require.NotNil(t, pricing["alias-model"].BillingMultiplier)
+	assert.Equal(t, 2.5, *pricing["alias-model"].BillingMultiplier)
+	require.NotNil(t, pricing["pricing-usage-model"].BillingMultiplier)
+	assert.Equal(t, 2.5, *pricing["pricing-usage-model"].BillingMultiplier)
 
 	ownMapping := `{"alias-own-expr":"pricing-usage-model"}`
 	own := &Channel{
@@ -310,6 +315,60 @@ func TestPricingSharedPluginVariantsUseEachSchemaAndExpression(t *testing.T) {
 	encoded, err := common.Marshal(single)
 	require.NoError(t, err)
 	assert.Contains(t, string(encoded), "billing_plugin_variants")
+}
+
+func TestModelPricingMultiplierOptionIsVersioned(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	common.OptionMapRWMutex.Lock()
+	previousOptionMap := common.OptionMap
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptionMap
+		common.OptionMapRWMutex.Unlock()
+	})
+	require.NoError(t, DB.AutoMigrate(&Option{}))
+	var savedRows []Option
+	require.NoError(t, DB.Where(commonKeyCol+" IN ?", modelPricingOptionKeys).Find(&savedRows).Error)
+	savedConfig := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() {
+		require.NoError(t, DB.Where(commonKeyCol+" IN ?", modelPricingOptionKeys).Delete(&Option{}).Error)
+		if len(savedRows) > 0 {
+			require.NoError(t, DB.Create(&savedRows).Error)
+		}
+		require.NoError(t, config.GlobalConfig.LoadFromDB(savedConfig))
+		RefreshPricing()
+	})
+
+	snapshot, err := GetModelPricingSnapshot([]string{"multiplier-model"})
+	require.NoError(t, err)
+	require.Len(t, snapshot.Entries, 1)
+	entry := snapshot.Entries[0]
+	require.NoError(t, UpdateModelPricing([]ModelPricingChange{{
+		ModelName:       "multiplier-model",
+		ExpectedVersion: entry.Version,
+		Pricing: PricingValues{
+			"billing_setting.billing_mode":        "tiered_expr",
+			"billing_setting.billing_expr":        `tier("base", p * 2)`,
+			billing_setting.ModelMultiplierOption: 2.5,
+		},
+	}}))
+
+	updated, err := GetModelPricingSnapshot([]string{"multiplier-model"})
+	require.NoError(t, err)
+	updatedEntry := updated.Entries[0]
+	assert.NotEqual(t, entry.Version, updatedEntry.Version)
+	assert.Equal(t, float64(2.5), updatedEntry.Effective[billing_setting.ModelMultiplierOption])
+	assert.Equal(t, float64(2.5), updatedEntry.Configured[billing_setting.ModelMultiplierOption])
+	assert.Equal(t, "{}", updated.Options[billing_setting.PluginBillingMultiplierOption])
+	assert.ErrorIs(t, UpdateModelPricing([]ModelPricingChange{{
+		ModelName:       entry.ModelName,
+		ExpectedVersion: entry.Version,
+		Pricing:         entry.Configured,
+	}}), ErrModelPricingConflict)
 }
 
 // A model-level price that is only a chat price leaves plugin tasks unpriced:

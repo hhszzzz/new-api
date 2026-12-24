@@ -39,6 +39,13 @@ func PrepareImageBillingForRequest(c *gin.Context, info *relaycommon.RelayInfo, 
 		if runErr != nil {
 			return types.NewErrorWithStatusCode(runErr, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
+		if snap.ModelMultiplier != nil {
+			cost *= *snap.ModelMultiplier
+			if trace.FixedPrice != nil {
+				fixedPrice := *trace.FixedPrice * *snap.ModelMultiplier
+				trace.FixedPrice = &fixedPrice
+			}
+		}
 		beforeGroup := cost / 1_000_000 * snap.QuotaPerUnit
 		if trace.BillingUnit != billingexpr.BillingUnitRequest && snap.PreConsumeMultiplier != 0 {
 			beforeGroup *= snap.PreConsumeMultiplier

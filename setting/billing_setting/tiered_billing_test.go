@@ -128,3 +128,40 @@ func TestSmokeTestExprRejectsTaskUsageWithoutSchema(t *testing.T) {
 
 	require.NoError(t, SmokeTestExpr(`tier("base", p * 2 + c * 8)`))
 }
+
+func TestResolveTaskBillingConfigSelectsTheMatchingIndependentMultiplier(t *testing.T) {
+	previous := billingSetting
+	t.Cleanup(func() {
+		billingSetting = previous
+		billingSetting.PublishConfig()
+	})
+	billingSetting = BillingSetting{
+		BillingMode: map[string]string{"mapped-model": BillingModeTieredExpr},
+		BillingExpr: map[string]string{"mapped-model": `tier("model", u("seconds") * 2)`},
+		ModelMultiplier: map[string]float64{
+			"mapped-model": 4,
+			"plugin-model": 2,
+		},
+		PluginBillingExpr: map[string]string{
+			PluginBillingExprKey("alpha", "plugin-model"): `tier("provider", u("seconds") * 3)`,
+		},
+		PluginBillingMultiplier: map[string]float64{
+			PluginBillingExprKey("alpha", "plugin-model"): 0,
+		},
+	}
+	billingSetting.PublishConfig()
+
+	expression, multiplier, overridden, pricingModel, ok := ResolveTaskBillingConfig("alpha", "plugin-model", "mapped-model")
+	require.True(t, ok)
+	assert.Equal(t, `tier("provider", u("seconds") * 3)`, expression)
+	assert.Zero(t, multiplier, "an explicit zero multiplier must stay free")
+	assert.True(t, overridden)
+	assert.Equal(t, "plugin-model", pricingModel)
+
+	expression, multiplier, overridden, pricingModel, ok = ResolveTaskBillingConfig("alpha", "alias-model", "mapped-model")
+	require.True(t, ok)
+	assert.Equal(t, `tier("model", u("seconds") * 2)`, expression)
+	assert.Equal(t, float64(4), multiplier)
+	assert.False(t, overridden)
+	assert.Equal(t, "mapped-model", pricingModel)
+}

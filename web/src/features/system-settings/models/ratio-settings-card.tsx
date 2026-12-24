@@ -128,7 +128,9 @@ const createModelSchema = (t: Translate) =>
     ExposeRatioEnabled: z.boolean(),
     BillingMode: createJsonStringField(t),
     BillingExpr: createJsonStringField(t),
+    ModelMultiplier: createJsonStringField(t),
     PluginBillingExpr: createJsonStringField(t),
+    PluginBillingMultiplier: createJsonStringField(t),
   })
 
 const createGroupSchema = (t: Translate) =>
@@ -178,7 +180,11 @@ function normalizeModelDefaults(defaults: ModelFormValues) {
     ExposeRatioEnabled: defaults.ExposeRatioEnabled,
     BillingMode: normalizeJsonString(defaults.BillingMode),
     BillingExpr: normalizeJsonString(defaults.BillingExpr),
+    ModelMultiplier: normalizeJsonString(defaults.ModelMultiplier),
     PluginBillingExpr: normalizeJsonString(defaults.PluginBillingExpr),
+    PluginBillingMultiplier: normalizeJsonString(
+      defaults.PluginBillingMultiplier
+    ),
   }
 }
 
@@ -211,8 +217,14 @@ export function RatioSettingsCard({
               pricingBaseline.options['billing_setting.billing_mode'],
             BillingExpr:
               pricingBaseline.options['billing_setting.billing_expr'],
+            ModelMultiplier:
+              pricingBaseline.options['billing_setting.model_multiplier'],
             PluginBillingExpr:
               pricingBaseline.options['billing_setting.plugin_billing_expr'],
+            PluginBillingMultiplier:
+              pricingBaseline.options[
+                'billing_setting.plugin_billing_multiplier'
+              ],
           }
         : initialModelDefaults,
     [initialModelDefaults, pricingBaseline]
@@ -275,7 +287,11 @@ export function RatioSettingsCard({
       ),
       BillingMode: formatJsonForTextarea(modelDefaults.BillingMode),
       BillingExpr: formatJsonForTextarea(modelDefaults.BillingExpr),
+      ModelMultiplier: formatJsonForTextarea(modelDefaults.ModelMultiplier),
       PluginBillingExpr: formatJsonForTextarea(modelDefaults.PluginBillingExpr),
+      PluginBillingMultiplier: formatJsonForTextarea(
+        modelDefaults.PluginBillingMultiplier
+      ),
     },
   })
 
@@ -310,7 +326,11 @@ export function RatioSettingsCard({
       ExposeRatioEnabled: modelDefaults.ExposeRatioEnabled,
       BillingMode: normalizeJsonString(modelDefaults.BillingMode),
       BillingExpr: normalizeJsonString(modelDefaults.BillingExpr),
+      ModelMultiplier: normalizeJsonString(modelDefaults.ModelMultiplier),
       PluginBillingExpr: normalizeJsonString(modelDefaults.PluginBillingExpr),
+      PluginBillingMultiplier: normalizeJsonString(
+        modelDefaults.PluginBillingMultiplier
+      ),
     }
     setSavedModelValues(modelNormalizedDefaults.current)
 
@@ -328,7 +348,11 @@ export function RatioSettingsCard({
       ),
       BillingMode: formatJsonForTextarea(modelDefaults.BillingMode),
       BillingExpr: formatJsonForTextarea(modelDefaults.BillingExpr),
+      ModelMultiplier: formatJsonForTextarea(modelDefaults.ModelMultiplier),
       PluginBillingExpr: formatJsonForTextarea(modelDefaults.PluginBillingExpr),
+      PluginBillingMultiplier: formatJsonForTextarea(
+        modelDefaults.PluginBillingMultiplier
+      ),
     })
   }, [modelDefaults, modelForm])
 
@@ -373,7 +397,11 @@ export function RatioSettingsCard({
         ExposeRatioEnabled: values.ExposeRatioEnabled,
         BillingMode: normalizeJsonString(values.BillingMode),
         BillingExpr: normalizeJsonString(values.BillingExpr),
+        ModelMultiplier: normalizeJsonString(values.ModelMultiplier),
         PluginBillingExpr: normalizeJsonString(values.PluginBillingExpr),
+        PluginBillingMultiplier: normalizeJsonString(
+          values.PluginBillingMultiplier
+        ),
       }
 
       if (!pricingBaseline) return

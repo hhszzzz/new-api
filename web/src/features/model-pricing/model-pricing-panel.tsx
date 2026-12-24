@@ -74,6 +74,8 @@ export function ModelPricingPanel(props: {
       values['billing_setting.billing_mode'] = 'tiered_expr'
       values['billing_setting.billing_expr'] =
         entry.effective['billing_setting.billing_expr']
+      values['billing_setting.model_multiplier'] =
+        entry.effective['billing_setting.model_multiplier']
     }
     return pricingRow(entry.model_name, values)
   }, [entry])

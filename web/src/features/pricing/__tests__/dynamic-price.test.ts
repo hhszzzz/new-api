@@ -117,6 +117,39 @@ test.each([
 )
 
 describe('expression price summaries', () => {
+  test('applies the separate multiplier and hides the legacy expression wrapper', () => {
+    const expression = 'tier("base", p * 2 + c * 8) * 2.5'
+    const summary = getDynamicPricingSummary(
+      pricingModel({
+        billing_mode: 'tiered_expr',
+        billing_expr: expression,
+      }),
+      { tokenUnit: 'M' }
+    )
+
+    expect(summary?.isSpecialExpression).toBe(false)
+    expect(summary?.rawExpression).toBe('tier("base", p * 2 + c * 8)')
+    expect(summary?.entries.map(({ field, value }) => [field, value])).toEqual([
+      ['inputPrice', 5],
+      ['outputPrice', 20],
+    ])
+
+    const independentlyConfigured = getDynamicPricingSummary(
+      pricingModel({
+        billing_mode: 'tiered_expr',
+        billing_expr: 'tier("base", p * 2 + c * 8)',
+        billing_multiplier: 3,
+      }),
+      { tokenUnit: 'M' }
+    )
+    expect(
+      independentlyConfigured?.entries.map(({ field, value }) => [field, value])
+    ).toEqual([
+      ['inputPrice', 6],
+      ['outputPrice', 24],
+    ])
+  })
+
   test('keeps request prices unchanged by token units and separates mixed billing units', () => {
     const model = pricingModel({
       billing_mode: 'tiered_expr',
@@ -237,7 +270,6 @@ describe('expression price summaries', () => {
   })
   test.each([
     'tier("custom", max(p * 2 + c * 8, 100))',
-    'tier("base", p * 2 + c * 8) * 3',
     'param("premium") ? tier("pro", p * 4 + c * 16) : tier("base", p * 2 + c * 8)',
     'tier("overflow", p * 1e999 + c * 8)',
   ])('does not invent structured prices from %s', (expression) => {
@@ -575,7 +607,7 @@ describe('task dynamic pricing', () => {
       billing_expr:
         'len < 1000 ? tier("short", fixed(0.01)) : tier("long", p * 4 + c * 20)',
     })
-    const unexpandable = pricingModel({
+    const modelMultiplier = pricingModel({
       billing_mode: 'tiered_expr',
       billing_expr: 'tier("base", p * 4 + c * 20) * 3',
     })
@@ -587,7 +619,7 @@ describe('task dynamic pricing', () => {
     assert.equal(getBillingModeLabelKey(sizeTiered), 'Dynamic Pricing')
     assert.equal(getBillingModeLabelKey(requestRules), 'Dynamic Pricing')
     assert.equal(getBillingModeLabelKey(mixed), 'Dynamic Pricing')
-    assert.equal(getBillingModeLabelKey(unexpandable), 'Dynamic Pricing')
+    assert.equal(getBillingModeLabelKey(modelMultiplier), 'Token-based')
   })
 
   test('marks task usage field labels as schema-owned so they are not translated', () => {

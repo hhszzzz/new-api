@@ -27,6 +27,7 @@ import type {
 } from '../types'
 import {
   BILLING_PRICING_VARS,
+  combineBillingExpr,
   getCurrentTimePricingTiers,
   parseTiersFromExpr,
   splitBillingExprAndRequestRules,
@@ -35,6 +36,10 @@ import {
   type ParsedTaskTier,
   type ParsedTier,
 } from './billing-expr'
+import {
+  getModelMultiplier,
+  withoutModelMultiplier,
+} from './billing-expression/model-multiplier'
 import { compileBillingExpression } from './billing-expression/parser'
 import {
   getCachePriceLabels,
@@ -319,13 +324,78 @@ export function getDynamicPricingTiers(
     )
   }
   if (!isDynamicPricingModel(model)) return []
-  const { billingExpr } = splitBillingExprAndRequestRules(
-    model.billing_expr || ''
+  return getPricingTiersFromExpression(
+    model.billing_expr || '',
+    model.billing_usage_schema,
+    model.billing_multiplier ?? 1
   )
-  if (isTaskUsagePricingModel(model)) {
-    return getTaskPricingDisplayTiers(billingExpr, model.billing_usage_schema)
+}
+
+export function getPricingTiersFromExpression(
+  expression: string,
+  usageSchema?: BillingUsageSchema,
+  modelMultiplier = 1
+): DynamicPricingTier[] {
+  const parts = getBillingExpressionParts(expression, modelMultiplier)
+  const tiers = usageSchema
+    ? getTaskPricingDisplayTiers(parts.billingExpr, usageSchema)
+    : parseTiersFromExpr(parts.billingExpr)
+  return tiers.map((tier) => scaleDynamicPricingTier(tier, parts.multiplier))
+}
+
+export function getDisplayBillingExpression(expression: string): string {
+  return getBillingExpressionParts(expression, 1).fullExpression
+}
+
+function getBillingExpressionParts(
+  expression: string,
+  modelMultiplier: number
+) {
+  const { billingExpr, requestRuleExpr } =
+    splitBillingExprAndRequestRules(expression)
+  const legacyMultiplier = getModelMultiplier(billingExpr) ?? 1
+  const displayExpr = withoutModelMultiplier(billingExpr) ?? billingExpr
+  return {
+    billingExpr: displayExpr,
+    fullExpression: combineBillingExpr(displayExpr, requestRuleExpr),
+    multiplier: modelMultiplier * legacyMultiplier,
   }
-  return parseTiersFromExpr(billingExpr)
+}
+
+function getModelBillingExpression(model: PricingModel) {
+  return getBillingExpressionParts(
+    model.billing_expr || '',
+    model.billing_multiplier ?? 1
+  )
+}
+
+function scaleDynamicPricingTier(
+  tier: DynamicPricingTier,
+  multiplier: number
+): DynamicPricingTier {
+  if (multiplier === 1) return tier
+  if (isTaskPricingTier(tier)) {
+    return {
+      ...tier,
+      constant: tier.constant * multiplier,
+      unitPrices: Object.fromEntries(
+        Object.entries(tier.unitPrices).map(([field, value]) => [
+          field,
+          value * multiplier,
+        ])
+      ),
+    }
+  }
+  const scaled: ParsedTier = { ...tier }
+  if (typeof scaled.fixedPrice === 'number') {
+    scaled.fixedPrice *= multiplier
+  }
+  for (const variable of BILLING_PRICING_VARS) {
+    if (!variable.field) continue
+    const value = scaled[variable.field]
+    if (typeof value === 'number') scaled[variable.field] = value * multiplier
+  }
+  return scaled
 }
 
 export function hasDynamicRequestRules(model: PricingModel): boolean {
@@ -557,12 +627,15 @@ export function getDynamicPricingSummary(
 
   const tiers = getDynamicPricingTiers(model)
   const isTaskUsage = isTaskUsagePricingModel(model)
-  const baseExpression = splitBillingExprAndRequestRules(
-    model.billing_expr || ''
-  ).billingExpr
+  const expression = getModelBillingExpression(model)
+  const baseExpression = expression.billingExpr
   const timeTiers = isTaskUsage
     ? null
-    : getCurrentTimePricingTiers(baseExpression, options.now ?? new Date())
+    : (getCurrentTimePricingTiers(
+        baseExpression,
+        options.now ?? new Date()
+      )?.map((item) => scaleDynamicPricingTier(item, expression.multiplier)) ??
+      null)
   const summaryTiers = timeTiers ?? tiers
   const tier = isTaskUsage
     ? (summaryTiers.at(-1) ?? null)
@@ -625,7 +698,7 @@ export function getDynamicPricingSummary(
       }
     })
   }
-  const rawExpression = model.billing_expr || ''
+  const rawExpression = expression.fullExpression
 
   return {
     tiers,
@@ -678,18 +751,17 @@ export function getCardExamplePrice(
   const firstExample = model.billing_usage_examples?.[0]
   if (!schema || !firstExample) return null
 
-  const { billingExpr } = splitBillingExprAndRequestRules(
-    model.billing_expr || ''
-  )
-  const config = tryParseTaskVisualConfig(billingExpr, schema)
+  const expression = getModelBillingExpression(model)
+  const config = tryParseTaskVisualConfig(expression.billingExpr, schema)
   if (!config) return null
 
   const result = evaluateTaskVisualConfig(config, firstExample.facts, schema)
   if (!result) return null
+  const total = result.total * expression.multiplier
 
   return {
     label: firstExample.label,
-    total: result.total,
-    formatted: formatTaskUsageUnitPrice(result.total, options),
+    total,
+    formatted: formatTaskUsageUnitPrice(total, options),
   }
 }

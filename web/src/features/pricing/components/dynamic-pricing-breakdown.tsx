@@ -34,7 +34,6 @@ import {
   MATCH_LT,
   MATCH_RANGE,
   SOURCE_TIME,
-  parseTiersFromExpr,
   requestRuleGroupsFromTrace,
   splitBillingExprAndRequestRules,
   tryParseRequestRuleExpr,
@@ -55,10 +54,11 @@ import {
 } from '../lib/cache-pricing'
 import {
   formatTaskUsageUnitPrice,
+  getDisplayBillingExpression,
+  getPricingTiersFromExpression,
   type DynamicPriceLabelKind,
   type DynamicPriceOptions,
 } from '../lib/dynamic-price'
-import { getTaskPricingDisplayTiers } from '../lib/task-matrix-display'
 import {
   taskPriceLabel,
   taskUsageUnitLabel,
@@ -70,6 +70,7 @@ import type { BillingUsageSchema, BillingUsageUnit } from '../types'
 type DynamicPricingBreakdownProps = {
   modelName?: string
   billingExpr: string | null | undefined
+  modelMultiplier?: number
   /**
    * Label of the tier that fired for the current request. When provided,
    * the corresponding row is highlighted and tagged as "Matched". Used by
@@ -291,6 +292,7 @@ function getTierKey(tier: BreakdownTier): string {
 export function DynamicPricingBreakdown({
   modelName,
   billingExpr,
+  modelMultiplier = 1,
   matchedTierLabel,
   matchedBillingUnit,
   matchedFixedPrice,
@@ -303,6 +305,7 @@ export function DynamicPricingBreakdown({
 }: DynamicPricingBreakdownProps) {
   const { t, i18n } = useTranslation()
   const expr = billingExpr || ''
+  const displayExpr = getDisplayBillingExpression(expr)
   const currency = useSystemConfigStore((s) => s.config.currency)
 
   const { symbol, rate } = useMemo(() => {
@@ -320,9 +323,11 @@ export function DynamicPricingBreakdown({
 
   const { tiers, ruleGroups } = useMemo(() => {
     const split = splitBillingExprAndRequestRules(expr)
-    const parsedTiers = usageSchema
-      ? getTaskPricingDisplayTiers(split.billingExpr, usageSchema)
-      : parseTiersFromExpr(split.billingExpr)
+    const parsedTiers = getPricingTiersFromExpression(
+      expr,
+      usageSchema,
+      modelMultiplier
+    )
     let parsedRules =
       requestRules != null
         ? requestRuleGroupsFromTrace(requestRules)
@@ -343,7 +348,7 @@ export function DynamicPricingBreakdown({
       tiers: parsedTiers,
       ruleGroups: parsedRules || [],
     }
-  }, [expr, usageSchema, requestRules])
+  }, [expr, modelMultiplier, usageSchema, requestRules])
 
   const hasTiers = tiers.length > 0
   const hasRules = ruleGroups.length > 0
@@ -363,7 +368,7 @@ export function DynamicPricingBreakdown({
                 {t('Special billing expression')}
               </div>
               <div className='text-muted-foreground text-xs'>
-                {t(pricingDisplayFallbackKey(expr, usageSchema))}
+                {t(pricingDisplayFallbackKey(displayExpr, usageSchema))}
               </div>
             </div>
           </div>
@@ -372,7 +377,7 @@ export function DynamicPricingBreakdown({
           {t('Raw expression')}
         </div>
         <code className='text-muted-foreground block text-xs break-all'>
-          {expr}
+          {displayExpr}
         </code>
       </section>
     )

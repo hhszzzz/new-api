@@ -7807,6 +7807,7 @@
     "Saved successfully": "Lưu thành công",
     "Saved token (unchanged)": "Mã thông báo đã lưu (không đổi)",
     "Model multiplier": "Hệ số mô hình",
+    "Provider multiplier": "Hệ số nhà cung cấp",
     "Saving permission changes requires security verification": "Lưu thay đổi quyền cần xác minh bảo mật",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_group, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "Việc lưu sẽ thay thế toàn bộ tập hợp tuyến bằng mảng JSON này. Các trường: source_model, target_model, execution_group, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_groups, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "Khi lưu, toàn bộ tuyến sẽ được thay thế bằng mảng JSON này. Các trường: source_model, target_model, execution_groups, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.",

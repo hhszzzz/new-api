@@ -50,6 +50,7 @@ type ModelPricingPluginVariant struct {
 	Configured    string                               `json:"configured"`
 	Effective     string                               `json:"effective"`
 	Compatible    bool                                 `json:"compatible"`
+	Multiplier    float64                              `json:"billing_multiplier"`
 	// Relay reports that the plugin also relays the model, so a model-level
 	// price prices its tasks only per call or with u().
 	Relay bool `json:"relay,omitempty"`
@@ -69,7 +70,8 @@ var ErrModelPricingConflict = errors.New("model pricing changed; reload before s
 var modelPricingOptionKeys = []string{
 	"AudioCompletionRatio", "AudioRatio", "CacheRatio", "CompletionRatio",
 	"CreateCacheRatio", "ImageRatio", "ModelPrice", "ModelRatio",
-	"billing_setting.billing_expr", "billing_setting.billing_mode", billing_setting.PluginBillingExprOption,
+	"billing_setting.billing_expr", "billing_setting.billing_mode", billing_setting.ModelMultiplierOption,
+	billing_setting.PluginBillingExprOption, billing_setting.PluginBillingMultiplierOption,
 }
 
 var modelPricingMutationMu sync.Mutex
@@ -128,7 +130,7 @@ func readModelPricingMaps(db *gorm.DB) (map[string]map[string]any, map[string]bo
 func modelPricingValues(values map[string]map[string]any, name string) PricingValues {
 	result := make(PricingValues)
 	for _, key := range modelPricingOptionKeys {
-		if key == billing_setting.PluginBillingExprOption {
+		if key == billing_setting.PluginBillingExprOption || key == billing_setting.PluginBillingMultiplierOption {
 			variants := make(map[string]any)
 			for variant, expression := range values[key] {
 				if plugin, model, ok := billing_setting.SplitPluginBillingExprKey(variant); ok && model == name {
@@ -151,7 +153,7 @@ func modelPricingValues(values map[string]map[string]any, name string) PricingVa
 // Plugin expressions are grouped in the draft and flattened only in storage.
 func replaceModelPricing(values map[string]map[string]any, name string, draft PricingValues) {
 	for _, key := range modelPricingOptionKeys {
-		if key == billing_setting.PluginBillingExprOption {
+		if key == billing_setting.PluginBillingExprOption || key == billing_setting.PluginBillingMultiplierOption {
 			for variant := range values[key] {
 				if _, model, ok := billing_setting.SplitPluginBillingExprKey(variant); ok && model == name {
 					delete(values[key], variant)
@@ -190,6 +192,9 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 	}
 	if mode == "tiered_expr" {
 		result["billing_setting.billing_mode"] = mode
+		if _, exists := result[billing_setting.ModelMultiplierOption]; !exists {
+			result[billing_setting.ModelMultiplierOption] = float64(1)
+		}
 		if _, exists := result["billing_setting.billing_expr"]; !exists {
 			if expression, ok := billing_setting.GetBuiltinBillingExpr(name); ok {
 				result["billing_setting.billing_expr"] = expression
@@ -249,7 +254,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		nameSet := make(map[string]bool)
 		for key, entries := range values {
 			for name := range entries {
-				if key == billing_setting.PluginBillingExprOption {
+				if key == billing_setting.PluginBillingExprOption || key == billing_setting.PluginBillingMultiplierOption {
 					_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
 					if !ok {
 						continue
@@ -289,13 +294,19 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		}
 		plugins := generation.PluginsByModel(name)
 		configuredVariants, _ := configured[billing_setting.PluginBillingExprOption].(map[string]any)
-		if len(plugins) > 0 || len(configuredVariants) > 0 {
-			keys := make(map[string]bool, len(plugins)+len(configuredVariants))
+		configuredMultipliers, _ := configured[billing_setting.PluginBillingMultiplierOption].(map[string]any)
+		if len(plugins) > 0 || len(configuredVariants) > 0 || len(configuredMultipliers) > 0 {
+			keys := make(map[string]bool, len(plugins)+len(configuredVariants)+len(configuredMultipliers))
 			for _, plugin := range plugins {
 				keys[plugin.Meta.Key] = true
 			}
 			for key := range configuredVariants {
 				keys[key] = true
+			}
+			for key := range configuredMultipliers {
+				if _, hasExpression := configuredVariants[key]; hasExpression {
+					keys[key] = true
+				}
 			}
 			for _, key := range slices.Sorted(maps.Keys(keys)) {
 				configuredValue, overridden := configuredVariants[key]
@@ -305,6 +316,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 					variant := ModelPricingPluginVariant{
 						PluginKey: key, PluginName: key, Configured: configuredExpr,
 						UsageSchema: map[string]jsplugin.UsageFieldSchema{}, Stale: true,
+						Multiplier: effectivePluginMultiplier(configuredMultipliers, key, entry.Effective, false),
 					}
 					if exists {
 						variant.PluginName, variant.Icon = plugin.Meta.Name, plugin.Meta.Icon
@@ -326,6 +338,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 					UsageSchema: schema, UsageExamples: examples, Configured: configuredExpr, Effective: expression,
 					Compatible: billing_setting.TaskExprCompatible(expression, schema) && billing_setting.TaskPriceExpr(expression, overridden, relaysModel),
 					Relay:      relaysModel,
+					Multiplier: effectivePluginMultiplier(configuredMultipliers, key, entry.Effective, overridden),
 				})
 			}
 		}
@@ -353,6 +366,19 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		result.Options[key] = string(encoded)
 	}
 	return result, nil
+}
+
+func effectivePluginMultiplier(configured map[string]any, plugin string, modelPricing PricingValues, overridden bool) float64 {
+	if overridden {
+		if multiplier, ok := configured[plugin].(float64); ok {
+			return multiplier
+		}
+		return 1
+	}
+	if multiplier, ok := modelPricing[billing_setting.ModelMultiplierOption].(float64); ok {
+		return multiplier
+	}
+	return 1
 }
 
 // Reasons a plugin provider cannot charge a task model with the saved prices.
@@ -491,6 +517,16 @@ func ValidateModelPricing(name string, values PricingValues) error {
 		}
 	}
 	previous := PricingValues{billing_setting.PluginBillingExprOption: variants}
+	previousMultipliers := make(map[string]any)
+	for key, multiplier := range billing_setting.GetPluginBillingMultiplierCopy() {
+		if plugin, model, ok := billing_setting.SplitPluginBillingExprKey(key); ok && model == name {
+			previousMultipliers[plugin] = multiplier
+		}
+	}
+	previous[billing_setting.PluginBillingMultiplierOption] = previousMultipliers
+	if multiplier, ok := billing_setting.GetModelMultiplierCopy()[name]; ok {
+		previous[billing_setting.ModelMultiplierOption] = multiplier
+	}
 	if expression, ok := billing_setting.GetBillingExpr(name); ok {
 		previous["billing_setting.billing_expr"] = expression
 	}
@@ -612,6 +648,22 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 			}
 			continue
 		}
+		if key == billing_setting.PluginBillingMultiplierOption {
+			multipliers, ok := value.(map[string]any)
+			if !ok || multipliers == nil {
+				return errors.New("plugin billing multipliers must be a plugin-to-multiplier object")
+			}
+			for plugin, rawMultiplier := range multipliers {
+				multiplier, ok := rawMultiplier.(float64)
+				if !jsplugin.ValidPluginKey(plugin) || !ok || math.IsNaN(multiplier) || math.IsInf(multiplier, 0) || multiplier < 0 {
+					return fmt.Errorf("plugin billing multiplier for %s must be finite and non-negative", plugin)
+				}
+				if _, hasExpression := variants[plugin]; !hasExpression {
+					return fmt.Errorf("plugin billing multiplier for %s requires a provider expression", plugin)
+				}
+			}
+			continue
+		}
 		number, ok := value.(float64)
 		if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number < 0 {
 			return fmt.Errorf("%s must be a finite, non-negative number", key)
@@ -680,7 +732,7 @@ func UpdateModelPricingOptions(updates map[string]string) error {
 			}
 			for _, entriesForKey := range []map[string]any{values[key], entries} {
 				for name := range entriesForKey {
-					if key == billing_setting.PluginBillingExprOption {
+					if key == billing_setting.PluginBillingExprOption || key == billing_setting.PluginBillingMultiplierOption {
 						_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
 						if !ok {
 							return fmt.Errorf("invalid plugin billing expression key: %s", name)
@@ -692,6 +744,10 @@ func UpdateModelPricingOptions(updates map[string]string) error {
 			}
 			values[key] = entries
 		}
+		maps.DeleteFunc(values[billing_setting.PluginBillingMultiplierOption], func(key string, _ any) bool {
+			_, hasExpression := values[billing_setting.PluginBillingExprOption][key]
+			return !hasExpression
+		})
 		for name := range names {
 			if err := validateModelPricing(name, modelPricingValues(values, name), modelPricingValues(previous, name)); err != nil {
 				return err

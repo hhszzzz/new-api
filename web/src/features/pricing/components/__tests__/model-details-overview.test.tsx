@@ -169,6 +169,37 @@ describe('model details overview', () => {
     expect(within(section).queryByText(/\$/)).not.toBeInTheDocument()
   })
 
+  test('hides legacy multiplier wrappers in the group-price fallback', () => {
+    const expression = 'tier("base", max(p * 2, 10)) * 2.5'
+    const displayExpression = 'tier("base", max(p * 2, 10))'
+    const specialModel: PricingModel = {
+      ...model,
+      billing_mode: 'tiered_expr',
+      billing_expr: expression,
+      billing_multiplier: 1,
+    }
+
+    render(
+      <ModelDetailsContent
+        model={specialModel}
+        groupRatio={{ premium: 1 }}
+        usableGroup={{ premium: { desc: 'Premium', ratio: 1 } }}
+        endpointMap={{}}
+        autoGroups={[]}
+        priceRate={1}
+        usdExchangeRate={1}
+        tokenUnit='M'
+      />
+    )
+
+    expect(
+      screen.getAllByText(displayExpression, { selector: 'code' })
+    ).toHaveLength(2)
+    expect(
+      screen.queryByText(expression, { selector: 'code' })
+    ).not.toBeInTheDocument()
+  })
+
   test('does not restate chat expression prices per group', () => {
     // Chat expressions have no per-tier unit-price column, so a per-group
     // price block would render unlabeled numbers. They report the group ratio

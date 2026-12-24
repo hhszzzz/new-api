@@ -423,11 +423,14 @@ func TestSharedTaskBillingExpressionSelectionAndFrozenSettlement(t *testing.T) {
 	for _, tc := range []struct {
 		name, plugin, model, mapping, modelExpr, mode, wantExpr string
 		variants                                                map[string]string
+		modelMultiplier, pluginMultiplier                       float64
 		wantPriceError, profiled                                bool
 	}{
 		{name: "executing plugin override", plugin: "billing-beta", model: "declared-model", modelExpr: baseExpr, mode: "tiered_expr", variants: map[string]string{"billing-alpha::declared-model": alphaExpr, "billing-beta::declared-model": betaExpr}, wantExpr: betaExpr},
 		{name: "override ignores model mode", plugin: "billing-beta", model: "declared-model", modelExpr: baseExpr, mode: "ratio", variants: map[string]string{"billing-beta::declared-model": betaExpr}, wantExpr: betaExpr},
 		{name: "model expression fallback", plugin: "billing-alpha", model: "declared-model", modelExpr: baseExpr, mode: "tiered_expr", wantExpr: baseExpr},
+		{name: "model multiplier freezes with inherited expression", plugin: "billing-alpha", model: "declared-model", modelExpr: baseExpr, mode: "tiered_expr", modelMultiplier: 2.5, wantExpr: baseExpr},
+		{name: "provider multiplier owns provider override", plugin: "billing-beta", model: "declared-model", modelExpr: baseExpr, mode: "tiered_expr", variants: map[string]string{"billing-beta::declared-model": betaExpr}, modelMultiplier: 3, pluginMultiplier: 2, wantExpr: betaExpr},
 		{name: "alias override precedes mapped override", plugin: "billing-beta", model: "alias-model", mapping: `{"alias-model":"declared-model"}`, modelExpr: baseExpr, mode: "tiered_expr", variants: map[string]string{"billing-beta::declared-model": betaExpr, "billing-beta::alias-model": aliasExpr}, wantExpr: aliasExpr},
 		{name: "mapped override precedes model fallback", plugin: "billing-beta", model: "alias-model", mapping: `{"alias-model":"declared-model"}`, modelExpr: baseExpr, mode: "tiered_expr", variants: map[string]string{"billing-beta::declared-model": betaExpr}, wantExpr: betaExpr},
 		{name: "unconfigured plugin cannot use another schema", plugin: "billing-beta", model: "declared-model", modelExpr: baseExpr, mode: "tiered_expr", wantPriceError: true},
@@ -460,8 +463,20 @@ func TestSharedTaskBillingExpressionSelectionAndFrozenSettlement(t *testing.T) {
 			require.NoError(t, err)
 			expressions, err := common.Marshal(map[string]string{"declared-model": tc.modelExpr})
 			require.NoError(t, err)
+			modelMultipliers := map[string]float64{}
+			if tc.modelMultiplier > 0 {
+				modelMultipliers[tc.model] = tc.modelMultiplier
+			}
+			modelMultiplierJSON, err := common.Marshal(modelMultipliers)
+			require.NoError(t, err)
+			pluginMultipliers := map[string]float64{}
+			if tc.pluginMultiplier > 0 {
+				pluginMultipliers[billing_setting.PluginBillingExprKey(tc.plugin, tc.model)] = tc.pluginMultiplier
+			}
+			pluginMultiplierJSON, err := common.Marshal(pluginMultipliers)
+			require.NoError(t, err)
 			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-				billing_setting.PluginBillingExprOption: string(rawVariants), "billing_setting.billing_mode": string(modes), "billing_setting.billing_expr": string(expressions),
+				billing_setting.PluginBillingExprOption: string(rawVariants), "billing_setting.billing_mode": string(modes), "billing_setting.billing_expr": string(expressions), billing_setting.ModelMultiplierOption: string(modelMultiplierJSON), billing_setting.PluginBillingMultiplierOption: string(pluginMultiplierJSON),
 			}))
 			c, info := newTaskSubmitContext(t, tc.model, tc.mapping)
 			c.Set("group", "default")
@@ -482,6 +497,14 @@ func TestSharedTaskBillingExpressionSelectionAndFrozenSettlement(t *testing.T) {
 			require.NotNil(t, info.TieredBillingSnapshot, "submission error: %+v", taskErr)
 			assert.Equal(t, tc.wantExpr, info.TieredBillingSnapshot.ExprString)
 			assert.NotEqual(t, "model_price_error", taskErr.Code)
+			wantMultiplier := 1.0
+			if tc.pluginMultiplier > 0 {
+				wantMultiplier = tc.pluginMultiplier
+			} else if tc.modelMultiplier > 0 {
+				wantMultiplier = tc.modelMultiplier
+			}
+			require.NotNil(t, info.TieredBillingSnapshot.ModelMultiplier)
+			assert.Equal(t, wantMultiplier, *info.TieredBillingSnapshot.ModelMultiplier)
 			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{billing_setting.PluginBillingExprOption: `{}`, "billing_setting.billing_expr": `{}`}))
 			field := "seconds"
 			if tc.plugin == "billing-beta" {

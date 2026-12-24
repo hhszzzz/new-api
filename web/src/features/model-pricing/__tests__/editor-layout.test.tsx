@@ -300,7 +300,9 @@ function PricingFormFixture(props: {
     AudioCompletionRatio: '{}',
     BillingMode: '{}',
     BillingExpr: '{}',
+    ModelMultiplier: '{}',
     PluginBillingExpr: '{}',
+    PluginBillingMultiplier: '{}',
     ExposeRatioEnabled: false,
   }
   const [actionsContainer, setActionsContainer] =

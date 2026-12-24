@@ -48,7 +48,6 @@ import {
 } from '@/features/pricing/lib/billing-expr'
 import {
   getModelMultiplier,
-  withModelMultiplier,
   withoutModelMultiplier,
 } from '@/features/pricing/lib/billing-expression/model-multiplier'
 import {
@@ -88,8 +87,11 @@ type TaskUsagePricingEditorProps = {
   currency?: PricingCurrency
   billingExpr: string
   requestRuleExpr: string
+  modelMultiplier?: number
+  multiplierLabel?: 'Model multiplier' | 'Provider multiplier'
   usageSchema: BillingUsageSchema
   usageExamples?: BillingUsageExample[]
+  onModelMultiplierChange?: (next: number) => void
   onBillingExprChange: (next: string) => void
   onRequestRuleExprChange: (next: string) => void
 }
@@ -293,8 +295,8 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
   const { t, i18n } = useTranslation()
   const baseBillingExpr =
     withoutModelMultiplier(props.billingExpr) ?? props.billingExpr
-  const parsedModelMultiplier = getModelMultiplier(props.billingExpr)
-  const modelMultiplier = parsedModelMultiplier ?? 1
+  const legacyModelMultiplier = getModelMultiplier(props.billingExpr) ?? 1
+  const modelMultiplier = (props.modelMultiplier ?? 1) * legacyModelMultiplier
   const [editorMode, setEditorMode] = useState<EditorMode>(() =>
     baseBillingExpr &&
     !tryParseTaskMatrixConfig(baseBillingExpr, props.usageSchema)
@@ -332,9 +334,7 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
     { tiers: visualTiers },
     props.usageSchema
   )
-  const visualExpression =
-    withModelMultiplier(generatedVisualExpression, modelMultiplier) ??
-    generatedVisualExpression
+  const visualExpression = generatedVisualExpression
 
   let previewConfig: TaskVisualConfig | null = null
   let previewRequestRuleExpr = props.requestRuleExpr
@@ -366,9 +366,8 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
       },
       props.usageSchema
     )
-    props.onBillingExprChange(
-      withModelMultiplier(expression, modelMultiplier) ?? expression
-    )
+    props.onModelMultiplierChange?.(modelMultiplier)
+    props.onBillingExprChange(expression)
   }
 
   const handleRowChange = (index: number, next: TaskMatrixRow) => {
@@ -389,10 +388,17 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
   }
 
   const handleRawChange = (value: string) => {
-    setRawExpr(value)
     const split = splitBillingExprAndRequestRules(value)
-    props.onBillingExprChange(split.billingExpr)
+    const legacyMultiplier = getModelMultiplier(split.billingExpr)
+    const billingExpr =
+      withoutModelMultiplier(split.billingExpr) ?? split.billingExpr
+    const normalized = combineBillingExpr(billingExpr, split.requestRuleExpr)
+    setRawExpr(normalized)
+    props.onBillingExprChange(billingExpr)
     props.onRequestRuleExprChange(split.requestRuleExpr)
+    if (legacyMultiplier !== null && legacyMultiplier !== 1) {
+      props.onModelMultiplierChange?.(legacyMultiplier)
+    }
   }
 
   const rawSplit = splitBillingExprAndRequestRules(rawExpr)
@@ -420,9 +426,8 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
       { tiers: taskMatrixToTiers({ rows: nextRows }, props.usageSchema) },
       props.usageSchema
     )
-    props.onBillingExprChange(
-      withModelMultiplier(expression, modelMultiplier) ?? expression
-    )
+    props.onModelMultiplierChange?.(modelMultiplier)
+    props.onBillingExprChange(expression)
     props.onRequestRuleExprChange(rawMatrix ? rawSplit.requestRuleExpr : '')
     setConfirmVisualSwitch(false)
     setEditorMode('visual')
@@ -488,19 +493,21 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
           </Select>
         </Field>
       </div>
-      {parsedModelMultiplier !== null && (
-        <ModelMultiplierControl
-          value={modelMultiplier}
-          onApply={(value) => {
-            const expression = withModelMultiplier(props.billingExpr, value)
-            if (!expression) return
-            props.onBillingExprChange(expression)
-            if (editorMode === 'raw') {
-              setRawExpr(combineBillingExpr(expression, props.requestRuleExpr))
-            }
-          }}
-        />
-      )}
+      <ModelMultiplierControl
+        value={modelMultiplier}
+        label={props.multiplierLabel}
+        onApply={(value) => {
+          props.onModelMultiplierChange?.(value)
+          if (baseBillingExpr !== props.billingExpr) {
+            props.onBillingExprChange(baseBillingExpr)
+          }
+          if (editorMode === 'raw') {
+            setRawExpr(
+              combineBillingExpr(baseBillingExpr, props.requestRuleExpr)
+            )
+          }
+        }}
+      />
 
       <Alert>
         <AlertDescription className='text-xs'>

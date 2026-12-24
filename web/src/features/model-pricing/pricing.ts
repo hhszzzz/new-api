@@ -45,16 +45,23 @@ export const PRICING_KEYS = [
   'AudioCompletionRatio',
   'billing_setting.billing_mode',
   'billing_setting.billing_expr',
+  'billing_setting.model_multiplier',
   'billing_setting.plugin_billing_expr',
+  'billing_setting.plugin_billing_multiplier',
 ] as const
 export type PricingKey = (typeof PRICING_KEYS)[number]
 export type PricingValues = Partial<
   Record<
-    Exclude<PricingKey, 'billing_setting.plugin_billing_expr'>,
+    Exclude<
+      PricingKey,
+      | 'billing_setting.plugin_billing_expr'
+      | 'billing_setting.plugin_billing_multiplier'
+    >,
     number | string
   >
 > & {
   'billing_setting.plugin_billing_expr'?: Record<string, string>
+  'billing_setting.plugin_billing_multiplier'?: Record<string, number>
 }
 export type PricingOptions = Record<PricingKey, string>
 
@@ -123,6 +130,7 @@ export function modelPricingDisplay(
       typeof values['billing_setting.billing_expr'] === 'string'
         ? values['billing_setting.billing_expr']
         : undefined,
+    billing_multiplier: Number(values['billing_setting.model_multiplier'] ?? 1),
     billing_usage_schema: usesTaskModelPricing(
       pricingRow(entry.model_name, values),
       entry.usage_schema,
@@ -157,8 +165,14 @@ export function pricingOptions(
       if (key === 'billing_setting.billing_expr') {
         value = values.BillingExpr ?? value
       }
+      if (key === 'billing_setting.model_multiplier') {
+        value = values.ModelMultiplier ?? value
+      }
       if (key === 'billing_setting.plugin_billing_expr') {
         value = values.PluginBillingExpr ?? value
+      }
+      if (key === 'billing_setting.plugin_billing_multiplier') {
+        value = values.PluginBillingMultiplier ?? value
       }
       return [key, typeof value === 'string' ? value : '{}']
     })
@@ -177,7 +191,10 @@ export function pricingRows(options: PricingOptions): ModelPricingSnapshot[] {
     audioCompletionRatio: options.AudioCompletionRatio,
     billingMode: options['billing_setting.billing_mode'],
     billingExpr: options['billing_setting.billing_expr'],
+    modelMultiplier: options['billing_setting.model_multiplier'],
     pluginBillingExpr: options['billing_setting.plugin_billing_expr'],
+    pluginBillingMultiplier:
+      options['billing_setting.plugin_billing_multiplier'],
   })
 }
 
@@ -215,6 +232,19 @@ export function pricingRow(
           ),
         ]
       }
+      if (key === 'billing_setting.plugin_billing_multiplier') {
+        return [
+          key,
+          JSON.stringify(
+            Object.fromEntries(
+              Object.entries(values[key] ?? {}).map(([plugin, multiplier]) => [
+                `${plugin}::${name}`,
+                multiplier,
+              ])
+            )
+          ),
+        ]
+      }
       return [
         key,
         JSON.stringify(
@@ -232,6 +262,9 @@ export function pricingRow(
     name,
     billingMode,
     pluginBillingExpr: values['billing_setting.plugin_billing_expr'],
+    modelMultiplier: values['billing_setting.model_multiplier'],
+    pluginBillingMultiplier:
+      values['billing_setting.plugin_billing_multiplier'],
   }
 }
 
@@ -240,8 +273,21 @@ export function pricingFromDraft(data: ModelRatioData): PricingValues {
     ...(data.pluginBillingExpr === undefined
       ? {}
       : { 'billing_setting.plugin_billing_expr': data.pluginBillingExpr }),
+    ...(data.pluginBillingMultiplier === undefined
+      ? {}
+      : {
+          'billing_setting.plugin_billing_multiplier':
+            data.pluginBillingMultiplier,
+        }),
     'billing_setting.billing_mode':
       data.billingMode === 'tiered_expr' ? 'tiered_expr' : 'ratio',
+  }
+  if (data.modelMultiplier !== undefined) {
+    const multiplier = Number(data.modelMultiplier)
+    if (!Number.isFinite(multiplier) || multiplier < 0) {
+      throw new Error(t('Enter a finite, non-negative price'))
+    }
+    values['billing_setting.model_multiplier'] = multiplier
   }
   for (const [field, key] of Object.entries(pricingFieldMap)) {
     const value = data[field as keyof typeof pricingFieldMap]
@@ -281,6 +327,7 @@ export function applyPricingDraft(
   // to other models, while still committing the source provider draft.
   const copied = { ...values }
   delete copied['billing_setting.plugin_billing_expr']
+  delete copied['billing_setting.plugin_billing_multiplier']
   const next = applyPricingValues(options, copied, names)
   return names.includes(data.name)
     ? applyPricingValues(next, values, [data.name])
@@ -298,7 +345,10 @@ function applyPricingValues(
         string,
         number | string
       >
-      if (key === 'billing_setting.plugin_billing_expr') {
+      if (
+        key === 'billing_setting.plugin_billing_expr' ||
+        key === 'billing_setting.plugin_billing_multiplier'
+      ) {
         // Model-only imports and batch copies retain each target's provider prices.
         if (values[key] === undefined) return [key, JSON.stringify(map)]
         for (const name of names) {
@@ -307,8 +357,8 @@ function applyPricingValues(
               delete map[variant]
             }
           }
-          for (const [plugin, expression] of Object.entries(values[key])) {
-            map[`${plugin}::${name}`] = expression
+          for (const [plugin, value] of Object.entries(values[key])) {
+            map[`${plugin}::${name}`] = value
           }
         }
         return [key, JSON.stringify(map)]
@@ -349,7 +399,29 @@ export function pricingValuesByModel(
         }
         const [plugin, modelName] = parts
         const model = models.get(modelName) ?? {}
-        model[key] = { ...model[key], [plugin]: value }
+        model['billing_setting.plugin_billing_expr'] = {
+          ...model['billing_setting.plugin_billing_expr'],
+          [plugin]: value,
+        }
+        models.set(modelName, model)
+        continue
+      }
+      if (key === 'billing_setting.plugin_billing_multiplier') {
+        const parts = splitPluginBillingExprKey(name)
+        if (
+          !parts ||
+          typeof value !== 'number' ||
+          !Number.isFinite(value) ||
+          value < 0
+        ) {
+          throw new Error(t('Invalid pricing value'))
+        }
+        const [plugin, modelName] = parts
+        const model = models.get(modelName) ?? {}
+        model['billing_setting.plugin_billing_multiplier'] = {
+          ...model['billing_setting.plugin_billing_multiplier'],
+          [plugin]: value,
+        }
         models.set(modelName, model)
         continue
       }
@@ -368,12 +440,28 @@ export function applyPriceSyncSelections(
   let result = options
   for (const [name, fields] of Object.entries(selections)) {
     const next: PricingValues = {}
+    const previous = pricingValuesByModel(result).get(name)
+    if (previous?.['billing_setting.model_multiplier'] !== undefined) {
+      next['billing_setting.model_multiplier'] =
+        previous['billing_setting.model_multiplier']
+    }
     const expression =
       typeof fields.billing_expr === 'string' &&
       fields.billing_expr.trim() !== ''
     if (expression) {
       next['billing_setting.billing_mode'] = 'tiered_expr'
       next['billing_setting.billing_expr'] = fields.billing_expr
+      const multiplier = fields.model_multiplier
+      if (multiplier !== undefined) {
+        if (
+          typeof multiplier !== 'number' ||
+          !Number.isFinite(multiplier) ||
+          multiplier < 0
+        ) {
+          throw new Error(t('Enter a finite, non-negative price'))
+        }
+        next['billing_setting.model_multiplier'] = multiplier
+      }
     } else {
       next['billing_setting.billing_mode'] = 'ratio'
       const fixed = fields.model_price !== undefined
@@ -386,7 +474,8 @@ export function applyPriceSyncSelections(
           .join('') as PricingKey
         if (
           PRICING_KEYS.includes(key) &&
-          key !== 'billing_setting.plugin_billing_expr'
+          key !== 'billing_setting.plugin_billing_expr' &&
+          key !== 'billing_setting.plugin_billing_multiplier'
         ) {
           next[key] = value
         }

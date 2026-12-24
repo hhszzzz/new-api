@@ -449,6 +449,12 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptT
 	if err != nil {
 		return hosttypes.PriceData{}, fmt.Errorf("model %s tiered expr run failed: %w", billingModelName, err)
 	}
+	modelMultiplier := billing_setting.GetModelMultiplier(billingModelName)
+	rawCost *= modelMultiplier
+	if trace.FixedPrice != nil {
+		fixedPrice := *trace.FixedPrice * modelMultiplier
+		trace.FixedPrice = &fixedPrice
+	}
 
 	// Expression coefficients are $/1M tokens prices; convert to quota the same way per-call billing does.
 	quotaBeforeGroup := rawCost / 1_000_000 * quotaPerUnit
@@ -476,6 +482,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptT
 		ModelName:                 billingModelName,
 		ExprString:                exprStr,
 		ExprHash:                  exprHash,
+		ModelMultiplier:           common.GetPointer(modelMultiplier),
 		GroupRatio:                groupRatioInfo.GroupRatio,
 		EstimatedPromptTokens:     promptTokens,
 		EstimatedCompletionTokens: 0,

@@ -2,9 +2,9 @@
 
 ## Design Philosophy
 
-**One expression, one truth.** A single expression string completely defines a model's billing logic — pricing, tier conditions, cache/image/audio differentiation, time-based discounts, request-aware multipliers — all in one line. No scattered configuration, no implicit rules, no magic numbers.
+**One expression, one truth.** A single expression string defines a model's pricing structure — tier conditions, cache/image/audio differentiation, time-based discounts, and request-aware multipliers. A separate model multiplier may scale the complete result without making the expression harder to read.
 
-The expression is the billing contract between the administrator and the system. What you write is what gets executed. The system's job is to evaluate it faithfully, not to interpret it.
+The expression and its separately saved model multiplier form the billing contract between the administrator and the system. The system evaluates the expression faithfully and applies the multiplier captured for that request.
 
 ### Core Principles
 
@@ -237,20 +237,28 @@ Evaluation results expose `billing_unit` (`token` or `request`) and, for a
 request-priced leaf, `fixed_price` in USD before multipliers. Pre-consume snapshots
 carry `estimated_billing_unit` and `estimated_fixed_price`; consume logs append
 the actual values to `other`. An explicit zero price is present in these fields.
-Older snapshots and logs need no migration. The expression remains the sole
-pricing configuration.
+Older snapshots and logs need no migration. The expression remains the pricing
+logic; the model multiplier is captured as separate snapshot state.
 
 ### Model-Level Multiplier
 
-A finite, non-negative numeric literal may multiply a complete pricing
-expression to apply one model-wide factor across every selected tier. For
-example, `(tier("base", p * 2.5 + c * 15)) * 1.5` prices input at $3.75 and
-output at $22.50 per million tokens. The factor is stored in the expression,
-so editing it replaces the current model multiplier instead of compounding the
-individual price coefficients. It does not alter tier conditions, the requested
-image count, or request-rule factors. Setting it to `1` removes the wrapper.
-Fixed-price and task-usage expressions support the same outer numeric factor.
-Task usage expressions also apply the factor to the complete USD result.
+A finite, non-negative numeric model multiplier is stored separately in
+`billing_setting.model_multiplier`. It scales every price in the selected
+expression, including fixed request prices and task-usage prices, without
+changing tier conditions, requested image count, or request-rule factors. The
+default is `1`; an explicit `0` keeps the model free. The billing snapshot
+freezes the multiplier so pre-consume and settlement use the same value.
+
+Provider-specific task expressions use
+`billing_setting.plugin_billing_multiplier` with the same `plugin::model` key
+as `plugin_billing_expr`. A provider override keeps its own multiplier and does
+not inherit the model-level multiplier; a task that inherits the model
+expression uses the model-level multiplier.
+
+Older expressions may still contain an outer numeric multiplier such as
+`(tier("base", p * 2.5 + c * 15)) * 1.5`. The visual editor reads this as the
+legacy multiplier and writes the base expression and multiplier separately on
+save, preserving the effective price without compounding coefficients.
 
 ### Request Rules (appended after `|||`)
 
@@ -310,8 +318,11 @@ provider. Task expression resolution uses this order:
 Plugin overrides always use task-usage semantics, independently of the model's
 billing mode. The flat override map is a separate option and never contributes
 composite keys to model names or model-price synchronization exports. Existing
-prices are not rewritten. The billing snapshot freezes the selected expression;
-completion uses that snapshot even if provider pricing later changes.
+prices are not rewritten. A provider override uses its matching multiplier from
+`plugin_billing_multiplier` and does not inherit the model-level multiplier. A
+task using a model expression uses that model's multiplier. The billing snapshot
+freezes the selected expression and multiplier; completion uses them even if
+provider pricing later changes.
 
 Chat request quantities never price a task: the token variables (`p`, `c`,
 `len`, cache, image and audio token counts) would read 0, and bare
@@ -477,9 +488,12 @@ The editor outputs a billing expression string and an optional request rule expr
 
 **File**: `setting/billing_setting/tiered_billing.go`
 
-Two option maps stored in the `options` DB table:
+Pricing options stored in the `options` DB table:
 - `ModelBillingMode`: `{ "model-name": "tiered_expr" }` — activates tiered billing for a model
 - `ModelBillingExpr`: `{ "model-name": "tier(\"base\", p * 2.5 + c * 15)" }` — the expression
+- `ModelMultiplier`: `{ "model-name": 1.5 }` — separate model-level multiplier, default 1
+- `PluginBillingExpr`: `{ "plugin-key::model-name": "tier(\"base\", u(\"seconds\") * 0.4)" }` — provider-specific task expression
+- `PluginBillingMultiplier`: `{ "plugin-key::model-name": 1.5 }` — separate provider multiplier
 
 On save, the expression is validated:
 1. Compiled via `billingexpr.CompileFromCache()` — syntax check
@@ -492,9 +506,9 @@ On save, the expression is validated:
 When a request arrives and the model uses `tiered_expr` billing:
 1. Loads expression from `billing_setting.GetBillingExpr()`
 2. Builds `RequestInput` (headers + body) for `param()` / `header()` functions
-3. Runs the expression with locally estimated input tokens (`P` and `Len`) and zero output tokens (`C=0`). Client output limits do not affect the reservation. If request token estimation is disabled, the estimated input is zero.
-4. Converts output to quota: `rawCost / 1,000,000 * QuotaPerUnit`. For token-priced leaves, multiplies this reservation by `quota_setting.pre_consume_multiplier` (default 1; any finite positive decimal). The multiplier does not change context-length tier selection, actual settlement, or request-priced leaves. The snapshot freezes the multiplier for image quantity retries; group retries reuse the multiplied reservation. Older snapshots with no multiplier retain a factor of 1.
-5. Creates `BillingSnapshot` and stores it on `RelayInfo`. Expression and request state stay frozen for settlement. An auto-group retry refreshes group-dependent fields from the selected group before the next upstream attempt. If a free initial group skipped pre-consume and the retry selects a paid group, the billing session is created before that attempt. If an existing session moves to a more expensive group, its reservation is raised to that group's estimate before sending; cheaper groups are refunded only after actual usage is settled.
+3. Runs the expression with locally estimated input tokens (`P` and `Len`) and zero output tokens (`C=0`), then applies the model multiplier. Client output limits do not affect the reservation. If request token estimation is disabled, the estimated input is zero.
+4. Converts output to quota: `rawCost / 1,000,000 * QuotaPerUnit`. For token-priced leaves, multiplies this reservation by `quota_setting.pre_consume_multiplier` (default 1; any finite positive decimal). That reservation-only multiplier does not change context-length tier selection, actual settlement, or request-priced leaves. Older snapshots with no reservation multiplier retain a factor of 1.
+5. Creates `BillingSnapshot` and stores it on `RelayInfo`. Expression, model multiplier, and request state stay frozen for settlement. An auto-group retry refreshes group-dependent fields from the selected group before the next upstream attempt. If a free initial group skipped pre-consume and the retry selects a paid group, the billing session is created before that attempt. If an existing session moves to a more expensive group, its reservation is raised to that group's estimate before sending; cheaper groups are refunded only after actual usage is settled.
 
 Wallet trust bypass uses `quota_setting.trust_quota_usd` (default 10 USD; 0 disables bypass). Both the wallet and any limited API token must exceed the threshold. The wallet must still cover the estimated reservation before bypass is considered. Subscriptions and asynchronous tasks do not use this bypass. Legacy token-ratio pricing also reserves estimated input cost times the multiplier, without the former `PreConsumedQuota` floor or output-token estimate. Task usage pricing is unchanged.
 

@@ -69,6 +69,8 @@ export type LaneKey =
 
 export type ModelRatioData = {
   pluginBillingExpr?: Record<string, string>
+  pluginBillingMultiplier?: Record<string, number>
+  modelMultiplier?: string | number
   name: string
   price?: string
   ratio?: string
@@ -269,12 +271,18 @@ export function buildPreviewRows(
   t: (key: string) => string,
   currency: PricingCurrency = USD_PRICING_CURRENCY,
   cacheWriteMode?: CacheWriteMode,
-  billingDetails?: LegacyBillingDetails
+  billingDetails?: LegacyBillingDetails,
+  modelMultiplier = 1
 ): PreviewRow[] {
   if (mode === 'tiered_expr') {
     const effectiveExpr = combineBillingExpr(billingExpr, requestRuleExpr)
     return [
       { key: 'mode', label: t('Pricing'), value: t('Expression') },
+      {
+        key: 'multiplier',
+        label: t('Model multiplier'),
+        value: `× ${formatPricingNumber(modelMultiplier)}`,
+      },
       {
         key: 'expr',
         label: `${t('Expression')} (USD)`,

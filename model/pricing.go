@@ -23,6 +23,7 @@ type PricingPluginVariant struct {
 	Icon                 string                               `json:"icon,omitempty"`
 	BillingExpr          string                               `json:"billing_expr"`
 	BillingMode          string                               `json:"billing_mode"`
+	BillingMultiplier    *float64                             `json:"billing_multiplier,omitempty"`
 	BillingUsageSchema   map[string]jsplugin.UsageFieldSchema `json:"billing_usage_schema"`
 	BillingUsageExamples []jsplugin.UsageExample              `json:"billing_usage_examples,omitempty"`
 }
@@ -48,6 +49,7 @@ type Pricing struct {
 	SupportedEndpointTypes []constant.EndpointType              `json:"supported_endpoint_types"`
 	BillingMode            string                               `json:"billing_mode,omitempty"`
 	BillingExpr            string                               `json:"billing_expr,omitempty"`
+	BillingMultiplier      *float64                             `json:"billing_multiplier,omitempty"`
 	BillingUsageSchema     map[string]jsplugin.UsageFieldSchema `json:"billing_usage_schema,omitempty"`
 	BillingUsageExamples   []jsplugin.UsageExample              `json:"billing_usage_examples,omitempty"`
 	PricingVersion         string                               `json:"pricing_version,omitempty"`
@@ -121,12 +123,18 @@ func clonePricingList(pricing []Pricing) []Pricing {
 		copy(cloned[i].SupportedEndpointTypes, pricing[i].SupportedEndpointTypes)
 		cloned[i].BillingUsageSchema = jsplugin.CloneUsageSchema(pricing[i].BillingUsageSchema)
 		cloned[i].BillingUsageExamples = jsplugin.CloneUsageExamples(pricing[i].BillingUsageExamples)
+		if pricing[i].BillingMultiplier != nil {
+			cloned[i].BillingMultiplier = common.GetPointer(*pricing[i].BillingMultiplier)
+		}
 		if pricing[i].BillingPluginVariants != nil {
 			cloned[i].BillingPluginVariants = make([]PricingPluginVariant, len(pricing[i].BillingPluginVariants))
 			for variantIndex, variant := range pricing[i].BillingPluginVariants {
 				cloned[i].BillingPluginVariants[variantIndex] = variant
 				cloned[i].BillingPluginVariants[variantIndex].BillingUsageSchema = jsplugin.CloneUsageSchema(variant.BillingUsageSchema)
 				cloned[i].BillingPluginVariants[variantIndex].BillingUsageExamples = jsplugin.CloneUsageExamples(variant.BillingUsageExamples)
+				if variant.BillingMultiplier != nil {
+					cloned[i].BillingPluginVariants[variantIndex].BillingMultiplier = common.GetPointer(*variant.BillingMultiplier)
+				}
 			}
 		}
 		if pricing[i].CacheRatio != nil {
@@ -551,12 +559,14 @@ func updatePricing() bool {
 			if expr, ok := billing_setting.GetBillingExpr(model); ok && strings.TrimSpace(expr) != "" {
 				pricing.BillingMode = billingMode
 				pricing.BillingExpr = expr
+				pricing.BillingMultiplier = common.GetPointer(billing_setting.GetModelMultiplier(model))
 			}
 		} else if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved && target.Declared != "" {
 			if tailMode := billing_setting.GetBillingMode(target.Declared); tailMode == "tiered_expr" {
 				if expr, ok := billing_setting.GetBillingExpr(target.Declared); ok && strings.TrimSpace(expr) != "" {
 					pricing.BillingMode = tailMode
 					pricing.BillingExpr = expr
+					pricing.BillingMultiplier = common.GetPointer(billing_setting.GetModelMultiplier(target.Declared))
 				}
 			}
 		}
@@ -594,7 +604,7 @@ func updatePricing() bool {
 				if schema == nil {
 					schema = map[string]jsplugin.UsageFieldSchema{}
 				}
-				expression, overridden, hasExpression := billing_setting.ResolveTaskBillingExpr(provider.Meta.Key, model, "")
+				expression, multiplier, overridden, _, hasExpression := billing_setting.ResolveTaskBillingConfig(provider.Meta.Key, model, "")
 				relaysModel := provider.Meta.RelaysModel(model)
 				mode := billing_setting.BillingModeRatio
 				// Inherited ratio pricing prices the provider's tasks per call
@@ -608,6 +618,7 @@ func updatePricing() bool {
 				pricing.BillingPluginVariants = append(pricing.BillingPluginVariants, PricingPluginVariant{
 					PluginKey: provider.Meta.Key, PluginName: provider.Meta.Name, Icon: provider.Meta.Icon,
 					BillingExpr: expression, BillingMode: mode,
+					BillingMultiplier:  common.GetPointer(multiplier),
 					BillingUsageSchema: jsplugin.CloneUsageSchema(schema), BillingUsageExamples: jsplugin.CloneUsageExamples(examples),
 				})
 			}

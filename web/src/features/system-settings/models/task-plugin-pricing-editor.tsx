@@ -48,7 +48,10 @@ type TaskPluginPricingEditorProps = {
   variants: ModelPricingPluginVariant[]
   expressions: Record<string, string>
   onChange: Dispatch<SetStateAction<Record<string, string>>>
+  multipliers: Record<string, number>
+  onMultiplierChange: Dispatch<SetStateAction<Record<string, number>>>
   modelExpression: string
+  modelMultiplier: number
   modelBillingMode?: 'ratio' | 'tiered_expr'
   // The legacy model price is per call: the only legacy price that also
   // prices the tasks of a plugin relaying the model.
@@ -196,6 +199,11 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
                         delete next[key]
                         return next
                       })
+                      props.onMultiplierChange((current) => {
+                        const next = { ...current }
+                        delete next[key]
+                        return next
+                      })
                       setSelected('__model__')
                     }}
                   >
@@ -259,23 +267,44 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
               )}
               label={t('Set separately for this provider')}
               description={description}
-              onCheckedChange={(checked) =>
-                props.onChange((current) => {
-                  const next = { ...current }
-                  if (!checked) {
+              onCheckedChange={(checked) => {
+                if (!checked) {
+                  props.onChange((current) => {
+                    const next = { ...current }
                     delete next[key]
                     return next
+                  })
+                  props.onMultiplierChange((current) => {
+                    const next = { ...current }
+                    delete next[key]
+                    return next
+                  })
+                  return
+                }
+                props.onMultiplierChange((current) => {
+                  const next = { ...current }
+                  const multiplier =
+                    usesExpression && modelCompatible
+                      ? props.modelMultiplier
+                      : 1
+                  if (multiplier === 1) {
+                    delete next[key]
+                  } else {
+                    next[key] = multiplier
                   }
-                  next[key] =
+                  return next
+                })
+                props.onChange((current) => ({
+                  ...current,
+                  [key]:
                     usesExpression && modelCompatible
                       ? props.modelExpression
                       : generateTaskExprFromConfig(
                           createDefaultTaskVisualConfig(variant.usage_schema),
                           variant.usage_schema
-                        )
-                  return next
-                })
-              }
+                        ),
+                }))
+              }}
             />
             {compatible === false && (
               <Alert>
@@ -296,8 +325,21 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
                 currency={props.currency}
                 billingExpr={split.billingExpr}
                 requestRuleExpr={split.requestRuleExpr}
+                modelMultiplier={props.multipliers[key] ?? 1}
+                multiplierLabel='Provider multiplier'
                 usageSchema={variant.usage_schema}
                 usageExamples={variant.usage_examples}
+                onModelMultiplierChange={(value) =>
+                  props.onMultiplierChange((current) => {
+                    const next = { ...current }
+                    if (value === 1) {
+                      delete next[key]
+                    } else {
+                      next[key] = value
+                    }
+                    return next
+                  })
+                }
                 onBillingExprChange={(value) =>
                   props.onChange((current) => ({
                     ...current,

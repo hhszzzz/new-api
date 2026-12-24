@@ -19,27 +19,34 @@ import (
 )
 
 const (
-	BillingModeRatio        = "ratio"
-	BillingModeTieredExpr   = "tiered_expr"
-	BillingModeField        = "billing_mode"
-	BillingExprField        = "billing_expr"
-	PluginBillingExprOption = "billing_setting.plugin_billing_expr"
-	maxTaskExprSmokeTests   = 64
+	BillingModeRatio              = "ratio"
+	BillingModeTieredExpr         = "tiered_expr"
+	BillingModeField              = "billing_mode"
+	BillingExprField              = "billing_expr"
+	ModelMultiplierField          = "model_multiplier"
+	ModelMultiplierOption         = "billing_setting.model_multiplier"
+	PluginBillingExprOption       = "billing_setting.plugin_billing_expr"
+	PluginBillingMultiplierOption = "billing_setting.plugin_billing_multiplier"
+	maxTaskExprSmokeTests         = 64
 )
 
 // BillingSetting is managed by config.GlobalConfig.Register.
 // DB keys: billing_setting.billing_mode, billing_setting.billing_expr,
 // billing_setting.plugin_billing_expr
 type BillingSetting struct {
-	BillingMode       map[string]string `json:"billing_mode"`
-	BillingExpr       map[string]string `json:"billing_expr"`
-	PluginBillingExpr map[string]string `json:"plugin_billing_expr"`
+	BillingMode             map[string]string  `json:"billing_mode"`
+	BillingExpr             map[string]string  `json:"billing_expr"`
+	ModelMultiplier         map[string]float64 `json:"model_multiplier"`
+	PluginBillingExpr       map[string]string  `json:"plugin_billing_expr"`
+	PluginBillingMultiplier map[string]float64 `json:"plugin_billing_multiplier"`
 }
 
 var billingSetting = BillingSetting{
-	BillingMode:       make(map[string]string),
-	BillingExpr:       make(map[string]string),
-	PluginBillingExpr: make(map[string]string),
+	BillingMode:             make(map[string]string),
+	BillingExpr:             make(map[string]string),
+	ModelMultiplier:         make(map[string]float64),
+	PluginBillingExpr:       make(map[string]string),
+	PluginBillingMultiplier: make(map[string]float64),
 }
 var billingSettingSnapshot atomic.Pointer[BillingSetting]
 
@@ -81,6 +88,16 @@ func GetBillingExpr(model string) (string, bool) {
 	return "", false
 }
 
+// GetModelMultiplier returns the separately configured multiplier for a
+// model-level expression. Missing values preserve the expression's original
+// behavior with a factor of one.
+func GetModelMultiplier(model string) float64 {
+	if multiplier, ok := billingSettingSnapshot.Load().ModelMultiplier[model]; ok {
+		return multiplier
+	}
+	return 1
+}
+
 func GetBuiltinBillingExpr(model string) (string, bool) {
 	expression, ok := builtinBillingExpr[model]
 	return expression, ok
@@ -107,29 +124,45 @@ func GetPluginBillingExpr(pluginKey, model string) (string, bool) {
 	return expression, ok
 }
 
+func GetPluginBillingMultiplier(pluginKey, model string) float64 {
+	if multiplier, ok := billingSettingSnapshot.Load().PluginBillingMultiplier[PluginBillingExprKey(pluginKey, model)]; ok {
+		return multiplier
+	}
+	return 1
+}
+
 // ResolveTaskBillingExpr selects the executing plugin's override before the
 // model expression, retaining the model alias fallback and explicit modes.
 // overridden reports that the expression is the plugin's own price.
 func ResolveTaskBillingExpr(pluginKey, model, mappedModel string) (expression string, overridden, ok bool) {
+	expression, _, overridden, _, ok = ResolveTaskBillingConfig(pluginKey, model, mappedModel)
+	return expression, overridden, ok
+}
+
+// ResolveTaskBillingConfig selects the same expression as ResolveTaskBillingExpr
+// and returns the multiplier stored alongside that expression. A provider
+// override keeps its own multiplier; inherited model expressions use the
+// multiplier belonging to the model that supplied the expression.
+func ResolveTaskBillingConfig(pluginKey, model, mappedModel string) (expression string, multiplier float64, overridden bool, pricingModel string, ok bool) {
 	if pluginKey != "" {
 		if expr, found := GetPluginBillingExpr(pluginKey, model); found {
-			return expr, true, true
+			return expr, GetPluginBillingMultiplier(pluginKey, model), true, model, true
 		}
 		if mappedModel != "" && mappedModel != model {
 			if expr, found := GetPluginBillingExpr(pluginKey, mappedModel); found {
-				return expr, true, true
+				return expr, GetPluginBillingMultiplier(pluginKey, mappedModel), true, mappedModel, true
 			}
 		}
 	}
 	if GetBillingMode(model) == BillingModeTieredExpr {
 		expression, ok = GetBillingExpr(model)
-		return expression, false, ok
+		return expression, GetModelMultiplier(model), false, model, ok
 	}
 	if mappedModel != "" && mappedModel != model && GetBillingMode(mappedModel) == BillingModeTieredExpr {
 		expression, ok = GetBillingExpr(mappedModel)
-		return expression, false, ok && strings.TrimSpace(expression) != ""
+		return expression, GetModelMultiplier(mappedModel), false, mappedModel, ok && strings.TrimSpace(expression) != ""
 	}
-	return "", false, false
+	return "", 1, false, "", false
 }
 
 // TaskExprCompatible checks the schema contract even for usage references in
@@ -221,7 +254,21 @@ func (setting *BillingSetting) validateConfig(validateExpression func(string) er
 			return fmt.Errorf("invalid billing expression for %s: %w", model, err)
 		}
 	}
+	for model, multiplier := range setting.ModelMultiplier {
+		if strings.TrimSpace(model) == "" || !validMultiplier(multiplier) {
+			return fmt.Errorf("invalid model multiplier for %s", model)
+		}
+	}
+	for key, multiplier := range setting.PluginBillingMultiplier {
+		if _, _, ok := SplitPluginBillingExprKey(key); !ok || !validMultiplier(multiplier) {
+			return fmt.Errorf("invalid plugin billing multiplier for %s", key)
+		}
+	}
 	return nil
+}
+
+func validMultiplier(multiplier float64) bool {
+	return !math.IsNaN(multiplier) && !math.IsInf(multiplier, 0) && multiplier >= 0
 }
 
 func validateBillingExprWithoutPluginContext(expression string) error {
@@ -234,20 +281,34 @@ func validateBillingExprWithoutPluginContext(expression string) error {
 
 func (setting *BillingSetting) PublishConfig() {
 	billingSettingSnapshot.Store(&BillingSetting{
-		BillingMode: lo.Assign(setting.BillingMode),
-		BillingExpr: lo.Assign(setting.BillingExpr),
+		BillingMode:             lo.Assign(setting.BillingMode),
+		BillingExpr:             lo.Assign(setting.BillingExpr),
+		ModelMultiplier:         lo.Assign(setting.ModelMultiplier),
+		PluginBillingExpr:       lo.Assign(setting.PluginBillingExpr),
+		PluginBillingMultiplier: lo.Assign(setting.PluginBillingMultiplier),
 	})
 }
 
 func GetPricingSyncData(base map[string]any) map[string]any {
-	extra := make(map[string]any, 2)
+	extra := make(map[string]any, 3)
 	if modes := GetBillingModeCopy(); len(modes) > 0 {
 		extra[BillingModeField] = modes
 	}
 	if exprs := GetBillingExprCopy(); len(exprs) > 0 {
 		extra[BillingExprField] = exprs
 	}
+	if multipliers := GetModelMultiplierCopy(); len(multipliers) > 0 {
+		extra[ModelMultiplierField] = multipliers
+	}
 	return lo.Assign(base, extra)
+}
+
+func GetModelMultiplierCopy() map[string]float64 {
+	return maps.Clone(billingSettingSnapshot.Load().ModelMultiplier)
+}
+
+func GetPluginBillingMultiplierCopy() map[string]float64 {
+	return maps.Clone(billingSettingSnapshot.Load().PluginBillingMultiplier)
 }
 
 // ---------------------------------------------------------------------------

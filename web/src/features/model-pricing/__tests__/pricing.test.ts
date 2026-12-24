@@ -75,6 +75,42 @@ describe('shared model pricing', () => {
     }
   })
 
+  it('preserves separate model and provider multipliers during price sync', () => {
+    const options = pricingOptions({
+      'billing_setting.billing_mode': '{"model":"tiered_expr"}',
+      'billing_setting.billing_expr': '{"model":"tier(\\"base\\", p * 2)"}',
+      'billing_setting.model_multiplier': '{"model":2.5}',
+      'billing_setting.plugin_billing_expr':
+        '{"alpha::model":"tier(\\"alpha\\", u(\\"seconds\\") * 0.4)"}',
+      'billing_setting.plugin_billing_multiplier': '{"alpha::model":3}',
+    })
+
+    const after = applyPriceSyncSelections(options, {
+      model: {
+        billing_mode: 'tiered_expr',
+        billing_expr: 'tier("base", p * 4)',
+      },
+    })
+
+    expect(JSON.parse(after['billing_setting.model_multiplier'])).toEqual({
+      model: 2.5,
+    })
+    expect(
+      JSON.parse(after['billing_setting.plugin_billing_multiplier'])
+    ).toEqual({ 'alpha::model': 3 })
+
+    const changed = applyPriceSyncSelections(options, {
+      model: {
+        billing_mode: 'tiered_expr',
+        billing_expr: 'tier("base", p * 4)',
+        model_multiplier: 1.75,
+      },
+    })
+    expect(JSON.parse(changed['billing_setting.model_multiplier'])).toEqual({
+      model: 1.75,
+    })
+  })
+
   it('does not persist another model’s built-in display expression when editing one price', () => {
     const options = pricingOptions({
       ModelPrice: '{"edited":1}',

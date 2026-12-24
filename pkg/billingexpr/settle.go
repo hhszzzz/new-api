@@ -2,6 +2,7 @@ package billingexpr
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/QuantumNous/new-api/common"
 )
@@ -32,6 +33,18 @@ func ComputeTieredQuotaWithRequest(snap *BillingSnapshot, params TokenParams, re
 	cost, trace, err := RunExprByHashWithRequest(snap.ExprString, snap.ExprHash, params, request)
 	if err != nil {
 		return TieredResult{}, err
+	}
+	if snap.ModelMultiplier != nil {
+		multiplier := *snap.ModelMultiplier
+		if math.IsNaN(multiplier) || math.IsInf(multiplier, 0) || multiplier < 0 {
+			return TieredResult{}, fmt.Errorf("model multiplier must be finite and non-negative")
+		}
+		cost *= multiplier
+		trace.Cost = cost
+		if trace.FixedPrice != nil {
+			fixedPrice := *trace.FixedPrice * multiplier
+			trace.FixedPrice = &fixedPrice
+		}
 	}
 
 	quotaBeforeGroup := quotaConversion(cost, snap)

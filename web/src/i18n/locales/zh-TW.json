@@ -7807,6 +7807,7 @@
     "Saved successfully": "儲存成功",
     "Saved token (unchanged)": "已儲存權杖（未更改）",
     "Model multiplier": "模型倍率",
+    "Provider multiplier": "供應商倍率",
     "Saving permission changes requires security verification": "修改權限後儲存需要安全驗證",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_group, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "儲存後會以此 JSON 陣列取代整個路由集合。欄位：source_model、target_model、execution_group、all_groups、groups、channel_ids、inject_prompt、pool_name、enabled。",
     "Saving replaces the whole route set with this JSON array. Fields: source_model, target_model, execution_groups, all_groups, groups, channel_ids, inject_prompt, pool_name, enabled.": "儲存後會使用此 JSON 陣列取代全部路由。欄位：source_model、target_model、execution_groups、all_groups、groups、channel_ids、inject_prompt、pool_name、enabled。",

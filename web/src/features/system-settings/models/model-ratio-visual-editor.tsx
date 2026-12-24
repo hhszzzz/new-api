@@ -103,7 +103,9 @@ type ModelRatioVisualEditorProps = {
   savedAudioCompletionRatio: string
   savedBillingMode: string
   savedBillingExpr: string
+  savedModelMultiplier?: string
   savedPluginBillingExpr?: string
+  savedPluginBillingMultiplier?: string
   modelPrice: string
   modelRatio: string
   cacheRatio: string
@@ -114,7 +116,9 @@ type ModelRatioVisualEditorProps = {
   audioCompletionRatio: string
   billingMode: string
   billingExpr: string
+  modelMultiplier?: string
   pluginBillingExpr?: string
+  pluginBillingMultiplier?: string
   candidateModelNames?: string[]
   candidateModelsLoading?: boolean
   filterMode?: 'all' | 'unset'
@@ -147,7 +151,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
     savedAudioCompletionRatio,
     savedBillingMode,
     savedBillingExpr,
+    savedModelMultiplier = '{}',
     savedPluginBillingExpr = '{}',
+    savedPluginBillingMultiplier = '{}',
     modelPrice,
     modelRatio,
     cacheRatio,
@@ -158,7 +164,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
     audioCompletionRatio,
     billingMode,
     billingExpr,
+    modelMultiplier = '{}',
     pluginBillingExpr = '{}',
+    pluginBillingMultiplier = '{}',
     candidateModelNames,
     candidateModelsLoading,
     filterMode = 'all',
@@ -281,7 +289,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
         AudioCompletionRatio: savedAudioCompletionRatio,
         BillingMode: savedBillingMode,
         BillingExpr: savedBillingExpr,
+        ModelMultiplier: savedModelMultiplier,
         PluginBillingExpr: savedPluginBillingExpr,
+        PluginBillingMultiplier: savedPluginBillingMultiplier,
       }),
     [
       savedModelPrice,
@@ -294,7 +304,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
       savedAudioCompletionRatio,
       savedBillingMode,
       savedBillingExpr,
+      savedModelMultiplier,
       savedPluginBillingExpr,
+      savedPluginBillingMultiplier,
     ]
   )
   const draftOptions = useMemo(
@@ -310,7 +322,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
         AudioCompletionRatio: audioCompletionRatio,
         BillingMode: billingMode,
         BillingExpr: billingExpr,
+        ModelMultiplier: modelMultiplier,
         PluginBillingExpr: pluginBillingExpr,
+        PluginBillingMultiplier: pluginBillingMultiplier,
       }),
     [
       modelPrice,
@@ -323,7 +337,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
       audioCompletionRatio,
       billingMode,
       billingExpr,
+      modelMultiplier,
       pluginBillingExpr,
+      pluginBillingMultiplier,
     ]
   )
 
@@ -531,6 +547,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
         billingExpr,
         { fallback: {}, silent: true }
       )
+      const modelMultiplierMap = safeJsonParse<Record<string, number>>(
+        modelMultiplier,
+        { fallback: {}, silent: true }
+      )
 
       delete priceMap[name]
       delete ratioMap[name]
@@ -546,14 +566,28 @@ const ModelRatioVisualEditorComponent = forwardRef<
         pluginBillingExpr,
         { fallback: {} }
       )
+      const pluginMultiplierMap = safeJsonParse<Record<string, number>>(
+        pluginBillingMultiplier,
+        { fallback: {} }
+      )
       for (const variant of Object.keys(pluginExprMap)) {
         if (splitPluginBillingExprKey(variant)?.[1] === name) {
           delete pluginExprMap[variant]
         }
       }
+      for (const variant of Object.keys(pluginMultiplierMap)) {
+        if (splitPluginBillingExprKey(variant)?.[1] === name) {
+          delete pluginMultiplierMap[variant]
+        }
+      }
+      delete modelMultiplierMap[name]
       onChange(
         'billing_setting.plugin_billing_expr',
         JSON.stringify(pluginExprMap)
+      )
+      onChange(
+        'billing_setting.plugin_billing_multiplier',
+        JSON.stringify(pluginMultiplierMap)
       )
 
       onChange('ModelPrice', JSON.stringify(priceMap, null, 2))
@@ -575,6 +609,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
         'billing_setting.billing_expr',
         JSON.stringify(billingExprMap, null, 2)
       )
+      onChange(
+        'billing_setting.model_multiplier',
+        JSON.stringify(modelMultiplierMap, null, 2)
+      )
 
       // Keep this event handler stable so opening the editor does not rebuild
       // table cells and discard the user's text selection.
@@ -595,7 +633,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
       audioCompletionRatio,
       billingMode,
       billingExpr,
+      modelMultiplier,
       pluginBillingExpr,
+      pluginBillingMultiplier,
       onChange,
     ]
   )
