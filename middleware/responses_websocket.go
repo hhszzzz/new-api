@@ -121,7 +121,7 @@ func SelectResponsesWebSocketChannel(c *gin.Context, modelName string, retryPara
 		if err != nil {
 			return nil, hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeGetChannelFailed, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
 		}
-		channel, err := model.GetChannelById(id, true)
+		channel, err := model.CacheGetChannel(id)
 		if err != nil {
 			return nil, hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeGetChannelFailed, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
 		}
@@ -229,7 +229,7 @@ func SelectResponsesBridgeChannel(c *gin.Context, modelName string, retryParam *
 		if err != nil {
 			return nil, hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeGetChannelFailed, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
 		}
-		channel, err := model.GetChannelById(id, true)
+		channel, err := model.CacheGetChannel(id)
 		if err != nil {
 			return nil, hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeGetChannelFailed, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
 		}

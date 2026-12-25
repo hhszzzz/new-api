@@ -23,7 +23,7 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { TFunction } from 'i18next'
 import { useState, type ReactNode } from 'react'
@@ -158,6 +158,47 @@ afterEach(() => {
 })
 
 describe('wordlist management', () => {
+  test('polls pending wordlists and stops polling once they are ready', async () => {
+    vi.useFakeTimers()
+    const originalGet = apiMock.get.getMockImplementation()
+    let wordlistRequests = 0
+    apiMock.get.mockImplementation(async (url: string) => {
+      if (url === '/api/prompt-audit/wordlists') {
+        wordlistRequests += 1
+        const rows =
+          wordlistRequests === 1
+            ? libraries.map((row) =>
+                row.id === '1' ? { ...row, status: 'updating' as const } : row
+              )
+            : libraries
+        return { data: { success: true, data: rows } }
+      }
+      if (originalGet) return originalGet(url)
+      throw new Error(`Unexpected API request: ${url}`)
+    })
+
+    try {
+      renderManagement(<PromptWordlists />)
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(wordlistRequests).toBe(1)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000)
+      })
+      expect(wordlistRequests).toBe(2)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4000)
+      })
+      expect(wordlistRequests).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   test('keeps all prompt audit sections in one navigation', async () => {
     renderManagement(<PromptAuditNavigation />)
 

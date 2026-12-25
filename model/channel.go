@@ -869,6 +869,9 @@ func BatchInsertChannels(channels []Channel) error {
 		return err
 	}
 	InitChannelCache()
+	if len(aggregateIds) > 0 {
+		InvalidateAllUserModelRouteCache()
+	}
 	BumpSyncTopic(SyncTopicChannels)
 	return nil
 }
@@ -1016,6 +1019,7 @@ func deleteChannels(captureSnapshots bool, loadChannelIds func(tx *gorm.DB) ([]i
 	}
 	if deletedCount > 0 {
 		InvalidatePricingCache()
+		InvalidateAllUserModelRouteCache()
 	}
 	BumpSyncTopic(SyncTopicChannels)
 	return deletedChannels, deletedCount, nil
@@ -1109,6 +1113,9 @@ func (channel *Channel) Insert() error {
 	})
 	if err != nil {
 		return err
+	}
+	if channel.AggregateId != nil {
+		InvalidateAllUserModelRouteCache()
 	}
 	InvalidatePricingCache()
 	BumpSyncTopic(SyncTopicChannels)
@@ -1264,6 +1271,9 @@ func (channel *Channel) updateWithNullableLimits(includeAggregateLink bool, setR
 	})
 	if err != nil {
 		return err
+	}
+	if includeAggregateLink {
+		InvalidateAllUserModelRouteCache()
 	}
 	InvalidatePricingCache()
 	BumpSyncTopic(SyncTopicChannels)

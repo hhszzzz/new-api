@@ -19,6 +19,7 @@ func setupUserModelRouteTestDB(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "routes.db")), &gorm.Config{})
 	require.NoError(t, err)
 	DB = db
+	InvalidateAllUserModelRouteCache()
 	require.NoError(t, db.AutoMigrate(
 		&User{},
 		&UserGroupMembership{},
@@ -29,15 +30,77 @@ func setupUserModelRouteTestDB(t *testing.T) {
 		&UserModelRouteGroup{},
 		&UserModelRouteExecutionGroup{},
 		&UserModelRouteChannel{},
+		&UserModelRouteAggregate{},
 	))
 	require.NoError(t, db.Create(&User{Id: 1, Username: "route-user", Group: "default"}).Error)
 	t.Cleanup(func() {
+		InvalidateAllUserModelRouteCache()
 		DB = previousDB
 		sqlDB, dbErr := db.DB()
 		if dbErr == nil {
 			_ = sqlDB.Close()
 		}
 	})
+}
+
+func TestApplicableUserModelRouteCachesPerUserAndInvalidatesWrites(t *testing.T) {
+	setupUserModelRouteTestDB(t)
+	queryCount := 0
+	callbackName := "test:count_user_model_route_cache_queries"
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(*gorm.DB) {
+		queryCount++
+	}))
+	t.Cleanup(func() {
+		assert.NoError(t, DB.Callback().Query().Remove(callbackName))
+	})
+
+	first, err := GetApplicableUserModelRouteForGroups(1, "gpt-5.4", []string{"default"})
+	require.NoError(t, err)
+	assert.Nil(t, first)
+	queriesAfterMiss := queryCount
+	assert.Positive(t, queriesAfterMiss)
+
+	second, err := GetApplicableUserModelRouteForGroups(1, "gpt-5.4", []string{"default"})
+	require.NoError(t, err)
+	assert.Nil(t, second)
+	assert.Equal(t, queriesAfterMiss, queryCount, "a cached empty route list should avoid another database query")
+
+	route := newTestUserModelRoute(false, "default")
+	require.NoError(t, SaveUserModelRoute(route))
+	resolved, err := GetApplicableUserModelRouteForGroups(1, route.SourceModel, []string{"default"})
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, route.TargetModel, resolved.TargetModel)
+
+	resolved.TargetModel = "mutated-target"
+	resolved.Groups[0] = "mutated-group"
+	resolvedAgain, err := GetApplicableUserModelRouteForGroups(1, route.SourceModel, []string{"default"})
+	require.NoError(t, err)
+	require.NotNil(t, resolvedAgain)
+	assert.Equal(t, route.TargetModel, resolvedAgain.TargetModel)
+	assert.Equal(t, []string{"default"}, resolvedAgain.Groups)
+
+	_, err = SetUserModelRouteEnabled(1, route.Id, false)
+	require.NoError(t, err)
+	resolved, err = GetApplicableUserModelRouteForGroups(1, route.SourceModel, []string{"default"})
+	require.NoError(t, err)
+	assert.Nil(t, resolved)
+
+	_, err = SetUserModelRouteEnabled(1, route.Id, true)
+	require.NoError(t, err)
+	replacement := newTestUserModelRoute(true)
+	replacement.SourceModel = "claude-4.5"
+	replacement.TargetModel = "target-replaced"
+	require.NoError(t, ReplaceUserModelRoutes(1, []*UserModelRoute{replacement}))
+	resolved, err = GetApplicableUserModelRouteForGroups(1, replacement.SourceModel, []string{"default"})
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, "target-replaced", resolved.TargetModel)
+
+	require.NoError(t, DeleteUserModelRoute(1, replacement.Id))
+	resolved, err = GetApplicableUserModelRouteForGroups(1, replacement.SourceModel, []string{"default"})
+	require.NoError(t, err)
+	assert.Nil(t, resolved)
 }
 
 func TestGetUserModelRouteCandidatesOnlyReturnsEnabledCapabilities(t *testing.T) {
@@ -441,9 +504,17 @@ func TestUserModelRouteDynamicAggregateResolutionAndCleanup(t *testing.T) {
 	resolvedIDs, err = ResolveUserModelRouteChannelIds(stored)
 	require.NoError(t, err)
 	assert.Equal(t, []int{201, 202, 203}, resolvedIDs)
+	cachedRoute, err := GetApplicableUserModelRouteForGroups(route.UserId, route.SourceModel, []string{"default"})
+	require.NoError(t, err)
+	require.NotNil(t, cachedRoute)
+	assert.Equal(t, []int{agg.Id}, cachedRoute.AggregateIds)
 
 	// Deleting the aggregate cleans up the route aggregate link.
 	require.NoError(t, DeleteChannelAggregate(agg.Id))
+	cachedRoute, err = GetApplicableUserModelRouteForGroups(route.UserId, route.SourceModel, []string{"default"})
+	require.NoError(t, err)
+	require.NotNil(t, cachedRoute)
+	assert.Empty(t, cachedRoute.AggregateIds)
 	storedAfterDelete, err := GetUserModelRoute(route.UserId, route.Id)
 	require.NoError(t, err)
 	assert.Empty(t, storedAfterDelete.AggregateIds)

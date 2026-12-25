@@ -74,6 +74,8 @@ func main() {
 	wsManagerCtx, cancelWSManager := context.WithCancel(context.Background())
 	defer cancelWSManager()
 	wsmanager.StartSubscriber(wsManagerCtx)
+	backgroundRunnerCtx, cancelBackgroundRunners := context.WithCancel(context.Background())
+	defer cancelBackgroundRunners()
 
 	common.SysLog(common.LogText("New API %s started", common.Version))
 	if os.Getenv("GIN_MODE") != "debug" {
@@ -153,7 +155,7 @@ func main() {
 
 	// 热更新配置
 	go model.SyncOptions(common.SyncFrequency)
-	service.StartPromptWordlistRunner()
+	service.StartPromptWordlistRunnerWithContext(backgroundRunnerCtx)
 	go controller.SyncTaskPlugins()
 
 	// 周期性重载授权策略，保证多节点/多 master 部署下权限变更能传播到每个实例
@@ -203,7 +205,7 @@ func main() {
 	// switch are enforced inside the runner and each handler's Enabled().
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
-	service.StartPromptAuditRunner()
+	service.StartPromptAuditRunnerWithContext(backgroundRunnerCtx)
 
 	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
 		common.BatchUpdateEnabled = true
@@ -274,6 +276,7 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-quit
 	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
+	cancelBackgroundRunners()
 
 	// SSE streams may run for minutes; give them time to finish before forced exit
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second

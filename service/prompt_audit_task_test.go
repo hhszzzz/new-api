@@ -2,17 +2,46 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"mime/multipart"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/pkg/requestmedia"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPromptAuditRunnerSupervisorAndWorkerExitOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	supervisorDone := make(chan struct{})
+	go func() {
+		defer close(supervisorDone)
+		runPromptAuditSupervisor(ctx)
+	}()
+	select {
+	case <-supervisorDone:
+	case <-time.After(time.Second):
+		t.Fatal("prompt audit supervisor did not exit after cancellation")
+	}
+
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		runPromptAuditWorker(ctx, "cancelled-worker")
+	}()
+	select {
+	case <-workerDone:
+	case <-time.After(time.Second):
+		t.Fatal("prompt audit worker did not exit after cancellation")
+	}
+}
 
 type promptAuditRepeatedReader struct {
 	remaining int64

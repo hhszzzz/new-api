@@ -762,7 +762,20 @@ func failPromptAuditMediaCoverage(c *gin.Context, request PromptAuditRequest, co
 }
 
 func StartPromptWordlistRunner() {
+	StartPromptWordlistRunnerWithContext(context.Background())
+}
+
+// StartPromptWordlistRunnerWithContext starts wordlist refresh, compilation,
+// and import workers until ctx is canceled. The no-argument wrapper remains
+// available for existing callers.
+func StartPromptWordlistRunnerWithContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	promptWordlistRunnerOnce.Do(func() {
+		if ctx.Err() != nil {
+			return
+		}
 		if err := RefreshPromptWordlists(); err != nil {
 			common.SysError("initial wordlist load failed: " + err.Error())
 		}
@@ -770,34 +783,52 @@ func StartPromptWordlistRunner() {
 			common.SysError("initial wordlist compilation failed: " + err.Error())
 		}
 		go func() {
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-promptWordlistRefreshWakeup:
-				case <-ticker.C:
-				}
-				if err := model.SyncPromptInspectionOptions(); err != nil {
-					logger.LogWarn(context.Background(), "prompt inspection settings sync failed: "+err.Error())
-				}
-				if err := RefreshPromptWordlists(); err != nil {
-					logger.LogWarn(context.Background(), "wordlist snapshot refresh failed: "+err.Error())
-				}
-			}
+			var workers sync.WaitGroup
+			workers.Go(func() { runPromptWordlistRefreshLoop(ctx) })
+			workers.Go(func() { runPromptWordlistCompileLoop(ctx) })
+			workers.Go(func() { runPromptWordlistImports(ctx) })
+			workers.Wait()
 		}()
-		go func() {
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-promptWordlistCompileWakeup:
-				case <-ticker.C:
-				}
-				if err := compilePromptWordlists(); err != nil {
-					logger.LogWarn(context.Background(), "wordlist compilation failed: "+err.Error())
-				}
-			}
-		}()
-		go runPromptWordlistImports()
 	})
+}
+
+func runPromptWordlistRefreshLoop(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-promptWordlistRefreshWakeup:
+		case <-ticker.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err := model.SyncPromptInspectionOptions(); err != nil {
+			logger.LogWarn(context.Background(), "prompt inspection settings sync failed: "+err.Error())
+		}
+		if err := RefreshPromptWordlists(); err != nil {
+			logger.LogWarn(context.Background(), "wordlist snapshot refresh failed: "+err.Error())
+		}
+	}
+}
+
+func runPromptWordlistCompileLoop(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-promptWordlistCompileWakeup:
+		case <-ticker.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err := compilePromptWordlists(); err != nil {
+			logger.LogWarn(context.Background(), "wordlist compilation failed: "+err.Error())
+		}
+	}
 }

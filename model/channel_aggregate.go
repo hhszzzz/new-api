@@ -559,6 +559,7 @@ func UpdateChannelAggregateLink(channelId int, aggregateId *int, inheritBaseURL 
 	if err != nil {
 		return err
 	}
+	InvalidateAllUserModelRouteCache()
 	BumpSyncTopic(SyncTopicChannels)
 	return nil
 }
@@ -730,6 +731,7 @@ func MergeChannelsIntoAggregate(
 	if err != nil {
 		return nil, 0, err
 	}
+	InvalidateAllUserModelRouteCache()
 	BumpSyncTopic(SyncTopicChannels)
 	return mergedAggregate, len(channelIds), nil
 }
@@ -803,6 +805,7 @@ func DetachChannelsFromAggregates(channelIds []int) (int, error) {
 		return 0, err
 	}
 	if detached > 0 {
+		InvalidateAllUserModelRouteCache()
 		BumpSyncTopic(SyncTopicChannels)
 	}
 	return detached, nil
@@ -838,6 +841,7 @@ func DeleteChannelAggregate(id int) error {
 	if err != nil {
 		return err
 	}
+	InvalidateAllUserModelRouteCache()
 	BumpSyncTopic(SyncTopicChannels)
 	return nil
 }
