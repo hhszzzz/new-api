@@ -826,6 +826,7 @@ func parseSpecialUsableGroup(rawName string) (bool, string) {
 }
 
 func finishGroupReferenceUpdates(users []int, policyVersions map[int]int64) {
+	InvalidateAllUserModelRouteCache()
 	for _, userId := range users {
 		if version := policyVersions[userId]; version > 0 {
 			if err := publishCommittedUserPolicyVersion(userId, version); err != nil {

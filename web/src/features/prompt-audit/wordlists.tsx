@@ -78,7 +78,14 @@ function PromptWordlistsView(props: {
   const query = useQuery({
     queryKey: ['prompt-audit', 'wordlists'],
     queryFn: listPromptWordlists,
-    refetchInterval: 2000,
+    refetchInterval: (currentQuery) =>
+      currentQuery.state.data?.some(
+        (wordlist) =>
+          wordlist.status === 'pending' || wordlist.status === 'updating'
+      )
+        ? 2000
+        : false,
+    refetchIntervalInBackground: false,
   })
   const configQuery = useQuery({
     queryKey: ['prompt-audit', 'config'],

@@ -67,6 +67,24 @@ func TestPromptWordlistImportBackoffAndWakeup(t *testing.T) {
 	<-done
 }
 
+func TestPromptWordlistRefreshAndCompileLoopsExitOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, runLoop := range []func(context.Context){runPromptWordlistRefreshLoop, runPromptWordlistCompileLoop} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runLoop(ctx)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("prompt wordlist background loop did not exit after cancellation")
+		}
+	}
+}
+
 type wordlistTestTransport func(*http.Request) (*http.Response, error)
 
 func (transport wordlistTestTransport) RoundTrip(request *http.Request) (*http.Response, error) {

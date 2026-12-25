@@ -256,6 +256,9 @@ func SetUserModelRouteEnabled(userId int, routeId int, enabled bool) (*UserModel
 		route = stored
 		return nil
 	})
+	if err == nil {
+		InvalidateUserModelRouteCache(userId)
+	}
 	return route, err
 }
 
@@ -276,19 +279,28 @@ func GetApplicableUserModelRouteForGroups(userId int, sourceModel string, groups
 	if userId <= 0 || sourceModel == "" || len(groups) == 0 {
 		return nil, nil
 	}
-	var routes []*UserModelRoute
-	if err := DB.Where("user_id = ? AND source_model = ? AND enabled = ?", userId, sourceModel, true).
-		Order("all_groups asc, id asc").Find(&routes).Error; err != nil {
-		if policyTableMissing(err) {
-			return nil, nil
+	routes, err := enabledUserModelRouteCache.get(userId, func() ([]*UserModelRoute, error) {
+		var enabledRoutes []*UserModelRoute
+		if err := DB.Where("user_id = ? AND enabled = ?", userId, true).
+			Order("all_groups asc, id asc").Find(&enabledRoutes).Error; err != nil {
+			if policyTableMissing(err) {
+				return []*UserModelRoute{}, nil
+			}
+			return nil, err
 		}
-		return nil, err
-	}
-	if err := hydrateUserModelRoutesWithTx(DB, routes); err != nil {
+		if err := hydrateUserModelRoutesWithTx(DB, enabledRoutes); err != nil {
+			return nil, err
+		}
+		return enabledRoutes, nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	var fallback *UserModelRoute
 	for _, route := range routes {
+		if route == nil || route.SourceModel != sourceModel {
+			continue
+		}
 		if route.AllGroups {
 			if fallback == nil {
 				fallback = route
@@ -298,7 +310,7 @@ func GetApplicableUserModelRouteForGroups(userId int, sourceModel string, groups
 	}
 	for _, group := range groups {
 		for _, route := range routes {
-			if !route.AllGroups && userModelRouteAppliesToGroup(route, group) {
+			if route.SourceModel == sourceModel && !route.AllGroups && userModelRouteAppliesToGroup(route, group) {
 				return route, nil
 			}
 		}
@@ -491,13 +503,17 @@ func SaveUserModelRoute(route *UserModelRoute) error {
 	if err := normalizeUserModelRouteForSave(route); err != nil {
 		return err
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
 		var user User
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", route.UserId).First(&user).Error; err != nil {
 			return err
 		}
 		return saveUserModelRouteWithTx(tx, route)
 	})
+	if err == nil {
+		InvalidateUserModelRouteCache(route.UserId)
+	}
+	return err
 }
 
 // NormalizeUserModelRouteExecutionGroups keeps the ordered multi-group field
@@ -536,7 +552,7 @@ func ReplaceUserModelRoutes(userId int, routes []*UserModelRoute) error {
 			return err
 		}
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
 		var user User
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", userId).First(&user).Error; err != nil {
 			return err
@@ -569,6 +585,10 @@ func ReplaceUserModelRoutes(userId int, routes []*UserModelRoute) error {
 		}
 		return nil
 	})
+	if err == nil {
+		InvalidateUserModelRouteCache(userId)
+	}
+	return err
 }
 
 func normalizeUserModelRouteForSave(route *UserModelRoute) error {
@@ -715,7 +735,7 @@ func DeleteUserModelRoute(userId int, routeId int) error {
 	if userId <= 0 || routeId <= 0 {
 		return errors.New("invalid user model route")
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
 		var user User
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", userId).First(&user).Error; err != nil {
 			return err
@@ -738,6 +758,10 @@ func DeleteUserModelRoute(userId int, routeId int) error {
 		}
 		return tx.Delete(&route).Error
 	})
+	if err == nil {
+		InvalidateUserModelRouteCache(userId)
+	}
+	return err
 }
 
 func cleanupUserModelRouteAggregatesWithTx(tx *gorm.DB, aggregateId int) error {

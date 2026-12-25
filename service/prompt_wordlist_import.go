@@ -460,14 +460,17 @@ func downloadPromptWordlist(ctx context.Context, client *http.Client, row *model
 	return result, nil
 }
 
-func runPromptWordlistImports() {
+func runPromptWordlistImports(ctx context.Context) {
 	if !common.IsMasterNode {
 		return
 	}
 	owner := common.GetUUID()
 	client := newPromptWordlistHTTPClient()
 	defer client.CloseIdleConnections()
-	runPromptWordlistImportLoop(context.Background(), promptWordlistImportWakeup, func() bool {
+	runPromptWordlistImportLoop(ctx, promptWordlistImportWakeup, func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		row, err := model.ClaimPromptWordlist(owner, common.GetTimestamp())
 		if err != nil {
 			logger.LogWarn(context.Background(), "wordlist import claim failed")
@@ -476,9 +479,12 @@ func runPromptWordlistImports() {
 		if row == nil {
 			return false
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-		result, downloadErr := downloadPromptWordlist(ctx, client, row)
+		workCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		result, downloadErr := downloadPromptWordlist(workCtx, client, row)
 		cancel()
+		if ctx.Err() != nil {
+			return true
+		}
 		values := map[string]any{"status": "ready", "last_error": "", "last_success_at": common.GetTimestamp(), "next_sync_at": time.Now().Add(24 * time.Hour).Unix()}
 		if downloadErr == nil && !result.Unchanged {
 			if InitAc(strings.Split(string(result.Content), "\n")) == nil {

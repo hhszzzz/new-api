@@ -16,7 +16,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
-	"github.com/bytedance/gopkg/util/gopool"
 )
 
 func evaluatePromptAudit(ctx context.Context, setting prompt_audit_setting.PromptAuditSetting, fullText, promptHash string) (PromptAuditResult, error) {
@@ -448,11 +447,20 @@ func TestPromptAuditEndpoint(ctx context.Context, endpoint prompt_audit_setting.
 }
 
 func StartPromptAuditRunner() {
+	StartPromptAuditRunnerWithContext(context.Background())
+}
+
+// StartPromptAuditRunnerWithContext starts the master-node audit workers until
+// ctx is canceled. The no-argument wrapper remains for existing callers.
+func StartPromptAuditRunnerWithContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	promptAuditRunnerOnce.Do(func() {
-		if !common.IsMasterNode {
+		if !common.IsMasterNode || ctx.Err() != nil {
 			return
 		}
-		gopool.Go(runPromptAuditSupervisor)
+		go runPromptAuditSupervisor(ctx)
 	})
 }
 
@@ -467,22 +475,29 @@ func NotifyPromptAuditWorkers() {
 	notifyPromptAuditWorkers()
 }
 
-func runPromptAuditSupervisor() {
+func runPromptAuditSupervisor(ctx context.Context) {
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
 	runnerPrefix := common.NodeName + "-prompt-audit-" + common.GetRandomString(8)
 	var workerCancels []context.CancelFunc
+	var workerWaitGroup sync.WaitGroup
 	reconcileTicker := time.NewTicker(2 * time.Second)
 	defer reconcileTicker.Stop()
 	reconcile := func() {
+		if ctx.Err() != nil {
+			return
+		}
 		wanted := prompt_audit_setting.GetSetting().WorkerCount
 		if wanted < 1 {
 			wanted = prompt_audit_setting.DefaultWorkerCount
 		}
 		for len(workerCancels) < wanted {
 			index := len(workerCancels)
-			ctx, cancel := context.WithCancel(context.Background())
+			workerCtx, cancel := context.WithCancel(ctx)
 			workerCancels = append(workerCancels, cancel)
 			workerID := runnerPrefix + "-" + strconv.Itoa(index+1)
-			gopool.Go(func() { runPromptAuditWorker(ctx, workerID) })
+			workerWaitGroup.Go(func() { runPromptAuditWorker(workerCtx, workerID) })
 		}
 		for len(workerCancels) > wanted {
 			last := len(workerCancels) - 1
@@ -493,6 +508,12 @@ func runPromptAuditSupervisor() {
 	reconcile()
 	for {
 		select {
+		case <-ctx.Done():
+			for _, cancel := range workerCancels {
+				cancel()
+			}
+			workerWaitGroup.Wait()
+			return
 		case <-reconcileTicker.C:
 			reconcile()
 		}
@@ -532,6 +553,9 @@ func processNextPromptAudit(ctx context.Context, workerID string) bool {
 		return false
 	}
 	if !claimed || audit == nil {
+		return false
+	}
+	if ctx.Err() != nil {
 		return false
 	}
 	if len(audit.ScanPayload) == 0 {
