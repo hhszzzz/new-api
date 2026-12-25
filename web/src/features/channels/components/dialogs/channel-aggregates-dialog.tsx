@@ -19,12 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import {
-  Filter,
   Pencil,
   Plus,
-  RefreshCw,
-  Search,
-  Trash2,
   Unlink,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
@@ -36,7 +32,7 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Dialog } from '@/components/dialog'
 import { JsonCodeEditor } from '@/components/json-code-editor'
 import { StatusBadge } from '@/components/status-badge'
-import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -54,7 +50,6 @@ import {
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
-import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
@@ -72,6 +67,7 @@ import type {
   ChannelAggregateInput,
 } from '../../types'
 import { ChannelUserRateLimitEditor } from '../channel-user-rate-limit-editor'
+import { ChannelAggregateListPanel } from './channel-aggregate-list-panel'
 import { useChannels } from '../channels-provider'
 
 type Props = { open: boolean; onOpenChange: (open: boolean) => void }
@@ -358,18 +354,6 @@ export function ChannelAggregatesDialog(props: Props) {
     }
   }
 
-  const filteredAggregates = useMemo(() => {
-    const keyword = searchKeyword.trim().toLowerCase()
-    const items = query.data?.data ?? []
-    if (!keyword) return items
-    return items.filter(
-      (agg) =>
-        agg.name.toLowerCase().includes(keyword) ||
-        agg.base_url.toLowerCase().includes(keyword) ||
-        agg.remark.toLowerCase().includes(keyword)
-    )
-  }, [query.data?.data, searchKeyword])
-
   return (
     <>
       <Dialog
@@ -398,185 +382,34 @@ export function ChannelAggregatesDialog(props: Props) {
         )}
 
         <div className='grid min-w-0 gap-4 lg:grid-cols-[280px_minmax(0,1fr)]'>
-          {/* Left: Aggregate List */}
-          <div className='flex min-w-0 flex-col gap-3 rounded-lg border p-3'>
-            <div className='flex items-center justify-between gap-2'>
-              <h3 className='text-sm font-semibold'>
-                {t('Existing aggregates')}
-              </h3>
-              <Button
-                type='button'
-                variant='outline'
-                size='sm'
-                disabled={!canEditSensitive}
-                onClick={() => {
-                  setEditingId(null)
-                  setForm(emptyForm)
-                  setActiveTab('general')
-                }}
-              >
-                <Plus className='h-3.5 w-3.5' />
-                {t('New')}
-              </Button>
-            </div>
-            <div className='relative'>
-              <Search className='text-muted-foreground absolute top-2.5 left-2.5 h-3.5 w-3.5' />
-              <Input
-                value={searchKeyword}
-                onChange={(e) => setSearchKeyword(e.target.value)}
-                placeholder={t('Search aggregate name or URL...')}
-                className='h-8 pl-8 text-xs'
-              />
-            </div>
-
-            {query.isLoading && (
-              <div className='text-muted-foreground text-xs'>
-                {t('Loading...')}
-              </div>
-            )}
-            {query.isError && (
-              <Alert variant='destructive'>
-                <AlertDescription>{t('Failed to load')}</AlertDescription>
-                <AlertAction>
-                  <Button
-                    type='button'
-                    variant='outline'
-                    size='sm'
-                    onClick={() => void query.refetch()}
-                  >
-                    <RefreshCw
-                      className={query.isFetching ? 'animate-spin' : undefined}
-                    />
-                    {t('Retry')}
-                  </Button>
-                </AlertAction>
-              </Alert>
-            )}
-
-            <div className='max-h-[420px] space-y-2 overflow-y-auto pr-1'>
-              {!query.isLoading &&
-                !query.isError &&
-                filteredAggregates.length === 0 && (
-                  <div className='text-muted-foreground py-6 text-center text-xs'>
-                    {t('No channel aggregates')}
-                  </div>
-                )}
-              {filteredAggregates.map((aggregate) => {
-                const isSelected = editingId === aggregate.id
-                return (
-                  <div
-                    key={aggregate.id}
-                    className={cn(
-                      'cursor-pointer rounded-md border p-2.5 transition-colors',
-                      isSelected
-                        ? 'border-primary bg-primary/5'
-                        : 'hover:bg-muted/50'
-                    )}
-                    onClick={() => beginEdit(aggregate)}
-                  >
-                    <div className='flex items-start justify-between gap-2'>
-                      <div className='min-w-0 flex-1'>
-                        <div className='flex items-center gap-1.5'>
-                          <span className='truncate text-sm font-medium'>
-                            {aggregate.name}
-                          </span>
-                          <StatusBadge
-                            label={`${aggregate.active_count}/${aggregate.child_count}`}
-                            variant={
-                              aggregate.active_count > 0 ? 'success' : 'neutral'
-                            }
-                            size='sm'
-                            copyable={false}
-                          />
-                        </div>
-                        {aggregate.base_url && (
-                          <div className='text-muted-foreground mt-0.5 truncate font-mono text-[11px]'>
-                            {aggregate.base_url}
-                          </div>
-                        )}
-                        <div className='mt-1.5 flex flex-wrap gap-1'>
-                          {aggregate.base_url && (
-                            <StatusBadge
-                              label={t('URL')}
-                              variant='blue'
-                              size='sm'
-                              copyable={false}
-                            />
-                          )}
-                          {aggregate.proxy && (
-                            <StatusBadge
-                              label={t('Proxy')}
-                              variant='purple'
-                              size='sm'
-                              copyable={false}
-                            />
-                          )}
-                          {aggregate.client_policy && (
-                            <StatusBadge
-                              label={t('Policy')}
-                              variant='warning'
-                              size='sm'
-                              copyable={false}
-                            />
-                          )}
-                          {aggregate.header_override && (
-                            <StatusBadge
-                              label={t('Headers')}
-                              variant='neutral'
-                              size='sm'
-                              copyable={false}
-                            />
-                          )}
-                          {aggregate.auto_disabled_count > 0 && (
-                            <StatusBadge
-                              label={t('{{count}} auto-disabled', {
-                                count: aggregate.auto_disabled_count,
-                              })}
-                              variant='danger'
-                              size='sm'
-                              copyable={false}
-                            />
-                          )}
-                        </div>
-                      </div>
-                      <div
-                        className='flex shrink-0 items-center gap-0.5'
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <Button
-                          variant='ghost'
-                          size='icon-xs'
-                          onClick={() => {
-                            navigate({
-                              search: (previous) => ({
-                                ...previous,
-                                page: undefined,
-                                aggregate_id: [String(aggregate.id)],
-                              }),
-                            })
-                            props.onOpenChange(false)
-                          }}
-                          aria-label={t('Filter channels by this aggregate')}
-                        >
-                          <Filter className='h-3.5 w-3.5' />
-                        </Button>
-                        <Button
-                          disabled={!canEditSensitive}
-                          variant='ghost'
-                          size='icon-xs'
-                          className='text-destructive'
-                          onClick={() => setDeleteTarget(aggregate)}
-                          aria-label={t('Delete aggregate')}
-                        >
-                          <Trash2 className='h-3.5 w-3.5' />
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          </div>
+          <ChannelAggregateListPanel
+            aggregates={query.data?.data ?? []}
+            searchKeyword={searchKeyword}
+            onSearchKeywordChange={setSearchKeyword}
+            selectedId={editingId}
+            loading={query.isLoading}
+            failed={query.isError}
+            fetching={query.isFetching}
+            canEdit={canEditSensitive}
+            onRetry={() => void query.refetch()}
+            onCreate={() => {
+              setEditingId(null)
+              setForm(emptyForm)
+              setActiveTab('general')
+            }}
+            onSelect={beginEdit}
+            onFilter={(aggregate) => {
+              navigate({
+                search: (previous) => ({
+                  ...previous,
+                  page: undefined,
+                  aggregate_id: [String(aggregate.id)],
+                }),
+              })
+              props.onOpenChange(false)
+            }}
+            onDelete={setDeleteTarget}
+          />
 
           {/* Right: Sectioned Editor */}
           <div className='flex min-w-0 flex-col gap-4 rounded-lg border p-4'>

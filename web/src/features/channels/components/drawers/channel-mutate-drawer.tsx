@@ -85,7 +85,7 @@ import {
   FormLabel,
   FormMessage,
 } from '@/components/ui/form'
-import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
+import { IconBadge } from '@/components/ui/icon-badge'
 import { Input } from '@/components/ui/input'
 import { PopoverDescription, PopoverTitle } from '@/components/ui/popover'
 import {
@@ -270,6 +270,21 @@ import { ChannelProviderPicker } from './channel-provider-picker'
 import { ChannelRequestPluginsField } from './channel-request-plugins-field'
 import { PluginCredentialPanel } from './plugin-credential-panel'
 import {
+  ADVANCED_CUSTOM_ROUTE_TYPE_PREVIEW_LIMIT,
+  createEmptyModelMappingGuardrail,
+  formatModelNames,
+  getModelMappingSyncBaseline,
+  MODEL_MAPPING_PREVIEW_FALLBACK,
+  parseSettingsRecord,
+  SENSITIVE_FORM_FIELDS,
+  UPSTREAM_DETECTED_MODEL_PREVIEW_LIMIT,
+  type ModelMappingGuardrail,
+} from '../editor/channel-editor-form-utils'
+import {
+  ChannelEditorCardHeading as CardHeading,
+  ChannelEditorSubHeading as SubHeading,
+} from '../editor/channel-editor-section-heading'
+import {
   ChannelApiAccessSection,
   ChannelAuthSection,
   ChannelBasicSection,
@@ -281,139 +296,6 @@ type ChannelMutateDrawerProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   currentRow?: Channel | null
-}
-
-type ModelMappingGuardrail = {
-  invalidJson: boolean
-  entries: Array<{ source: string; target: string }>
-  missingSourceModels: string[]
-  exposedTargetModels: string[]
-}
-
-// Helper functions
-const createEmptyModelMappingGuardrail = (): ModelMappingGuardrail => ({
-  invalidJson: false,
-  entries: [],
-  missingSourceModels: [],
-  exposedTargetModels: [],
-})
-
-// Mappings already reflected in the model list count as synced, so the
-// redirect sync only reverts changes it made for the channel being edited.
-const getModelMappingSyncBaseline = (
-  mapping: string,
-  modelsValue: string
-): { aliases: Set<string>; targets: Set<string> } => {
-  const aliases = new Set<string>()
-  const targets = new Set<string>()
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(mapping.trim() || '{}')
-  } catch {
-    return { aliases, targets }
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { aliases, targets }
-  }
-  const models = new Set(parseModelsString(modelsValue))
-  for (const [rawFrom, rawTo] of Object.entries(parsed)) {
-    if (typeof rawTo !== 'string') continue
-    const from = rawFrom.trim()
-    const to = rawTo.trim()
-    if (!from || !to) continue
-    if (models.has(from)) aliases.add(from)
-    if (!models.has(to)) targets.add(to)
-  }
-  return { aliases, targets }
-}
-
-const formatModelNames = (models: string[]): string =>
-  models.map((model) => `"${model}"`).join(', ')
-
-const MODEL_MAPPING_PREVIEW_FALLBACK: Array<{
-  source: string
-  target: string
-}> = [{ source: 'client-model', target: 'upstream-model' }]
-
-const ADVANCED_CUSTOM_ROUTE_TYPE_PREVIEW_LIMIT = 3
-const UPSTREAM_DETECTED_MODEL_PREVIEW_LIMIT = 8
-const SENSITIVE_FORM_FIELDS = [
-  'type',
-  'base_url',
-  'key',
-  'openai_organization',
-  'other',
-  'key_mode',
-  'param_override',
-  'header_override',
-  'settings',
-  'setting',
-  'advanced_custom',
-  'protocol_policy_json',
-  'protocol_capabilities_enabled',
-  'protocol_selection_mode',
-  'protocol_upstream_protocols',
-  'protocol_allow_conversion',
-  'protocol_allow_lossy_conversion',
-  'protocol_model_overrides',
-  'context_limits',
-  'is_enterprise_account',
-  'vertex_key_type',
-  'vertex_project_id',
-  'vertex_api_version',
-  'aws_key_type',
-  'aws_api_type',
-  'azure_responses_version',
-  'force_format',
-  'thinking_to_content',
-  'proxy',
-  'http_protocol',
-  'http2_connection_shards',
-  'tls_insecure_skip_verify',
-  'no_charge_empty_failure',
-  'pass_through_body_enabled',
-  'responses_websocket_enabled',
-  'system_prompt',
-  'system_prompt_override',
-  'allow_alpha_search',
-  'allow_service_tier',
-  'disable_store',
-  'allow_safety_identifier',
-  'allow_include_obfuscation',
-  'allow_inference_geo',
-  'allow_speed',
-  'claude_beta_query',
-  'ollama_openai_chat',
-  'disable_task_polling_sleep',
-  'dify_require_successful_workflow',
-  'upstream_model_update_check_enabled',
-  'upstream_model_update_auto_sync_enabled',
-  'upstream_model_update_ignored_models',
-  'aggregate_id',
-  'inherit_aggregate_base_url',
-  'inherit_aggregate_proxy',
-  'inherit_aggregate_client_policy',
-  'inherit_aggregate_header_override',
-  'client_policy_mode',
-  'client_policy_clients',
-  'plugin_config',
-  'plugin_routes',
-  'plugin_config_draft',
-] satisfies (keyof ChannelFormValues)[]
-
-function parseSettingsRecord(
-  settings: string | undefined
-): Record<string, unknown> {
-  if (!settings?.trim()) return {}
-  try {
-    const parsed = JSON.parse(settings)
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>
-    }
-  } catch {
-    return {}
-  }
-  return {}
 }
 
 function formatUnixTime(timestamp: unknown): string {
@@ -431,52 +313,6 @@ function channelConfigurationBlockClassName(
     status === 'configured' && 'border-primary/35 ring-primary/20 ring-1',
     status === 'error' && 'border-destructive/50 ring-destructive/20 ring-1',
     className
-  )
-}
-
-function CardHeading(props: {
-  title: string
-  icon?: ReactNode
-  iconTone?: IconBadgeTone
-  status?: ChannelConfigurationStatus
-}) {
-  return (
-    <div className='flex items-center gap-3'>
-      {props.icon && (
-        <IconBadge tone={props.iconTone} size='md'>
-          {props.icon}
-        </IconBadge>
-      )}
-      <h3 className='min-w-0 flex-1 text-sm font-semibold tracking-tight'>
-        {props.title}
-      </h3>
-      {props.status && (
-        <ChannelConfigurationStatusIndicator status={props.status} />
-      )}
-    </div>
-  )
-}
-
-function SubHeading(props: {
-  title: string
-  icon?: ReactNode
-  iconTone?: IconBadgeTone
-  status?: ChannelConfigurationStatus
-}) {
-  return (
-    <div className='flex items-center gap-2'>
-      {props.icon && (
-        <IconBadge tone={props.iconTone} size='xs'>
-          {props.icon}
-        </IconBadge>
-      )}
-      <h4 className='text-muted-foreground text-xs font-medium tracking-wide uppercase'>
-        {props.title}
-      </h4>
-      {props.status && (
-        <ChannelConfigurationStatusIndicator status={props.status} />
-      )}
-    </div>
   )
 }
 
@@ -6460,7 +6296,9 @@ export function ChannelMutateDrawer({
       >
         <SheetContent
           side={drawerSide}
-          className={sideDrawerContentClassName('sm:max-w-7xl')}
+          className={sideDrawerContentClassName(
+            isEditing ? 'sm:max-w-[min(96vw,1800px)]' : 'sm:max-w-7xl'
+          )}
         >
           <SheetHeader className={sideDrawerHeaderClassName('pr-12 sm:pr-14')}>
             <div className='flex flex-col gap-2'>
