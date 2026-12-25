@@ -10,11 +10,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/boundedmap"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -27,18 +27,20 @@ var negativeIndexRegexp = regexp.MustCompile(`\.(-\d+)`)
 
 // Param override rules are re-parsed for every request, so compiled patterns are
 // shared by pattern text instead of being stored on the parsed operations.
-var paramOverrideRegexCache sync.Map // map[string]*regexp.Regexp
+const paramOverrideRegexCacheMaxEntries = 4096
+
+var paramOverrideRegexCache = boundedmap.New[string, *regexp.Regexp](paramOverrideRegexCacheMaxEntries)
 
 func getParamOverrideRegex(pattern string) (*regexp.Regexp, error) {
 	if cached, ok := paramOverrideRegexCache.Load(pattern); ok {
-		return cached.(*regexp.Regexp), nil
+		return cached, nil
 	}
 	compiled, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, err
 	}
 	actual, _ := paramOverrideRegexCache.LoadOrStore(pattern, compiled)
-	return actual.(*regexp.Regexp), nil
+	return actual, nil
 }
 
 const (

@@ -24,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/boundedmap"
 	"github.com/QuantumNous/new-api/pkg/requestmedia"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
@@ -297,12 +298,19 @@ type promptAuditResultCache struct {
 
 var promptAuditCache = promptAuditResultCache{entries: map[string]promptAuditCacheEntry{}}
 
+const (
+	promptAuditSlotCacheMaxEntries       = 2048
+	promptAuditHTTPClientCacheMaxEntries = 256
+)
+
 var (
-	promptAuditGlobalSlots   sync.Map
-	promptAuditEndpointSlots sync.Map
-	promptAuditHTTPClients   sync.Map
-	promptAuditRunnerOnce    sync.Once
-	promptAuditWorkerWakeup  = make(chan struct{}, 1)
+	promptAuditGlobalSlots             = boundedmap.New[string, chan struct{}](promptAuditSlotCacheMaxEntries)
+	promptAuditEndpointSlots           = boundedmap.New[string, chan struct{}](promptAuditSlotCacheMaxEntries)
+	promptAuditHTTPClients             = boundedmap.New[string, *http.Client](promptAuditHTTPClientCacheMaxEntries)
+	promptAuditHTTPClientMu            sync.Mutex
+	promptAuditHTTPClientConfigVersion string
+	promptAuditRunnerOnce              sync.Once
+	promptAuditWorkerWakeup            = make(chan struct{}, 1)
 )
 
 var errPromptAuditRedirect = errors.New("prompt audit redirects are disabled")
@@ -685,7 +693,7 @@ func semanticProbeScoresForPreview(ctx context.Context, setting prompt_audit_set
 	if limit <= 0 {
 		limit = setting.EndpointConcurrency
 	}
-	slots := promptAuditSlots(&promptAuditEndpointSlots, setting.ConfigVersion+"|"+endpoint.ID+"|"+strconv.Itoa(limit), limit)
+	slots := promptAuditSlots(promptAuditEndpointSlots, setting.ConfigVersion+"|"+endpoint.ID+"|"+strconv.Itoa(limit), limit)
 	select {
 	case slots <- struct{}{}:
 	default:

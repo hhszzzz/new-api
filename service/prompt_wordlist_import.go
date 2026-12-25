@@ -31,7 +31,59 @@ const (
 	wordlistMaxFiles       = 100
 )
 
+var promptWordlistImportWakeup = make(chan struct{}, 1)
+
+var promptWordlistImportBackoff = [...]time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second}
+
 var wordlistProtection = &common.SSRFProtection{AllowedPorts: []int{443}, ApplyIPFilterForDomain: true}
+
+// NotifyPromptWordlistImport wakes the import worker after a wordlist import is
+// queued. The buffered channel coalesces duplicate notifications.
+func NotifyPromptWordlistImport() {
+	select {
+	case promptWordlistImportWakeup <- struct{}{}:
+	default:
+	}
+}
+
+func nextPromptWordlistImportBackoff(current time.Duration) time.Duration {
+	for index, delay := range promptWordlistImportBackoff {
+		if current < delay {
+			return delay
+		}
+		if current == delay && index+1 < len(promptWordlistImportBackoff) {
+			return promptWordlistImportBackoff[index+1]
+		}
+	}
+	return promptWordlistImportBackoff[len(promptWordlistImportBackoff)-1]
+}
+
+func runPromptWordlistImportLoop(ctx context.Context, wakeup <-chan struct{}, process func() bool) {
+	delay := time.Duration(0)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wakeup:
+		case <-timer.C:
+		}
+
+		if process() {
+			delay = 0
+		} else {
+			delay = nextPromptWordlistImportBackoff(delay)
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(delay)
+	}
+}
 
 func NormalizePromptWordlistURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -415,16 +467,14 @@ func runPromptWordlistImports() {
 	owner := common.GetUUID()
 	client := newPromptWordlistHTTPClient()
 	defer client.CloseIdleConnections()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
+	runPromptWordlistImportLoop(context.Background(), promptWordlistImportWakeup, func() bool {
 		row, err := model.ClaimPromptWordlist(owner, common.GetTimestamp())
 		if err != nil {
 			logger.LogWarn(context.Background(), "wordlist import claim failed")
-			continue
+			return false
 		}
 		if row == nil {
-			continue
+			return false
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		result, downloadErr := downloadPromptWordlist(ctx, client, row)
@@ -450,5 +500,6 @@ func runPromptWordlistImports() {
 		if err := RefreshPromptWordlists(); err != nil {
 			logger.LogWarn(context.Background(), "wordlist import snapshot refresh failed")
 		}
-	}
+		return true
+	})
 }

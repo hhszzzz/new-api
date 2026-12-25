@@ -7,11 +7,11 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/regexp"
+	"github.com/QuantumNous/new-api/pkg/boundedmap"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
@@ -936,12 +936,13 @@ func matchAdvancedCustomRouteModel(models []string, model string) bool {
 // matching runs on the request hot path (distributor affinity, ability filtering,
 // channel cache filtering, adaptor resolve), so patterns must not be recompiled per
 // request. Invalid patterns are cached as nil to avoid recompiling them as well.
-var advancedCustomModelRegexCache sync.Map // pattern string -> *regexp.Regexp (nil when invalid)
+const advancedCustomModelRegexCacheMaxEntries = 4096
+
+var advancedCustomModelRegexCache = boundedmap.New[string, *regexp.Regexp](advancedCustomModelRegexCacheMaxEntries) // nil values cache invalid patterns
 
 func compileAdvancedCustomModelRegex(pattern string) *regexp.Regexp {
 	if cached, ok := advancedCustomModelRegexCache.Load(pattern); ok {
-		re, _ := cached.(*regexp.Regexp)
-		return re
+		return cached
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {

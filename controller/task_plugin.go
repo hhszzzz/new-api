@@ -97,9 +97,11 @@ func postCommunityPluginInstall(installsURL string, body []byte) bool {
 		return false
 	}
 	request.Header.Set("Content-Type", "application/json")
-	client := *http.DefaultClient
-	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	response, err := client.Do(request)
 	if err != nil {
@@ -1287,7 +1289,9 @@ func SyncTaskPluginsOnce() {
 // SyncTaskPlugins reloads the plugins every 30 seconds after the startup sync,
 // for changes that did not bump the plugins sync topic.
 func SyncTaskPlugins() {
-	for range time.NewTicker(30 * time.Second).C {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
 		SyncTaskPluginsOnce()
 	}
 }

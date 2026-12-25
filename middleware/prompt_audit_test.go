@@ -3,6 +3,7 @@ package middleware
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
@@ -30,6 +31,72 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+type promptAuditBoundedCaptureStorage struct {
+	size      int64
+	position  int64
+	bytesRead int64
+}
+
+func (storage *promptAuditBoundedCaptureStorage) Read(buffer []byte) (int, error) {
+	if storage.position >= storage.size {
+		return 0, io.EOF
+	}
+	count := min(int64(len(buffer)), storage.size-storage.position)
+	for index := range int(count) {
+		buffer[index] = 'x'
+	}
+	storage.position += count
+	storage.bytesRead += count
+	return int(count), nil
+}
+
+func (storage *promptAuditBoundedCaptureStorage) Seek(offset int64, whence int) (int64, error) {
+	position := offset
+	switch whence {
+	case io.SeekCurrent:
+		position += storage.position
+	case io.SeekEnd:
+		position += storage.size
+	case io.SeekStart:
+	default:
+		return 0, errors.New("invalid seek mode")
+	}
+	if position < 0 {
+		return 0, errors.New("negative seek position")
+	}
+	storage.position = position
+	return position, nil
+}
+
+func (storage *promptAuditBoundedCaptureStorage) Close() error           { return nil }
+func (storage *promptAuditBoundedCaptureStorage) Bytes() ([]byte, error) { return nil, nil }
+func (storage *promptAuditBoundedCaptureStorage) Size() int64            { return storage.size }
+func (storage *promptAuditBoundedCaptureStorage) IsDisk() bool           { return false }
+func (storage *promptAuditBoundedCaptureStorage) NewReader() (io.ReadCloser, error) {
+	return io.NopCloser(&promptAuditBoundedCaptureStorage{size: storage.size}), nil
+}
+
+func TestCapturePromptAuditRawRequestBodyBoundsAllocationAndResetsCursor(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	storage := &promptAuditBoundedCaptureStorage{size: requestmedia.DefaultMaxScanBodyBytes + 100}
+	ctx.Set(common.KeyBodyStorage, storage)
+	t.Cleanup(func() { common.CleanupBodyStorage(ctx) })
+
+	body, err := capturePromptAuditRawRequestBody(ctx)
+	require.NoError(t, err)
+	assert.Nil(t, body, "oversized raw capture is skipped safely")
+	assert.Equal(t, int64(requestmedia.DefaultMaxScanBodyBytes+1), storage.bytesRead)
+	position, err := storage.Seek(0, io.SeekCurrent)
+	require.NoError(t, err)
+	assert.Zero(t, position, "the stored request body cursor must be restored")
+	first := make([]byte, 1)
+	_, err = storage.Read(first)
+	require.NoError(t, err)
+	assert.Equal(t, byte('x'), first[0])
+}
 
 func TestPromptAuditRequestKindCoversSupportedTextProtocols(t *testing.T) {
 	tests := []struct {

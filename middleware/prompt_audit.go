@@ -156,13 +156,16 @@ func capturePromptAuditRawRequestBody(c *gin.Context) ([]byte, error) {
 	if !ok {
 		return nil, errors.New("request body storage is unreadable")
 	}
-	body, readErr := io.ReadAll(reader)
+	body, readErr := io.ReadAll(io.LimitReader(reader, requestmedia.DefaultMaxScanBodyBytes+1))
 	_, seekErr := seeker.Seek(0, io.SeekStart)
 	if readErr != nil {
 		return nil, errors.Join(readErr, seekErr)
 	}
 	if seekErr != nil {
 		return nil, seekErr
+	}
+	if len(body) > requestmedia.DefaultMaxScanBodyBytes {
+		return nil, nil
 	}
 	return body, nil
 }

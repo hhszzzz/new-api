@@ -318,7 +318,7 @@ func scanPromptAuditChunkBatch(ctx context.Context, setting prompt_audit_setting
 }
 
 func scanPromptAuditPayload(ctx context.Context, setting prompt_audit_setting.PromptAuditSetting, endpoints []prompt_audit_setting.Endpoint, chunk promptAuditPayload) (PromptAuditResult, error) {
-	globalSlots := promptAuditSlots(&promptAuditGlobalSlots, "global|"+setting.ConfigVersion, setting.GlobalConcurrency)
+	globalSlots := promptAuditSlots(promptAuditGlobalSlots, "global|"+setting.ConfigVersion, setting.GlobalConcurrency)
 	select {
 	case globalSlots <- struct{}{}:
 		defer func() { <-globalSlots }()
@@ -338,7 +338,7 @@ func scanPromptAuditPayload(ctx context.Context, setting prompt_audit_setting.Pr
 		if limit <= 0 {
 			limit = setting.EndpointConcurrency
 		}
-		slots := promptAuditSlots(&promptAuditEndpointSlots, setting.ConfigVersion+"|"+endpoint.ID+"|"+strconv.Itoa(limit), limit)
+		slots := promptAuditSlots(promptAuditEndpointSlots, setting.ConfigVersion+"|"+endpoint.ID+"|"+strconv.Itoa(limit), limit)
 		select {
 		case slots <- struct{}{}:
 		case <-ctx.Done():

@@ -2,15 +2,59 @@ package service
 
 import (
 	"bytes"
+	"io"
 	"mime/multipart"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/pkg/requestmedia"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type promptAuditRepeatedReader struct {
+	remaining int64
+}
+
+func (reader *promptAuditRepeatedReader) Read(buffer []byte) (int, error) {
+	if reader.remaining == 0 {
+		return 0, io.EOF
+	}
+	count := min(int64(len(buffer)), reader.remaining)
+	for index := range int(count) {
+		buffer[index] = 'x'
+	}
+	reader.remaining -= count
+	return int(count), nil
+}
+
+func TestTaskPromptAuditFormAndMultipartRejectOversizeText(t *testing.T) {
+	formBody := io.MultiReader(
+		strings.NewReader("prompt="),
+		&promptAuditRepeatedReader{remaining: requestmedia.DefaultMaxScanBodyBytes + 1},
+	)
+	_, _, _, err := readTaskPromptAuditForm(formBody)
+	require.ErrorIs(t, err, errPromptAuditTaskBodyTooLarge)
+
+	const boundary = "prompt-audit-limit"
+	multipartBody := io.MultiReader(
+		strings.NewReader("--"+boundary+"\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n"),
+		&promptAuditRepeatedReader{remaining: requestmedia.DefaultMaxScanBodyBytes + 1},
+		strings.NewReader("\r\n--"+boundary+"--\r\n"),
+	)
+	_, _, _, err = readTaskPromptAuditMultipart(multipartBody, boundary)
+	require.ErrorIs(t, err, errPromptAuditTaskBodyTooLarge)
+
+	ignoredLargePart := io.MultiReader(
+		strings.NewReader("--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"large.bin\"\r\n\r\n"),
+		&promptAuditRepeatedReader{remaining: requestmedia.DefaultMaxScanBodyBytes + 1},
+		strings.NewReader("\r\n--"+boundary+"--\r\n"),
+	)
+	_, _, _, err = readTaskPromptAuditMultipart(ignoredLargePart, boundary)
+	require.ErrorIs(t, err, errPromptAuditTaskBodyTooLarge, "even ignored multipart parts must not bypass the total read bound")
+}
 
 func TestExtractTaskPromptAuditSnapshotJSON(t *testing.T) {
 	gin.SetMode(gin.TestMode)

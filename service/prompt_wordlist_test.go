@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -24,6 +25,47 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestPromptWordlistImportBackoffAndWakeup(t *testing.T) {
+	var delays []time.Duration
+	delay := time.Duration(0)
+	for range 5 {
+		delay = nextPromptWordlistImportBackoff(delay)
+		delays = append(delays, delay)
+	}
+	assert.Equal(t, []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second, 30 * time.Second}, delays)
+
+	wakeup := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	calls := make(chan time.Time, 3)
+	callsMade := 0
+	go func() {
+		defer close(done)
+		runPromptWordlistImportLoop(ctx, wakeup, func() bool {
+			callsMade++
+			calls <- time.Now()
+			return callsMade == 1
+		})
+	}()
+	firstCall := <-calls
+	var secondCall time.Time
+	select {
+	case secondCall = <-calls:
+		assert.Less(t, secondCall.Sub(firstCall), time.Second, "a successful claim should immediately poll for the next queued task")
+	case <-time.After(time.Second):
+		t.Fatal("worker did not immediately continue after a successful claim")
+	}
+	wakeup <- struct{}{}
+	select {
+	case thirdCall := <-calls:
+		assert.Less(t, thirdCall.Sub(secondCall), time.Second, "a wakeup should interrupt the idle backoff")
+	case <-time.After(time.Second):
+		t.Fatal("import wakeup did not interrupt the idle backoff")
+	}
+	cancel()
+	<-done
+}
 
 type wordlistTestTransport func(*http.Request) (*http.Response, error)
 

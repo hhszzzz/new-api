@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -10,6 +11,39 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type jsonStreamLimitTestBody struct {
+	remaining int64
+	read      int64
+	closed    bool
+}
+
+func (body *jsonStreamLimitTestBody) Read(buffer []byte) (int, error) {
+	if body.remaining == 0 {
+		return 0, io.EOF
+	}
+	count := min(int64(len(buffer)), body.remaining)
+	for index := range int(count) {
+		buffer[index] = 'x'
+	}
+	body.remaining -= count
+	body.read += count
+	return int(count), nil
+}
+
+func (body *jsonStreamLimitTestBody) Close() error {
+	body.closed = true
+	return nil
+}
+
+func TestPromoteJSONResponseToSSERejectsOversizedResponse(t *testing.T) {
+	body := &jsonStreamLimitTestBody{remaining: maxPromotedJSONResponseBytes + 100}
+	response := &http.Response{Body: body}
+	err := PromoteJSONResponseToSSE(response, relaytypes.RelayFormatOpenAI)
+	require.ErrorContains(t, err, fmt.Sprintf("exceeds %d bytes", maxPromotedJSONResponseBytes))
+	assert.Equal(t, int64(maxPromotedJSONResponseBytes+1), body.read)
+	assert.True(t, body.closed)
+}
 
 func TestPromoteJSONResponseToSSEPreservesProtocolTerminalSemantics(t *testing.T) {
 	tests := []struct {

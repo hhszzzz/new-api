@@ -13,6 +13,8 @@ import (
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 )
 
+const maxPromotedJSONResponseBytes = 32 << 20
+
 // PromoteJSONResponseToSSE converts a complete upstream JSON response into the
 // equivalent SSE wire lifecycle. It is used only when a streaming client hits
 // an upstream that ignored stream=true and returned JSON instead.
@@ -22,10 +24,16 @@ func PromoteJSONResponseToSSE(resp *http.Response, format relaytypes.RelayFormat
 	}
 
 	originalBody := resp.Body
-	body, err := io.ReadAll(originalBody)
-	_ = originalBody.Close()
+	body, err := io.ReadAll(io.LimitReader(originalBody, maxPromotedJSONResponseBytes+1))
+	closeErr := originalBody.Close()
 	if err != nil {
 		return fmt.Errorf("read upstream JSON response: %w", err)
+	}
+	if len(body) > maxPromotedJSONResponseBytes {
+		return fmt.Errorf("upstream JSON response exceeds %d bytes", maxPromotedJSONResponseBytes)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close upstream JSON response: %w", closeErr)
 	}
 	if message := upstreamJSONErrorMessage(body); message != "" {
 		return fmt.Errorf("upstream returned an error response: %s", message)

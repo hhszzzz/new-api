@@ -50,6 +50,8 @@ var promptWordlists atomic.Pointer[promptWordlistSnapshot]
 var promptWordlistRefreshMu sync.Mutex
 var promptWordlistCompileMu sync.Mutex
 var promptWordlistRunnerOnce sync.Once
+var promptWordlistRefreshWakeup = make(chan struct{}, 1)
+var promptWordlistCompileWakeup = make(chan struct{}, 1)
 var manualMatcherMu sync.Mutex
 var manualMatcherVersion uint64
 var manualMatcherInitialized bool
@@ -91,7 +93,25 @@ func RefreshPromptWordlists() error {
 		next.Libraries[id] = entry
 	}
 	promptWordlists.Store(next)
+	NotifyPromptWordlistCompile()
+	NotifyPromptWordlistImport()
 	return nil
+}
+
+// NotifyPromptWordlistRefresh requests an immediate options and wordlist sync.
+func NotifyPromptWordlistRefresh() {
+	select {
+	case promptWordlistRefreshWakeup <- struct{}{}:
+	default:
+	}
+}
+
+// NotifyPromptWordlistCompile requests an immediate matcher compilation pass.
+func NotifyPromptWordlistCompile() {
+	select {
+	case promptWordlistCompileWakeup <- struct{}{}:
+	default:
+	}
 }
 
 func PromptRequestPluginEnabled(c *gin.Context, key, hook, modelName string) bool {
@@ -416,7 +436,7 @@ func semanticProbeScores(c *gin.Context, setting prompt_audit_setting.PromptAudi
 	if limit <= 0 {
 		limit = setting.EndpointConcurrency
 	}
-	slots := promptAuditSlots(&promptAuditEndpointSlots, setting.ConfigVersion+"|"+endpoint.ID+"|"+strconv.Itoa(limit), limit)
+	slots := promptAuditSlots(promptAuditEndpointSlots, setting.ConfigVersion+"|"+endpoint.ID+"|"+strconv.Itoa(limit), limit)
 	select {
 	case slots <- struct{}{}:
 	default:
@@ -750,9 +770,13 @@ func StartPromptWordlistRunner() {
 			common.SysError("initial wordlist compilation failed: " + err.Error())
 		}
 		go func() {
-			ticker := time.NewTicker(time.Second)
+			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
-			for range ticker.C {
+			for {
+				select {
+				case <-promptWordlistRefreshWakeup:
+				case <-ticker.C:
+				}
 				if err := model.SyncPromptInspectionOptions(); err != nil {
 					logger.LogWarn(context.Background(), "prompt inspection settings sync failed: "+err.Error())
 				}
@@ -762,9 +786,13 @@ func StartPromptWordlistRunner() {
 			}
 		}()
 		go func() {
-			ticker := time.NewTicker(time.Second)
+			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
-			for range ticker.C {
+			for {
+				select {
+				case <-promptWordlistCompileWakeup:
+				case <-ticker.C:
+				}
 				if err := compilePromptWordlists(); err != nil {
 					logger.LogWarn(context.Background(), "wordlist compilation failed: "+err.Error())
 				}

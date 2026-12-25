@@ -765,7 +765,7 @@ func callPromptAuditEndpoint(ctx context.Context, endpoint prompt_audit_setting.
 }
 
 func reviewPromptAuditPayload(ctx context.Context, setting prompt_audit_setting.PromptAuditSetting, payload promptAuditPayload) (PromptAuditResult, error) {
-	globalSlots := promptAuditSlots(&promptAuditGlobalSlots, "global|"+setting.ConfigVersion, setting.GlobalConcurrency)
+	globalSlots := promptAuditSlots(promptAuditGlobalSlots, "global|"+setting.ConfigVersion, setting.GlobalConcurrency)
 	select {
 	case globalSlots <- struct{}{}:
 		defer func() { <-globalSlots }()
@@ -781,7 +781,7 @@ func reviewPromptAuditPayload(ctx context.Context, setting prompt_audit_setting.
 		if limit <= 0 {
 			limit = setting.EndpointConcurrency
 		}
-		slots := promptAuditSlots(&promptAuditEndpointSlots, setting.ConfigVersion+"|review|"+endpoint.ID+"|"+strconv.Itoa(limit), limit)
+		slots := promptAuditSlots(promptAuditEndpointSlots, setting.ConfigVersion+"|review|"+endpoint.ID+"|"+strconv.Itoa(limit), limit)
 		select {
 		case slots <- struct{}{}:
 		case <-ctx.Done():
