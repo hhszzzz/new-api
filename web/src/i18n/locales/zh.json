@@ -10307,9 +10307,9 @@
     "Zhipu": "智谱",
     "Zhipu GLM": "智谱GLM",
     "Zhipu V4": "智谱 V4",
-    "Zoom": "缩放"
-  },
-  "Built-in (Native)": "内置（宿主原生）",
-  "Open full page": "打开完整页面",
-  "Controlled from the Request processing page": "由请求处理页面控制实例启停"
+    "Zoom": "缩放",
+    "Built-in (Native)": "内置（宿主原生）",
+    "Open full page": "打开完整页面",
+    "Controlled from the Request processing page": "由请求处理页面控制实例启停"
+  }
 }

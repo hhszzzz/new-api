@@ -10307,9 +10307,9 @@
     "Zhipu": "智譜",
     "Zhipu GLM": "智譜GLM",
     "Zhipu V4": "智譜 V4",
-    "Zoom": "縮放"
-  },
-  "Built-in (Native)": "內建（主機原生）",
-  "Open full page": "開啟完整頁面",
-  "Controlled from the Request processing page": "由請求處理頁面控制實例啟停"
+    "Zoom": "縮放",
+    "Built-in (Native)": "內建（主機原生）",
+    "Open full page": "開啟完整頁面",
+    "Controlled from the Request processing page": "由請求處理頁面控制實例啟停"
+  }
 }
