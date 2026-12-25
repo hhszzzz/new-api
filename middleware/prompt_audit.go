@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/requestmedia"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -122,6 +123,7 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 	service.ApplyPromptAuditPluginScopes(c, &auditRequest)
 	if auditRequest.SkipModelAudit && auditRequest.SkipWordlists && !recordAll {
 		common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+		requestplugin.TraceCorePolicy(c, requestplugin.StagePromptAudit, "allowed", "prompt_audit", false)
 		return cleanup, true
 	}
 	if !taskRequest && (configured.InspectAttachments || configured.InspectImages) {
@@ -129,6 +131,7 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 	}
 	result, apiErr := service.InspectPrompt(c, auditRequest)
 	if apiErr != nil {
+		requestplugin.TraceCorePolicy(c, requestplugin.StagePromptAudit, "blocked", "prompt_audit", true)
 		service.RecordPromptAuditError(c, result, apiErr, modelName, isStream)
 		abortPromptAuditRequest(c, apiErr, taskRequest)
 		return cleanup, false
@@ -140,6 +143,7 @@ func inspectPromptBeforeDistribution(c *gin.Context, modelRequest *ModelRequest)
 		service.DeferPromptAuditStored(c, auditRequest)
 	}
 	common.SetContextKey(c, constant.ContextKeyPromptAuditChecked, true)
+	requestplugin.TraceCorePolicy(c, requestplugin.StagePromptAudit, "allowed", "prompt_audit", false)
 	return cleanup, true
 }
 

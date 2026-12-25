@@ -28,10 +28,11 @@ type sensitivePromptRegexReplacement struct {
 	replacement string
 }
 
-// ApplySensitivePromptReplacements changes only system and developer prompt
-// text in the final upstream request. It leaves user content, tools, and
-// assistant messages untouched.
-func ApplySensitivePromptReplacements(body []byte, protocol relayconvert.Protocol, settings hostdto.ChannelOtherSettings) ([]byte, error) {
+// ApplyChannelTextTransform is the single host-side text transform used by
+// legacy channel replacement settings. It changes only system and developer
+// prompt text in the final upstream request. It leaves user content, tools,
+// and assistant messages untouched.
+func ApplyChannelTextTransform(body []byte, protocol relayconvert.Protocol, settings hostdto.ChannelOtherSettings) ([]byte, error) {
 	if len(settings.SensitiveWordsReplace) == 0 && len(settings.SensitivePatternsReplace) == 0 {
 		return body, nil
 	}
@@ -114,6 +115,13 @@ func ApplySensitivePromptReplacements(body []byte, protocol relayconvert.Protoco
 		return nil, ErrSensitivePromptBodyTooLarge
 	}
 	return transformed, nil
+}
+
+// ApplySensitivePromptReplacements is kept for callers of the original
+// compatibility helper. New request processing code uses
+// ApplyChannelTextTransform so channel configuration has one transform entry.
+func ApplySensitivePromptReplacements(body []byte, protocol relayconvert.Protocol, settings hostdto.ChannelOtherSettings) ([]byte, error) {
+	return ApplyChannelTextTransform(body, protocol, settings)
 }
 
 func replaceSensitivePromptText(text string, words []string, replacements map[string]string, patterns []sensitivePromptRegexReplacement, maxBytes int64) (string, error) {

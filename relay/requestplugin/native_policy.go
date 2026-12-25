@@ -82,28 +82,48 @@ func NativeCandidate(c *gin.Context, channel *model.Channel, format, modelName, 
 		return result
 	}
 	allowed := true
-	for _, instance := range p.nativeScope(jsplugin.NativeHookCandidate, group, modelName, channelType, bound) {
-		plugin := p.plugins[instance.Plugin]
-		if plugin == nil {
-			continue
-		}
-		handler, ok := plugin.Native.(jsplugin.NativeCandidatePolicyHandler)
-		if !ok {
-			continue
-		}
-		result, err := handler.Candidate(c.Request.Context(), jsplugin.NativeCandidateContext{
-			Host: c, Channel: channel, Features: features, Group: group, Path: c.Request.URL.Path, Model: modelName,
-			Format: format, ChannelID: channelID, ChannelType: channelType,
-			UpstreamModel: upstreamModel, Plugin: instance.Plugin,
-			InstanceID: instance.ID, InstanceName: instance.Name,
-			InstanceConfig: instance.Config,
-		})
-		if err != nil || !result.Allowed {
-			if result.Code == "protocol_incompatible" && result.Message != "" {
-				if _, exists := common.GetContextKeyType[string](c, constant.ContextKeyProtocolIncompatibleReason); !exists {
-					common.SetContextKey(c, constant.ContextKeyProtocolIncompatibleReason, result.Message)
-				}
+	// Candidate policies are fixed governance stages. The saved instance order
+	// still controls repeated instances of one policy, while the two policy
+	// kinds always run client admission before protocol eligibility.
+	for _, policy := range []struct {
+		key   string
+		stage string
+	}{
+		{key: "client-policy", stage: StageClientPolicy},
+		{key: "protocol-policy", stage: StageProtocolPolicy},
+	} {
+		policyAllowed := true
+		for _, instance := range p.nativeScope(jsplugin.NativeHookCandidate, group, modelName, channelType, bound) {
+			if instance.Plugin != policy.key {
+				continue
 			}
+			plugin := p.plugins[instance.Plugin]
+			if plugin == nil {
+				continue
+			}
+			handler, ok := plugin.Native.(jsplugin.NativeCandidatePolicyHandler)
+			if !ok {
+				continue
+			}
+			result, err := handler.Candidate(c.Request.Context(), jsplugin.NativeCandidateContext{
+				Host: c, Channel: channel, Features: features, Group: group, Path: c.Request.URL.Path, Model: modelName,
+				Format: format, ChannelID: channelID, ChannelType: channelType,
+				UpstreamModel: upstreamModel, Plugin: instance.Plugin,
+				InstanceID: instance.ID, InstanceName: instance.Name,
+				InstanceConfig: instance.Config,
+			})
+			if err != nil || !result.Allowed {
+				if result.Code == "protocol_incompatible" && result.Message != "" {
+					if _, exists := common.GetContextKeyType[string](c, constant.ContextKeyProtocolIncompatibleReason); !exists {
+						common.SetContextKey(c, constant.ContextKeyProtocolIncompatibleReason, result.Message)
+					}
+				}
+				policyAllowed = false
+				break
+			}
+		}
+		p.addTrace(policy.stage, map[bool]string{true: "allowed", false: "blocked"}[policyAllowed], "native_policy", !policyAllowed)
+		if !policyAllowed {
 			allowed = false
 			break
 		}
@@ -145,6 +165,7 @@ func NativeRelay(ctx context.Context, c *gin.Context, input jsplugin.NativeRelay
 		input.InstanceConfig = instance.Config
 		result, err := handler.Relay(ctx, input)
 		if err != nil {
+			p.addTrace(StageDistributionRisk, "failed", "native_policy", true)
 			return decision, err, true
 		}
 		decision.Blocked = decision.Blocked || !result.Allowed
@@ -158,6 +179,7 @@ func NativeRelay(ctx context.Context, c *gin.Context, input jsplugin.NativeRelay
 			}
 		}
 	}
+	p.addTrace(StageDistributionRisk, map[bool]string{true: "blocked", false: "allowed"}[decision.Blocked], "native_policy", decision.Blocked)
 	return decision, nil, handled
 }
 

@@ -139,6 +139,10 @@ func CountTokensHelper(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.N
 				return newAPIErrorFromParamOverride(err)
 			}
 		}
+		requestData, apiErr = requestplugin.ApplyChannelTextTransformForInfo(c, info, requestData)
+		if apiErr != nil {
+			return apiErr
+		}
 		if apiErr := requestplugin.Egress(c, info, requestData); apiErr != nil {
 			return apiErr
 		}

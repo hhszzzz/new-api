@@ -120,6 +120,7 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 	if plan.Status == channelcompat.StatusIncompatible {
 		return newConvertRequestFailedError(c, info, fmt.Errorf("%s", plan.Reason))
 	}
+	requestplugin.SetChannelTextProtocol(c, plan.UpstreamProtocol)
 	info.CompactionMode = plan.CompactionMode
 	summaryCompact := isCompact && plan.CompactionMode == relayconvert.CompactionSummary
 	if summaryCompact {
@@ -231,28 +232,21 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 		if apiErr := requestplugin.PassThrough(c, info, storage); apiErr != nil {
 			return apiErr
 		}
-		body = common.NewReplayableBodyReader(storage)
-		if len(info.ChannelOtherSettings.SensitiveWordsReplace) > 0 || len(info.ChannelOtherSettings.SensitivePatternsReplace) > 0 {
-			original, readErr := storage.Bytes()
-			if readErr != nil {
-				return hosttypes.NewErrorWithStatusCode(readErr, hosttypes.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())
-			}
-			transformed, transformErr := relaycommon.ApplySensitivePromptReplacements(original, plan.UpstreamProtocol, info.ChannelOtherSettings)
-			if transformErr != nil {
-				if errors.Is(transformErr, relaycommon.ErrSensitivePromptBodyTooLarge) {
-					return hosttypes.NewErrorWithStatusCode(transformErr, hosttypes.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, hosttypes.ErrOptionWithSkipRetry())
-				}
-				return newConvertRequestFailedError(c, info, transformErr)
+		if original, readErr := storage.Bytes(); readErr == nil {
+			transformed, apiErr := requestplugin.ApplyChannelTextTransform(c, info, original, plan.UpstreamProtocol)
+			if apiErr != nil {
+				return apiErr
 			}
 			if !bytes.Equal(original, transformed) {
-				outbound, closer, bodyErr := relaycommon.NewOutboundJSONBody(transformed)
-				if bodyErr != nil {
-					return newConvertRequestFailedError(c, info, bodyErr)
-				}
-				defer closer.Close()
-				body = outbound
+				requestplugin.RememberChannelTextBody(c, transformed)
 			}
 		}
+		var bodyCloser io.Closer
+		body, bodyCloser, err = requestplugin.PassThroughBody(c, storage)
+		if err != nil {
+			return newConvertRequestFailedError(c, info, err)
+		}
+		defer bodyCloser.Close()
 	} else {
 		converted, err := convertRequestForProtocolPlan(c, info, adaptor, plan, request)
 		if err != nil {
@@ -296,15 +290,13 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 				return newConvertRequestFailedError(c, info, err)
 			}
 		}
-		if apiErr := requestplugin.Egress(c, info, jsonBody); apiErr != nil {
+		transformedJSON, apiErr := requestplugin.ApplyChannelTextTransform(c, info, jsonBody, plan.UpstreamProtocol)
+		if apiErr != nil {
 			return apiErr
 		}
-		jsonBody, err = relaycommon.ApplySensitivePromptReplacements(jsonBody, plan.UpstreamProtocol, info.ChannelOtherSettings)
-		if err != nil {
-			if errors.Is(err, relaycommon.ErrSensitivePromptBodyTooLarge) {
-				return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, hosttypes.ErrOptionWithSkipRetry())
-			}
-			return newConvertRequestFailedError(c, info, err)
+		jsonBody = transformedJSON
+		if apiErr := requestplugin.Egress(c, info, jsonBody); apiErr != nil {
+			return apiErr
 		}
 		outbound, closer, err := relaycommon.NewOutboundJSONBody(jsonBody)
 		if err != nil {

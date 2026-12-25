@@ -72,6 +72,10 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 			return newAPIErrorFromParamOverride(err)
 		}
 	}
+	jsonData, newAPIError = requestplugin.ApplyChannelTextTransformForInfo(c, info, jsonData)
+	if newAPIError != nil {
+		return newAPIError
+	}
 	if newAPIError = requestplugin.Egress(c, info, jsonData); newAPIError != nil {
 		return newAPIError
 	}

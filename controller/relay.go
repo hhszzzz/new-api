@@ -192,6 +192,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}, relayInfo.OriginModelName, relayInfo.UsingGroup, nativeChannel, channelPlugins)
 	if !riskHandled {
 		riskDecision, riskErr = service.CheckDistributionRisk(c, relayInfo.UserId, relayInfo.TokenId, c.ClientIP(), c.Request.UserAgent(), sessionID)
+		switch {
+		case riskErr != nil:
+			requestplugin.TraceCorePolicy(c, requestplugin.StageDistributionRisk, "failed", "distribution_risk", true)
+		case riskDecision != nil && riskDecision.Blocked:
+			requestplugin.TraceCorePolicy(c, requestplugin.StageDistributionRisk, "blocked", "distribution_risk", true)
+		default:
+			requestplugin.TraceCorePolicy(c, requestplugin.StageDistributionRisk, "allowed", "distribution_risk", false)
+		}
 	}
 	if riskErr != nil {
 		common.SysLog(common.LogText("distribution risk check failed: %s", riskErr.Error()))

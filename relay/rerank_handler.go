@@ -50,7 +50,12 @@ func RerankHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *hos
 		if newAPIError = requestplugin.PassThrough(c, info, storage); newAPIError != nil {
 			return newAPIError
 		}
-		requestBody = common.NewReplayableBodyReader(storage)
+		var bodyCloser io.Closer
+		requestBody, bodyCloser, err = requestplugin.PassThroughBody(c, storage)
+		if err != nil {
+			return hosttypes.NewError(err, hosttypes.ErrorCodeReadRequestBodyFailed, hosttypes.ErrOptionWithSkipRetry())
+		}
+		defer bodyCloser.Close()
 	} else {
 		convertedRequest, err := adaptor.ConvertRerankRequest(c, info.RelayMode, *request)
 		if err != nil {
@@ -71,6 +76,10 @@ func RerankHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *hos
 			if err != nil {
 				return newAPIErrorFromParamOverride(err)
 			}
+		}
+		jsonData, newAPIError = requestplugin.ApplyChannelTextTransformForInfo(c, info, jsonData)
+		if newAPIError != nil {
+			return newAPIError
 		}
 		if newAPIError = requestplugin.Egress(c, info, jsonData); newAPIError != nil {
 			return newAPIError

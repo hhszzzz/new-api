@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,6 +53,9 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 	adaptor.Init(info)
 	plan, hasPlan := selectedProtocolPlan(c)
 	if hasPlan {
+		requestplugin.SetChannelTextProtocol(c, plan.UpstreamProtocol)
+	}
+	if hasPlan {
 		if err := protocolstate.PrepareResponsesRequest(c, info, plan, request); err != nil {
 			return nil, nil, nil, newConvertRequestFailedError(c, info, err)
 		}
@@ -65,8 +69,27 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		if apiErr := requestplugin.PassThrough(c, info, storage); apiErr != nil {
 			return nil, nil, nil, apiErr
 		}
-		body := common.NewReplayableBodyReader(storage)
-		return adaptor, body, io.NopCloser(body), nil
+		body, closer, err := requestplugin.PassThroughBody(c, storage)
+		if err != nil {
+			return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+		}
+		if raw, readErr := storage.Bytes(); readErr == nil {
+			if hasPlan {
+				requestplugin.SetChannelTextProtocol(c, plan.UpstreamProtocol)
+			}
+			if transformed, apiErr := requestplugin.ApplyChannelTextTransformForInfo(c, info, raw); apiErr != nil {
+				_ = closer.Close()
+				return nil, nil, nil, apiErr
+			} else if !bytes.Equal(raw, transformed) {
+				_ = closer.Close()
+				requestplugin.RememberChannelTextBody(c, transformed)
+				body, closer, err = requestplugin.PassThroughBody(c, storage)
+				if err != nil {
+					return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+				}
+			}
+		}
+		return adaptor, body, closer, nil
 	}
 
 	var convertedRequest any
@@ -96,6 +119,10 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		if err != nil {
 			return nil, nil, nil, newAPIErrorFromParamOverride(err)
 		}
+	}
+	jsonData, apiErr = requestplugin.ApplyChannelTextTransformForInfo(c, info, jsonData)
+	if apiErr != nil {
+		return nil, nil, nil, apiErr
 	}
 	if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok {
 		jsonData, err = finalizer.FinalizeResponsesRequest(info, jsonData)

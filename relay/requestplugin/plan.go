@@ -34,7 +34,76 @@ const (
 	StageRequest  = "request"
 	StageOutbound = "outbound"
 	StageEgress   = "egress"
+	// StageChannelTextTransform is the compatibility stage for the channel
+	// sensitive_words_replace and sensitive_patterns_replace settings. It is a
+	// transform stage and always runs after request plugins and before egress
+	// checks see the final upstream JSON body.
+	StageChannelTextTransform = "channel_text_transform"
+
+	// Fixed policy stages are host-owned governance checks. They keep their
+	// legacy entry points while their order and ownership are declared here.
+	StageClientPolicy     = "client_policy"
+	StageProtocolPolicy   = "protocol_policy"
+	StagePromptAudit      = "prompt_audit"
+	StageDistributionRisk = "distribution_risk"
+	StageClassCorePolicy  = "core_policy"
+	StageClassTransform   = "transform"
 )
+
+// StageContract declares the stable request pipeline boundary. Core policy
+// stages are host-owned and blocking. Transform stages are the only stages a
+// request plugin may change through effects.
+type StageContract struct {
+	Name     string `json:"name"`
+	Class    string `json:"class"`
+	Order    int    `json:"order"`
+	Blocking bool   `json:"blocking"`
+}
+
+// StageTrace is an explain entry for one stage execution. It deliberately
+// contains no request content or plugin error text.
+type StageTrace struct {
+	Sequence int    `json:"sequence"`
+	Stage    string `json:"stage"`
+	Class    string `json:"class"`
+	Action   string `json:"action"`
+	Source   string `json:"source,omitempty"`
+	Blocked  bool   `json:"blocked,omitempty"`
+}
+
+// PipelineExplanation is the immutable contract and the trace accumulated by
+// one request plan. A caller can use it for an administrator-facing explain
+// view without reconstructing order from plugin records.
+type PipelineExplanation struct {
+	Contract []StageContract `json:"contract"`
+	Trace    []StageTrace    `json:"trace"`
+}
+
+var pipelineContract = []StageContract{
+	{Name: StageClientPolicy, Class: StageClassCorePolicy, Order: 10, Blocking: true},
+	{Name: StageProtocolPolicy, Class: StageClassCorePolicy, Order: 20, Blocking: true},
+	{Name: StagePromptAudit, Class: StageClassCorePolicy, Order: 30, Blocking: true},
+	{Name: StageIngress, Class: StageClassTransform, Order: 40, Blocking: true},
+	{Name: StageDistributionRisk, Class: StageClassCorePolicy, Order: 50, Blocking: true},
+	{Name: StageRequest, Class: StageClassTransform, Order: 60, Blocking: true},
+	{Name: StageOutbound, Class: StageClassTransform, Order: 70, Blocking: true},
+	{Name: StageChannelTextTransform, Class: StageClassTransform, Order: 80, Blocking: true},
+	{Name: StageEgress, Class: StageClassTransform, Order: 90, Blocking: true},
+}
+
+func stageContractFor(stage string) (StageContract, bool) {
+	for _, contract := range pipelineContract {
+		if contract.Name == stage {
+			return contract, true
+		}
+	}
+	return StageContract{}, false
+}
+
+// PipelineStageContract returns a detached copy of the stable stage contract.
+func PipelineStageContract() []StageContract {
+	return slices.Clone(pipelineContract)
+}
 
 // stageEffects are the effect types each stage may return. egress is
 // read-only.
@@ -105,6 +174,57 @@ type Plan struct {
 	// for a plugin scope instance to run: the confirmed one and the one its
 	// plugin declares now.
 	scopes map[string][]*request_plugin_setting.Scope
+	// trace is the explain metadata for the fixed policy and transform stages.
+	// A plan is request-local and is not safe for concurrent use.
+	trace []StageTrace
+}
+
+func (p *Plan) addTrace(stage, action, source string, blocked bool) {
+	if p == nil {
+		return
+	}
+	contract, known := stageContractFor(stage)
+	if !known {
+		contract = StageContract{Name: stage, Class: StageClassTransform}
+	}
+	p.trace = append(p.trace, StageTrace{
+		Sequence: len(p.trace) + 1,
+		Stage:    stage,
+		Class:    contract.Class,
+		Action:   action,
+		Source:   source,
+		Blocked:  blocked,
+	})
+}
+
+// Explain returns the contract and a detached copy of the execution trace.
+func (p *Plan) Explain() PipelineExplanation {
+	if p == nil {
+		return PipelineExplanation{Contract: PipelineStageContract(), Trace: []StageTrace{}}
+	}
+	return PipelineExplanation{Contract: PipelineStageContract(), Trace: slices.Clone(p.trace)}
+}
+
+// ExplainFor returns the request-local pipeline contract and trace.
+func ExplainFor(c *gin.Context) PipelineExplanation {
+	if c == nil {
+		return PipelineExplanation{Contract: PipelineStageContract(), Trace: []StageTrace{}}
+	}
+	return planFor(c).Explain()
+}
+
+// Explain is the short public form used by request handlers and diagnostics.
+func Explain(c *gin.Context) PipelineExplanation {
+	return ExplainFor(c)
+}
+
+// TraceCorePolicy records a host-owned policy check while keeping the legacy
+// policy implementation outside the transform plugin effect pipeline.
+func TraceCorePolicy(c *gin.Context, stage, action, source string, blocked bool) {
+	if c == nil {
+		return
+	}
+	planFor(c).addTrace(stage, action, source, blocked)
 }
 
 // NewPlan captures one immutable request-plugin config generation. The context
@@ -420,7 +540,12 @@ type Outcome struct {
 // rejection or failure of an instance whose plugin is not optional.
 func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 	outcome := Outcome{Body: call.Body, Headers: call.Headers}
-	for _, instance := range p.scope(call.Stage, call.Group, call.Model, call.channelType(), call.Bound) {
+	instances := p.scope(call.Stage, call.Group, call.Model, call.channelType(), call.Bound)
+	if len(instances) == 0 {
+		return outcome
+	}
+	p.addTrace(call.Stage, "started", "request_plugin", false)
+	for _, instance := range instances {
 		if call.Stage == StageIngress {
 			if call.Late && p.ingressRan[instance.ID] {
 				continue
@@ -442,6 +567,7 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 			outcome.Record = append(outcome.Record, relaycommon.RequestPluginRecord{Plugin: instance.Plugin, Name: map[string]string{"en": instance.Plugin}, Stage: call.Stage,
 				Rejected: &relaycommon.RequestPluginRejected{Code: string(types.ErrorCodeRequestPluginFailed)}})
 			outcome.Failed = &Failure{Instance: instance.ID, Class: errorUnavailable, Detail: errorUnavailable + ": " + loadErr}
+			p.addTrace(call.Stage, "failed", "request_plugin", true)
 			return outcome
 		}
 		step := Step{RequestPluginStep: relaycommon.RequestPluginStep{Instance: instance.ID, Name: instance.Name, Plugin: instance.Plugin, Version: plugin.Meta.Version, Stage: call.Stage}}
@@ -471,6 +597,7 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 				entry.Rejected = &relaycommon.RequestPluginRejected{Code: string(types.ErrorCodeRequestPluginFailed)}
 				outcome.Record = append(outcome.Record, entry)
 				outcome.Failed = &Failure{Instance: instance.ID, Class: class, Detail: step.Detail, tooLarge: errors.Is(err, common.ErrRequestBodyTooLarge)}
+				p.addTrace(call.Stage, "failed", "request_plugin", true)
 				return outcome
 			}
 			continue
@@ -482,6 +609,7 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 			next.record.Rejected = &relaycommon.RequestPluginRejected{Code: next.reject.Code}
 			outcome.Record = append(outcome.Record, next.record)
 			outcome.Rejected = &Rejection{Instance: instance.ID, Code: next.reject.Code, Message: next.reject.Message}
+			p.addTrace(call.Stage, "blocked", "request_plugin", true)
 			return outcome
 		}
 		step.Action, step.Effects = "continue", next.effects
@@ -495,6 +623,7 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 			outcome.Reasoning = next.reasoning
 		}
 	}
+	p.addTrace(call.Stage, "continued", "request_plugin", false)
 	return outcome
 }
 

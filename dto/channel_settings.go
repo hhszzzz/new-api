@@ -174,11 +174,13 @@ type ChannelOtherSettings struct {
 	// The request is still stored as an uninspected audit record while recording
 	// is on, so the gateway keeps a record of what passed through it.
 	PromptAuditExempt bool `json:"prompt_audit_exempt,omitempty"`
-	// SensitiveWordsReplace applies literal replacements to system/developer
-	// prompt text before it is sent to this channel's upstream provider.
+	// SensitiveWordsReplace is the legacy channel compatibility transform. It
+	// applies literal replacements to system/developer prompt text after request
+	// plugin effects and before the final upstream egress check.
 	SensitiveWordsReplace map[string]string `json:"sensitive_words_replace,omitempty"`
-	// SensitivePatternsReplace applies ordered Go RE2 replacements to system/
-	// developer prompt text. An empty replacement removes matching text.
+	// SensitivePatternsReplace is the legacy channel compatibility transform. It
+	// applies ordered Go RE2 replacements to system/developer prompt text after
+	// request plugin effects. An empty replacement removes matching text.
 	SensitivePatternsReplace []SensitivePromptPatternReplacement `json:"sensitive_patterns_replace,omitempty"`
 	// ContextLimits declares per-model context windows (in tokens) for the
 	// models served by this channel. The first rule whose model_pattern matches

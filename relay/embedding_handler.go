@@ -60,6 +60,10 @@ func EmbeddingHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 			return newAPIErrorFromParamOverride(err)
 		}
 	}
+	jsonData, newAPIError = requestplugin.ApplyChannelTextTransformForInfo(c, info, jsonData)
+	if newAPIError != nil {
+		return newAPIError
+	}
 	if newAPIError = requestplugin.Egress(c, info, jsonData); newAPIError != nil {
 		return newAPIError
 	}
