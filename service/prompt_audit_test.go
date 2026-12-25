@@ -164,6 +164,44 @@ func TestPromptAuditProbeBlockingAndExemptions(t *testing.T) {
 	}
 }
 
+type promptAuditCloseIdleTrackingTransport struct {
+	closed atomic.Int32
+}
+
+func (*promptAuditCloseIdleTrackingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("unexpected test transport request")
+}
+
+func (transport *promptAuditCloseIdleTrackingTransport) CloseIdleConnections() {
+	transport.closed.Add(1)
+}
+
+func TestPromptAuditHTTPClientCacheClearsOnConfigVersionChange(t *testing.T) {
+	promptAuditHTTPClientMu.Lock()
+	previousVersion := promptAuditHTTPClientConfigVersion
+	clearPromptAuditHTTPClientsLocked()
+	promptAuditHTTPClientConfigVersion = "config-before-test"
+	promptAuditHTTPClientMu.Unlock()
+	t.Cleanup(func() {
+		promptAuditHTTPClientMu.Lock()
+		clearPromptAuditHTTPClientsLocked()
+		promptAuditHTTPClientConfigVersion = previousVersion
+		promptAuditHTTPClientMu.Unlock()
+	})
+
+	trackingTransport := &promptAuditCloseIdleTrackingTransport{}
+	promptAuditHTTPClientMu.Lock()
+	promptAuditHTTPClients.Store("tracked-config-before-test", &http.Client{Transport: trackingTransport})
+	promptAuditHTTPClientMu.Unlock()
+
+	client := promptAuditHTTPClientForConfig(prompt_audit_setting.Endpoint{
+		ID: "config-change-test", BaseURL: "http://127.0.0.1", TimeoutMS: 1000,
+	}, "config-after-test")
+	require.NotNil(t, client)
+	assert.EqualValues(t, 1, trackingTransport.closed.Load())
+	assert.Equal(t, 1, promptAuditHTTPClients.Len())
+}
+
 func TestPromptAuditPolicyPreviewHonorsProbeAdminSetting(t *testing.T) {
 	original := prompt_audit_setting.GetSetting()
 	t.Cleanup(func() { original.PublishConfig() })
@@ -1949,7 +1987,7 @@ func TestEvaluatePromptAuditFailsFastWhenBulkheadIsFull(t *testing.T) {
 	setting := promptAuditTestSetting("http://127.0.0.1:1", "http://127.0.0.1:2")
 	setting.ConfigVersion = fmt.Sprintf("bulkhead-%d", time.Now().UnixNano())
 	setting.GlobalConcurrency = 1
-	slots := promptAuditSlots(&promptAuditGlobalSlots, "global|"+setting.ConfigVersion, 1)
+	slots := promptAuditSlots(promptAuditGlobalSlots, "global|"+setting.ConfigVersion, 1)
 	slots <- struct{}{}
 	defer func() { <-slots }()
 
@@ -1976,7 +2014,7 @@ func TestPromptAuditEndpointSaturationFailsOver(t *testing.T) {
 	setting.ConfigVersion = fmt.Sprintf("endpoint-bulkhead-%d", time.Now().UnixNano())
 	setting.Endpoints[0].Concurrency = 1
 	slots := promptAuditSlots(
-		&promptAuditEndpointSlots,
+		promptAuditEndpointSlots,
 		setting.ConfigVersion+"|first|1",
 		1,
 	)

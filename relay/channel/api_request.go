@@ -17,6 +17,7 @@ import (
 	common2 "github.com/QuantumNous/new-api/common"
 	appconstant "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/boundedmap"
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -101,7 +102,9 @@ var passthroughSkipHeaderNamesLower = map[string]struct{}{
 	"sec-websocket-extensions": {},
 }
 
-var headerPassthroughRegexCache sync.Map // map[string]*regexp.Regexp
+const headerPassthroughRegexCacheMaxEntries = 4096
+
+var headerPassthroughRegexCache = boundedmap.New[string, *regexp.Regexp](headerPassthroughRegexCacheMaxEntries)
 
 func getHeaderPassthroughRegex(pattern string) (*regexp.Regexp, error) {
 	pattern = strings.TrimSpace(pattern)
@@ -109,20 +112,14 @@ func getHeaderPassthroughRegex(pattern string) (*regexp.Regexp, error) {
 		return nil, errors.New("empty regex pattern")
 	}
 	if v, ok := headerPassthroughRegexCache.Load(pattern); ok {
-		if re, ok := v.(*regexp.Regexp); ok {
-			return re, nil
-		}
-		headerPassthroughRegexCache.Delete(pattern)
+		return v, nil
 	}
 	compiled, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, err
 	}
 	actual, _ := headerPassthroughRegexCache.LoadOrStore(pattern, compiled)
-	if re, ok := actual.(*regexp.Regexp); ok {
-		return re, nil
-	}
-	return compiled, nil
+	return actual, nil
 }
 
 func IsHeaderPassthroughRuleKey(key string) bool {

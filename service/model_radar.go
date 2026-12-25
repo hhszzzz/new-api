@@ -28,6 +28,7 @@ const (
 	modelRadarMinimumInterval   = 10 * time.Minute
 	modelRadarMinimumStaleAfter = 30 * time.Minute
 	modelRadarSyncTimeout       = 3 * time.Minute
+	modelRadarClientTimeout     = 30 * time.Second
 )
 
 var ErrModelRadarUnavailable = errors.New("model radar data unavailable")
@@ -106,7 +107,7 @@ func IsModelRadarStale(now int64, fetchedAt int64, staleAfter time.Duration) boo
 func SyncModelRadar(ctx context.Context) (*ModelRadarSyncResult, error) {
 	client := GetHttpClient()
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: modelRadarClientTimeout}
 	}
 	result, err := syncModelRadar(ctx, client, defaultModelRadarSources(), common.GetTimestamp())
 	if err != nil {

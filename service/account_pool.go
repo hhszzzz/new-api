@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -240,7 +241,22 @@ func newAccountPoolManager() *accountPoolManager {
 }
 
 func newAccountPoolHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   accountPoolMaxConcurrency,
+		MaxConnsPerHost:       accountPoolMaxConcurrency,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: accountPoolPerRequestTimeout,
+		ExpectContinueTimeout: time.Second,
+		DialContext:           dialer.DialContext,
+	}
 	return &http.Client{
+		Transport: transport,
+		Timeout:   accountPoolRoundTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

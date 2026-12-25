@@ -16,7 +16,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const xaiResponsesClientToolBridgeContextKey = "xai_responses_client_tool_bridge"
+const (
+	xaiResponsesClientToolBridgeContextKey = "xai_responses_client_tool_bridge"
+	xaiResponsesBridgeMaxBodyBytes         = 32 << 20
+)
 
 var xaiResponsesSupportedToolTypes = map[string]struct{}{
 	"code_execution":     {},
@@ -206,11 +209,15 @@ func restoreXAIResponsesBody(c *gin.Context, response *http.Response, stream boo
 		return nil
 	}
 
-	body, err := io.ReadAll(response.Body)
+	body, err := io.ReadAll(io.LimitReader(response.Body, xaiResponsesBridgeMaxBodyBytes+1))
+	closeErr := response.Body.Close()
 	if err != nil {
 		return err
 	}
-	if closeErr := response.Body.Close(); closeErr != nil {
+	if len(body) > xaiResponsesBridgeMaxBodyBytes {
+		return fmt.Errorf("xAI Responses compatibility response exceeds %d bytes", xaiResponsesBridgeMaxBodyBytes)
+	}
+	if closeErr != nil {
 		return closeErr
 	}
 	restored, err := bridge.RestoreResponseData(body)

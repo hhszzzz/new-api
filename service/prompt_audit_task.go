@@ -12,10 +12,16 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/requestmedia"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+)
+
+var errPromptAuditTaskBodyTooLarge = errors.Join(
+	common.ErrRequestBodyTooLarge,
+	errors.New("prompt audit task body exceeds scan limit"),
 )
 
 var promptAuditTaskTextFields = map[string]struct{}{
@@ -260,13 +266,21 @@ func readTaskPromptAuditMultipart(reader io.Reader, boundary string) (dto.Prompt
 	modelName := ""
 	texts := make([]string, 0, 4)
 	recognized := false
-	parts := multipart.NewReader(reader, boundary)
+	totalRead := 0
+	limitedBody := &io.LimitedReader{R: reader, N: int64(requestmedia.DefaultMaxScanBodyBytes) + 1}
+	parts := multipart.NewReader(limitedBody, boundary)
 	for {
 		part, err := parts.NextPart()
 		if err == io.EOF {
+			if limitedBody.N == 0 {
+				return dto.PromptAuditSnapshot{}, "", false, errPromptAuditTaskBodyTooLarge
+			}
 			break
 		}
 		if err != nil {
+			if limitedBody.N == 0 {
+				return dto.PromptAuditSnapshot{}, "", false, errPromptAuditTaskBodyTooLarge
+			}
 			return dto.PromptAuditSnapshot{}, "", false, err
 		}
 		field := strings.ToLower(strings.TrimSpace(part.FormName()))
@@ -279,11 +293,19 @@ func readTaskPromptAuditMultipart(reader io.Reader, boundary string) (dto.Prompt
 			_ = part.Close()
 			continue
 		}
-		value, err := io.ReadAll(part)
+		remaining := requestmedia.DefaultMaxScanBodyBytes - totalRead
+		value, err := io.ReadAll(io.LimitReader(part, int64(remaining)+1))
 		_ = part.Close()
 		if err != nil {
+			if limitedBody.N == 0 {
+				return dto.PromptAuditSnapshot{}, "", false, errPromptAuditTaskBodyTooLarge
+			}
 			return dto.PromptAuditSnapshot{}, "", false, err
 		}
+		if len(value) > remaining {
+			return dto.PromptAuditSnapshot{}, "", false, errPromptAuditTaskBodyTooLarge
+		}
+		totalRead += len(value)
 		if field == "model" {
 			modelName = strings.TrimSpace(string(value))
 			continue
@@ -308,9 +330,12 @@ func extractTaskPromptAuditFormWithRecognition(c *gin.Context) (dto.PromptAuditS
 }
 
 func readTaskPromptAuditForm(reader io.Reader) (dto.PromptAuditSnapshot, string, bool, error) {
-	body, err := io.ReadAll(reader)
+	body, err := io.ReadAll(io.LimitReader(reader, requestmedia.DefaultMaxScanBodyBytes+1))
 	if err != nil {
 		return dto.PromptAuditSnapshot{}, "", false, err
+	}
+	if len(body) > requestmedia.DefaultMaxScanBodyBytes {
+		return dto.PromptAuditSnapshot{}, "", false, errPromptAuditTaskBodyTooLarge
 	}
 
 	modelName := ""

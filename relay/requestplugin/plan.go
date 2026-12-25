@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/boundedmap"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -123,13 +123,15 @@ const (
 )
 
 // unavailableLogged is when each unavailable instance was last logged.
-var unavailableLogged sync.Map
+const unavailableLoggedMaxEntries = 4096
+
+var unavailableLogged = boundedmap.New[string, time.Time](unavailableLoggedMaxEntries)
 
 // logUnavailable logs an instance whose plugin did not load, at most once a
 // minute per instance.
 func logUnavailable(instance *request_plugin_setting.Instance, loadErr string) {
 	now := time.Now()
-	if last, ok := unavailableLogged.Load(instance.ID); ok && now.Sub(last.(time.Time)) < time.Minute {
+	if last, ok := unavailableLogged.Load(instance.ID); ok && now.Sub(last) < time.Minute {
 		return
 	}
 	unavailableLogged.Store(instance.ID, now)

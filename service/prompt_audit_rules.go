@@ -13,11 +13,11 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/boundedmap"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 )
@@ -208,18 +208,29 @@ func promptAuditChatCompletionsURL(baseURL string) (string, error) {
 
 // promptAuditHTTPClient returns a pooled client for one audit endpoint. The client
 // is cached per (id, base URL, timeout) so connection reuse survives across
-// requests: rebuilding the transport per call would forfeit the keep-alive pool
-// this client exists to provide. The cache grows only when an operator edits an
-// endpoint, so its size is bounded by the number of endpoint configurations an
-// administrator has saved, not by request volume.
+// requests. Entries are cleared when the audit configuration version changes or
+// when the fixed cache capacity is reached.
 func promptAuditHTTPClient(endpoint prompt_audit_setting.Endpoint) *http.Client {
+	return promptAuditHTTPClientForConfig(endpoint, prompt_audit_setting.GetSetting().ConfigVersion)
+}
+
+func promptAuditHTTPClientForConfig(endpoint prompt_audit_setting.Endpoint, configVersion string) *http.Client {
 	timeout := time.Duration(endpoint.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = time.Duration(prompt_audit_setting.DefaultEndpointTimeoutMS) * time.Millisecond
 	}
 	key := endpoint.ID + "|" + endpoint.BaseURL + "|" + timeout.String()
+	promptAuditHTTPClientMu.Lock()
+	defer promptAuditHTTPClientMu.Unlock()
+	if promptAuditHTTPClientConfigVersion != configVersion {
+		clearPromptAuditHTTPClientsLocked()
+		promptAuditHTTPClientConfigVersion = configVersion
+	}
 	if cached, ok := promptAuditHTTPClients.Load(key); ok {
-		return cached.(*http.Client)
+		return cached
+	}
+	if promptAuditHTTPClients.Len() >= promptAuditHTTPClientCacheMaxEntries {
+		clearPromptAuditHTTPClientsLocked()
 	}
 	dialer := &net.Dialer{Timeout: promptAuditDialTimeout, KeepAlive: promptAuditDialKeepAlive}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -245,7 +256,13 @@ func promptAuditHTTPClient(endpoint prompt_audit_setting.Endpoint) *http.Client 
 	}
 	client := &http.Client{Transport: transport, CheckRedirect: promptAuditNoRedirect, Timeout: timeout}
 	actual, _ := promptAuditHTTPClients.LoadOrStore(key, client)
-	return actual.(*http.Client)
+	return actual
+}
+
+func clearPromptAuditHTTPClientsLocked() {
+	for _, client := range promptAuditHTTPClients.Clear() {
+		client.CloseIdleConnections()
+	}
 }
 
 func splitPromptAuditRunes(value string, limit, overlap int) []string {
@@ -392,12 +409,12 @@ func promptAuditEndpointSupports(endpoint prompt_audit_setting.Endpoint, directi
 	return slices.Contains(endpoint.Directions, direction)
 }
 
-func promptAuditSlots(registry *sync.Map, key string, capacity int) chan struct{} {
+func promptAuditSlots(registry *boundedmap.Map[string, chan struct{}], key string, capacity int) chan struct{} {
 	if capacity < 1 {
 		capacity = 1
 	}
 	actual, _ := registry.LoadOrStore(key, make(chan struct{}, capacity))
-	return actual.(chan struct{})
+	return actual
 }
 
 func normalizePromptAuditCategory(value string) string {

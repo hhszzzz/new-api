@@ -14,6 +14,43 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type xaiResponsesLimitTestBody struct {
+	remaining int64
+	read      int64
+	closed    bool
+}
+
+func (body *xaiResponsesLimitTestBody) Read(buffer []byte) (int, error) {
+	if body.remaining == 0 {
+		return 0, io.EOF
+	}
+	count := min(int64(len(buffer)), body.remaining)
+	for index := range int(count) {
+		buffer[index] = 'x'
+	}
+	body.remaining -= count
+	body.read += count
+	return int(count), nil
+}
+
+func (body *xaiResponsesLimitTestBody) Close() error {
+	body.closed = true
+	return nil
+}
+
+func TestRestoreXAIResponsesBodyRejectsOversizedResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(nil)
+	request := &dto.OpenAIResponsesRequest{Tools: xaiRaw(t, []map[string]any{{"type": "custom", "name": "exec"}})}
+	require.NoError(t, prepareXAIResponsesRequest(ctx, request))
+	body := &xaiResponsesLimitTestBody{remaining: xaiResponsesBridgeMaxBodyBytes + 100}
+	response := &http.Response{Body: body}
+	err := restoreXAIResponsesBody(ctx, response, false)
+	require.ErrorContains(t, err, "exceeds")
+	assert.Equal(t, int64(xaiResponsesBridgeMaxBodyBytes+1), body.read)
+	assert.True(t, body.closed)
+}
+
 func TestPrepareXAIResponsesRequestLowersCodexToolsAndSanitizesFields(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(nil)

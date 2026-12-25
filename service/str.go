@@ -5,8 +5,8 @@ import (
 	"hash/fnv"
 	"sort"
 	"strings"
-	"sync"
 
+	"github.com/QuantumNous/new-api/pkg/boundedmap"
 	goahocorasick "github.com/anknown/ahocorasick"
 )
 
@@ -72,7 +72,9 @@ func InitAc(dict []string) *goahocorasick.Machine {
 	return m
 }
 
-var acCache sync.Map
+const acCacheMaxEntries = 512
+
+var acCache = boundedmap.New[string, *goahocorasick.Machine](acCacheMaxEntries)
 
 func acKey(dict []string) string {
 	if len(dict) == 0 {
@@ -103,18 +105,14 @@ func getOrBuildAC(dict []string) *goahocorasick.Machine {
 		return nil
 	}
 	if v, ok := acCache.Load(key); ok {
-		if m, ok2 := v.(*goahocorasick.Machine); ok2 {
-			return m
-		}
+		return v
 	}
 	m := InitAc(dict)
 	if m == nil {
 		return nil
 	}
 	if actual, loaded := acCache.LoadOrStore(key, m); loaded {
-		if cached, ok := actual.(*goahocorasick.Machine); ok {
-			return cached
-		}
+		return actual
 	}
 	return m
 }
