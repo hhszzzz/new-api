@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -23,6 +24,24 @@ const (
 )
 
 var errChannelBatchTargetChanged = errors.New("filtered channel target changed")
+var errChannelBatchDatabase = errors.New("channel batch database operation failed")
+
+func respondChannelBatchFilterError(c *gin.Context, err error) {
+	if errors.Is(err, errChannelBatchDatabase) {
+		logger.LogError(c, "channel batch filter failed: "+err.Error())
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Failed to load channels"})
+		return
+	}
+	c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+}
+
+func isChannelBatchValidationError(err error) bool {
+	message := err.Error()
+	return strings.HasPrefix(message, "channel batch update has no ") ||
+		strings.HasPrefix(message, "channel ") ||
+		message == "one or more target channels no longer exist" ||
+		message == "channel groups changed during batch update; retry the operation"
+}
 
 type channelBatchFilter struct {
 	Keyword     string `json:"keyword"`
@@ -57,7 +76,7 @@ func PreviewChannelBatch(c *gin.Context) {
 	}
 	ids, err := resolveChannelBatchFilterIDs(request.Filter)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		respondChannelBatchFilterError(c, err)
 		return
 	}
 	common.ApiSuccess(c, gin.H{
@@ -83,12 +102,17 @@ func BatchUpdateChannels(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"success": false, "message": i18n.T(c, i18n.MsgChannelBatchPreviewStale)})
 			return
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		respondChannelBatchFilterError(c, err)
 		return
 	}
 	updated, err := model.BatchUpdateChannels(ids, request.Updates)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		if isChannelBatchValidationError(err) {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+			return
+		}
+		logger.LogError(c, "channel batch update failed: "+err.Error())
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Failed to update channels"})
 		return
 	}
 
@@ -169,7 +193,7 @@ func resolveChannelBatchFilterIDs(filter channelBatchFilter) ([]int, error) {
 
 	ids := make([]int, 0)
 	if err := query.Order("id ASC").Pluck("id", &ids).Error; err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errChannelBatchDatabase, err)
 	}
 	return normalizeControllerChannelIDs(ids), nil
 }

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -296,6 +297,53 @@ func TestPromptAuditDetailRejectsInvalidContentStage(t *testing.T) {
 		GetPromptAudit(context)
 		assert.Equal(t, http.StatusBadRequest, recorder.Code, target)
 	}
+}
+
+func TestGetPromptAuditRedactsDatabaseErrorsAndPreservesNotFound(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousDB := model.DB
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	model.DB = database
+	t.Cleanup(func() {
+		model.DB = previousDB
+		_ = sqlDB.Close()
+	})
+
+	request := func() *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		context.Request = httptest.NewRequest(http.MethodGet, "/api/prompt-audit/events/42", nil)
+		context.Params = gin.Params{{Key: "id", Value: "42"}}
+		GetPromptAudit(context)
+		return recorder
+	}
+
+	internalFailure := request()
+	assert.Equal(t, http.StatusOK, internalFailure.Code, "the existing ApiError status is preserved")
+	assert.Contains(t, internalFailure.Body.String(), promptAuditInternalError)
+	assert.NotContains(t, internalFailure.Body.String(), "no such table")
+	assert.NotContains(t, internalFailure.Body.String(), "prompt_audits")
+
+	require.NoError(t, model.MigratePromptAuditStorage(database))
+	notFound := request()
+	assert.Equal(t, http.StatusNotFound, notFound.Code)
+	assert.Contains(t, notFound.Body.String(), model.ErrPromptAuditNotFound.Error())
+}
+
+func TestPromptAuditStorageErrorResponseRedactsInternalCause(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	respondPromptAuditStorageError(context, errors.New(`SQLSTATE 42P01: relation "private_audit_table" does not exist`))
+
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), "An unexpected error occurred")
+	assert.NotContains(t, recorder.Body.String(), "SQLSTATE")
+	assert.NotContains(t, recorder.Body.String(), "private_audit_table")
 }
 
 func TestListPromptAuditsReturnsEachRequestIndependently(t *testing.T) {

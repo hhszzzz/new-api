@@ -10,8 +10,10 @@ import (
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestFingerprintChannelIDsIsStableAcrossOrderAndDuplicates(t *testing.T) {
@@ -69,6 +71,32 @@ func TestBatchUpdateChannelsReturnsConflictWhenFilteredTargetDrifts(t *testing.T
 
 	assert.Equal(t, http.StatusConflict, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), "preview and confirm again")
+}
+
+func TestPreviewChannelBatchRedactsDatabaseErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousDB := model.DB
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	model.DB = database
+	t.Cleanup(func() {
+		model.DB = previousDB
+		_ = sqlDB.Close()
+	})
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/batch/preview", bytes.NewBufferString(`{"filter":{}}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	PreviewChannelBatch(ctx)
+
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), "Failed to load channels")
+	assert.NotContains(t, recorder.Body.String(), "no such table")
+	assert.NotContains(t, recorder.Body.String(), "SELECT")
 }
 
 func TestValidateChannelRateLimitBounds(t *testing.T) {

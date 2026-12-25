@@ -13,10 +13,39 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 )
+
+func respondPromptAuditStorageError(c *gin.Context, err error) {
+	switch err.Error() {
+	case "invalid page", "invalid page size", "invalid event id", "invalid prompt audit content stage",
+		"invalid import job", "encrypted archive importer is not configured", "invalid archive filename",
+		"another archive upload is in progress", "duplicate archive volume", "archive upload staging exceeds 2 GiB",
+		"too many archive volumes", "archive files are required", "only one archive creation window is supported",
+		"invalid archive creation window", "migrate legacy audit bodies before exporting an archive",
+		"active audit is missing its recovery payload", "unsupported prompt audit manifest version",
+		"invalid content length", "archive content length mismatch", "archive content checksum mismatch",
+		"content cache import cannot restore a database", "verified archive identity is required for content cache import",
+		"content cache import requires a verified archive from this database", "invalid archive entry",
+		"archive exceeds the 2 GiB viewing cache limit", "duplicate entry or trailing data in archive",
+		"truncated archive entry", "invalid archive record", "invalid audit identity", "invalid archive blob",
+		"cached content identity mismatch", "viewing cache is full (2 GiB)", "unexpected archive path",
+		"truncated compression frame or trailing archive data", "content archive does not match its verified catalog entry",
+		"content archive digest does not match its verified catalog entry", "missing or invalid archive checksum manifest",
+		"archive source does not match the database snapshot", "archive checksum mismatch",
+		"archive is not independently recoverable: a referenced body is missing",
+		"viewing cache including metadata exceeds 2 GiB", "verified remote volumes are required",
+		"invalid remote volume", "verified archive digest does not match", "archive recovery materials are incomplete",
+		"prompt audit content row is missing":
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	logger.LogError(c, "prompt audit storage request failed: "+err.Error())
+	c.JSON(http.StatusOK, gin.H{"success": false, "message": "An unexpected error occurred"})
+}
 
 func respondPromptAuditRead(c *gin.Context, data any, err error) {
 	if errors.Is(err, model.ErrPromptAuditNotFound) {
@@ -24,7 +53,7 @@ func respondPromptAuditRead(c *gin.Context, data any, err error) {
 		return
 	}
 	if err != nil {
-		common.ApiError(c, err)
+		respondPromptAuditStorageError(c, err)
 		return
 	}
 	common.ApiSuccess(c, data)
@@ -84,7 +113,7 @@ func GetPromptAuditImportedEvent(c *gin.Context) {
 	}
 	stage, err := promptAuditContentStageFromQuery(c)
 	if err != nil {
-		common.ApiError(c, err)
+		respondPromptAuditStorageError(c, err)
 		return
 	}
 	canViewFull := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.PromptAuditViewFullPrompt)
@@ -129,12 +158,12 @@ func GetPromptAuditImportJob(c *gin.Context) {
 		data, err = os.ReadFile(filepath.Join(root, c.Param("id"), "ready.json"))
 	}
 	if err != nil {
-		common.ApiError(c, err)
+		respondPromptAuditStorageError(c, err)
 		return
 	}
 	var job promptAuditImportJob
 	if err := common.Unmarshal(data, &job); err != nil {
-		common.ApiError(c, err)
+		respondPromptAuditStorageError(c, err)
 		return
 	}
 	common.ApiSuccess(c, job)
@@ -144,7 +173,7 @@ func ImportPromptAuditArchive(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, model.PromptAuditImportCacheBytes+(16<<20))
 	reader, err := c.Request.MultipartReader()
 	if err != nil {
-		common.ApiError(c, err)
+		respondPromptAuditStorageError(c, err)
 		return
 	}
 	root := os.Getenv("PROMPT_AUDIT_IMPORT_DIR")
@@ -167,7 +196,7 @@ func ImportPromptAuditArchive(c *gin.Context) {
 			break
 		}
 		if err != nil {
-			common.ApiError(c, err)
+			respondPromptAuditStorageError(c, err)
 			return
 		}
 		name := part.FileName()
@@ -177,12 +206,12 @@ func ImportPromptAuditArchive(c *gin.Context) {
 		}
 		if strings.HasSuffix(name, ".tar.zst") && directory == "" {
 			if _, err := model.PromptAuditStorageSource(model.DB); err != nil {
-				common.ApiError(c, err)
+				respondPromptAuditStorageError(c, err)
 				return
 			}
 			data, err := model.ImportPromptAuditArchive(model.DB.WithContext(c.Request.Context()), part, false)
 			if err != nil {
-				common.ApiError(c, err)
+				respondPromptAuditStorageError(c, err)
 				return
 			}
 			common.ApiSuccess(c, gin.H{"status": "done", "import": data})
@@ -194,7 +223,7 @@ func ImportPromptAuditArchive(c *gin.Context) {
 		}
 		if directory == "" {
 			if err := os.MkdirAll(root, 0700); err != nil {
-				common.ApiError(c, err)
+				respondPromptAuditStorageError(c, err)
 				return
 			}
 			if err := os.Mkdir(filepath.Join(root, ".uploading"), 0700); err != nil {
@@ -219,12 +248,12 @@ func ImportPromptAuditArchive(c *gin.Context) {
 			})
 			if err != nil {
 				_ = os.Remove(filepath.Join(root, ".uploading"))
-				common.ApiError(c, err)
+				respondPromptAuditStorageError(c, err)
 				return
 			}
 			directory = filepath.Join(root, job.ID)
 			if err := os.Mkdir(directory, 0700); err != nil {
-				common.ApiError(c, err)
+				respondPromptAuditStorageError(c, err)
 				return
 			}
 		}
@@ -259,7 +288,7 @@ func ImportPromptAuditArchive(c *gin.Context) {
 		}
 	}
 	if err != nil {
-		common.ApiError(c, err)
+		respondPromptAuditStorageError(c, err)
 		return
 	}
 	queued = true
