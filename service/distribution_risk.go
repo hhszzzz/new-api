@@ -1,6 +1,7 @@
 package service
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -21,15 +22,17 @@ import (
 )
 
 const (
-	distributionRiskEvidenceTTL    = 32 * 24 * time.Hour
-	distributionRiskThrottleTTL    = 5 * time.Minute
-	distributionRiskDBCacheTTL     = 5 * time.Second
-	distributionRiskPruneInterval  = time.Hour
-	distributionRiskMaxIPEvidence  = 10_000
-	distributionRiskMaxUAEvidence  = 10_000
-	distributionRiskMaxSessions    = 10_000
-	distributionRiskMaxUserTokens  = 10_000
-	distributionRiskEvidenceSample = 100
+	distributionRiskEvidenceTTL            = 32 * 24 * time.Hour
+	distributionRiskThrottleTTL            = 5 * time.Minute
+	distributionRiskDBCacheTTL             = 5 * time.Second
+	distributionRiskHoldCacheMaxEntries    = 10_000
+	distributionRiskHoldCachePruneInterval = time.Minute
+	distributionRiskPruneInterval          = time.Hour
+	distributionRiskMaxIPEvidence          = 10_000
+	distributionRiskMaxUAEvidence          = 10_000
+	distributionRiskMaxSessions            = 10_000
+	distributionRiskMaxUserTokens          = 10_000
+	distributionRiskEvidenceSample         = 100
 )
 
 type DistributionRiskDecision struct {
@@ -96,6 +99,11 @@ type distributionRiskHoldCacheEntry struct {
 }
 
 var distributionRiskHoldCache sync.Map
+var distributionRiskHoldCacheMu sync.Mutex
+var distributionRiskHoldCacheSize int
+var distributionRiskHoldCacheOrder = list.New()
+var distributionRiskHoldCacheOrderIndex = map[int]*list.Element{}
+var distributionRiskHoldCacheLastPrune atomic.Int64
 var distributionRiskLastPrune atomic.Int64
 var distributionRiskPruneOnce sync.Once
 
@@ -103,7 +111,7 @@ func StartDistributionRiskPruneTask() {
 	distributionRiskPruneOnce.Do(func() {
 		go func() {
 			maybePruneDistributionRiskData()
-			ticker := time.NewTicker(distributionRiskPruneInterval)
+			ticker := time.NewTicker(distributionRiskHoldCachePruneInterval)
 			defer ticker.Stop()
 			for range ticker.C {
 				maybePruneDistributionRiskData()
@@ -270,7 +278,7 @@ func CheckDistributionRisk(c *gin.Context, userID, tokenID int, ip, userAgent, s
 		}
 		if persistent {
 			for _, id := range result.TokenIDs {
-				distributionRiskHoldCache.Store(id, distributionRiskHoldCacheEntry{held: true, expiresAt: time.Now().Add(distributionRiskDBCacheTTL)})
+				storeDistributionRiskHoldCache(id, distributionRiskHoldCacheEntry{held: true, expiresAt: time.Now().Add(distributionRiskDBCacheTTL)})
 			}
 			decision.Blocked = slicesContainsInt(result.TokenIDs, tokenID)
 		} else if result.Score >= 60 {
@@ -585,7 +593,7 @@ func persistDistributionRiskEvent(ctx context.Context, result *distributionRiskS
 	}
 	if hold {
 		for _, id := range result.TokenIDs {
-			distributionRiskHoldCache.Delete(id)
+			deleteDistributionRiskHoldCache(id)
 			if err := common.RDB.SAdd(ctx, distributionRiskHoldEventsKey(id), event.ID).Err(); err != nil {
 				common.SysLog(common.LogText("distribution risk hold cache write failed: %s", err.Error()))
 			}
@@ -619,7 +627,7 @@ func cachedDistributionRiskHold(tokenID int) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	distributionRiskHoldCache.Store(tokenID, distributionRiskHoldCacheEntry{held: held, expiresAt: time.Now().Add(distributionRiskDBCacheTTL)})
+	storeDistributionRiskHoldCache(tokenID, distributionRiskHoldCacheEntry{held: held, expiresAt: time.Now().Add(distributionRiskDBCacheTTL)})
 	if held && common.RedisEnabled && common.RDB != nil {
 		eventIDs, err := model.DistributionRiskTokenHoldEventIDs(tokenID)
 		if err == nil && len(eventIDs) > 0 {
@@ -634,28 +642,117 @@ func cachedDistributionRiskHold(tokenID int) (bool, error) {
 }
 
 func cachedDistributionRiskHoldValue(tokenID int) (distributionRiskHoldCacheEntry, bool) {
+	return cachedDistributionRiskHoldValueAt(tokenID, time.Now())
+}
+
+func cachedDistributionRiskHoldValueAt(tokenID int, now time.Time) (distributionRiskHoldCacheEntry, bool) {
+	distributionRiskHoldCacheMu.Lock()
+	defer distributionRiskHoldCacheMu.Unlock()
+
 	value, ok := distributionRiskHoldCache.Load(tokenID)
 	if !ok {
 		return distributionRiskHoldCacheEntry{}, false
 	}
 	entry, ok := value.(distributionRiskHoldCacheEntry)
-	if !ok || time.Now().After(entry.expiresAt) {
-		distributionRiskHoldCache.Delete(tokenID)
+	if !ok || !now.Before(entry.expiresAt) {
+		deleteDistributionRiskHoldCacheLocked(tokenID)
 		return distributionRiskHoldCacheEntry{}, false
 	}
 	return entry, true
 }
 
+func storeDistributionRiskHoldCache(tokenID int, entry distributionRiskHoldCacheEntry) {
+	now := time.Now()
+	maybePruneDistributionRiskHoldCache(now)
+
+	distributionRiskHoldCacheMu.Lock()
+	defer distributionRiskHoldCacheMu.Unlock()
+
+	if _, exists := distributionRiskHoldCache.Load(tokenID); exists {
+		distributionRiskHoldCache.Store(tokenID, entry)
+		if element, ok := distributionRiskHoldCacheOrderIndex[tokenID]; ok {
+			distributionRiskHoldCacheOrder.MoveToBack(element)
+		} else {
+			distributionRiskHoldCacheOrderIndex[tokenID] = distributionRiskHoldCacheOrder.PushBack(tokenID)
+		}
+		return
+	}
+	if distributionRiskHoldCacheSize >= distributionRiskHoldCacheMaxEntries {
+		evictOldestDistributionRiskHoldCacheEntryLocked()
+	}
+	distributionRiskHoldCache.Store(tokenID, entry)
+	distributionRiskHoldCacheSize++
+	distributionRiskHoldCacheOrderIndex[tokenID] = distributionRiskHoldCacheOrder.PushBack(tokenID)
+}
+
+func deleteDistributionRiskHoldCache(tokenID int) {
+	distributionRiskHoldCacheMu.Lock()
+	defer distributionRiskHoldCacheMu.Unlock()
+	deleteDistributionRiskHoldCacheLocked(tokenID)
+}
+
+func deleteDistributionRiskHoldCacheLocked(tokenID int) {
+	if _, loaded := distributionRiskHoldCache.LoadAndDelete(tokenID); loaded {
+		distributionRiskHoldCacheSize--
+	}
+	if element, ok := distributionRiskHoldCacheOrderIndex[tokenID]; ok {
+		distributionRiskHoldCacheOrder.Remove(element)
+		delete(distributionRiskHoldCacheOrderIndex, tokenID)
+	}
+}
+
+func maybePruneDistributionRiskHoldCache(now time.Time) {
+	nowUnix := now.UnixNano()
+	last := distributionRiskHoldCacheLastPrune.Load()
+	if nowUnix-last < distributionRiskHoldCachePruneInterval.Nanoseconds() {
+		return
+	}
+	if distributionRiskHoldCacheLastPrune.CompareAndSwap(last, nowUnix) {
+		pruneDistributionRiskHoldCache(now)
+	}
+}
+
+func pruneDistributionRiskHoldCache(now time.Time) {
+	distributionRiskHoldCacheMu.Lock()
+	defer distributionRiskHoldCacheMu.Unlock()
+	pruneDistributionRiskHoldCacheLocked(now)
+}
+
+func pruneDistributionRiskHoldCacheLocked(now time.Time) {
+	distributionRiskHoldCache.Range(func(key, value any) bool {
+		entry, ok := value.(distributionRiskHoldCacheEntry)
+		if !ok || !now.Before(entry.expiresAt) {
+			if tokenID, ok := key.(int); ok {
+				deleteDistributionRiskHoldCacheLocked(tokenID)
+			}
+		}
+		return true
+	})
+}
+
+func evictOldestDistributionRiskHoldCacheEntryLocked() {
+	oldest := distributionRiskHoldCacheOrder.Front()
+	if oldest == nil {
+		return
+	}
+	tokenID, ok := oldest.Value.(int)
+	if !ok {
+		distributionRiskHoldCacheOrder.Remove(oldest)
+		return
+	}
+	deleteDistributionRiskHoldCacheLocked(tokenID)
+}
+
 func RefreshDistributionRiskHoldCache(tokenIDs []int, reviewedEventID int64) {
 	for _, tokenID := range tokenIDs {
-		distributionRiskHoldCache.Delete(tokenID)
+		deleteDistributionRiskHoldCache(tokenID)
 		held, err := model.IsDistributionRiskTokenHeld(tokenID)
 		if err != nil {
 			common.SysLog(common.LogText("distribution risk hold refresh failed: %s", err.Error()))
 			continue
 		}
 		if held {
-			distributionRiskHoldCache.Store(tokenID, distributionRiskHoldCacheEntry{held: true, expiresAt: time.Now().Add(distributionRiskDBCacheTTL)})
+			storeDistributionRiskHoldCache(tokenID, distributionRiskHoldCacheEntry{held: true, expiresAt: time.Now().Add(distributionRiskDBCacheTTL)})
 		}
 		if !common.RedisEnabled || common.RDB == nil {
 			continue
@@ -693,7 +790,7 @@ func SuppressDistributionRisk(event *model.DistributionRiskEvent, tokenIDs []int
 		}
 	}
 	for _, tokenID := range tokenIDs {
-		distributionRiskHoldCache.Delete(tokenID)
+		deleteDistributionRiskHoldCache(tokenID)
 		if common.RedisEnabled && common.RDB != nil {
 			if err := common.RDB.Del(context.Background(), distributionRiskThrottleKey(tokenID)).Err(); err != nil {
 				common.SysLog(common.LogText("distribution risk throttle clear failed: %s", err.Error()))
@@ -708,6 +805,7 @@ func SuppressDistributionRisk(event *model.DistributionRiskEvent, tokenIDs []int
 }
 
 func maybePruneDistributionRiskData() {
+	maybePruneDistributionRiskHoldCache(time.Now())
 	if model.DB == nil {
 		return
 	}
