@@ -50,11 +50,11 @@ export function ChannelAdmissionHistory(props: {
           points={props.view.stats?.minute_series ?? []}
           bucketSeconds={props.view.stats?.bucket_seconds ?? 60}
           series={[
-            { key: 'grants', label: 'Grants', color: '#0ea5e9' },
+            { key: 'grants', label: 'Grants', color: 'var(--chart-1)' },
             {
               key: 'waited',
               label: 'Waited requests',
-              color: '#f59e0b',
+              color: 'var(--chart-4)',
             },
           ]}
         />
@@ -65,8 +65,12 @@ export function ChannelAdmissionHistory(props: {
           points={props.view.stats?.minute_series ?? []}
           bucketSeconds={props.view.stats?.bucket_seconds ?? 60}
           series={[
-            { key: 'wait_p50_ms', label: 'Wait p50', color: '#10b981' },
-            { key: 'wait_p95_ms', label: 'Wait p95', color: '#e11d48' },
+            { key: 'wait_p50_ms', label: 'Wait p50', color: 'var(--chart-2)' },
+            {
+              key: 'wait_p95_ms',
+              label: 'Wait p95',
+              color: 'var(--destructive)',
+            },
           ]}
           unit='ms'
         />
@@ -78,17 +82,21 @@ export function ChannelAdmissionHistory(props: {
           points={props.view.stats?.minute_series ?? []}
           bucketSeconds={props.view.stats?.bucket_seconds ?? 60}
           series={[
-            { key: 'queue_full', label: 'Queue full', color: '#f59e0b' },
-            { key: 'timeouts', label: 'Timeouts', color: '#ef4444' },
+            { key: 'queue_full', label: 'Queue full', color: 'var(--chart-4)' },
+            {
+              key: 'timeouts',
+              label: 'Timeouts',
+              color: 'var(--destructive)',
+            },
             {
               key: 'soup_grants',
               label: 'Lower-priority grants',
-              color: '#8b5cf6',
+              color: 'var(--chart-5)',
             },
             {
               key: 'priority_grants',
               label: 'Priority grants',
-              color: '#10b981',
+              color: 'var(--chart-2)',
             },
           ]}
         />
@@ -110,7 +118,7 @@ export function ChannelAdmissionHistory(props: {
       }
       points={props.view.stats?.minute_series ?? []}
       bucketSeconds={props.view.stats?.bucket_seconds ?? 60}
-      series={[{ key: 'grants', label: 'Grants', color: '#0ea5e9' }]}
+      series={[{ key: 'grants', label: 'Grants', color: 'var(--chart-1)' }]}
     />
   )
 }
