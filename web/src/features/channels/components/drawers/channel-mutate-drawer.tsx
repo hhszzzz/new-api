@@ -284,10 +284,10 @@ import {
   ChannelEditorCardHeading as CardHeading,
   ChannelEditorSubHeading as SubHeading,
 } from '../editor/channel-editor-section-heading'
+import { ChannelBasicFields } from '../editor/channel-basic-fields'
 import {
   ChannelApiAccessSection,
   ChannelAuthSection,
-  ChannelBasicSection,
   ChannelEditorLoadingState,
   ChannelModelsSection,
 } from './sections'
@@ -2920,76 +2920,6 @@ export function ChannelMutateDrawer({
     </Alert>
   )
 
-  const basicSection = (
-    <div className='scroll-mt-4'>
-      <ChannelBasicSection>
-        <div className='grid gap-4'>
-          <FormField
-            control={form.control}
-            name='name'
-            render={({ field }) => (
-              <FormItem>
-                <FormLabel required>{t('Name')}</FormLabel>
-                <FormControl>
-                  <Input placeholder={t(FIELD_PLACEHOLDERS.NAME)} {...field} />
-                </FormControl>
-                <FormMessage />
-              </FormItem>
-            )}
-          />
-        </div>
-
-        {!isEditing && (
-          <FormField
-            control={form.control}
-            name='status'
-            render={({ field }) => (
-              <FormItem className={sideDrawerSwitchItemClassName()}>
-                <div className='flex flex-col gap-0.5'>
-                  <FormLabel>{t('Enabled')}</FormLabel>
-                  <FormDescription className='text-xs'>
-                    {t('Enable or disable this channel')}
-                  </FormDescription>
-                </div>
-                <FormControl>
-                  <Switch
-                    checked={field.value === 1}
-                    onCheckedChange={(checked) =>
-                      field.onChange(checked ? 1 : 2)
-                    }
-                  />
-                </FormControl>
-              </FormItem>
-            )}
-          />
-        )}
-
-        {currentType === 1 && (
-          <fieldset disabled={sensitiveLocked} className='disabled:opacity-60'>
-            <FormField
-              control={form.control}
-              name='openai_organization'
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t('OpenAI Organization')}</FormLabel>
-                  <FormControl>
-                    <Input placeholder={t('org-...')} {...field} />
-                  </FormControl>
-                  <FormDescription>
-                    {sensitiveLocked
-                      ? t('No permission to perform this action')
-                      : t(FIELD_DESCRIPTIONS.OPENAI_ORG)}
-                  </FormDescription>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-          </fieldset>
-        )}
-      </ChannelBasicSection>
-    </div>
-  )
-
   const overrideFields = (
     <div
       role='group'
@@ -5210,7 +5140,12 @@ export function ChannelMutateDrawer({
         }}
         connection={
           <>
-            {basicSection}
+            <ChannelBasicFields
+              form={form}
+              isEditing={isEditing}
+              currentType={currentType}
+              sensitiveLocked={sensitiveLocked}
+            />
             {connectionSection}
             <fieldset
               disabled={sensitiveLocked}
