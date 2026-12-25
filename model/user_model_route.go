@@ -46,25 +46,25 @@ type UserModelRoute struct {
 
 type UserModelRouteGroup struct {
 	Id        int    `json:"id"`
-	RouteId   int    `json:"route_id" gorm:"not null;uniqueIndex:idx_user_model_route_group,priority:1;index"`
+	RouteId   int    `json:"route_id" gorm:"not null;uniqueIndex:idx_user_model_route_group,priority:1"`
 	GroupName string `json:"group_name" gorm:"type:varchar(64);not null;uniqueIndex:idx_user_model_route_group,priority:2;index"`
 }
 
 type UserModelRouteChannel struct {
 	Id        int `json:"id"`
-	RouteId   int `json:"route_id" gorm:"not null;uniqueIndex:idx_user_model_route_channel,priority:1;index"`
+	RouteId   int `json:"route_id" gorm:"not null;uniqueIndex:idx_user_model_route_channel,priority:1"`
 	ChannelId int `json:"channel_id" gorm:"not null;uniqueIndex:idx_user_model_route_channel,priority:2;index"`
 }
 
 type UserModelRouteAggregate struct {
 	Id          int `json:"id"`
-	RouteId     int `json:"route_id" gorm:"not null;uniqueIndex:idx_user_model_route_aggregate,priority:1;index"`
+	RouteId     int `json:"route_id" gorm:"not null;uniqueIndex:idx_user_model_route_aggregate,priority:1"`
 	AggregateId int `json:"aggregate_id" gorm:"not null;uniqueIndex:idx_user_model_route_aggregate,priority:2;index"`
 }
 
 type UserModelRouteExecutionGroup struct {
 	Id        int    `json:"id"`
-	RouteId   int    `json:"route_id" gorm:"not null;uniqueIndex:idx_user_model_route_execution_group,priority:1;index"`
+	RouteId   int    `json:"route_id" gorm:"not null;uniqueIndex:idx_user_model_route_execution_group,priority:1"`
 	GroupName string `json:"group_name" gorm:"type:varchar(64);not null;uniqueIndex:idx_user_model_route_execution_group,priority:2;index"`
 	Position  int    `json:"position" gorm:"not null"`
 }

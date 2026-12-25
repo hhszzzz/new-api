@@ -50,33 +50,33 @@ var (
 // client-supplied model name or an upstream response id would drop every row
 // carrying it.
 type PromptAudit struct {
-	InspectionType          string            `json:"inspection_type" gorm:"type:varchar(16);index"`
-	WordlistID              string            `json:"wordlist_id" gorm:"type:varchar(32);index"`
+	InspectionType          string            `json:"inspection_type" gorm:"type:varchar(16)"`
+	WordlistID              string            `json:"wordlist_id" gorm:"type:varchar(32)"`
 	WordlistName            string            `json:"wordlist_name" gorm:"type:varchar(128)"`
 	WordlistVersion         string            `json:"wordlist_version" gorm:"type:varchar(64)"`
 	MatchedScope            string            `json:"matched_scope" gorm:"type:varchar(32)"`
 	InspectedScopes         string            `json:"-" gorm:"type:text"`
-	ID                      int64             `json:"id" gorm:"primaryKey"`
-	RequestID               string            `json:"request_id" gorm:"type:varchar(64);index"`
-	UserID                  int               `json:"user_id" gorm:"index"`
-	TokenID                 int               `json:"token_id" gorm:"index"`
+	ID                      int64             `json:"id" gorm:"primaryKey;index:idx_prompt_audit_claim_retry,priority:3;index:idx_prompt_audit_claim_lease,priority:3;index:idx_prompt_audit_evicted_id,priority:2;index:idx_prompt_audit_created_id,priority:2;index:idx_prompt_audit_user_id,priority:2"`
+	RequestID               string            `json:"request_id" gorm:"type:varchar(64);index:idx_prompt_audit_request_id"`
+	UserID                  int               `json:"user_id" gorm:"index:idx_prompt_audit_user_id,priority:1"`
+	TokenID                 int               `json:"token_id"`
 	TokenName               string            `json:"token_name" gorm:"type:varchar(255)"`
-	Username                string            `json:"username" gorm:"type:varchar(64);index"`
-	GroupName               string            `json:"group" gorm:"type:varchar(64);index"`
-	Protocol                string            `json:"protocol" gorm:"type:varchar(64);index"`
-	ModelName               string            `json:"model" gorm:"type:varchar(255);index"`
+	Username                string            `json:"username" gorm:"type:varchar(64)"`
+	GroupName               string            `json:"group" gorm:"type:varchar(64)"`
+	Protocol                string            `json:"protocol" gorm:"type:varchar(64)"`
+	ModelName               string            `json:"model" gorm:"type:varchar(255)"`
 	Stage                   string            `json:"stage" gorm:"type:varchar(32)"`
-	Direction               string            `json:"direction" gorm:"type:varchar(16);index"`
-	GenerationID            string            `json:"generation_id" gorm:"type:varchar(128);index"`
-	DeliveryStatus          string            `json:"delivery_status" gorm:"type:varchar(32);index"`
+	Direction               string            `json:"direction" gorm:"type:varchar(16)"`
+	GenerationID            string            `json:"generation_id" gorm:"type:varchar(128)"`
+	DeliveryStatus          string            `json:"delivery_status" gorm:"type:varchar(32)"`
 	CoverageComplete        bool              `json:"coverage_complete"`
-	ConfigVersion           string            `json:"config_version" gorm:"type:varchar(64);index"`
-	ExecutionMode           string            `json:"execution_mode" gorm:"type:varchar(32);index"`
-	Status                  PromptAuditStatus `json:"status" gorm:"type:varchar(32);index"`
-	PromptHash              string            `json:"prompt_hash" gorm:"type:varchar(64);index"`
-	GroupKey                string            `json:"group_key" gorm:"type:varchar(64);index"`
-	SessionKey              string            `json:"session_key" gorm:"type:varchar(64);index"`
-	RequestKind             string            `json:"request_kind" gorm:"type:varchar(32);index"`
+	ConfigVersion           string            `json:"config_version" gorm:"type:varchar(64)"`
+	ExecutionMode           string            `json:"execution_mode" gorm:"type:varchar(32)"`
+	Status                  PromptAuditStatus `json:"status" gorm:"type:varchar(32);index:idx_prompt_audit_claim_retry,priority:1;index:idx_prompt_audit_claim_lease,priority:1"`
+	PromptHash              string            `json:"prompt_hash" gorm:"type:varchar(64)"`
+	GroupKey                string            `json:"group_key" gorm:"type:varchar(64);index:idx_prompt_audit_group_key"`
+	SessionKey              string            `json:"session_key" gorm:"type:varchar(64);index:idx_prompt_audit_session_key"`
+	RequestKind             string            `json:"request_kind" gorm:"type:varchar(32)"`
 	PromptLength            int               `json:"prompt_length"`
 	SegmentCount            int               `json:"segment_count"`
 	ChunkCount              int               `json:"chunk_count"`
@@ -87,10 +87,10 @@ type PromptAudit struct {
 	ScanPayloadTruncated    bool              `json:"scan_payload_truncated"`
 	ContentSnapshot         []byte            `json:"-"`
 	ContentManifest         LongText          `json:"-"`
-	ContentEvicted          bool              `json:"-" gorm:"index"`
+	ContentEvicted          bool              `json:"-" gorm:"index:idx_prompt_audit_evicted_id,priority:1"`
 	ArchivedDigest          string            `json:"-" gorm:"type:varchar(64)"`
 	ArchivedAt              int64             `json:"-"`
-	ArchivedBundleID        string            `json:"-" gorm:"type:varchar(64);index"`
+	ArchivedBundleID        string            `json:"-" gorm:"type:varchar(64);index:idx_prompt_audit_archived_bundle_id"`
 	RawRequestBodyAvailable bool              `json:"-"`
 	RawRequestBody          []byte            `json:"-" gorm:"-"`
 	CompactContent          bool              `json:"-" gorm:"-"`
@@ -99,16 +99,16 @@ type PromptAudit struct {
 	LegacyContent           bool              `json:"-" gorm:"-"`
 	PolicyCategories        string            `json:"-" gorm:"type:text"`
 	PolicySnapshot          string            `json:"-" gorm:"type:text"`
-	Safety                  string            `json:"safety" gorm:"type:varchar(32);index"`
+	Safety                  string            `json:"safety" gorm:"type:varchar(32)"`
 	Refusal                 string            `json:"refusal" gorm:"type:varchar(16)"`
-	Decision                string            `json:"decision" gorm:"type:varchar(32);index"`
-	Action                  string            `json:"action" gorm:"type:varchar(32);index"`
-	WouldAction             string            `json:"would_action" gorm:"type:varchar(32);index"`
+	Decision                string            `json:"decision" gorm:"type:varchar(32)"`
+	Action                  string            `json:"action" gorm:"type:varchar(32)"`
+	WouldAction             string            `json:"would_action" gorm:"type:varchar(32)"`
 	Categories              string            `json:"-" gorm:"type:text"`
 	UnknownCategories       string            `json:"-" gorm:"type:text"`
-	EndpointID              string            `json:"endpoint_id" gorm:"type:varchar(128);index"`
+	EndpointID              string            `json:"endpoint_id" gorm:"type:varchar(128)"`
 	EndpointModel           string            `json:"endpoint_model" gorm:"type:varchar(255)"`
-	ReviewStatus            string            `json:"review_status" gorm:"type:varchar(32);index"`
+	ReviewStatus            string            `json:"review_status" gorm:"type:varchar(32)"`
 	ReviewDecision          string            `json:"review_decision" gorm:"type:varchar(16)"`
 	ReviewCodes             string            `json:"-" gorm:"type:text"`
 	// Scores holds the raw model probabilities a verdict was derived from, keyed
@@ -117,27 +117,27 @@ type PromptAudit struct {
 	Scores             string `json:"-" gorm:"type:text"`
 	ReviewReason       string `json:"review_reason" gorm:"type:varchar(512)"`
 	ReviewerEndpointID string `json:"reviewer_endpoint_id" gorm:"type:varchar(128)"`
-	HumanReview        string `json:"human_review" gorm:"type:varchar(32);index"`
+	HumanReview        string `json:"human_review" gorm:"type:varchar(32)"`
 	HumanReviewReason  string `json:"human_review_reason" gorm:"type:varchar(512)"`
-	ReviewedBy         int    `json:"reviewed_by" gorm:"index"`
+	ReviewedBy         int    `json:"reviewed_by"`
 	ReviewerName       string `json:"reviewer_name" gorm:"type:varchar(255)"`
-	ReviewedAt         int64  `json:"reviewed_at" gorm:"index"`
+	ReviewedAt         int64  `json:"reviewed_at"`
 	LatencyMS          int64  `json:"latency_ms"`
 	Attempts           int    `json:"attempts"`
 	MaxAttempts        int    `json:"max_attempts"`
-	NextAttemptAt      int64  `json:"next_attempt_at" gorm:"index"`
-	LeaseOwner         string `json:"-" gorm:"type:varchar(128);index"`
-	LeaseUntil         int64  `json:"-" gorm:"index"`
-	ErrorCode          string `json:"error_code" gorm:"type:varchar(64);index"`
+	NextAttemptAt      int64  `json:"next_attempt_at" gorm:"index:idx_prompt_audit_claim_retry,priority:2"`
+	LeaseOwner         string `json:"-" gorm:"type:varchar(128)"`
+	LeaseUntil         int64  `json:"-" gorm:"index:idx_prompt_audit_claim_lease,priority:2"`
+	ErrorCode          string `json:"error_code" gorm:"type:varchar(64)"`
 	Ip                 string `json:"ip" gorm:"type:varchar(64)"`
 	UserAgent          string `json:"user_agent" gorm:"type:varchar(512)"`
 	Method             string `json:"method" gorm:"type:varchar(16)"`
 	RequestPath        string `json:"request_path" gorm:"type:varchar(255)"`
 	Origin             string `json:"origin" gorm:"type:varchar(255)"`
 	Referer            string `json:"referer" gorm:"type:varchar(255)"`
-	CreatedAt          int64  `json:"created_at" gorm:"index"`
-	UpdatedAt          int64  `json:"updated_at" gorm:"index"`
-	CompletedAt        int64  `json:"completed_at" gorm:"index"`
+	CreatedAt          int64  `json:"created_at" gorm:"index:idx_prompt_audit_created_id,priority:1"`
+	UpdatedAt          int64  `json:"updated_at"`
+	CompletedAt        int64  `json:"completed_at"`
 }
 
 type PromptAuditResponse struct {
@@ -575,17 +575,36 @@ func GetPromptAuditStats(filter PromptAuditFilter, categories []string) (PromptA
 			stats.Decisions[row.Value] = row.Count
 		}
 	}
-	for _, category := range categories {
-		var count int64
-		pattern := "%\"" + category + "\"%"
-		if err := filtered().Where("categories LIKE ?", pattern).Count(&count).Error; err != nil {
-			return stats, err
-		}
-		stats.Categories[category] = count
+	selectParts := make([]string, 0, len(categories)+1)
+	args := make([]any, 0, len(categories)+2)
+	for index, category := range categories {
+		selectParts = append(selectParts, fmt.Sprintf("COALESCE(SUM(CASE WHEN categories LIKE ? THEN 1 ELSE 0 END), 0) AS category_%d", index))
+		args = append(args, "%\""+category+"\"%")
 	}
-	if err := filtered().Where("unknown_categories <> '' AND unknown_categories <> '[]'").Count(&stats.Unknown).Error; err != nil {
+	selectParts = append(selectParts, "COALESCE(SUM(CASE WHEN unknown_categories <> ? AND unknown_categories <> ? THEN 1 ELSE 0 END), 0) AS unknown_count")
+	args = append(args, "", "[]")
+	categoryRows, err := filtered().Select(strings.Join(selectParts, ", "), args...).Rows()
+	if err != nil {
 		return stats, err
 	}
+	defer categoryRows.Close()
+	values := make([]int64, len(selectParts))
+	destinations := make([]any, len(values))
+	for index := range values {
+		destinations[index] = &values[index]
+	}
+	if categoryRows.Next() {
+		if err := categoryRows.Scan(destinations...); err != nil {
+			return stats, err
+		}
+	}
+	if err := categoryRows.Err(); err != nil {
+		return stats, err
+	}
+	for index, category := range categories {
+		stats.Categories[category] = values[index]
+	}
+	stats.Unknown = values[len(categories)]
 	return stats, nil
 }
 
@@ -1058,7 +1077,57 @@ func MigratePromptAuditDefaults() error {
 	if err := DB.Model(&PromptAudit{}).Where("(action IS NULL OR action = ?) AND decision = ?", "", "block").Update("action", "block").Error; err != nil {
 		return err
 	}
-	return DB.Model(&PromptAudit{}).Where("action IS NULL OR action = ?", "").Update("action", "allow").Error
+	if err := DB.Model(&PromptAudit{}).Where("action IS NULL OR action = ?", "").Update("action", "allow").Error; err != nil {
+		return err
+	}
+	if err := migratePromptAuditIndexes(DB); err != nil {
+		common.SysError(common.LogText("failed to clean up prompt audit indexes: %s", err.Error()))
+	}
+	return nil
+}
+
+func migratePromptAuditIndexes(db *gorm.DB) error {
+	if db == nil || !db.Migrator().HasTable(&PromptAudit{}) {
+		return nil
+	}
+	table := db.NamingStrategy.TableName("PromptAudit")
+	targets := map[string]struct{}{
+		"idx_prompt_audit_claim_retry":        {},
+		"idx_prompt_audit_claim_lease":        {},
+		"idx_prompt_audit_evicted_id":         {},
+		"idx_prompt_audit_created_id":         {},
+		"idx_prompt_audit_user_id":            {},
+		"idx_prompt_audit_request_id":         {},
+		"idx_prompt_audit_group_key":          {},
+		"idx_prompt_audit_session_key":        {},
+		"idx_prompt_audit_archived_bundle_id": {},
+	}
+	legacyFields := []string{
+		"inspection_type", "wordlist_id", "request_id", "user_id", "token_id", "username",
+		"group_name", "protocol", "model_name", "direction", "generation_id", "delivery_status",
+		"config_version", "execution_mode", "status", "prompt_hash", "group_key", "session_key",
+		"request_kind", "content_evicted", "archived_bundle_id", "safety", "decision", "action",
+		"would_action", "endpoint_id", "review_status", "human_review", "reviewed_by", "reviewed_at",
+		"next_attempt_at", "lease_owner", "lease_until", "error_code", "created_at", "updated_at",
+		"completed_at",
+	}
+	migrator := db.Migrator()
+	for _, field := range legacyFields {
+		indexNames := []string{
+			db.NamingStrategy.IndexName(table, field),
+			"idx_prompt_audit_" + field,
+			"idx_prompt_audits_" + field,
+		}
+		for _, indexName := range indexNames {
+			if _, keep := targets[indexName]; keep || !migrator.HasIndex(&PromptAudit{}, indexName) {
+				continue
+			}
+			if err := migrator.DropIndex(&PromptAudit{}, indexName); err != nil {
+				return fmt.Errorf("drop legacy prompt audit index %q: %w", indexName, err)
+			}
+		}
+	}
+	return nil
 }
 
 func promptAuditActiveStatuses() []PromptAuditStatus {

@@ -185,7 +185,7 @@ func TestPromptAuditSharedStorageMatrix(t *testing.T) {
 						assert.Equal(t, "old reply", *historical.ToResponse(true).FullPrompt)
 						assert.Equal(t, "delivered", historical.DeliveryStatus)
 						assert.Equal(t, `["historical-result"]`, historical.ReviewCodes)
-						assert.True(t, db.Migrator().HasIndex(&PromptAudit{}, db.NamingStrategy.IndexName(db.NamingStrategy.TableName("PromptAudit"), "request_id")))
+						assert.True(t, db.Migrator().HasIndex(&PromptAudit{}, "idx_prompt_audit_request_id"))
 					}
 					count, err = BackfillPromptAuditContents(db, 100)
 					require.NoError(t, err)
@@ -606,7 +606,11 @@ func runPromptAuditArchiveLifecycle(t *testing.T, db *gorm.DB, engine string) {
 	require.NoError(t, err)
 	assert.Equal(t, "delivery_failed", imported.DeliveryStatus)
 	// Restore one day alone into an empty database and verify generated IDs remain safe.
-	recovery, err := gorm.Open(db.Dialector, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: fmt.Sprintf("par_%x_", time.Now().UnixNano())}, Logger: logger.Default.LogMode(logger.Silent)})
+	recoveryDialector := db.Dialector
+	if engine == "sqlite" {
+		recoveryDialector = sqlite.Open(fmt.Sprintf("file:prompt_audit_recovery_%x?mode=memory&cache=shared", time.Now().UnixNano()))
+	}
+	recovery, err := gorm.Open(recoveryDialector, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: fmt.Sprintf("par_%x_", time.Now().UnixNano())}, Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	recoverySQL, err := recovery.DB()
 	require.NoError(t, err)

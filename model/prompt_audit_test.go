@@ -716,6 +716,47 @@ func TestPromptAuditStatsQueriesRemainIndependent(t *testing.T) {
 	assert.EqualValues(t, 1, stats.Categories["violent"])
 	assert.EqualValues(t, 1, stats.Categories["pii"])
 	assert.EqualValues(t, 1, stats.Unknown)
+
+	require.NoError(t, DB.Where("1=1").Delete(&PromptAudit{}).Error)
+	empty, err := GetPromptAuditStats(PromptAuditFilter{}, []string{"violent", "pii", "missing"})
+	require.NoError(t, err)
+	assert.Zero(t, empty.Total)
+	assert.Zero(t, empty.Categories["violent"])
+	assert.Zero(t, empty.Categories["pii"])
+	assert.Zero(t, empty.Categories["missing"])
+	assert.Zero(t, empty.Unknown)
+}
+
+func TestPromptAuditIndexMigrationRemovesLegacyIndexes(t *testing.T) {
+	db := withPromptAuditTestDB(t)
+	require.NoError(t, db.AutoMigrate(&PromptWordlist{}))
+	table := db.NamingStrategy.TableName("PromptAudit")
+	legacyFields := []string{
+		"inspection_type", "wordlist_id", "request_id", "user_id", "token_id", "username",
+		"group_name", "protocol", "model_name", "direction", "generation_id", "delivery_status",
+		"config_version", "execution_mode", "status", "prompt_hash", "group_key", "session_key",
+		"request_kind", "content_evicted", "archived_bundle_id", "safety", "decision", "action",
+		"would_action", "endpoint_id", "review_status", "human_review", "reviewed_by", "reviewed_at",
+		"next_attempt_at", "lease_owner", "lease_until", "error_code", "created_at", "updated_at",
+		"completed_at",
+	}
+	for _, field := range legacyFields {
+		indexName := db.NamingStrategy.IndexName(table, field)
+		require.NoError(t, db.Exec(fmt.Sprintf("CREATE INDEX %s ON %s (%s)", indexName, table, field)).Error)
+	}
+
+	require.NoError(t, MigratePromptAuditDefaults())
+	require.NoError(t, MigratePromptAuditDefaults())
+	for _, field := range legacyFields {
+		assert.False(t, db.Migrator().HasIndex(&PromptAudit{}, db.NamingStrategy.IndexName(table, field)), field)
+	}
+	for _, indexName := range []string{
+		"idx_prompt_audit_claim_retry", "idx_prompt_audit_claim_lease", "idx_prompt_audit_evicted_id",
+		"idx_prompt_audit_created_id", "idx_prompt_audit_user_id", "idx_prompt_audit_request_id",
+		"idx_prompt_audit_group_key", "idx_prompt_audit_session_key", "idx_prompt_audit_archived_bundle_id",
+	} {
+		assert.True(t, db.Migrator().HasIndex(&PromptAudit{}, indexName), indexName)
+	}
 }
 
 // TestPromptAuditRepeatListingSQLite runs the collapsed listing against the
@@ -999,8 +1040,6 @@ func runPromptAuditWordlistUpgrade(t *testing.T, db *gorm.DB) {
 	require.NoError(t, db.Table(wordlistTable).Create(map[string]any{
 		"name": "legacy-list", "source_url": "https://example.com/legacy.txt", "source_hash": strings.Repeat("9", 64), "enabled": true,
 	}).Error)
-	before, err := db.Migrator().GetIndexes(&PromptAudit{})
-	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&PromptAudit{}, &PromptWordlist{}))
 	require.NoError(t, MigratePromptAuditDefaults())
 	require.NoError(t, db.AutoMigrate(&PromptAudit{}, &PromptWordlist{}))
@@ -1019,13 +1058,13 @@ func runPromptAuditWordlistUpgrade(t *testing.T, db *gorm.DB) {
 	for _, index := range after {
 		names = append(names, index.Name())
 	}
-	for _, index := range before {
-		assert.Contains(t, names, index.Name())
+	for _, indexName := range []string{
+		"idx_prompt_audit_claim_retry", "idx_prompt_audit_claim_lease", "idx_prompt_audit_evicted_id",
+		"idx_prompt_audit_created_id", "idx_prompt_audit_user_id", "idx_prompt_audit_request_id",
+		"idx_prompt_audit_group_key", "idx_prompt_audit_session_key", "idx_prompt_audit_archived_bundle_id",
+	} {
+		assert.Contains(t, names, indexName)
 	}
-	// The records screen narrows by username, so the column carries an index the
-	// same way group_name and model_name do. Assert it by the name GORM derives
-	// from the prefixed test table rather than the literal one.
-	assert.True(t, db.Migrator().HasIndex(&PromptAudit{}, db.NamingStrategy.IndexName(table, "username")))
 	// The declared varchar widths are a load-bearing cross-database contract: they
 	// are the second line of defence that makes MySQL and PostgreSQL reject an
 	// over-long value. A tag GORM cannot parse degrades to an unbounded column
@@ -1090,17 +1129,16 @@ func runPromptAuditAgentUpgrade(t *testing.T, db *gorm.DB) {
 	table := db.NamingStrategy.TableName("PromptAudit")
 	require.NoError(t, db.Table(table).AutoMigrate(legacy))
 	require.NoError(t, db.Table(table).Create(map[string]any{"request_id": "deployed-861bfbc15", "user_id": 42, "prompt_hash": strings.Repeat("c", 64), "status": "done", "full_prompt": []byte("retained 原文"), "scan_payload": []byte("retained inspection")}).Error)
-	before, err := db.Migrator().GetIndexes(&PromptAudit{})
-	require.NoError(t, err)
 	for range 2 {
 		require.NoError(t, db.AutoMigrate(&PromptAudit{}))
 		require.NoError(t, MigratePromptAuditDefaults())
 	}
-	for _, index := range before {
-		assert.True(t, db.Migrator().HasIndex(&PromptAudit{}, index.Name()), index.Name())
-	}
-	for _, name := range []string{"group_key", "session_key", "request_kind"} {
-		assert.True(t, db.Migrator().HasIndex(&PromptAudit{}, db.NamingStrategy.IndexName(table, name)))
+	for _, indexName := range []string{
+		"idx_prompt_audit_claim_retry", "idx_prompt_audit_claim_lease", "idx_prompt_audit_evicted_id",
+		"idx_prompt_audit_created_id", "idx_prompt_audit_user_id", "idx_prompt_audit_request_id",
+		"idx_prompt_audit_group_key", "idx_prompt_audit_session_key", "idx_prompt_audit_archived_bundle_id",
+	} {
+		assert.True(t, db.Migrator().HasIndex(&PromptAudit{}, indexName), indexName)
 	}
 	var row PromptAudit
 	require.NoError(t, db.Where("request_id = ?", "deployed-861bfbc15").First(&row).Error)

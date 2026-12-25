@@ -92,8 +92,8 @@ func (v *ModelLabLongText) Scan(source any) error {
 type ModelLabCase struct {
 	ID              int              `json:"id" gorm:"primaryKey"`
 	CaseKey         string           `json:"case_key" gorm:"type:varchar(64);uniqueIndex"`
-	Source          string           `json:"source" gorm:"type:varchar(24);index"`
-	Category        string           `json:"category" gorm:"type:varchar(32);index"`
+	Source          string           `json:"source" gorm:"type:varchar(24)"`
+	Category        string           `json:"category" gorm:"type:varchar(32)"`
 	Title           string           `json:"title" gorm:"type:varchar(128)"`
 	Description     string           `json:"description" gorm:"type:text"`
 	SystemPrompt    ModelLabLongText `json:"system_prompt"`
@@ -107,7 +107,7 @@ type ModelLabCase struct {
 	Enabled         bool             `json:"enabled"`
 	IncludeInBoard  bool             `json:"include_in_board"`
 	AllowSelfTest   bool             `json:"allow_self_test"`
-	SortOrder       int              `json:"sort_order" gorm:"index"`
+	SortOrder       int              `json:"sort_order" gorm:"index:idx_model_lab_case_sort_order"`
 	CreatedAt       int64            `json:"created_at" gorm:"bigint"`
 	UpdatedAt       int64            `json:"updated_at" gorm:"bigint"`
 }
@@ -120,18 +120,18 @@ func (ModelLabCase) TableName() string {
 type ModelLabRun struct {
 	ID               int              `json:"id" gorm:"primaryKey"`
 	RunID            string           `json:"run_id" gorm:"type:varchar(64);uniqueIndex"`
-	Mode             string           `json:"mode" gorm:"type:varchar(24);index"`
-	Suite            string           `json:"suite" gorm:"type:varchar(24);index"`
+	Mode             string           `json:"mode" gorm:"type:varchar(24);index:idx_model_lab_run_mode_suite_started,priority:1"`
+	Suite            string           `json:"suite" gorm:"type:varchar(24);index:idx_model_lab_run_mode_suite_started,priority:2"`
 	TriggerType      string           `json:"trigger_type" gorm:"type:varchar(24)"`
-	UserID           int              `json:"user_id" gorm:"index"`
-	SystemTaskID     string           `json:"system_task_id" gorm:"type:varchar(64);index"`
-	Status           string           `json:"status" gorm:"type:varchar(24);index"`
+	UserID           int              `json:"user_id" gorm:"index:idx_model_lab_run_user_started,priority:1"`
+	SystemTaskID     string           `json:"system_task_id" gorm:"type:varchar(64);index:idx_model_lab_run_system_task_id"`
+	Status           string           `json:"status" gorm:"type:varchar(24)"`
 	BankBuiltAt      string           `json:"bank_built_at" gorm:"type:varchar(64)"`
 	TotalTargets     int              `json:"total_targets"`
 	CompletedTargets int              `json:"completed_targets"`
 	SummaryJSON      ModelLabLongText `json:"summary_json"`
 	ErrorMessage     string           `json:"error_message" gorm:"type:text"`
-	StartedAt        int64            `json:"started_at" gorm:"bigint;index"`
+	StartedAt        int64            `json:"started_at" gorm:"bigint;index:idx_model_lab_run_mode_suite_started,priority:3;index:idx_model_lab_run_user_started,priority:2"`
 	FinishedAt       int64            `json:"finished_at" gorm:"bigint"`
 }
 
@@ -143,8 +143,8 @@ func (ModelLabRun) TableName() string {
 type ModelLabResult struct {
 	ID               int              `json:"id" gorm:"primaryKey"`
 	RunID            string           `json:"run_id" gorm:"type:varchar(64);index:,composite:run_target,priority:1"`
-	Mode             string           `json:"mode" gorm:"type:varchar(24);index"`
-	Suite            string           `json:"suite" gorm:"type:varchar(24);index"`
+	Mode             string           `json:"mode" gorm:"type:varchar(24)"`
+	Suite            string           `json:"suite" gorm:"type:varchar(24)"`
 	TargetPublicID   string           `json:"target_public_id" gorm:"type:varchar(64);index:,composite:run_target,priority:2;index:,composite:target_created,priority:1"`
 	DisplayName      string           `json:"display_name" gorm:"type:varchar(128)"`
 	ModelName        string           `json:"model_name" gorm:"type:varchar(128);index"`
@@ -153,7 +153,7 @@ type ModelLabResult struct {
 	GroupName        string           `json:"group_name" gorm:"type:varchar(64);index"`
 	ChannelID        int              `json:"channel_id" gorm:"index"` // Admin-only: stripped in non-admin DTOs
 	ProbeKey         string           `json:"probe_key" gorm:"type:varchar(64);index"`
-	Status           string           `json:"status" gorm:"type:varchar(24);index"`
+	Status           string           `json:"status" gorm:"type:varchar(24)"`
 	Score            *float64         `json:"score,omitempty"`
 	Verdict          string           `json:"verdict" gorm:"type:varchar(32)"`
 	DetectedModel    string           `json:"detected_model" gorm:"type:varchar(128)"`
