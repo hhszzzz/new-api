@@ -46,6 +46,9 @@ function ThemeControls() {
       <button type='button' onClick={() => customization.setFont('sans')}>
         Sans font
       </button>
+      <button type='button' onClick={() => customization.setFont('serif')}>
+        Serif font
+      </button>
       <button type='button' onClick={() => customization.setFont('default')}>
         Auto font
       </button>
@@ -127,6 +130,7 @@ describe('theme preference persistence', () => {
     expect(document.documentElement).toHaveClass('light')
     expect(document.body).not.toHaveAttribute('data-theme-preset')
     expect(document.body).toHaveAttribute('data-theme-font', 'serif')
+    expect(document.body).not.toHaveAttribute('data-theme-font-choice')
     expect(document.body).not.toHaveAttribute('data-theme-radius')
     expect(document.body).not.toHaveAttribute('data-theme-scale')
     expect(document.body).toHaveAttribute('data-theme-content-layout', 'full')
@@ -144,6 +148,7 @@ describe('theme preference persistence', () => {
     expect(document.documentElement).toHaveClass('dark')
     expect(document.body).toHaveAttribute('data-theme-preset', 'rose-garden')
     expect(document.body).toHaveAttribute('data-theme-font', 'sans')
+    expect(document.body).toHaveAttribute('data-theme-font-choice', 'sans')
     expect(document.body).toHaveAttribute('data-theme-radius', 'lg')
     expect(document.body).toHaveAttribute('data-theme-scale', 'sm')
     expect(document.body).toHaveAttribute(
@@ -253,6 +258,16 @@ describe('theme preference persistence', () => {
 })
 
 describe('theme font selection', () => {
+  it('keeps an explicitly selected Serif preference on data surfaces', async () => {
+    const user = userEvent.setup()
+    render(<ThemeFixture />)
+
+    await user.click(screen.getByRole('button', { name: 'Serif font' }))
+
+    expect(document.body).toHaveAttribute('data-theme-font', 'serif')
+    expect(document.body).toHaveAttribute('data-theme-font-choice', 'serif')
+  })
+
   it('keeps manually selected Sans after remounting and switching presets', async () => {
     const user = userEvent.setup()
     const first = render(<ThemeFixture />)
@@ -262,6 +277,7 @@ describe('theme font selection', () => {
     render(<ThemeFixture />)
 
     expect(document.body).toHaveAttribute('data-theme-font', 'sans')
+    expect(document.body).toHaveAttribute('data-theme-font-choice', 'sans')
     expect(localStorage.getItem('newapi:theme:v1:font')).toBe('sans')
 
     await user.click(screen.getByRole('button', { name: 'Anthropic preset' }))
@@ -277,12 +293,14 @@ describe('theme font selection', () => {
     await user.click(screen.getByRole('button', { name: 'Auto font' }))
 
     expect(document.body).toHaveAttribute('data-theme-font', 'serif')
+    expect(document.body).not.toHaveAttribute('data-theme-font-choice')
     expect(localStorage.getItem('newapi:theme:v1:font')).toBeNull()
 
     first.unmount()
     render(<ThemeFixture />)
 
     expect(document.body).toHaveAttribute('data-theme-font', 'serif')
+    expect(document.body).not.toHaveAttribute('data-theme-font-choice')
   })
 
   it('uses each preset font in Auto when switching presets', async () => {

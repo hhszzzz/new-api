@@ -111,6 +111,9 @@ describe('Unified Sidebar Resources Registry', () => {
   test('registers accountPool and one Model Lab entry in schema & URL map', () => {
     const ids = RESOURCE_MODULES.map((m) => m.id)
     expect(ids).toEqual(['accountPool', 'modelLab'])
+    expect(RESOURCE_MODULES[0]?.descriptionKey).toBe(
+      'Read-only Codex, Claude, and Antigravity account pool visibility for allowed groups.'
+    )
 
     expect(SIDEBAR_MODULES_DEFAULT.resources.accountPool).toBe(true)
     expect(SIDEBAR_MODULES_DEFAULT.resources.modelLab).toBe(true)

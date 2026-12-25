@@ -16,8 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { GaugeIcon } from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
+import { Gauge } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -103,12 +102,7 @@ export function AutoEffortControls(props: {
             'Tiers come from the model radar and are only applied while its data is fresh. Use the switches next to each model to choose which models are affected.'
           )}
         >
-          <HugeiconsIcon
-            icon={GaugeIcon}
-            className='size-4'
-            strokeWidth={2}
-            aria-hidden='true'
-          />
+          <Gauge className='size-4' strokeWidth={2} aria-hidden='true' />
         </span>
         <span className='text-muted-foreground text-sm font-medium'>
           {t('Automatic reasoning tier')}

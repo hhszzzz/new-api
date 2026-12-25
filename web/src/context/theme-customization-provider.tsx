@@ -134,10 +134,14 @@ export function ThemeCustomizationProvider(props: {
     )
   }, [preset])
 
-  // Resolve Auto into the preset font or the browser's sans-serif while
-  // keeping an explicit Sans choice distinct from that browser fallback.
+  // Keep the resolved display font and raw preference so dense surfaces can
+  // use sans in Auto mode and still respect an explicit Serif selection.
   useEffect(() => {
     applyAttribute('data-theme-font', resolveThemeFont(font, preset))
+    applyAttribute(
+      'data-theme-font-choice',
+      font === DEFAULT_THEME_CUSTOMIZATION.font ? null : font
+    )
   }, [font, preset])
 
   useEffect(() => {

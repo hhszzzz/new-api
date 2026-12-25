@@ -16,8 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Tick02Icon } from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
+import { Check } from 'lucide-react'
 import { useMemo, useState, type CSSProperties } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -227,11 +226,7 @@ export function FiveTaskPanel(props: {
                             aria-hidden='true'
                             className='bg-primary text-primary-foreground absolute top-1 right-1 flex size-3.5 items-center justify-center rounded-full'
                           >
-                            <HugeiconsIcon
-                              icon={Tick02Icon}
-                              strokeWidth={3}
-                              className='size-2.5'
-                            />
+                            <Check strokeWidth={3} className='size-2.5' />
                           </span>
                         </>
                       ) : null}

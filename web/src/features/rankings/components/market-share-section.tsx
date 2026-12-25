@@ -42,54 +42,21 @@ const PERIOD_DESCRIPTIONS: Record<RankingPeriod, string> = {
   custom: 'Token share by model author across the selected date range',
 }
 
-/** Stable colour palette for vendors, used in both the share chart and the
- * legend dots. Falls back to a neutral palette for unknown vendors so that
- * future additions still render. */
-const VENDOR_COLOURS: Record<string, string> = {
-  OpenAI: '#10a37f',
-  Anthropic: '#d97757',
-  Google: '#4285f4',
-  DeepSeek: '#7c5cff',
-  Alibaba: '#ff9900',
-  xAI: '#1f2937',
-  Meta: '#1877f2',
-  Moonshot: '#ec4899',
-  Zhipu: '#06b6d4',
-  Mistral: '#ff7000',
-  ByteDance: '#3b82f6',
-  Tencent: '#22c55e',
-  MiniMax: '#a855f7',
-  Cohere: '#fb923c',
-  Baidu: '#ef4444',
-  Others: '#94a3b8',
-}
-
-const FALLBACK_PALETTE = [
-  '#0ea5e9',
-  '#22c55e',
-  '#a855f7',
-  '#f97316',
-  '#14b8a6',
-  '#eab308',
-  '#ec4899',
-  '#84cc16',
-  '#6366f1',
-  '#10b981',
-  '#f43f5e',
-  '#0891b2',
-  '#94a3b8',
+const CHART_COLOR_TOKENS = [
+  '--chart-1',
+  '--chart-2',
+  '--chart-3',
+  '--chart-4',
+  '--chart-5',
 ]
 
-function buildVendorColourMap(names: string[]): Record<string, string> {
+function buildVendorColourMap(
+  names: string[],
+  palette: string[]
+): Record<string, string> {
   const result: Record<string, string> = {}
-  let fallbackIdx = 0
-  for (const name of names) {
-    if (VENDOR_COLOURS[name]) {
-      result[name] = VENDOR_COLOURS[name]
-    } else {
-      result[name] = FALLBACK_PALETTE[fallbackIdx % FALLBACK_PALETTE.length]
-      fallbackIdx += 1
-    }
+  for (const [index, name] of names.entries()) {
+    result[name] = palette[index % palette.length]
   }
   return result
 }
@@ -117,18 +84,22 @@ type MarketShareSectionProps = {
 export function MarketShareSection(props: MarketShareSectionProps) {
   const { t } = useTranslation()
   const { resolvedTheme, themeReady } = useChartTheme()
-  const chartTextColor =
-    resolvedTheme === 'dark'
-      ? 'rgba(255, 255, 255, 0.68)'
-      : 'rgba(15, 23, 42, 0.58)'
-  const chartGridColor =
-    resolvedTheme === 'dark'
-      ? 'rgba(255, 255, 255, 0.12)'
-      : 'rgba(15, 23, 42, 0.12)'
+  const chartStyles = getComputedStyle(document.body)
+  const chartTextColor = chartStyles
+    .getPropertyValue('--muted-foreground')
+    .trim()
+  const chartGridColor = chartStyles.getPropertyValue('--border').trim()
+  const chartPaletteKey = CHART_COLOR_TOKENS.map(
+    (token) => chartStyles.getPropertyValue(token).trim() || `var(${token})`
+  ).join('|')
 
   const colourMap = useMemo(
-    () => buildVendorColourMap(props.history.vendors.map((v) => v.name)),
-    [props.history]
+    () =>
+      buildVendorColourMap(
+        props.history.vendors.map((vendor) => vendor.name),
+        chartPaletteKey.split('|')
+      ),
+    [chartPaletteKey, props.history]
   )
 
   const orderedPoints = useMemo(() => {
@@ -317,7 +288,8 @@ function VendorList(props: {
             aria-hidden
             className='size-2.5 shrink-0 rounded-full'
             style={{
-              backgroundColor: props.colourMap[vendor.vendor] ?? '#94a3b8',
+              backgroundColor:
+                props.colourMap[vendor.vendor] ?? 'var(--chart-5)',
             }}
           />
           <VendorLink

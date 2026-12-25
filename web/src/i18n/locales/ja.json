@@ -7080,7 +7080,7 @@
     "Read prompt audits": "プロンプト監査を表示",
     "Read the plugin code before installing it.": "インストール前にプラグインのコードを確認してください。",
     "Read upstream resource": "上流のリソースを取得",
-    "Read-only Codex quota visibility for allowed groups.": "許可されたグループに Codex クォータを読み取り専用で表示します。",
+    "Read-only Codex, Claude, and Antigravity account pool visibility for allowed groups.": "許可されたグループに Codex、Claude、Antigravity のアカウントプールを読み取り専用で表示します。",
     "Ready": "準備完了",
     "Ready to initialize": "初期化準備完了",
     "Ready to simplify": "シンプルにする準備は",

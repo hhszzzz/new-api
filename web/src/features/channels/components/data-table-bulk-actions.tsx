@@ -16,11 +16,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { CombineIcon } from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { Table } from '@tanstack/react-table'
-import { Pencil, Power, PowerOff, Tag, Trash2, Unlink2 } from 'lucide-react'
+import {
+  Combine,
+  Pencil,
+  Power,
+  PowerOff,
+  Tag,
+  Trash2,
+  Unlink2,
+} from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -148,7 +154,7 @@ export function DataTableBulkActions<TData>({
               />
             }
           >
-            <HugeiconsIcon icon={CombineIcon} strokeWidth={2} />
+            <Combine className='size-3.5' strokeWidth={2} />
             <span className='sr-only'>{t('Merge selected channels')}</span>
           </TooltipTrigger>
           <TooltipContent>

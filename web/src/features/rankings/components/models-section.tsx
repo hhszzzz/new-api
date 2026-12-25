@@ -66,14 +66,27 @@ type ModelsSectionProps = {
 export function ModelsSection(props: ModelsSectionProps) {
   const { t } = useTranslation()
   const { resolvedTheme, themeReady } = useChartTheme()
-  const chartTextColor =
-    resolvedTheme === 'dark'
-      ? 'rgba(255, 255, 255, 0.68)'
-      : 'rgba(15, 23, 42, 0.58)'
-  const chartGridColor =
-    resolvedTheme === 'dark'
-      ? 'rgba(255, 255, 255, 0.12)'
-      : 'rgba(15, 23, 42, 0.12)'
+  const chartStyles = getComputedStyle(document.body)
+  const chartTextColor = chartStyles
+    .getPropertyValue('--muted-foreground')
+    .trim()
+  const chartGridColor = chartStyles.getPropertyValue('--border').trim()
+  const chartPaletteKey = [1, 2, 3, 4, 5]
+    .map(
+      (index) =>
+        chartStyles.getPropertyValue(`--chart-${index}`).trim() ||
+        `var(--chart-${index})`
+    )
+    .join('|')
+  const chartColourMap = useMemo(() => {
+    const palette = chartPaletteKey.split('|')
+    return Object.fromEntries(
+      props.history.models.map((model, index) => [
+        model.name,
+        palette[index % palette.length],
+      ])
+    )
+  }, [chartPaletteKey, props.history.models])
 
   // Order points so the largest model appears at the bottom of every stack.
   // Generate localized labels based on user's timezone.
@@ -102,6 +115,7 @@ export function ModelsSection(props: ModelsSectionProps) {
       yField: 'tokens',
       seriesField: 'model',
       stack: true,
+      color: { specified: chartColourMap },
       legends: { visible: false },
       axes: [
         {
@@ -208,7 +222,7 @@ export function ModelsSection(props: ModelsSectionProps) {
       },
       animationAppear: { duration: 500 },
     }
-  }, [chartGridColor, chartTextColor, orderedPoints, t])
+  }, [chartColourMap, chartGridColor, chartTextColor, orderedPoints, t])
 
   return (
     <section className='bg-card overflow-hidden rounded-lg border'>

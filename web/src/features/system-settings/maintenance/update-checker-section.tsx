@@ -16,13 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  ArrowUpRight01Icon,
-  CloudDownloadIcon,
-  RefreshIcon,
-} from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
 import { useMutation, useQuery } from '@tanstack/react-query'
+import { Download, ExternalLink, RefreshCw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -285,8 +280,8 @@ export function UpdateCheckerSection(props: UpdateCheckerSectionProps) {
               {updateQuery.isFetching ? (
                 <Spinner data-icon='inline-start' />
               ) : (
-                <HugeiconsIcon
-                  icon={RefreshIcon}
+                <RefreshCw
+                  className='size-3.5'
                   strokeWidth={2}
                   data-icon='inline-start'
                   aria-hidden='true'
@@ -309,8 +304,8 @@ export function UpdateCheckerSection(props: UpdateCheckerSectionProps) {
                   />
                 }
               >
-                <HugeiconsIcon
-                  icon={ArrowUpRight01Icon}
+                <ExternalLink
+                  className='size-3.5'
                   strokeWidth={2}
                   data-icon='inline-start'
                   aria-hidden='true'
@@ -327,8 +322,8 @@ export function UpdateCheckerSection(props: UpdateCheckerSectionProps) {
                 <AlertDialogTrigger
                   render={<Button type='button' disabled={updating} />}
                 >
-                  <HugeiconsIcon
-                    icon={CloudDownloadIcon}
+                  <Download
+                    className='size-3.5'
                     strokeWidth={2}
                     data-icon='inline-start'
                     aria-hidden='true'
