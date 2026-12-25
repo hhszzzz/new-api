@@ -51,7 +51,7 @@ import {
 import { ROLE } from '@/lib/roles'
 import {
   RESOURCE_MODULES,
-  canAccessResourceModule,
+  canAccessAnyResourceModule,
 } from '@/lib/sidebar-resources-registry'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -65,7 +65,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
   const user = useAuthStore((state) => state.auth.user)
   const resourceItems = RESOURCE_MODULES.filter((mod) =>
-    canAccessResourceModule(user, mod.permissionKey)
+    canAccessAnyResourceModule(user, mod.permissionKeys ?? [mod.permissionKey])
   ).map((mod) => ({
     title: t(mod.titleKey),
     url: mod.url,

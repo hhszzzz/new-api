@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 export type ModelLabSuite = 'degradation' | 'fingerprint'
+export type ModelLabTab = ModelLabSuite
 
 export type ModelLabVisibility =
   | 'all_authenticated'

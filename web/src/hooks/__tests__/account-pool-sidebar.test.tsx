@@ -72,4 +72,30 @@ describe('account pool sidebar capability', () => {
       icon: Timeline,
     })
   })
+
+  test('merges Model Lab capabilities into one active sidebar entry', () => {
+    const { result } = renderHook(() => useSidebarData())
+    act(() => {
+      useAuthStore.getState().auth.setUser({
+        id: 2,
+        username: 'model-lab-user',
+        role: 1,
+        permissions: {
+          resources: {
+            fingerprint_test: { enabled: true },
+          },
+        },
+      })
+    })
+
+    const resources = result.current.navGroups.find(
+      (group) => group.id === 'resources'
+    )
+    expect(resources?.items).toHaveLength(1)
+    expect(resources?.items[0]).toMatchObject({
+      title: 'Model Lab',
+      url: '/model-lab',
+      activeUrls: ['/model-lab', '/degradation-test', '/fingerprint-test'],
+    })
+  })
 })

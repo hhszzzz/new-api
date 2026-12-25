@@ -46,6 +46,7 @@ import {
   type BoardOverviewTone,
 } from '../components/board-overview-banner'
 import { ModelIdentityCell } from '../components/model-identity-cell'
+import { ModelLabNavigation } from '../components/model-lab-navigation'
 import { SvgSandboxFrame } from '../components/svg-sandbox-frame'
 import {
   modelLabCaseTitle,
@@ -63,7 +64,7 @@ import {
   type DegradationSlotStatus,
   type DegradationTargetRow,
 } from '../lib/timeline'
-import type { ModelLabSelfTestCase } from '../types'
+import type { ModelLabSelfTestCase, ModelLabTab } from '../types'
 import { DegradationRowDetail } from './degradation-row-detail'
 
 function healthBadgeStyle(status: DegradationHealthStatus): {
@@ -237,7 +238,10 @@ function DegradationTrackStrip(props: {
   )
 }
 
-export function DegradationTestPage() {
+export function DegradationTestPage(props?: {
+  activeTab?: ModelLabTab
+  onTabChange?: (tab: ModelLabTab) => void
+}) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
@@ -437,6 +441,14 @@ export function DegradationTestPage() {
       </SectionPageLayout.Actions>
 
       <SectionPageLayout.Content>
+        {props?.activeTab && props.onTabChange ? (
+          <div className='mb-4'>
+            <ModelLabNavigation
+              activeTab={props.activeTab}
+              onTabChange={props.onTabChange}
+            />
+          </div>
+        ) : null}
         {boardQuery.isLoading ? <LoadingState /> : null}
         {boardQuery.isError ? (
           <ErrorState

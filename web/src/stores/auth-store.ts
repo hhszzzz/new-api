@@ -31,6 +31,8 @@ export type UserPermissions = {
   sidebar_modules?: Record<string, unknown>
   admin_permissions?: AdminCapabilities
   account_pool?: boolean
+  degradation_test?: boolean
+  fingerprint_test?: boolean
   resources?: Record<string, ResourceModuleAccess>
 }
 

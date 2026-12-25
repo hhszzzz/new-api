@@ -50,6 +50,7 @@ import { Route as AuthenticatedDistributionRiskSettingsRouteImport } from './rou
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
 import { Route as AuthenticatedFingerprintTestIndexRouteImport } from './routes/_authenticated/fingerprint-test/index'
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
+import { Route as AuthenticatedModelLabIndexRouteImport } from './routes/_authenticated/model-lab/index'
 import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenticated/models/index'
 import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authenticated/models/$section'
 import { Route as AuthenticatedPlaygroundIndexRouteImport } from './routes/_authenticated/playground/index'
@@ -308,6 +309,12 @@ const AuthenticatedKeysIndexRoute = AuthenticatedKeysIndexRouteImport.update({
   path: '/keys/',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedModelLabIndexRoute =
+  AuthenticatedModelLabIndexRouteImport.update({
+    id: '/model-lab/',
+    path: '/model-lab/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedModelsIndexRoute =
   AuthenticatedModelsIndexRouteImport.update({
     id: '/models/',
@@ -616,6 +623,7 @@ export interface FileRoutesByFullPath {
   '/degradation-test/': typeof AuthenticatedDegradationTestIndexRoute
   '/fingerprint-test/': typeof AuthenticatedFingerprintTestIndexRoute
   '/keys/': typeof AuthenticatedKeysIndexRoute
+  '/model-lab/': typeof AuthenticatedModelLabIndexRoute
   '/models/': typeof AuthenticatedModelsIndexRoute
   '/playground/': typeof AuthenticatedPlaygroundIndexRoute
   '/profile/': typeof AuthenticatedProfileIndexRoute
@@ -699,6 +707,7 @@ export interface FileRoutesByTo {
   '/degradation-test': typeof AuthenticatedDegradationTestIndexRoute
   '/fingerprint-test': typeof AuthenticatedFingerprintTestIndexRoute
   '/keys': typeof AuthenticatedKeysIndexRoute
+  '/model-lab': typeof AuthenticatedModelLabIndexRoute
   '/models': typeof AuthenticatedModelsIndexRoute
   '/playground': typeof AuthenticatedPlaygroundIndexRoute
   '/profile': typeof AuthenticatedProfileIndexRoute
@@ -786,6 +795,7 @@ export interface FileRoutesById {
   '/_authenticated/degradation-test/': typeof AuthenticatedDegradationTestIndexRoute
   '/_authenticated/fingerprint-test/': typeof AuthenticatedFingerprintTestIndexRoute
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
+  '/_authenticated/model-lab/': typeof AuthenticatedModelLabIndexRoute
   '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
   '/_authenticated/playground/': typeof AuthenticatedPlaygroundIndexRoute
   '/_authenticated/profile/': typeof AuthenticatedProfileIndexRoute
@@ -872,6 +882,7 @@ export interface FileRouteTypes {
     | '/degradation-test/'
     | '/fingerprint-test/'
     | '/keys/'
+    | '/model-lab/'
     | '/models/'
     | '/playground/'
     | '/profile/'
@@ -955,6 +966,7 @@ export interface FileRouteTypes {
     | '/degradation-test'
     | '/fingerprint-test'
     | '/keys'
+    | '/model-lab'
     | '/models'
     | '/playground'
     | '/profile'
@@ -1041,6 +1053,7 @@ export interface FileRouteTypes {
     | '/_authenticated/degradation-test/'
     | '/_authenticated/fingerprint-test/'
     | '/_authenticated/keys/'
+    | '/_authenticated/model-lab/'
     | '/_authenticated/models/'
     | '/_authenticated/playground/'
     | '/_authenticated/profile/'
@@ -1385,6 +1398,13 @@ declare module '@tanstack/react-router' {
       path: '/keys'
       fullPath: '/keys/'
       preLoaderRoute: typeof AuthenticatedKeysIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/model-lab/': {
+      id: '/_authenticated/model-lab/'
+      path: '/model-lab'
+      fullPath: '/model-lab/'
+      preLoaderRoute: typeof AuthenticatedModelLabIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/models/': {
@@ -1806,6 +1826,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedDegradationTestIndexRoute: typeof AuthenticatedDegradationTestIndexRoute
   AuthenticatedFingerprintTestIndexRoute: typeof AuthenticatedFingerprintTestIndexRoute
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
+  AuthenticatedModelLabIndexRoute: typeof AuthenticatedModelLabIndexRoute
   AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
   AuthenticatedPlaygroundIndexRoute: typeof AuthenticatedPlaygroundIndexRoute
   AuthenticatedProfileIndexRoute: typeof AuthenticatedProfileIndexRoute
@@ -1858,6 +1879,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedFingerprintTestIndexRoute:
     AuthenticatedFingerprintTestIndexRoute,
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
+  AuthenticatedModelLabIndexRoute: AuthenticatedModelLabIndexRoute,
   AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
   AuthenticatedPlaygroundIndexRoute: AuthenticatedPlaygroundIndexRoute,
   AuthenticatedProfileIndexRoute: AuthenticatedProfileIndexRoute,

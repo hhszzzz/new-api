@@ -18,8 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
-import { FingerprintTestPage } from '@/features/model-lab/fingerprint'
 import { canAccessResourceModule } from '@/lib/sidebar-resources-registry'
+import { ensureModelLabAccess } from '@/routes/_authenticated/model-lab'
 import { useAuthStore } from '@/stores/auth-store'
 
 export function ensureFingerprintTestAccess() {
@@ -30,6 +30,13 @@ export function ensureFingerprintTestAccess() {
 }
 
 export const Route = createFileRoute('/_authenticated/fingerprint-test/')({
-  beforeLoad: ensureFingerprintTestAccess,
-  component: FingerprintTestPage,
+  beforeLoad: () => {
+    ensureFingerprintTestAccess()
+    ensureModelLabAccess()
+    throw redirect({
+      to: '/model-lab',
+      search: { tab: 'fingerprint' },
+      replace: true,
+    })
+  },
 })

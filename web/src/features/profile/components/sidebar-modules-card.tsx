@@ -37,7 +37,7 @@ import { api } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
   RESOURCE_MODULES,
-  canAccessResourceModule,
+  canAccessAnyResourceModule,
 } from '@/lib/sidebar-resources-registry'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -147,7 +147,10 @@ export function SidebarModulesCard() {
       modules: RESOURCE_MODULES.filter(
         (mod) =>
           mod.userConfigurable &&
-          canAccessResourceModule(currentUser, mod.permissionKey)
+          canAccessAnyResourceModule(
+            currentUser,
+            mod.permissionKeys ?? [mod.permissionKey]
+          )
       ).map((mod) => ({
         key: mod.id,
         title: t(mod.titleKey),

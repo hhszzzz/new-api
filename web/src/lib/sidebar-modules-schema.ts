@@ -207,32 +207,39 @@ function applyLegacyResourceAliases(
       : null
 
   for (const mod of RESOURCE_MODULES) {
-    if (!mod.legacyConfigAlias) continue
-    const { section: legacySection, module: legacyModule } =
-      mod.legacyConfigAlias
-    const rawLegacySection =
-      parsed[legacySection] && typeof parsed[legacySection] === 'object'
-        ? (parsed[legacySection] as Record<string, unknown>)
-        : null
+    const aliases = [
+      ...(mod.legacyConfigAlias ? [mod.legacyConfigAlias] : []),
+      ...(mod.legacyConfigAliases ?? []),
+    ]
+    if (aliases.length === 0) continue
+    const legacyValues = aliases.flatMap(({ section, module }) => {
+      const rawLegacySection =
+        parsed[section] && typeof parsed[section] === 'object'
+          ? (parsed[section] as Record<string, unknown>)
+          : null
+      if (rawLegacySection && module in rawLegacySection) {
+        return [
+          toBoolean(rawLegacySection.enabled, true) &&
+            toBoolean(rawLegacySection[module], true),
+        ]
+      }
+      return []
+    })
 
     if (
-      rawLegacySection &&
-      legacyModule in rawLegacySection &&
+      legacyValues.length > 0 &&
       (!rawResources || !(mod.id in rawResources))
     ) {
-      const legacySectionEnabled = toBoolean(rawLegacySection.enabled, true)
-      const legacyModuleEnabled = toBoolean(
-        rawLegacySection[legacyModule],
-        true
-      )
       if (!result.resources) {
         result.resources = { ...SIDEBAR_MODULES_DEFAULT.resources }
       }
-      result.resources[mod.id] = legacySectionEnabled && legacyModuleEnabled
+      result.resources[mod.id] = legacyValues.some(Boolean)
     }
 
-    if (result[legacySection] && legacyModule in result[legacySection]) {
-      delete result[legacySection][legacyModule]
+    for (const { section, module } of aliases) {
+      if (result[section] && module in result[section]) {
+        delete result[section][module]
+      }
     }
   }
 }
@@ -322,24 +329,31 @@ export function parseSidebarModulesUser(
         ? (parsed.resources as Record<string, unknown>)
         : null
     for (const mod of RESOURCE_MODULES) {
-      if (!mod.legacyConfigAlias) continue
-      const { section: legacySection, module: legacyModule } =
-        mod.legacyConfigAlias
-      const rawLegacy =
-        parsed[legacySection] && typeof parsed[legacySection] === 'object'
-          ? (parsed[legacySection] as Record<string, unknown>)
-          : null
+      const aliases = [
+        ...(mod.legacyConfigAlias ? [mod.legacyConfigAlias] : []),
+        ...(mod.legacyConfigAliases ?? []),
+      ]
+      const legacyValues = aliases.flatMap(({ section, module }) => {
+        const rawLegacy =
+          parsed[section] && typeof parsed[section] === 'object'
+            ? (parsed[section] as Record<string, unknown>)
+            : null
+        if (rawLegacy && module in rawLegacy) {
+          return [
+            toBoolean(rawLegacy.enabled, true) &&
+              toBoolean(rawLegacy[module], true),
+          ]
+        }
+        return []
+      })
       if (
-        rawLegacy &&
-        legacyModule in rawLegacy &&
+        legacyValues.length > 0 &&
         (!rawResources || !(mod.id in rawResources))
       ) {
         result.resources = {
           ...result.resources,
           enabled: result.resources?.enabled ?? true,
-          [mod.id]:
-            toBoolean(rawLegacy.enabled, true) &&
-            toBoolean(rawLegacy[legacyModule], true),
+          [mod.id]: legacyValues.some(Boolean),
         }
       }
     }
