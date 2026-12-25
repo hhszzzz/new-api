@@ -89,11 +89,12 @@ func (modelLabInspectHandler) Run(ctx context.Context, task *model.SystemTask, r
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
 		return
 	}
-	caller, err := newAdminInspectionModelCaller()
+	rootUserID, err := resolveChannelTestUserID(nil)
 	if err != nil {
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
 		return
 	}
+	caller := modellab.NewAdminInspectionModelCaller(rootUserID, modelLabRelayHandler())
 	triggerType := model.ModelLabTriggerScheduled
 	if payload.Manual {
 		triggerType = model.ModelLabTriggerManual

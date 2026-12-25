@@ -104,7 +104,7 @@ func TestModelLabBoardFilteringRequiresConfiguredTargetAndUsableGroup(t *testing
 		{TargetPublicID: "restricted"},
 		{TargetPublicID: "removed-target"},
 	}
-	filtered := filterBoardResultsForUser(results, cfg, common.RoleCommonUser, []string{"default"})
+	filtered := modellab.FilterBoardResultsForUser(results, cfg, common.RoleCommonUser, []string{"default"})
 	require.Len(t, filtered, 1)
 	assert.Equal(t, "public", filtered[0].TargetPublicID)
 }
@@ -192,7 +192,7 @@ func TestModelLabBoardRunDetailIsScopedToRequestedSuite(t *testing.T) {
 	require.Equal(t, http.StatusOK, allSuitesResponse.Code)
 	var payload struct {
 		Data struct {
-			Run modelLabRunDTO `json:"run"`
+			Run modellab.RunDTO `json:"run"`
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(allSuitesResponse.Body.Bytes(), &payload))
@@ -401,7 +401,7 @@ func TestModelLabSelfTestGuardReservesLocalCooldownAndDailyQuota(t *testing.T) {
 }
 
 func TestModelLabGeminiChannelRequestPreservesSystemInstruction(t *testing.T) {
-	request := buildModelLabChannelDTO(modellab.CallRequest{Messages: []modellab.CallMessage{
+	request := modellab.BuildModelLabChannelDTO(modellab.CallRequest{Messages: []modellab.CallMessage{
 		{Role: "system", Content: "follow these rules"},
 		{Role: "user", Content: "answer"},
 	}}, "gemini-test", string(constant.EndpointTypeGemini), false)
@@ -419,7 +419,7 @@ func TestExtractResponseTextAndUsageSupportsGeminiSSE(t *testing.T) {
 	response := []byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"The answer is \"}]}}]}\n" +
 		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"42\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":4}}\n")
 
-	content, _, _, promptTokens, completionTokens := extractResponseTextAndUsage(response, true)
+	content, _, _, promptTokens, completionTokens := modellab.ExtractResponseTextAndUsage(response, true)
 	assert.Equal(t, "The answer is 42", content)
 	assert.Equal(t, 12, promptTokens)
 	assert.Equal(t, 4, completionTokens)
@@ -696,8 +696,8 @@ func TestModelLabBoardTimelineAndScheduleContract(t *testing.T) {
 
 	var resp struct {
 		Data struct {
-			TimelineRuns   []modelLabTimelineRunDTO   `json:"timeline_runs"`
-			TimelinePoints []modelLabTimelinePointDTO `json:"timeline_points"`
+			TimelineRuns   []modellab.TimelineRunDTO   `json:"timeline_runs"`
+			TimelinePoints []modellab.TimelinePointDTO `json:"timeline_points"`
 			Schedule       struct {
 				Enabled         bool  `json:"enabled"`
 				IntervalMinutes int   `json:"interval_minutes"`
@@ -770,14 +770,14 @@ func TestModelLabNextScheduledRunAtFollowsSystemTaskScheduler(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, modelLabNextScheduledRunAt(cfg, test.task, test.now))
+			assert.Equal(t, test.want, modellab.NextScheduledRunAt(cfg, test.task, test.now))
 		})
 	}
 
 	withoutTargets := *cfg
 	withoutTargets.InspectionTargets = []model_lab_setting.InspectionTarget{{Enabled: false, Suites: []string{model_lab_setting.SuiteDegradation}}}
-	assert.False(t, modelLabScheduleEnabled(&withoutTargets))
-	assert.Zero(t, modelLabNextScheduledRunAt(&withoutTargets, nil, 1000))
+	assert.False(t, modellab.ScheduleEnabled(&withoutTargets))
+	assert.Zero(t, modellab.NextScheduledRunAt(&withoutTargets, nil, 1000))
 }
 
 func TestModelLabSelfTestRejectsAccessTokenAndAdminPreviewGrade(t *testing.T) {

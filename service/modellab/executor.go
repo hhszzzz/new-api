@@ -1,4 +1,4 @@
-package controller
+package modellab
 
 import (
 	"bytes"
@@ -23,180 +23,9 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/service/modellab"
-	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
-
-// userRelayModelCaller executes user self-test probes through middleware.Distribute + Relay
-// so every call obeys real user group permissions, model limits, rate limits, billing, and consume logs.
-type userRelayModelCaller struct {
-	userID          int
-	role            int
-	username        string
-	userGroups      []string
-	userAgent       string
-	remoteAddr      string
-	tokenNamePrefix string
-}
-
-func newUserRelayModelCaller(c *gin.Context) *userRelayModelCaller {
-	groups := common.GetContextKeyStringSlice(c, constant.ContextKeyUserGroups)
-	if len(groups) == 0 {
-		if g := common.GetContextKeyString(c, constant.ContextKeyUserGroup); g != "" {
-			groups = []string{g}
-		}
-	}
-	ua := ""
-	remoteAddr := ""
-	if c.Request != nil {
-		ua = c.Request.UserAgent()
-		remoteAddr = c.Request.RemoteAddr
-	}
-	return &userRelayModelCaller{
-		userID:          c.GetInt("id"),
-		role:            c.GetInt("role"),
-		username:        c.GetString("username"),
-		userGroups:      groups,
-		userAgent:       ua,
-		remoteAddr:      remoteAddr,
-		tokenNamePrefix: "model-lab",
-	}
-}
-
-func (u *userRelayModelCaller) Invoke(ctx context.Context, req modellab.CallRequest) (*modellab.CallResponse, error) {
-	return invokeViaSyntheticRelay(ctx, u.userID, u.role, u.username, u.userGroups, u.userAgent, u.remoteAddr, u.tokenNamePrefix, req)
-}
-
-// adminInspectionModelCaller executes site inspection probes. In channel mode it invokes
-// the specific channel directly via the channel-test adaptor pipeline; in group mode it
-// routes through Distribute + Relay under the root user.
-type adminInspectionModelCaller struct {
-	rootUserID int
-}
-
-func newAdminInspectionModelCaller() (*adminInspectionModelCaller, error) {
-	uid, err := resolveChannelTestUserID(nil)
-	if err != nil {
-		return nil, err
-	}
-	return &adminInspectionModelCaller{rootUserID: uid}, nil
-}
-
-func (a *adminInspectionModelCaller) Invoke(ctx context.Context, req modellab.CallRequest) (*modellab.CallResponse, error) {
-	if req.ChannelID > 0 {
-		return invokeDirectChannelPrompt(ctx, a.rootUserID, req)
-	}
-	groups := []string{}
-	if req.Group != "" {
-		groups = []string{req.Group}
-	}
-	return invokeViaSyntheticRelay(ctx, a.rootUserID, common.RoleRootUser, "root", groups, "new-api-model-lab", "127.0.0.1:0", "model-lab-inspect", req)
-}
-
-func buildSyntheticRelayEndpointPayload(req modellab.CallRequest, maxTokens int) (requestPath string, relayFormat types.RelayFormat, payload any) {
-	endpoint := constant.EndpointType(strings.TrimSpace(req.EndpointType))
-	switch endpoint {
-	case constant.EndpointTypeOpenAIResponse:
-		inputMsgs := make([]map[string]any, 0, len(req.Messages))
-		for _, m := range req.Messages {
-			inputMsgs = append(inputMsgs, map[string]any{"role": m.Role, "content": m.Content})
-		}
-		body := map[string]any{
-			"model":             req.Model,
-			"input":             inputMsgs,
-			"max_output_tokens": maxTokens,
-			"stream":            false,
-		}
-		if req.Temperature != nil {
-			body["temperature"] = *req.Temperature
-		}
-		if req.ReasoningEffort != "" {
-			body["reasoning"] = map[string]any{"effort": req.ReasoningEffort}
-		}
-		return "/v1/responses", types.RelayFormatOpenAIResponses, body
-
-	case constant.EndpointTypeAnthropic:
-		var systemText string
-		msgs := make([]map[string]any, 0, len(req.Messages))
-		for _, m := range req.Messages {
-			if m.Role == "system" {
-				systemText = m.Content
-				continue
-			}
-			msgs = append(msgs, map[string]any{"role": m.Role, "content": m.Content})
-		}
-		body := map[string]any{
-			"model":      req.Model,
-			"messages":   msgs,
-			"max_tokens": maxTokens,
-			"stream":     false,
-		}
-		if systemText != "" {
-			body["system"] = systemText
-		}
-		if req.Temperature != nil {
-			body["temperature"] = *req.Temperature
-		}
-		if req.ReasoningEffort != "" {
-			body["output_config"] = map[string]any{"effort": req.ReasoningEffort}
-		}
-		return "/v1/messages", types.RelayFormatClaude, body
-
-	case constant.EndpointTypeGemini:
-		contents := make([]map[string]any, 0, len(req.Messages))
-		var systemParts []map[string]any
-		for _, m := range req.Messages {
-			role := m.Role
-			if role == "system" {
-				systemParts = append(systemParts, map[string]any{"text": m.Content})
-				continue
-			} else if role == "assistant" {
-				role = "model"
-			}
-			contents = append(contents, map[string]any{
-				"role":  role,
-				"parts": []map[string]any{{"text": m.Content}},
-			})
-		}
-		genCfg := map[string]any{
-			"maxOutputTokens": maxTokens,
-		}
-		if req.Temperature != nil {
-			genCfg["temperature"] = *req.Temperature
-		}
-		if req.ReasoningEffort != "" {
-			genCfg["thinkingConfig"] = map[string]any{
-				"thinkingLevel":   req.ReasoningEffort,
-				"includeThoughts": true,
-			}
-		}
-		body := map[string]any{
-			"contents":         contents,
-			"generationConfig": genCfg,
-		}
-		if len(systemParts) > 0 {
-			body["systemInstruction"] = map[string]any{"parts": systemParts}
-		}
-		return fmt.Sprintf("/v1beta/models/%s:generateContent", req.Model), types.RelayFormatGemini, body
-
-	default:
-		body := map[string]any{
-			"model":      req.Model,
-			"messages":   req.Messages,
-			"max_tokens": maxTokens,
-			"stream":     false,
-		}
-		if req.Temperature != nil {
-			body["temperature"] = *req.Temperature
-		}
-		if req.ReasoningEffort != "" {
-			body["reasoning_effort"] = req.ReasoningEffort
-		}
-		return "/v1/chat/completions", types.RelayFormatOpenAI, body
-	}
-}
 
 func invokeViaSyntheticRelay(
 	ctx context.Context,
@@ -207,8 +36,9 @@ func invokeViaSyntheticRelay(
 	userAgent string,
 	remoteAddr string,
 	tokenNamePrefix string,
-	req modellab.CallRequest,
-) (*modellab.CallResponse, error) {
+	relayHandler RelayHandler,
+	req CallRequest,
+) (*CallResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -218,15 +48,15 @@ func invokeViaSyntheticRelay(
 	if maxTokens <= 0 {
 		maxTokens = 2048
 	}
-	if maxTokens > modellab.MaxProbeMaxTokens {
-		maxTokens = modellab.MaxProbeMaxTokens
+	if maxTokens > MaxProbeMaxTokens {
+		maxTokens = MaxProbeMaxTokens
 	}
 
 	requestPath, relayFormat, payload := buildSyntheticRelayEndpointPayload(req, maxTokens)
 
 	bodyBytes, err := common.Marshal(payload)
 	if err != nil {
-		return &modellab.CallResponse{ErrorCode: "marshal_error"}, err
+		return &CallResponse{ErrorCode: "marshal_error"}, err
 	}
 
 	w := httptest.NewRecorder()
@@ -244,7 +74,7 @@ func invokeViaSyntheticRelay(
 
 	userCache, err := model.GetUserCache(userID)
 	if err != nil {
-		return &modellab.CallResponse{ErrorCode: "user_cache_error"}, err
+		return &CallResponse{ErrorCode: "user_cache_error"}, err
 	}
 	userCache.WriteContext(subCtx)
 	subCtx.Set("id", userID)
@@ -276,38 +106,41 @@ func invokeViaSyntheticRelay(
 	if subCtx.IsAborted() || w.Code >= 400 {
 		latency := time.Since(start).Milliseconds()
 		errCode, errMsg := parseRelayErrorBytes(w.Body.Bytes(), w.Code)
-		return &modellab.CallResponse{
+		return &CallResponse{
 			LatencyMs: latency,
 			ErrorCode: errCode,
 		}, errors.New(errMsg)
 	}
 
-	Relay(subCtx, relayFormat)
+	if relayHandler == nil {
+		return &CallResponse{ErrorCode: "relay_unavailable"}, errors.New("relay handler unavailable")
+	}
+	relayHandler(subCtx, relayFormat)
 	latency := time.Since(start).Milliseconds()
 
 	respBytes := w.Body.Bytes()
 	if w.Code >= 400 {
 		errCode, errMsg := parseRelayErrorBytes(respBytes, w.Code)
-		return &modellab.CallResponse{
+		return &CallResponse{
 			LatencyMs: latency,
 			ErrorCode: errCode,
 		}, errors.New(errMsg)
 	}
-	if bodyErr := detectErrorFromTestResponseBody(respBytes); bodyErr != nil {
+	if bodyErr := DetectErrorFromTestResponseBody(respBytes); bodyErr != nil {
 		errCode, errMsg := parseRelayErrorBytes(respBytes, w.Code)
-		return &modellab.CallResponse{
+		return &CallResponse{
 			LatencyMs: latency,
 			ErrorCode: errCode,
 		}, errors.New(errMsg)
 	}
 
-	content, reasoning, upstreamModel, promptTokens, completionTokens := extractResponseTextAndUsage(respBytes, false)
+	content, reasoning, upstreamModel, promptTokens, completionTokens := ExtractResponseTextAndUsage(respBytes, false)
 	quotaUsed := 0
 	if afterCache, cacheErr := model.GetUserCache(userID); cacheErr == nil && quotaBefore > afterCache.Quota {
 		quotaUsed = quotaBefore - afterCache.Quota
 	}
 
-	return &modellab.CallResponse{
+	return &CallResponse{
 		Content:          content,
 		ReasoningContent: reasoning,
 		UpstreamModel:    upstreamModel,
@@ -320,7 +153,7 @@ func invokeViaSyntheticRelay(
 
 // invokeDirectChannelPrompt runs a single prompt against a specific ChannelID using the
 // same adaptor & settlement pipeline as controller/channel-test.go.
-func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab.CallRequest) (*modellab.CallResponse, error) {
+func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req CallRequest) (*CallResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -328,12 +161,12 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 
 	channel, err := model.GetChannelById(req.ChannelID, true)
 	if err != nil {
-		return &modellab.CallResponse{ErrorCode: "channel_not_found"}, err
+		return &CallResponse{ErrorCode: "channel_not_found"}, err
 	}
 
 	testModel := strings.TrimSpace(req.Model)
-	endpointType := normalizeChannelTestEndpoint(channel, testModel, req.EndpointType)
-	isStream := shouldUseStreamForAutomaticChannelTest(channel)
+	endpointType := NormalizeChannelTestEndpoint(channel, testModel, req.EndpointType)
+	isStream := ShouldUseStreamForAutomaticChannelTest(channel)
 	requestPath := "/v1/chat/completions"
 
 	if endpointType != "" {
@@ -356,7 +189,7 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 
 	cache, err := model.GetUserCache(testUserID)
 	if err != nil {
-		return &modellab.CallResponse{ErrorCode: "user_cache_error"}, err
+		return &CallResponse{ErrorCode: "user_cache_error"}, err
 	}
 	cache.WriteContext(c)
 	c.Set("id", testUserID)
@@ -369,7 +202,7 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 	c.Set("group", group)
 
 	if setupErr := middleware.SetupContextForSelectedChannel(c, channel, testModel, false); setupErr != nil {
-		return &modellab.CallResponse{
+		return &CallResponse{
 			LatencyMs: time.Since(tik).Milliseconds(),
 			ErrorCode: string(setupErr.GetErrorCode()),
 		}, setupErr
@@ -385,22 +218,22 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 		relayFormat = types.RelayFormatGemini
 	}
 
-	dtoReq := buildModelLabChannelDTO(req, testModel, endpointType, isStream)
+	dtoReq := BuildModelLabChannelDTO(req, testModel, endpointType, isStream)
 	info, err := relaycommon.GenRelayInfo(c, relayFormat, dtoReq, nil)
 	if err != nil {
-		return &modellab.CallResponse{ErrorCode: "gen_relay_info_failed"}, err
+		return &CallResponse{ErrorCode: "gen_relay_info_failed"}, err
 	}
 	info.IsChannelTest = true
 	info.InitChannelMeta(c)
 
-	if err := attachTestBillingRequestInput(info, dtoReq); err != nil {
-		return &modellab.CallResponse{ErrorCode: "billing_input_failed"}, err
+	if err := AttachTestBillingRequestInput(info, dtoReq); err != nil {
+		return &CallResponse{ErrorCode: "billing_input_failed"}, err
 	}
 	if err := helper.ModelMappedHelper(c, info, dtoReq); err != nil {
-		return &modellab.CallResponse{ErrorCode: "model_mapped_error"}, err
+		return &CallResponse{ErrorCode: "model_mapped_error"}, err
 	}
 	if err := helper.ApplyReasoningModelSuffix(c, info, dtoReq); err != nil {
-		return &modellab.CallResponse{ErrorCode: "reasoning_suffix_error"}, err
+		return &CallResponse{ErrorCode: "reasoning_suffix_error"}, err
 	}
 
 	upstreamModel := info.UpstreamModelName
@@ -408,11 +241,11 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 
 	adaptor := relay.GetAdaptor(info.ApiType)
 	if adaptor == nil {
-		return &modellab.CallResponse{ErrorCode: "invalid_api_type"}, fmt.Errorf("invalid api type: %d", info.ApiType)
+		return &CallResponse{ErrorCode: "invalid_api_type"}, fmt.Errorf("invalid api type: %d", info.ApiType)
 	}
 	priceData, err := helper.ModelPriceHelper(c, info, 0, dtoReq.GetTokenCountMeta())
 	if err != nil {
-		return &modellab.CallResponse{ErrorCode: "model_price_error"}, err
+		return &CallResponse{ErrorCode: "model_price_error"}, err
 	}
 	adaptor.Init(info)
 
@@ -430,28 +263,28 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 		case *dto.GeminiChatRequest:
 			converted, err = adaptor.ConvertGeminiRequest(c, info, r)
 		default:
-			return &modellab.CallResponse{ErrorCode: "unsupported_request_type"}, errors.New("unsupported channel inspection request type")
+			return &CallResponse{ErrorCode: "unsupported_request_type"}, errors.New("unsupported channel inspection request type")
 		}
 	}
 	if err != nil {
-		return &modellab.CallResponse{ErrorCode: "convert_request_failed"}, err
+		return &CallResponse{ErrorCode: "convert_request_failed"}, err
 	}
 
 	jsonData, err := common.Marshal(converted)
 	if err != nil {
-		return &modellab.CallResponse{ErrorCode: "json_marshal_failed"}, err
+		return &CallResponse{ErrorCode: "json_marshal_failed"}, err
 	}
 	if len(info.ParamOverride) > 0 {
 		jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
 		if err != nil {
-			return &modellab.CallResponse{ErrorCode: "param_override_failed"}, err
+			return &CallResponse{ErrorCode: "param_override_failed"}, err
 		}
 	}
 
 	c.Request.Body = io.NopCloser(bytes.NewBuffer(jsonData))
 	resp, err := adaptor.DoRequest(c, info, bytes.NewBuffer(jsonData))
 	if err != nil {
-		return &modellab.CallResponse{
+		return &CallResponse{
 			LatencyMs: time.Since(tik).Milliseconds(),
 			ErrorCode: "do_request_failed",
 		}, err
@@ -461,7 +294,7 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 		httpResp = resp.Response
 		if httpResp.StatusCode != http.StatusOK {
 			relayErr := service.RelayErrorHandler(c.Request.Context(), httpResp, true)
-			return &modellab.CallResponse{
+			return &CallResponse{
 				LatencyMs: time.Since(tik).Milliseconds(),
 				ErrorCode: fmt.Sprintf("upstream_http_%d", httpResp.StatusCode),
 			}, relayErr
@@ -470,12 +303,12 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 
 	usageAny, respErr := adaptor.DoResponse(c, httpResp, info)
 	if respErr != nil {
-		return &modellab.CallResponse{
+		return &CallResponse{
 			LatencyMs: time.Since(tik).Milliseconds(),
 			ErrorCode: string(respErr.GetErrorCode()),
 		}, respErr
 	}
-	usage, usageErr := coerceTestUsage(usageAny, isStream, info.GetEstimatePromptTokens())
+	usage, usageErr := CoerceTestUsage(usageAny, isStream, info.GetEstimatePromptTokens())
 	if usageErr != nil {
 		usage = &dto.Usage{PromptTokens: info.GetEstimatePromptTokens()}
 	}
@@ -484,22 +317,22 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 	respBody, err := io.ReadAll(io.LimitReader(result.Body, 2*1024*1024))
 	_ = result.Body.Close()
 	if err != nil {
-		return &modellab.CallResponse{
+		return &CallResponse{
 			LatencyMs: time.Since(tik).Milliseconds(),
 			ErrorCode: "read_response_failed",
 		}, err
 	}
-	if bodyErr := detectErrorFromTestResponseBody(respBody); bodyErr != nil {
-		return &modellab.CallResponse{
+	if bodyErr := DetectErrorFromTestResponseBody(respBody); bodyErr != nil {
+		return &CallResponse{
 			LatencyMs: time.Since(tik).Milliseconds(),
 			ErrorCode: "upstream_error",
 		}, bodyErr
 	}
 
 	info.SetEstimatePromptTokens(usage.PromptTokens)
-	quota, tieredResult := settleTestQuota(info, priceData, usage)
+	quota, tieredResult := SettleTestQuota(info, priceData, usage)
 	elapsedMs := time.Since(tik).Milliseconds()
-	other := buildTestLogOther(c, info, priceData, usage, tieredResult)
+	other := BuildTestLogOther(c, info, priceData, usage, tieredResult)
 	model.RecordConsumeLog(c, testUserID, model.RecordConsumeLogParams{
 		ChannelId:        channel.Id,
 		PromptTokens:     usage.PromptTokens,
@@ -514,7 +347,7 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 		Other:            other,
 	})
 
-	content, reasoning, respModel, parsedPrompt, parsedCompletion := extractResponseTextAndUsage(respBody, isStream)
+	content, reasoning, respModel, parsedPrompt, parsedCompletion := ExtractResponseTextAndUsage(respBody, isStream)
 	if respModel == "" {
 		respModel = upstreamModel
 	}
@@ -527,7 +360,7 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 		completionTokens = parsedCompletion
 	}
 
-	return &modellab.CallResponse{
+	return &CallResponse{
 		Content:          content,
 		ReasoningContent: reasoning,
 		UpstreamModel:    respModel,
@@ -538,13 +371,13 @@ func invokeDirectChannelPrompt(ctx context.Context, testUserID int, req modellab
 	}, nil
 }
 
-func buildModelLabChannelDTO(req modellab.CallRequest, modelName string, endpointType string, isStream bool) dto.Request {
+func BuildModelLabChannelDTO(req CallRequest, modelName string, endpointType string, isStream bool) dto.Request {
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = 2048
 	}
-	if maxTokens > modellab.MaxProbeMaxTokens {
-		maxTokens = modellab.MaxProbeMaxTokens
+	if maxTokens > MaxProbeMaxTokens {
+		maxTokens = MaxProbeMaxTokens
 	}
 	maxTokUint := uint(maxTokens)
 
@@ -673,7 +506,7 @@ func parseRelayErrorBytes(raw []byte, statusCode int) (string, string) {
 			code = fmt.Sprintf("http_%d", statusCode)
 		}
 	}
-	msg := detectErrorMessageFromJSONBytes(raw)
+	msg := DetectErrorMessageFromJSONBytes(raw)
 	if msg == "" {
 		msg = ojson.GetBytes(raw, "message").String()
 	}
@@ -683,7 +516,7 @@ func parseRelayErrorBytes(raw []byte, statusCode int) (string, string) {
 	return code, common.MaskSensitiveInfo(msg)
 }
 
-func extractResponseTextAndUsage(raw []byte, isStream bool) (content string, reasoning string, respModel string, promptTokens int, completionTokens int) {
+func ExtractResponseTextAndUsage(raw []byte, isStream bool) (content string, reasoning string, respModel string, promptTokens int, completionTokens int) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return "", "", "", 0, 0
@@ -847,6 +680,3 @@ func extractSSEResponseTextAndUsage(raw []byte) (content string, reasoning strin
 	}
 	return contentBuf.String(), reasoningBuf.String(), respModel, promptTokens, completionTokens
 }
-
-// Keep unused import check satisfied if hosttypes is referenced.
-var _ *hosttypes.NewAPIError
