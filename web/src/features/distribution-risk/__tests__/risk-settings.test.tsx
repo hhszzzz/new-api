@@ -31,6 +31,10 @@ vi.mock('../api', () => ({
   updateDistributionRiskConfig: vi.fn(),
 }))
 
+vi.mock('../components/distribution-risk-navigation', () => ({
+  DistributionRiskNavigation: () => null,
+}))
+
 const config: DistributionRiskConfig = {
   enabled: false,
   mode: 'disabled',

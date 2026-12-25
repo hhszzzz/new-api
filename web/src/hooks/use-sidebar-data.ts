@@ -99,29 +99,6 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
     '/prompt-audit/wordlists',
     '/prompt-audit/storage',
   ]
-  const distributionRiskItems = [
-    ...(canReadDistributionRisk
-      ? [
-          {
-            title: t('Risk logs'),
-            url: '/distribution-risk',
-            configUrls: ['/distribution-risk'],
-          },
-        ]
-      : []),
-    ...(canManageDistributionRisk
-      ? [
-          {
-            title: t('Risk detection settings'),
-            url: '/distribution-risk/settings',
-            configUrls: [
-              '/distribution-risk/settings',
-              '/system-settings/security/distribution-risk',
-            ],
-          },
-        ]
-      : []),
-  ]
 
   return {
     navGroups: [
@@ -278,17 +255,24 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
                 },
               ]
             : []),
-          ...(distributionRiskItems.length > 0
+          ...(canReadDistributionRisk || canManageDistributionRisk
             ? [
                 {
                   title: t('Distribution risk'),
+                  url: canReadDistributionRisk
+                    ? '/distribution-risk'
+                    : '/distribution-risk/settings',
                   icon: ShieldAlert,
                   activeUrls: [
                     '/distribution-risk',
                     '/distribution-risk/settings',
                     '/system-settings/security/distribution-risk',
                   ],
-                  items: distributionRiskItems,
+                  configUrls: [
+                    '/distribution-risk',
+                    '/distribution-risk/settings',
+                    '/system-settings/security/distribution-risk',
+                  ],
                 },
               ]
             : []),

@@ -65,7 +65,9 @@ import {
 } from './scopes'
 import type { PromptWordlist } from './types'
 
-function PromptWordlistsView(props: { layout: 'page' | 'dialog' }) {
+function PromptWordlistsView(props: {
+  layout: 'page' | 'dialog' | 'embedded'
+}) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const [importOpen, setImportOpen] = useState(false)
@@ -345,7 +347,7 @@ function PromptWordlistsView(props: { layout: 'page' | 'dialog' }) {
           />
         </SettingsControlGroup>
       )}
-      {props.layout === 'dialog' &&
+      {(props.layout === 'dialog' || props.layout === 'embedded') &&
         configQuery.data?.data &&
         !wordFilterEnabled && (
           <Alert>
@@ -378,11 +380,11 @@ function PromptWordlistsView(props: { layout: 'page' | 'dialog' }) {
     </div>
   )
 
-  if (props.layout === 'dialog') {
+  if (props.layout === 'dialog' || props.layout === 'embedded') {
     return (
       <>
-        {configQuery.data?.data && (
-          <SettingsPageFooterStartPortal>
+        {configQuery.data?.data && props.layout === 'embedded' ? (
+          <div className='flex items-center justify-end gap-2'>
             <label className='flex items-center gap-2.5 text-sm'>
               <Switch
                 aria-label={t('Enable wordlist filtering')}
@@ -392,7 +394,23 @@ function PromptWordlistsView(props: { layout: 'page' | 'dialog' }) {
               />
               {t('Enabled')}
             </label>
-          </SettingsPageFooterStartPortal>
+          </div>
+        ) : (
+          configQuery.data?.data && (
+            <SettingsPageFooterStartPortal>
+              <label className='flex items-center gap-2.5 text-sm'>
+                <Switch
+                  aria-label={t('Enable wordlist filtering')}
+                  checked={wordFilterEnabled}
+                  disabled={toggleWordFilter.isPending}
+                  onCheckedChange={(checked) =>
+                    toggleWordFilter.mutate(checked)
+                  }
+                />
+                {t('Enabled')}
+              </label>
+            </SettingsPageFooterStartPortal>
+          )
         )}
         <Tabs
           value={activeTab}
@@ -458,4 +476,8 @@ export function PromptWordlists() {
 
 export function PromptWordlistsDialogContent() {
   return <PromptWordlistsView layout='dialog' />
+}
+
+export function PromptWordlistsInlineContent() {
+  return <PromptWordlistsView layout='embedded' />
 }

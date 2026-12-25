@@ -123,7 +123,7 @@ type PromptAuditSettingsFormProps = {
   initialConfig: PromptAuditConfig
   categories: PromptAuditCategory[]
   availableGroups: string[]
-  layout?: 'page' | 'dialog'
+  layout?: 'page' | 'dialog' | 'embedded'
 }
 
 function PromptAuditSettingsForm({
@@ -372,10 +372,22 @@ function PromptAuditSettingsForm({
     })
   }
 
-  if (layout === 'dialog') {
+  if (layout === 'dialog' || layout === 'embedded') {
     return (
       <>
-        <SettingsPageFooterStartPortal>
+        {layout === 'embedded' && (
+          <div className='flex justify-end'>
+            <Button
+              type='button'
+              disabled={saveButtonDisabled}
+              onClick={() => saveMutation.mutate()}
+            >
+              <Save className='size-4' />
+              {saveMutation.isPending ? t('Saving...') : t('Save settings')}
+            </Button>
+          </div>
+        )}
+        {layout === 'embedded' ? (
           <label className='flex items-center gap-2.5 text-sm'>
             <Switch
               aria-label={t('Enable {{name}}', { name: t('Prompt audit') })}
@@ -385,7 +397,19 @@ function PromptAuditSettingsForm({
             />
             {t('Enabled')}
           </label>
-        </SettingsPageFooterStartPortal>
+        ) : (
+          <SettingsPageFooterStartPortal>
+            <label className='flex items-center gap-2.5 text-sm'>
+              <Switch
+                aria-label={t('Enable {{name}}', { name: t('Prompt audit') })}
+                checked={modelAuditEnabled}
+                disabled={saveMutation.isPending}
+                onCheckedChange={handleToggleModelAudit}
+              />
+              {t('Enabled')}
+            </label>
+          </SettingsPageFooterStartPortal>
+        )}
         <SettingsPageFormActions
           onSave={() => saveMutation.mutate()}
           isSaving={saveMutation.isPending}
@@ -611,6 +635,39 @@ export function PromptAuditSettingsDialogContent() {
       categories={categoriesQuery.data ?? []}
       availableGroups={groupsQuery.data ?? []}
       layout='dialog'
+    />
+  )
+}
+
+export function PromptAuditSettingsInlineContent() {
+  const { t, queryClient, configQuery, categoriesQuery, groupsQuery } =
+    usePromptAuditSettingsData()
+  if (
+    configQuery.isLoading ||
+    categoriesQuery.isLoading ||
+    groupsQuery.isLoading
+  ) {
+    return <LoadingState />
+  }
+  const error = configQuery.error || categoriesQuery.error || groupsQuery.error
+  if (error || !configQuery.data?.data) {
+    return (
+      <ErrorState
+        description={error?.message || t('Prompt log settings are unavailable')}
+        onRetry={() =>
+          void queryClient.invalidateQueries({ queryKey: ['prompt-audit'] })
+        }
+      />
+    )
+  }
+  const config = configQuery.data.data
+  return (
+    <PromptAuditSettingsForm
+      key={config.config_version}
+      initialConfig={config}
+      categories={categoriesQuery.data ?? []}
+      availableGroups={groupsQuery.data ?? []}
+      layout='embedded'
     />
   )
 }

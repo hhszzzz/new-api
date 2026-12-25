@@ -49,6 +49,7 @@ import {
   DistributionRiskFilterBar,
   type DistributionRiskEventDraftFilters,
 } from './components/distribution-risk-filter-bar'
+import { DistributionRiskNavigation } from './components/distribution-risk-navigation'
 import type { DistributionRiskEvent, DistributionRiskEventQuery } from './types'
 
 const TABLE_STATE_KEY = 'distribution-risk:events'
@@ -276,6 +277,7 @@ export function DistributionRiskPage() {
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <div className='flex h-full min-h-0 flex-col gap-3'>
+          <DistributionRiskNavigation />
           {invalidDateRange && (
             <Alert variant='destructive'>
               <AlertDescription>

@@ -24,13 +24,18 @@ import type { TaskPluginMeta, TaskPluginParts } from '../types'
  * a missing credential hook or request processing part counts as absent.
  */
 export function resolvePluginParts(
-  item: TaskPluginParts & { meta: Pick<TaskPluginMeta, 'relay'> }
+  item: TaskPluginParts & {
+    meta: Pick<TaskPluginMeta, 'relay'>
+    native?: boolean
+    native_hooks?: string[] | null
+  }
 ): Required<TaskPluginParts> {
   return {
     task: item.task ?? true,
     provider: item.provider ?? Boolean(item.meta.relay?.length),
     login: item.login ?? false,
     refresh: item.refresh ?? false,
-    transform: item.transform ?? false,
+    transform:
+      item.transform ?? Boolean(item.native || item.native_hooks?.length),
   }
 }

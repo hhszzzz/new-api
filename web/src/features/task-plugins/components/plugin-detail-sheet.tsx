@@ -75,6 +75,7 @@ import {
 import { toastPluginChange } from '../lib/plugin-change-toast'
 import { localizedPluginName } from '../lib/plugin-name'
 import { resolvePluginParts } from '../lib/plugin-parts'
+import { REQUEST_PLUGIN_STAGE_LABELS } from '../lib/request-plugins'
 import type { TaskPluginListItem } from '../types'
 import { JavaScriptViewer } from './javascript-viewer'
 import { PluginIcon } from './plugin-icon'
@@ -151,6 +152,7 @@ function PluginDetailContent(props: { plugin: TaskPluginListItem }) {
     detail?.meta.description ?? props.plugin?.meta.description,
     i18n.language
   )
+  const nativeHooks = detail?.native_hooks ?? props.plugin.native_hooks ?? []
   let detailState = null
   if (detailQuery.isPending) detailState = <LoadingState />
   else if (detailQuery.isError) {
@@ -251,6 +253,15 @@ function PluginDetailContent(props: { plugin: TaskPluginListItem }) {
         <SheetDescription className='max-h-24 overflow-y-auto text-xs leading-relaxed break-words'>
           {description || t('Not declared')}
         </SheetDescription>
+        {nativeHooks.length > 0 && (
+          <div className='flex flex-wrap gap-1' aria-label={t('When it runs')}>
+            {nativeHooks.map((hook) => (
+              <Badge key={hook} variant='outline'>
+                {t(REQUEST_PLUGIN_STAGE_LABELS[hook] ?? hook)}
+              </Badge>
+            ))}
+          </div>
+        )}
       </SheetHeader>
       <Tabs
         value={tab}
@@ -272,7 +283,9 @@ function PluginDetailContent(props: { plugin: TaskPluginListItem }) {
                 {t('Billing parameters')}
               </TabsTrigger>
             )}
-            <TabsTrigger value='source'>{t('Plugin source')}</TabsTrigger>
+            {!detail?.native && !props.plugin.native && (
+              <TabsTrigger value='source'>{t('Plugin source')}</TabsTrigger>
+            )}
             <TabsTrigger value='versions'>{t('Version history')}</TabsTrigger>
             <TabsTrigger value='diff'>{t('Source diff')}</TabsTrigger>
             {parts.task && (

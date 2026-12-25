@@ -144,6 +144,7 @@ export function DistributionRiskSettings(props: Props) {
             {t('Mode')}: {t(modeLabel(props.config.mode))}
           </span>
           <Button
+            type='button'
             disabled={props.isSaving || invalidSetting !== undefined}
             onClick={() => props.onSave(draft)}
             size='sm'

@@ -240,6 +240,7 @@ type taskPluginListItem struct {
 	ChannelCount  int            `json:"channel_count"`
 	InFlightCount int64          `json:"in_flight_count"`
 	SkippedRoutes []string       `json:"skipped_routes"`
+	Native        bool           `json:"native,omitempty"`
 	taskPluginParts
 }
 
@@ -314,9 +315,6 @@ func ListTaskPlugins(c *gin.Context) {
 	factory := make(map[string]jsplugin.Meta, len(snapshot.Factory))
 	override := make(map[string]jsplugin.Meta, len(snapshot.Override))
 	for _, meta := range snapshot.Factory {
-		if len(meta.HostHooks()) > 0 && !meta.HasTaskPart() && !meta.HasProviderPart() {
-			continue
-		}
 		factory[meta.Key] = meta
 	}
 	for _, meta := range snapshot.Override {
@@ -401,7 +399,11 @@ func ListTaskPlugins(c *gin.Context) {
 			item.InFlightCount = inFlight
 		}
 		item.SkippedRoutes = taskPluginSkippedRoutes(key, item.Meta.Version)
+		item.Native = hasFactory && len(factoryMeta.HostHooks()) > 0 && !factoryMeta.HasTaskPart() && !factoryMeta.HasProviderPart()
 		item.taskPluginParts = servedTaskPluginParts(item.Meta, item.RuntimeStatus == "registered")
+		if item.Native {
+			item.Transform = true
+		}
 		items = append(items, item)
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -471,6 +473,7 @@ type taskPluginDetail struct {
 	SkippedRoutes []string          `json:"skipped_routes"`
 	// PricingIssues is set by an upload that puts the version into service.
 	PricingIssues []model.ModelPricingIssue `json:"pricing_issues,omitempty"`
+	Native        bool                      `json:"native,omitempty"`
 	taskPluginParts
 }
 
@@ -540,6 +543,26 @@ func GetTaskPlugin(c *gin.Context) {
 	}
 	if !errors.Is(err, gorm.ErrRecordNotFound) || version != "" {
 		common.ApiError(c, err)
+		return
+	}
+	if jsplugin.DefaultRegistry.IsNativeFactoryKey(key) {
+		native, ok := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(key)
+		if !ok {
+			common.ApiErrorI18n(c, i18n.MsgTaskPluginNotFound)
+			return
+		}
+		common.ApiSuccess(c, taskPluginDetail{
+			Meta:          native.Meta,
+			Layer:         "factory",
+			Native:        true,
+			Source:        "",
+			HasIcon:       plugins.IconDataURI(key) != "",
+			SkippedRoutes: taskPluginSkippedRoutes(key, native.Meta.Version),
+			taskPluginParts: taskPluginParts{
+				Transform:   true,
+				NativeHooks: native.HostHooks(),
+			},
+		})
 		return
 	}
 	source, err := plugins.Source(key)
@@ -739,6 +762,10 @@ func SetTaskPluginStatus(c *gin.Context) {
 		return
 	}
 	key := c.Param("key")
+	if jsplugin.DefaultRegistry.IsNativeFactoryKey(key) {
+		common.ApiErrorT(c, "Native request policy plugins are controlled from the request processing page")
+		return
+	}
 	disabledChannels := 0
 	unboundChannels := 0
 	if !*request.Enabled {

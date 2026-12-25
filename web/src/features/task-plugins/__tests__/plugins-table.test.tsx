@@ -144,6 +144,20 @@ test.each([
   }
 )
 
+test('native built-in plugins are read-only and show host ownership', () => {
+  const toggle = renderPlugins(false, 'card', 'factory', {
+    native: true,
+    native_hooks: ['candidate'],
+    transform: true,
+  })
+
+  expect(toggle).toHaveAttribute('aria-disabled', 'true')
+  expect(screen.getByText('Built-in (Native)')).toBeVisible()
+  expect(
+    screen.getAllByTitle('Controlled from the Request processing page')
+  ).not.toHaveLength(0)
+})
+
 test('keyboard toggle opens confirmation and Escape cancels without a request', async () => {
   const user = userEvent.setup()
   const post = vi.spyOn(api, 'post')

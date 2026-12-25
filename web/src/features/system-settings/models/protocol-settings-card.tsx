@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { z } from 'zod'
 
+import { Button } from '@/components/ui/button'
 import { Form, FormField, FormItem, FormMessage } from '@/components/ui/form'
 import { parseProtocolPolicy } from '@/features/protocols/policy'
 import { ProtocolPolicyEditor } from '@/features/protocols/protocol-policy-editor'
@@ -41,7 +42,10 @@ const schema = z.object({
     ),
 })
 
-export function ProtocolSettingsCard(props: { value: string }) {
+export function ProtocolSettingsCard(props: {
+  value: string
+  embedded?: boolean
+}) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
   const form = useForm<z.infer<typeof schema>>({
@@ -63,33 +67,66 @@ export function ProtocolSettingsCard(props: { value: string }) {
 
   return (
     <SettingsSection title={t('Protocol settings')}>
+      {props.embedded && (
+        <div className='flex justify-end'>
+          <Button
+            type='button'
+            size='sm'
+            disabled={updateOption.isPending}
+            onClick={() => void form.handleSubmit(onSubmit)()}
+          >
+            {updateOption.isPending ? t('Saving...') : t('Save settings')}
+          </Button>
+        </div>
+      )}
       <p className='text-muted-foreground text-sm leading-relaxed'>
         {t(
           'Manage protocol conversion and conversation continuity in one place. Channels can override these settings individually.'
         )}
       </p>
-      <Form {...form}>
-        <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
-          <SettingsPageFormActions
-            onSave={form.handleSubmit(onSubmit)}
-            isSaving={updateOption.isPending}
-          />
-          <FormField
-            control={form.control}
-            name='policy'
-            render={({ field }) => (
-              <FormItem data-settings-form-span='full'>
-                <ProtocolPolicyEditor
-                  value={field.value}
-                  onChange={field.onChange}
-                  disabled={updateOption.isPending}
-                />
-                <FormMessage />
-              </FormItem>
-            )}
-          />
-        </SettingsForm>
-      </Form>
+      {props.embedded ? (
+        <Form {...form}>
+          <div>
+            <FormField
+              control={form.control}
+              name='policy'
+              render={({ field }) => (
+                <FormItem data-settings-form-span='full'>
+                  <ProtocolPolicyEditor
+                    value={field.value}
+                    onChange={field.onChange}
+                    disabled={updateOption.isPending}
+                  />
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+          </div>
+        </Form>
+      ) : (
+        <Form {...form}>
+          <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
+            <SettingsPageFormActions
+              onSave={form.handleSubmit(onSubmit)}
+              isSaving={updateOption.isPending}
+            />
+            <FormField
+              control={form.control}
+              name='policy'
+              render={({ field }) => (
+                <FormItem data-settings-form-span='full'>
+                  <ProtocolPolicyEditor
+                    value={field.value}
+                    onChange={field.onChange}
+                    disabled={updateOption.isPending}
+                  />
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+          </SettingsForm>
+        </Form>
+      )}
     </SettingsSection>
   )
 }

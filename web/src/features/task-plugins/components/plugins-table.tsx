@@ -238,7 +238,11 @@ export function PluginsTable(props: PluginsTableProps) {
         header: t('Source'),
         cell: ({ row }) => {
           if (row.original.source === 'factory') {
-            return <Badge variant='secondary'>{t('Built-in')}</Badge>
+            return (
+              <Badge variant='secondary'>
+                {row.original.native ? t('Built-in (Native)') : t('Built-in')}
+              </Badge>
+            )
           }
           if (row.original.source === 'override_over_factory') {
             const factoryVersion = row.original.factory_meta?.version
@@ -312,7 +316,8 @@ export function PluginsTable(props: PluginsTableProps) {
               key: row.original.meta.key,
             })}
             checked={row.original.enabled}
-            disabled={statusMutation.isPending}
+            disabled={statusMutation.isPending || row.original.native}
+            title={row.original.native ? t('Controlled from the Request processing page') : undefined}
             onCheckedChange={(checked) => {
               setStatusConfirmation({
                 plugin: row.original,
@@ -372,20 +377,22 @@ export function PluginsTable(props: PluginsTableProps) {
                 <Eye />
                 {t('Details')}
               </DropdownMenuItem>
-              <DropdownMenuItem
-                onClick={() => props.onUpload(row.original.meta.key)}
-              >
-                <Upload />
-                {t('Upload new version')}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={row.original.source === 'factory'}
-                variant='destructive'
-                onClick={() => setDeleteTarget(row.original)}
-              >
-                <Trash2 />
-                {t('Delete active custom version')}
-              </DropdownMenuItem>
+              {!row.original.native && (
+                <DropdownMenuItem onClick={() => props.onUpload(row.original.meta.key)}>
+                  <Upload />
+                  {t('Upload new version')}
+                </DropdownMenuItem>
+              )}
+              {!row.original.native && (
+                <DropdownMenuItem
+                  disabled={row.original.source === 'factory'}
+                  variant='destructive'
+                  onClick={() => setDeleteTarget(row.original)}
+                >
+                  <Trash2 />
+                  {t('Delete active custom version')}
+                </DropdownMenuItem>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         ),

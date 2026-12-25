@@ -264,6 +264,7 @@ export type TaskPluginListItem = TaskPluginParts & {
   /** The request processing stage hooks, in request order. */
   transform_hooks?: string[] | null
   native_hooks?: string[] | null
+  native?: boolean
 }
 
 export type TaskPluginUsage = {
@@ -284,6 +285,7 @@ export type TaskPluginDetail = TaskPluginParts & {
   /** The request processing stage hooks, in request order. */
   transform_hooks?: string[] | null
   native_hooks?: string[] | null
+  native?: boolean
 }
 
 /**

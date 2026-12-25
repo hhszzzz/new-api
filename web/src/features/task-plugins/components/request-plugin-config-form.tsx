@@ -21,9 +21,17 @@ import { Wand2 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ErrorState } from '@/components/error-state'
+import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import type { NativeRequestPluginSettings } from '@/features/channels/api'
 import { ParamOverrideEditorDialog } from '@/features/channels/components/dialogs/param-override-editor-dialog'
+import { DistributionRiskSettingsInlineContent } from '@/features/distribution-risk/settings-section'
+import { PromptAuditSettingsInlineContent } from '@/features/prompt-audit/settings'
+import { PromptWordlistsInlineContent } from '@/features/prompt-audit/wordlists'
+import { useSystemOptions } from '@/features/system-settings/hooks/use-system-options'
+import { ProtocolSettingsCard } from '@/features/system-settings/models/protocol-settings-card'
+import { ClientPolicySettingsSection } from '@/features/system-settings/operations/client-policy-settings-section'
 import { resolveLocalizedText } from '@/lib/localized-text'
 
 import {
@@ -104,6 +112,65 @@ function NativeRequestSettingsLink(props: {
   }
 }
 
+function NativeSettingsContent(props: {
+  target: NativeRequestPluginSettings['target']
+}) {
+  if (props.target === 'prompt-audit') {
+    return <PromptAuditSettingsInlineContent />
+  }
+  if (props.target === 'prompt-wordlists') {
+    return <PromptWordlistsInlineContent />
+  }
+  if (props.target === 'distribution-risk') {
+    return <DistributionRiskSettingsInlineContent />
+  }
+  return <SystemNativeSettingsContent target={props.target} />
+}
+
+function SystemNativeSettingsContent(props: {
+  target: Extract<
+    NativeRequestPluginSettings['target'],
+    'protocols' | 'client-policy'
+  >
+}) {
+  const options = useSystemOptions({ errorToast: false })
+  if (options.isPending) {
+    return <LoadingState />
+  }
+  if (options.isError) {
+    return (
+      <ErrorState
+        description={options.error.message}
+        onRetry={() => void options.refetch()}
+      />
+    )
+  }
+  const values = Object.fromEntries(
+    (options.data?.data ?? []).map((option) => [option.key, option.value])
+  )
+  if (props.target === 'protocols') {
+    return (
+      <ProtocolSettingsCard
+        value={values['global.protocol_policy'] || '{"version":1}'}
+        embedded
+      />
+    )
+  }
+  return (
+    <ClientPolicySettingsSection
+      embedded
+      defaultValues={{
+        'client_policy_setting.enabled':
+          values['client_policy_setting.enabled'] || 'false',
+        'client_policy_setting.rules':
+          values['client_policy_setting.rules'] || '[]',
+        'client_policy_setting.group_policies':
+          values['client_policy_setting.group_policies'] || '{}',
+      }}
+    />
+  )
+}
+
 /** The config form of an instance, generated from the plugin's configSchema. */
 export function RequestPluginConfigForm(props: RequestPluginConfigFormProps) {
   const { t, i18n } = useTranslation()
@@ -112,15 +179,21 @@ export function RequestPluginConfigForm(props: RequestPluginConfigFormProps) {
   const properties = props.schema?.properties ?? {}
   const entries = Object.entries(properties)
   const hostSettingsNotice = props.nativeSettings && (
-    <div className='flex flex-wrap items-center justify-between gap-3 px-4 py-3.5'>
-      <p className='text-muted-foreground min-w-0 flex-1 text-sm'>
-        {resolveLocalizedText(props.nativeSettings.description, i18n.language)}
-      </p>
-      <NativeRequestSettingsLink
-        target={props.nativeSettings.target}
-        className='text-primary text-sm font-medium underline-offset-4 hover:underline'
-        label={t('Configure')}
-      />
+    <div className='space-y-3 px-4 py-3.5'>
+      <div className='flex flex-wrap items-center justify-between gap-3'>
+        <p className='text-muted-foreground min-w-0 flex-1 text-sm'>
+          {resolveLocalizedText(
+            props.nativeSettings.description,
+            i18n.language
+          )}
+        </p>
+        <NativeRequestSettingsLink
+          target={props.nativeSettings.target}
+          className='text-primary text-sm font-medium underline-offset-4 hover:underline'
+          label={t('Configure')}
+        />
+      </div>
+      <NativeSettingsContent target={props.nativeSettings.target} />
     </div>
   )
   if (entries.length === 0) {

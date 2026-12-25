@@ -81,6 +81,7 @@ type Props = {
     'client_policy_setting.group_policies': string
   }
   layout?: 'stacked' | 'tabs'
+  embedded?: boolean
 }
 
 const SAFE_HEADER_OPTIONS = [
@@ -300,6 +301,7 @@ function uniqueRuleName(base: string, rules: Rule[]): string {
 export function ClientPolicySettingsSection(props: Props) {
   const { t } = useTranslation()
   const { isDialog, onSaveSuccess } = useSettingsPageDialog()
+  const inline = props.embedded || isDialog
   const queryClient = useQueryClient()
   const editRevisionRef = useRef(0)
   const synchronizedRevisionRef = useRef(0)
@@ -814,6 +816,29 @@ export function ClientPolicySettingsSection(props: Props) {
 
   return (
     <SettingsSection title={t('Client Policies')}>
+      {props.embedded && (
+        <div className='flex items-center justify-end gap-3'>
+          <label className='flex items-center gap-2.5 text-sm'>
+            <Switch
+              aria-label={t('Enable client policies')}
+              checked={enabled}
+              disabled={clientPolicyMutation.isPending}
+              onCheckedChange={editEnabled}
+            />
+            {t('Enabled')}
+          </label>
+          <Button
+            type='button'
+            size='sm'
+            disabled={clientPolicyMutation.isPending}
+            onClick={onSubmit}
+          >
+            {clientPolicyMutation.isPending
+              ? t('Saving...')
+              : t('Save settings')}
+          </Button>
+        </div>
+      )}
       <Alert>
         <AlertDescription>
           {isDialog && !enabled
@@ -825,74 +850,104 @@ export function ClientPolicySettingsSection(props: Props) {
               )}
         </AlertDescription>
       </Alert>
-      <SettingsForm
-        onSubmit={(event) => {
-          event.preventDefault()
-          onSubmit()
-        }}
-      >
-        {isDialog && (
-          <SettingsPageFooterStartPortal>
-            <label className='flex items-center gap-2.5 text-sm'>
-              <Switch
-                aria-label={t('Enable client policies')}
-                checked={enabled}
-                disabled={clientPolicyMutation.isPending}
-                onCheckedChange={editEnabled}
-              />
-              {t('Enabled')}
-            </label>
-          </SettingsPageFooterStartPortal>
-        )}
-        <SettingsPageFormActions
-          onSave={onSubmit}
-          isSaving={clientPolicyMutation.isPending}
-        />
-        {!isDialog && (
-          <div className='lg:col-span-2'>
-            <SettingsControlGroup>
-              <SettingsSwitchField
-                controlId='client-policy-enabled'
-                label={t('Enable client policies')}
-                description={t(
-                  'Pause group client restrictions and custom identification rules without losing saved settings.'
-                )}
-                checked={enabled}
-                onCheckedChange={editEnabled}
-              />
-            </SettingsControlGroup>
-          </div>
-        )}
-        {props.layout === 'tabs' ? (
-          <Tabs defaultValue='groups' className='w-full gap-4 lg:col-span-2'>
-            <TabsList>
-              <TabsTrigger value='groups' className='px-3'>
-                <span>{t('Group client policies')}</span>
-                {restrictedGroupCount > 0 && (
-                  <Badge variant='secondary' className='h-4 px-1.5 text-[11px]'>
-                    {restrictedGroupCount}
-                  </Badge>
-                )}
-              </TabsTrigger>
-              <TabsTrigger value='rules' className='px-3'>
-                <span>{t('Custom client identification rules')}</span>
-                {rules.length > 0 && (
-                  <Badge variant='secondary' className='h-4 px-1.5 text-[11px]'>
-                    {rules.length}
-                  </Badge>
-                )}
-              </TabsTrigger>
-            </TabsList>
-            <TabsContent value='groups'>{groupPoliciesBlock}</TabsContent>
-            <TabsContent value='rules'>{rulesBlock}</TabsContent>
-          </Tabs>
-        ) : (
-          <>
-            {rulesBlock}
-            {groupPoliciesBlock}
-          </>
-        )}
-      </SettingsForm>
+      {props.embedded ? (
+        <div>
+          {props.layout === 'tabs' ? (
+            <Tabs defaultValue='groups' className='w-full gap-4 lg:col-span-2'>
+              <TabsList>
+                <TabsTrigger value='groups' className='px-3'>
+                  {t('Group client policies')}
+                </TabsTrigger>
+                <TabsTrigger value='rules' className='px-3'>
+                  {t('Custom client identification rules')}
+                </TabsTrigger>
+              </TabsList>
+              <TabsContent value='groups'>{groupPoliciesBlock}</TabsContent>
+              <TabsContent value='rules'>{rulesBlock}</TabsContent>
+            </Tabs>
+          ) : (
+            <>
+              {rulesBlock}
+              {groupPoliciesBlock}
+            </>
+          )}
+        </div>
+      ) : (
+        <SettingsForm
+          onSubmit={(event) => {
+            event.preventDefault()
+            onSubmit()
+          }}
+        >
+          {inline && !props.embedded && (
+            <SettingsPageFooterStartPortal>
+              <label className='flex items-center gap-2.5 text-sm'>
+                <Switch
+                  aria-label={t('Enable client policies')}
+                  checked={enabled}
+                  disabled={clientPolicyMutation.isPending}
+                  onCheckedChange={editEnabled}
+                />
+                {t('Enabled')}
+              </label>
+            </SettingsPageFooterStartPortal>
+          )}
+          <SettingsPageFormActions
+            onSave={onSubmit}
+            isSaving={clientPolicyMutation.isPending}
+          />
+          {!inline && (
+            <div className='lg:col-span-2'>
+              <SettingsControlGroup>
+                <SettingsSwitchField
+                  controlId='client-policy-enabled'
+                  label={t('Enable client policies')}
+                  description={t(
+                    'Pause group client restrictions and custom identification rules without losing saved settings.'
+                  )}
+                  checked={enabled}
+                  onCheckedChange={editEnabled}
+                />
+              </SettingsControlGroup>
+            </div>
+          )}
+          {props.layout === 'tabs' ? (
+            <Tabs defaultValue='groups' className='w-full gap-4 lg:col-span-2'>
+              <TabsList>
+                <TabsTrigger value='groups' className='px-3'>
+                  <span>{t('Group client policies')}</span>
+                  {restrictedGroupCount > 0 && (
+                    <Badge
+                      variant='secondary'
+                      className='h-4 px-1.5 text-[11px]'
+                    >
+                      {restrictedGroupCount}
+                    </Badge>
+                  )}
+                </TabsTrigger>
+                <TabsTrigger value='rules' className='px-3'>
+                  <span>{t('Custom client identification rules')}</span>
+                  {rules.length > 0 && (
+                    <Badge
+                      variant='secondary'
+                      className='h-4 px-1.5 text-[11px]'
+                    >
+                      {rules.length}
+                    </Badge>
+                  )}
+                </TabsTrigger>
+              </TabsList>
+              <TabsContent value='groups'>{groupPoliciesBlock}</TabsContent>
+              <TabsContent value='rules'>{rulesBlock}</TabsContent>
+            </Tabs>
+          ) : (
+            <>
+              {rulesBlock}
+              {groupPoliciesBlock}
+            </>
+          )}
+        </SettingsForm>
+      )}
     </SettingsSection>
   )
 }

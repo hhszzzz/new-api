@@ -74,7 +74,9 @@ function PluginCardComponent({
   const models = row.original.meta.models ?? []
   const parts = resolvePluginParts(row.original)
   const hiddenModels = models.slice(MAX_VISIBLE_MODELS)
-  const stages = row.original.transform_hooks ?? []
+  const stages = row.original.native
+    ? (row.original.native_hooks ?? [])
+    : (row.original.transform_hooks ?? [])
 
   const renderCell = (id: string) => {
     const cell = cells.find((c) => c.column.id === id)
@@ -189,7 +191,9 @@ function PluginCardComponent({
       {/* Footer: enabled toggle pinned to the card bottom */}
       <div className='mt-auto flex items-center justify-between gap-2 border-t pt-2'>
         <span className={labelClass}>{t('Enabled')}</span>
-        {renderCell('enabled')}
+        <span title={row.original.native ? t('Controlled from the Request processing page') : undefined}>
+          {renderCell('enabled')}
+        </span>
       </div>
     </div>
   )

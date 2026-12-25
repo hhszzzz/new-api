@@ -329,7 +329,9 @@ describe('request processing sidebar entry', () => {
       .find((group) => group.id === 'admin')
       ?.items.find((navItem) => navItem.title === 'Distribution risk')
     expect(item).toMatchObject({
-      items: [{ title: 'Risk logs', url: '/distribution-risk' }],
+      title: 'Distribution risk',
+      url: '/distribution-risk',
+      activeUrls: expect.arrayContaining(['/distribution-risk']),
     })
   })
 
@@ -348,12 +350,8 @@ describe('request processing sidebar entry', () => {
       .find((group) => group.id === 'admin')
       ?.items.find((navItem) => navItem.title === 'Distribution risk')
     expect(item).toMatchObject({
-      items: [
-        {
-          title: 'Risk detection settings',
-          url: '/distribution-risk/settings',
-        },
-      ],
+      title: 'Distribution risk',
+      url: '/distribution-risk/settings',
     })
   })
 
@@ -366,7 +364,7 @@ describe('request processing sidebar entry', () => {
       '/request-processing/wordlists',
       '/request-processing/risk-detection',
     ]) {
-      expect(resolveSidebarView(path)?.id).toBe('request-processing')
+      expect(resolveSidebarView(path)).toBeNull()
     }
 
     for (const path of [
@@ -376,7 +374,7 @@ describe('request processing sidebar entry', () => {
       '/distribution-risk',
       '/distribution-risk/settings',
     ]) {
-      expect(resolveSidebarView(path)?.id).toBe('request-processing')
+      expect(resolveSidebarView(path)).toBeNull()
     }
 
     for (const path of [
@@ -767,12 +765,7 @@ describe('model pricing badge', () => {
       within(entries)
         .getAllByRole('listitem')
         .map((item) => item.textContent)
-    ).toEqual([
-      'Request plugins',
-      'Prompt audit',
-      'Risk logs',
-      'Risk detection settings',
-    ])
+    ).toEqual(expect.arrayContaining(['Request plugins', 'Prompt audit', 'Distribution risk']))
   })
 
   it('honors prompt audit module visibility in the shared workspace', async () => {

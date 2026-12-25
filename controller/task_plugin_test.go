@@ -307,6 +307,28 @@ func listTaskPluginItem(t *testing.T, key string) taskPluginListItem {
 	return taskPluginListItem{}
 }
 
+func TestGetTaskPluginReturnsNativeFactoryDetail(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Params = gin.Params{{Key: "key", Value: "client-policy"}}
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/plugin/task/client-policy", nil)
+
+	GetTaskPlugin(context)
+
+	var response struct {
+		Success bool             `json:"success"`
+		Data    taskPluginDetail `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success)
+	assert.Equal(t, "client-policy", response.Data.Meta.Key)
+	assert.Equal(t, "factory", response.Data.Layer)
+	assert.True(t, response.Data.Native)
+	assert.Empty(t, response.Data.Source)
+	assert.Equal(t, []string{jsplugin.NativeHookCandidate}, response.Data.NativeHooks)
+}
+
 func taskPluginOptionsHasKey(t *testing.T, key string) bool {
 	t.Helper()
 	recorder := httptest.NewRecorder()
@@ -733,12 +755,28 @@ func TestNativeRequestPluginsAppearAsRequestPluginsOnly(t *testing.T) {
 			Meta struct {
 				Key string `json:"key"`
 			} `json:"meta"`
+			Native    bool `json:"native"`
+			Transform bool `json:"transform"`
 		} `json:"data"`
 	}
 	get(ListTaskPlugins, "/api/plugin/task", &pluginsList)
-	for _, plugin := range pluginsList.Data {
-		_, native := nativeKeys[plugin.Meta.Key]
-		assert.False(t, native, "native request plugins stay out of the source manager")
+	for key := range nativeKeys {
+		var found *struct {
+			Meta struct {
+				Key string `json:"key"`
+			} `json:"meta"`
+			Native    bool `json:"native"`
+			Transform bool `json:"transform"`
+		}
+		for i := range pluginsList.Data {
+			if pluginsList.Data[i].Meta.Key == key {
+				found = &pluginsList.Data[i]
+				break
+			}
+		}
+		require.NotNil(t, found, "native request plugin %s must be listed", key)
+		assert.True(t, found.Native)
+		assert.True(t, found.Transform)
 	}
 }
 
