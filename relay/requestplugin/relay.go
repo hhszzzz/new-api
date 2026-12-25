@@ -481,12 +481,27 @@ func PassThrough(c *gin.Context, info *relaycommon.RelayInfo, storage common.Bod
 	if plan == nil {
 		return nil
 	}
+	if c != nil {
+		c.Set(channelTextBodyContextKey, nil)
+		c.Set(channelTextAppliedContextKey, false)
+	}
 	call := attemptCall(c, info)
 	for _, attempt := range attemptStages {
 		call.Stage, call.Late = attempt.stage, attempt.late
-		if attempt.stage == StageEgress && storage != nil && jsonRequest(c) && len(plan.scope(StageEgress, call.Group, call.Model, call.channelType(), call.Bound)) > 0 {
+		if attempt.stage == StageEgress && storage != nil && jsonRequest(c) &&
+			(len(plan.scope(StageEgress, call.Group, call.Model, call.channelType(), call.Bound)) > 0 || hasChannelTextTransform(info.ChannelOtherSettings)) {
 			if body, err := storage.Bytes(); err == nil && gjson.ValidBytes(body) {
 				call.Body = body
+			}
+		}
+		if attempt.stage == StageEgress && call.Body != nil {
+			transformed, apiErr := ApplyChannelTextTransformForInfo(c, info, call.Body)
+			if apiErr != nil {
+				return apiErr
+			}
+			if !bytes.Equal(call.Body, transformed) {
+				rememberChannelTextBody(c, transformed)
+				call.Body = transformed
 			}
 		}
 		outcome := plan.Run(c.Request.Context(), call)

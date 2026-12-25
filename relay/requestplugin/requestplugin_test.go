@@ -32,6 +32,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -165,6 +166,39 @@ func TestPlanScopeOrder(t *testing.T) {
 	assert.Equal(t, []string{"global", "group", "bound"}, ids(StageOutbound, "vip", []string{"bound", "global", "unknown", "gone", "bound"}))
 	assert.Equal(t, []string{"global", "egress", "group"}, ids(StageEgress, "vip", nil))
 	assert.Equal(t, []string{"global"}, ids(StageIngress, "default", nil))
+}
+
+func TestPipelineContractAndChannelTransformOrder(t *testing.T) {
+	setupPlugins(t, `[{"id":"replace","name":"Replace","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"outbound":[{"type":"text.replace","changes":[{"path":"/system","value":"plugin secret"}]}]}}}]`)
+	plan := NewPlan()
+	require.NotNil(t, plan)
+	call := Call{Stage: StageOutbound, Format: "messages", Model: "gpt", UpstreamModel: "gpt", Group: "default", Body: []byte(`{"system":"original","messages":[]}`)}
+	outcome := plan.Run(context.Background(), call)
+	require.Nil(t, outcome.Failed)
+	require.JSONEq(t, `{"system":"plugin secret","messages":[]}`, string(outcome.Body))
+
+	c := newContext(`{"model":"gpt","messages":[]}`, "default")
+	info := newInfo()
+	info.ChannelOtherSettings.SensitiveWordsReplace = map[string]string{"plugin": "channel"}
+	transformed, apiErr := ApplyChannelTextTransform(c, info, outcome.Body, relayconvert.ProtocolMessages)
+	require.Nil(t, apiErr)
+	require.JSONEq(t, `{"system":"channel secret","messages":[]}`, string(transformed))
+
+	explanation := plan.Explain()
+	require.NotEmpty(t, explanation.Contract)
+	assert.Equal(t, []string{StageClientPolicy, StageProtocolPolicy, StagePromptAudit, StageIngress, StageDistributionRisk, StageRequest, StageOutbound, StageChannelTextTransform, StageEgress}, func() []string {
+		stages := make([]string, 0, len(explanation.Contract))
+		for _, contract := range explanation.Contract {
+			stages = append(stages, contract.Name)
+		}
+		return stages
+	}())
+	assert.Equal(t, StageOutbound, explanation.Trace[0].Stage)
+	assert.Equal(t, "request_plugin", explanation.Trace[0].Source)
+	contextExplanation := ExplainFor(c)
+	require.NotEmpty(t, contextExplanation.Trace)
+	assert.Equal(t, StageChannelTextTransform, contextExplanation.Trace[len(contextExplanation.Trace)-1].Stage)
+	assert.Equal(t, "channel_settings", contextExplanation.Trace[len(contextExplanation.Trace)-1].Source)
 }
 
 func TestOutboundEffectsAndAudit(t *testing.T) {

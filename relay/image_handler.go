@@ -118,7 +118,12 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *host
 				}
 			}
 		}
-		requestBody = common.NewReplayableBodyReader(storage)
+		var bodyCloser io.Closer
+		requestBody, bodyCloser, err = requestplugin.PassThroughBody(c, storage)
+		if err != nil {
+			return hosttypes.NewError(err, hosttypes.ErrorCodeReadRequestBodyFailed, hosttypes.ErrOptionWithSkipRetry())
+		}
+		defer bodyCloser.Close()
 	} else {
 		convertedRequest, err := adaptor.ConvertImageRequest(c, info, *request)
 		if err != nil {
@@ -154,6 +159,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *host
 				if err != nil {
 					return newAPIErrorFromParamOverride(err)
 				}
+			}
+			jsonData, newAPIError = requestplugin.ApplyChannelTextTransformForInfo(c, info, jsonData)
+			if newAPIError != nil {
+				return newAPIError
 			}
 			if newAPIError = requestplugin.Egress(c, info, jsonData); newAPIError != nil {
 				return newAPIError
