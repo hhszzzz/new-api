@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
@@ -166,7 +167,8 @@ func UpdatePromptWordlist(c *gin.Context) {
 			values["prompt_audit.manual_wordlist_action"] = action
 		}
 		if err := model.UpdateOptionsBulk(values); err != nil {
-			common.ApiError(c, err)
+			logger.LogError(c, "manual prompt wordlist update failed: "+err.Error())
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgWordlistUpdateFailed)})
 			return
 		}
 		c.JSON(200, gin.H{"success": true})
