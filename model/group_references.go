@@ -460,8 +460,12 @@ func deleteRouteGroupsWithTx(tx *gorm.DB, name string) error {
 
 func rewriteGroupOptionsWithTx(tx *gorm.DB, oldName, newName string, deleting bool) error {
 	for _, key := range []string{
+		"GroupRatio",
 		"TopupGroupRatio",
 		"GroupGroupRatio",
+		"UserUsableGroups",
+		"group_ratio_setting.group_ratio",
+		"group_ratio_setting.group_group_ratio",
 		"AutoGroups",
 		"ModelRequestRateLimitGroup",
 		"prompt_audit.groups",
@@ -474,6 +478,7 @@ func rewriteGroupOptionsWithTx(tx *gorm.DB, oldName, newName string, deleting bo
 		"group_ratio_setting.group_special_usable_group",
 		group_rate_limit_setting.PoliciesOptionKey,
 		operation_setting.ClientPolicyGroupsOptionKey,
+		account_pool_setting.LegacyAllowedGroupsOptionKey,
 		account_pool_setting.ProviderGroupsOptionKey,
 	} {
 		var option Option
@@ -515,7 +520,7 @@ func rewriteGroupOptionsWithTx(tx *gorm.DB, oldName, newName string, deleting bo
 
 func rewriteGroupOption(key, value, oldName, newName string, deleting bool) (string, bool, error) {
 	switch key {
-	case "GroupRatio", "TopupGroupRatio":
+	case "GroupRatio", "TopupGroupRatio", "group_ratio_setting.group_ratio":
 		var values map[string]float64
 		if err := common.UnmarshalJsonStr(value, &values); err != nil {
 			return "", false, err
@@ -545,7 +550,7 @@ func rewriteGroupOption(key, value, oldName, newName string, deleting bool) (str
 		}
 		encoded, err := common.Marshal(values)
 		return string(encoded), true, err
-	case "GroupGroupRatio":
+	case "GroupGroupRatio", "group_ratio_setting.group_group_ratio":
 		var values map[string]map[string]float64
 		if err := common.UnmarshalJsonStr(value, &values); err != nil {
 			return "", false, err
@@ -573,19 +578,8 @@ func rewriteGroupOption(key, value, oldName, newName string, deleting bool) (str
 		}
 		encoded, err := common.Marshal(values)
 		return string(encoded), true, err
-	case "AutoGroups":
-		var values []string
-		if err := common.UnmarshalJsonStr(value, &values); err != nil {
-			return "", false, err
-		}
-		return rewriteGroupSlice(value, values, oldName, newName, deleting)
-	case "prompt_audit.groups":
-		var values []string
-		if err := common.UnmarshalJsonStr(value, &values); err != nil {
-			return "", false, err
-		}
-		return rewriteGroupSlice(value, values, oldName, newName, deleting)
-	case model_lab_setting.BoardAllowedGroupsOptionKey, model_lab_setting.SelfTestAllowedGroupsOptionKey:
+	case "AutoGroups", "prompt_audit.groups", account_pool_setting.LegacyAllowedGroupsOptionKey,
+		model_lab_setting.BoardAllowedGroupsOptionKey, model_lab_setting.SelfTestAllowedGroupsOptionKey:
 		var values []string
 		if err := common.UnmarshalJsonStr(value, &values); err != nil {
 			return "", false, err
@@ -605,40 +599,39 @@ func rewriteGroupOption(key, value, oldName, newName string, deleting bool) (str
 			return "", false, err
 		}
 		changed := false
+		kept := make([]model_lab_setting.InspectionTarget, 0, len(targets))
 		for i := range targets {
 			target := &targets[i]
 			if target.Mode == model_lab_setting.TargetModeGroup && target.Group == oldName {
 				changed = true
 				if deleting {
-					// Keep the deleted group as an explicit repair hint and prevent
-					// scheduled inspections from silently switching routing.
-					target.Enabled = false
-				} else {
-					target.Group = newName
+					// Removing a routing target also keeps its history admin-only.
+					// Missing targets are excluded from the public board.
+					continue
 				}
-			}
-			if deleting && slices.Contains(target.VisibleGroups, oldName) {
-				// An empty visibility list means public. Preserve a stale group
-				// marker so deleting the last visible group cannot expose history.
-				changed = true
-				continue
+				target.Group = newName
 			}
 			visibleGroups, groupChanged, err := rewriteGroupSlice("", target.VisibleGroups, oldName, newName, deleting)
 			if err != nil {
 				return "", false, err
 			}
-			if !groupChanged {
-				continue
+			if groupChanged {
+				changed = true
+				if err := common.UnmarshalJsonStr(visibleGroups, &target.VisibleGroups); err != nil {
+					return "", false, err
+				}
+				// An empty visibility list is public. Remove a target that lost
+				// its last allowed group so deletion cannot expose its history.
+				if deleting && len(target.VisibleGroups) == 0 {
+					continue
+				}
 			}
-			if err := common.UnmarshalJsonStr(visibleGroups, &target.VisibleGroups); err != nil {
-				return "", false, err
-			}
-			changed = true
+			kept = append(kept, *target)
 		}
 		if !changed {
 			return value, false, nil
 		}
-		encoded, err := common.Marshal(targets)
+		encoded, err := common.Marshal(kept)
 		return string(encoded), true, err
 	case request_plugin_setting.InstancesOption:
 		var instances request_plugin_setting.Instances
@@ -758,7 +751,7 @@ func rewriteGroupOption(key, value, oldName, newName string, deleting bool) (str
 		encoded, err := common.Marshal(values)
 		return string(encoded), true, err
 	case group_rate_limit_setting.PoliciesOptionKey, operation_setting.ClientPolicyGroupsOptionKey:
-		var values map[string]any
+		var values map[string]json.RawMessage
 		if err := common.UnmarshalJsonStr(value, &values); err != nil {
 			return "", false, err
 		}

@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +15,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/account_pool_setting"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/group_rate_limit_setting"
 	"github.com/QuantumNous/new-api/setting/model_lab_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/glebarez/sqlite"
@@ -111,6 +117,144 @@ func seedGroupRegistryTestOptions(t *testing.T, db *gorm.DB) {
 		{Key: "GroupGroupRatio", Value: `{"vip":{"vip":0.7}}`},
 	}
 	require.NoError(t, db.Create(&options).Error)
+}
+
+func TestRewriteGroupOptionCoverageForRenameAndDelete(t *testing.T) {
+	tests := []struct {
+		name       string
+		key        string
+		value      string
+		renameWant string
+		deleteWant string
+		jsonValue  bool
+	}{
+		{name: "group ratio", key: "GroupRatio", value: `{"vip":2,"default":1}`, renameWant: `{"pro":2,"default":1}`, deleteWant: `{"default":1}`, jsonValue: true},
+		{name: "user usable groups", key: "UserUsableGroups", value: `{"vip":"VIP","default":"Default"}`, renameWant: `{"pro":"VIP","default":"Default"}`, deleteWant: `{"default":"Default"}`, jsonValue: true},
+		{name: "topup group ratio", key: "TopupGroupRatio", value: `{"vip":2}`, renameWant: `{"pro":2}`, deleteWant: `{}`, jsonValue: true},
+		{name: "legacy group ratio alias", key: "group_ratio_setting.group_ratio", value: `{"vip":2}`, renameWant: `{"pro":2}`, deleteWant: `{}`, jsonValue: true},
+		{name: "group ratio matrix", key: "GroupGroupRatio", value: `{"vip":{"vip":2,"default":1},"default":{"vip":3}}`, renameWant: `{"pro":{"pro":2,"default":1},"default":{"pro":3}}`, deleteWant: `{"default":{}}`, jsonValue: true},
+		{name: "legacy group ratio matrix alias", key: "group_ratio_setting.group_group_ratio", value: `{"vip":{"vip":2}}`, renameWant: `{"pro":{"pro":2}}`, deleteWant: `{}`, jsonValue: true},
+		{name: "auto groups", key: "AutoGroups", value: `["vip","default"]`, renameWant: `["pro","default"]`, deleteWant: `["default"]`, jsonValue: true},
+		{name: "request rate limit groups", key: "ModelRequestRateLimitGroup", value: `{"vip":[1,2],"default":[3,4]}`, renameWant: `{"pro":[1,2],"default":[3,4]}`, deleteWant: `{"default":[3,4]}`, jsonValue: true},
+		{name: "prompt audit groups", key: "prompt_audit.groups", value: `["vip","default"]`, renameWant: `["pro","default"]`, deleteWant: `["default"]`, jsonValue: true},
+		{name: "model lab board groups", key: model_lab_setting.BoardAllowedGroupsOptionKey, value: `["vip"]`, renameWant: `["pro"]`, deleteWant: `[]`, jsonValue: true},
+		{name: "model lab self test groups", key: model_lab_setting.SelfTestAllowedGroupsOptionKey, value: `["vip","default"]`, renameWant: `["pro","default"]`, deleteWant: `["default"]`, jsonValue: true},
+		{name: "model lab judge group", key: model_lab_setting.JudgeGroupOptionKey, value: "vip", renameWant: "pro", deleteWant: ""},
+		{name: "model lab inspection target", key: model_lab_setting.InspectionTargetsOptionKey, value: `[{"public_id":"vip-target","model":"m","mode":"group","group":"vip","visible_groups":["vip"],"enabled":true}]`, renameWant: `[{"public_id":"vip-target","display_name":"","model":"m","reasoning_effort":"","endpoint_type":"","mode":"group","group":"pro","channel_id":0,"suites":null,"visible_groups":["pro"],"enabled":true}]`, deleteWant: `[]`, jsonValue: true},
+		{name: "model lab last visible group", key: model_lab_setting.InspectionTargetsOptionKey, value: `[{"public_id":"default-target","model":"m","mode":"group","group":"default","visible_groups":["vip"],"enabled":true}]`, renameWant: `[{"public_id":"default-target","display_name":"","model":"m","reasoning_effort":"","endpoint_type":"","mode":"group","group":"default","channel_id":0,"suites":null,"visible_groups":["pro"],"enabled":true}]`, deleteWant: `[]`, jsonValue: true},
+		{name: "request plugin instance scope", key: request_plugin_setting.InstancesOption, value: `[{"id":"plugin","groups":["vip","default"]}]`, renameWant: `[{"id":"plugin","name":"","plugin":"","enabled":false,"global":false,"groups":["pro","default"],"models":[],"config":null}]`, deleteWant: `[{"id":"plugin","name":"","plugin":"","enabled":false,"global":false,"groups":["default"],"models":[],"config":null}]`, jsonValue: true},
+		{name: "chat preset scope", key: "Chats", value: `[{"Private":{"url":"https://example.test","groups":["vip","default"]}}]`, renameWant: `[{"Private":{"url":"https://example.test","groups":["pro","default"]}}]`, deleteWant: `[{"Private":{"url":"https://example.test","groups":["default"]}}]`, jsonValue: true},
+		{name: "special usable groups", key: "group_ratio_setting.group_special_usable_group", value: `{"vip":{"+:vip":"visible","-:vip":"hidden"},"default":{"+:vip":"visible"}}`, renameWant: `{"pro":{"+:pro":"visible","-:pro":"hidden"},"default":{"+:pro":"visible"}}`, deleteWant: `{"default":{}}`, jsonValue: true},
+		{name: "group rate limit policies", key: group_rate_limit_setting.PoliciesOptionKey, value: `{"vip":{"member_limits":{"rpm_limit":5}}}`, renameWant: `{"pro":{"member_limits":{"rpm_limit":5}}}`, deleteWant: `{}`, jsonValue: true},
+		{name: "client policies", key: operation_setting.ClientPolicyGroupsOptionKey, value: `{"vip":{"mode":"allow","clients":["client"]}}`, renameWant: `{"pro":{"mode":"allow","clients":["client"]}}`, deleteWant: `{}`, jsonValue: true},
+		{name: "legacy account pool groups", key: account_pool_setting.LegacyAllowedGroupsOptionKey, value: `["vip","default"]`, renameWant: `["pro","default"]`, deleteWant: `["default"]`, jsonValue: true},
+		{name: "provider account pool groups", key: account_pool_setting.ProviderGroupsOptionKey, value: `{"codex":["vip","default"],"claude":["vip"]}`, renameWant: `{"codex":["pro","default"],"claude":["pro"]}`, deleteWant: `{"codex":["default"],"claude":[]}`, jsonValue: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, changed, err := rewriteGroupOption(test.key, test.value, "vip", "pro", false)
+			require.NoError(t, err)
+			require.True(t, changed)
+			if test.jsonValue {
+				assert.JSONEq(t, test.renameWant, got)
+			} else {
+				assert.Equal(t, test.renameWant, got)
+			}
+
+			got, changed, err = rewriteGroupOption(test.key, test.value, "vip", "", true)
+			require.NoError(t, err)
+			require.True(t, changed)
+			if test.jsonValue {
+				assert.JSONEq(t, test.deleteWant, got)
+			} else {
+				assert.Equal(t, test.deleteWant, got)
+			}
+		})
+	}
+}
+
+func TestGroupOptionRewriteRefreshesRuntimeSnapshots(t *testing.T) {
+	db := setupGroupRegistryTestDB(t)
+	seedGroupRegistryTestOptions(t, db)
+	seedGroupRegistryTestGroups(t)
+
+	previousClient := *operation_setting.GetClientPolicySettingSnapshot()
+	previousRate := *group_rate_limit_setting.GetSettingSnapshot()
+	previousAccountPool := *account_pool_setting.GetSettingSnapshot()
+	previousPlugin := request_plugin_setting.GetSnapshot()
+	previousPromptAudit := prompt_audit_setting.GetSetting()
+	previousModelLab := *model_lab_setting.GetSettingSnapshot()
+	t.Cleanup(func() {
+		clientJSON, err := common.Marshal(previousClient.GroupPolicies)
+		require.NoError(t, err)
+		_, err = config.GlobalConfig.Update("client_policy_setting", map[string]string{"group_policies": string(clientJSON)})
+		require.NoError(t, err)
+		rateJSON, err := common.Marshal(previousRate.Policies)
+		require.NoError(t, err)
+		_, err = config.GlobalConfig.Update(group_rate_limit_setting.ConfigName, map[string]string{"policies": string(rateJSON)})
+		require.NoError(t, err)
+		accountJSON, err := common.Marshal(previousAccountPool.ProviderGroups)
+		require.NoError(t, err)
+		_, err = config.GlobalConfig.Update(account_pool_setting.ConfigName, map[string]string{"provider_groups": string(accountJSON)})
+		require.NoError(t, err)
+		pluginJSON, err := common.Marshal(previousPlugin.Instances)
+		require.NoError(t, err)
+		_, err = config.GlobalConfig.Update("request_plugin_setting", map[string]string{"instances": string(pluginJSON)})
+		require.NoError(t, err)
+		promptJSON, err := common.Marshal(previousPromptAudit.Groups)
+		require.NoError(t, err)
+		_, err = config.GlobalConfig.Update("prompt_audit", map[string]string{
+			"all_groups": strconv.FormatBool(previousPromptAudit.AllGroups), "groups": string(promptJSON),
+		})
+		require.NoError(t, err)
+		boardJSON, err := common.Marshal(previousModelLab.BoardAllowedGroups)
+		require.NoError(t, err)
+		selfTestJSON, err := common.Marshal(previousModelLab.SelfTestAllowedGroups)
+		require.NoError(t, err)
+		targetsJSON, err := common.Marshal(previousModelLab.InspectionTargets)
+		require.NoError(t, err)
+		_, err = config.GlobalConfig.Update(model_lab_setting.ConfigName, map[string]string{
+			"board_allowed_groups": string(boardJSON), "self_test_allowed_groups": string(selfTestJSON),
+			"inspection_targets": string(targetsJSON), "judge_group": previousModelLab.JudgeGroup,
+		})
+		require.NoError(t, err)
+	})
+
+	options := []Option{
+		{Key: operation_setting.ClientPolicyGroupsOptionKey, Value: `{"vip":{"mode":"allow","clients":["client"]}}`},
+		{Key: group_rate_limit_setting.PoliciesOptionKey, Value: `{"vip":{"member_limits":{"rpm_limit":5}}}`},
+		{Key: account_pool_setting.ProviderGroupsOptionKey, Value: `{"codex":["vip"]}`},
+		{Key: request_plugin_setting.InstancesOption, Value: `[{"id":"group-snapshot","groups":["vip"],"models":[],"config":{}}]`},
+		{Key: "prompt_audit.all_groups", Value: "false"},
+		{Key: "prompt_audit.groups", Value: `["vip"]`},
+		{Key: model_lab_setting.BoardAllowedGroupsOptionKey, Value: `["vip"]`},
+		{Key: model_lab_setting.SelfTestAllowedGroupsOptionKey, Value: `["vip"]`},
+		{Key: model_lab_setting.InspectionTargetsOptionKey, Value: `[{"public_id":"snapshot-target","model":"m","mode":"group","group":"vip","visible_groups":["vip"],"enabled":true}]`},
+		{Key: model_lab_setting.JudgeGroupOptionKey, Value: "vip"},
+	}
+	require.NoError(t, db.Create(&options).Error)
+
+	require.NoError(t, RenameGroup("vip", Group{Name: "pro", Ratio: 2, SortOrder: 1}))
+	assert.Contains(t, operation_setting.GetClientPolicySettingSnapshot().GroupPolicies, "pro")
+	assert.NotContains(t, operation_setting.GetClientPolicySettingSnapshot().GroupPolicies, "vip")
+	assert.Contains(t, group_rate_limit_setting.GetSettingSnapshot().Policies, "pro")
+	assert.Equal(t, []string{"pro"}, account_pool_setting.GetSettingSnapshot().ProviderGroups[account_pool_setting.ProviderCodex])
+	assert.Equal(t, []string{"pro"}, request_plugin_setting.GetInstances()[0].Groups)
+	assert.Equal(t, []string{"pro"}, prompt_audit_setting.GetSetting().Groups)
+	assert.Equal(t, []string{"pro"}, model_lab_setting.GetSettingSnapshot().BoardAllowedGroups)
+	assert.Equal(t, "pro", model_lab_setting.GetSettingSnapshot().JudgeGroup)
+	assert.Equal(t, "pro", model_lab_setting.GetSettingSnapshot().InspectionTargets[0].Group)
+
+	require.NoError(t, DeleteGroup("pro"))
+	assert.Empty(t, operation_setting.GetClientPolicySettingSnapshot().GroupPolicies)
+	assert.Empty(t, group_rate_limit_setting.GetSettingSnapshot().Policies)
+	assert.Empty(t, account_pool_setting.GetSettingSnapshot().ProviderGroups[account_pool_setting.ProviderCodex])
+	assert.Empty(t, request_plugin_setting.GetInstances()[0].Groups)
+	assert.Empty(t, prompt_audit_setting.GetSetting().Groups)
+	assert.Empty(t, model_lab_setting.GetSettingSnapshot().BoardAllowedGroups)
+	assert.Empty(t, model_lab_setting.GetSettingSnapshot().InspectionTargets)
+	assert.Empty(t, model_lab_setting.GetSettingSnapshot().JudgeGroup)
 }
 
 func seedGroupRegistryTestGroups(t *testing.T) {
@@ -1100,10 +1244,7 @@ func TestDeleteGroupBlocksSubscriptionsAndCleansAssignments(t *testing.T) {
 	updatedModelLab := model_lab_setting.GetSettingSnapshot()
 	assert.Empty(t, updatedModelLab.BoardAllowedGroups)
 	assert.Empty(t, updatedModelLab.SelfTestAllowedGroups)
-	require.Len(t, updatedModelLab.InspectionTargets, 1)
-	assert.False(t, updatedModelLab.InspectionTargets[0].Enabled)
-	assert.Equal(t, "team", updatedModelLab.InspectionTargets[0].Group)
-	assert.Equal(t, []string{"team"}, updatedModelLab.InspectionTargets[0].VisibleGroups)
+	assert.Empty(t, updatedModelLab.InspectionTargets)
 	assert.Empty(t, updatedModelLab.JudgeGroup)
 }
 
