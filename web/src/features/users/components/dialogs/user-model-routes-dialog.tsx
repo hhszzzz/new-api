@@ -21,11 +21,9 @@ import {
   Code,
   GitBranch,
   Loader2,
-  Pencil,
   Plus,
   Table,
   TriangleAlert,
-  Trash2,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -33,7 +31,6 @@ import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Dialog } from '@/components/dialog'
-import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { JsonCodeEditor } from '@/components/json-code-editor'
 import { MultiSelect } from '@/components/multi-select'
@@ -56,6 +53,7 @@ import {
   updateUserModelRoute,
 } from '../../api'
 import type { UserModelRoute } from '../../types'
+import { UserModelRouteList } from './user-model-route-list'
 
 type UserModelRoutesDialogProps = {
   open: boolean
@@ -607,118 +605,6 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
     }
   }
 
-  const renderRouteList = () => {
-    if (routesQuery.isLoading) {
-      return (
-        <div className='text-muted-foreground flex items-center justify-center py-8 text-sm'>
-          <Loader2 className='mr-2 size-4 animate-spin' />
-          {t('Loading...')}
-        </div>
-      )
-    }
-    if (routesFailed) {
-      return (
-        <ErrorState
-          title={t('Failed to load')}
-          onRetry={() => routesQuery.refetch()}
-          className='min-h-32 py-6'
-        />
-      )
-    }
-    if (routes.length === 0) {
-      return (
-        <EmptyState
-          icon={GitBranch}
-          title={t('No model routes')}
-          className='min-h-32 py-6'
-          bordered
-        />
-      )
-    }
-    return (
-      <div className='space-y-2'>
-        {routes.map((route) => (
-          <div
-            key={route.id}
-            className='flex flex-col gap-3 rounded-md border p-3 sm:flex-row sm:items-center sm:justify-between'
-          >
-            <div className='min-w-0 space-y-1'>
-              <div className='flex min-w-0 items-center gap-2 text-sm font-medium'>
-                <span className='truncate'>{route.source_model}</span>
-                <span className='text-muted-foreground'>-&gt;</span>
-                <span className='truncate'>{route.target_model}</span>
-              </div>
-              <div className='text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs'>
-                <span>
-                  {t('Execution groups')}:{' '}
-                  {executionGroupsFromRoute(route).join(', ')}
-                </span>
-                <span>
-                  {t('Channel pool name')}: {route.pool_name}
-                </span>
-                <span>
-                  {route.all_groups
-                    ? t('All user groups')
-                    : t('{{count}} groups', {
-                        count: route.groups?.length || 0,
-                      })}
-                </span>
-                <span>
-                  {t('{{count}} channels', {
-                    count: route.channel_ids?.length || 0,
-                  })}
-                  {(route.aggregate_ids?.length || 0) > 0
-                    ? ` · ${t('{{count}} aggregates', {
-                        count: route.aggregate_ids?.length || 0,
-                      })}`
-                    : ''}
-                </span>
-              </div>
-            </div>
-            <div className='flex items-center gap-2 self-end sm:self-auto'>
-              <div className='flex items-center gap-2'>
-                <Label
-                  htmlFor={`route-enabled-${route.id}`}
-                  className='text-muted-foreground text-xs'
-                >
-                  {route.enabled ? t('Enabled') : t('Disabled')}
-                </Label>
-                <Switch
-                  id={`route-enabled-${route.id}`}
-                  checked={route.enabled}
-                  disabled={togglingRouteId === route.id}
-                  onCheckedChange={(enabled) =>
-                    void handleRouteEnabledChange(route, enabled)
-                  }
-                  aria-label={`${t('Enabled')}: ${route.source_model} -> ${route.target_model}`}
-                />
-              </div>
-              <Button
-                variant='ghost'
-                size='icon-sm'
-                onClick={() => {
-                  setEditingId(route.id)
-                  setDraft(draftFromRoute(route))
-                }}
-                aria-label={t('Edit')}
-              >
-                <Pencil />
-              </Button>
-              <Button
-                variant='ghost'
-                size='icon-sm'
-                onClick={() => setDeleteTarget(route)}
-                aria-label={t('Delete')}
-              >
-                <Trash2 className='text-destructive' />
-              </Button>
-            </div>
-          </div>
-        ))}
-      </div>
-    )
-  }
-
   return (
     <>
       <Dialog
@@ -1066,7 +952,21 @@ export function UserModelRoutesDialog(props: UserModelRoutesDialogProps) {
                     {routes.length}
                   </span>
                 </div>
-                {renderRouteList()}
+          <UserModelRouteList
+            routes={routes}
+            loading={routesQuery.isLoading}
+            failed={routesFailed}
+            togglingRouteId={togglingRouteId}
+            onRetry={() => void routesQuery.refetch()}
+            onToggle={(route, enabled) => {
+              void handleRouteEnabledChange(route, enabled)
+            }}
+            onEdit={(route) => {
+              setEditingId(route.id)
+              setDraft(draftFromRoute(route))
+            }}
+            onDelete={setDeleteTarget}
+          />
               </section>
 
               <Button

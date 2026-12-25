@@ -20,7 +20,6 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, Pencil, RefreshCw } from 'lucide-react'
 import {
-  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -37,7 +36,6 @@ import { MultiSelect } from '@/components/multi-select'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import {
   Field,
   FieldContent,
@@ -66,6 +64,12 @@ import { useLatestAsyncTask } from '@/hooks/use-latest-async-task'
 import { CLIENT_POLICY_MODE_LABEL_KEYS } from '@/lib/client-policy'
 
 import {
+  BatchField,
+  BatchRateLimitField,
+  ListModeControl,
+} from './channel-batch-edit-field-controls'
+
+import {
   batchUpdateChannels,
   getAllModels,
   getGroups,
@@ -82,8 +86,6 @@ import {
 } from '../../lib'
 import type {
   ChannelBatchFilter,
-  ChannelBatchListMode,
-  ChannelBatchRateLimitMode,
   ChannelBatchTarget,
 } from '../../types'
 import { WeeklyScheduleEditor } from '../channel-schedule-editor'
@@ -94,116 +96,6 @@ type ChannelBatchEditDialogProps = {
   selectedIds: number[]
   filter: ChannelBatchFilter
   onSuccess: () => void
-}
-
-type BatchFieldProps = {
-  id: string
-  label: string
-  checked: boolean
-  onCheckedChange: (checked: boolean) => void
-  children: ReactNode
-}
-
-function BatchField(props: BatchFieldProps) {
-  return (
-    <Field orientation='horizontal' className='items-start py-3'>
-      <Checkbox
-        id={props.id}
-        checked={props.checked}
-        onCheckedChange={props.onCheckedChange}
-        className='mt-0.5'
-      />
-      <FieldContent className='min-w-0 gap-2'>
-        <FieldLabel htmlFor={props.id}>{props.label}</FieldLabel>
-        {props.checked && props.children}
-      </FieldContent>
-    </Field>
-  )
-}
-
-type ListModeControlProps = {
-  value: ChannelBatchListMode
-  onChange: (value: ChannelBatchListMode) => void
-}
-
-function ListModeControl(props: ListModeControlProps) {
-  const { t } = useTranslation()
-  const options: Array<{ value: ChannelBatchListMode; label: string }> = [
-    { value: 'replace', label: t('Replace') },
-    { value: 'add', label: t('Add') },
-    { value: 'remove', label: t('Remove') },
-  ]
-
-  return (
-    <ToggleGroup
-      value={[props.value]}
-      onValueChange={(values) => {
-        const next = values.find((value) => value !== props.value)
-        if (next === 'replace' || next === 'add' || next === 'remove') {
-          props.onChange(next)
-        }
-      }}
-      variant='outline'
-      size='sm'
-      spacing={1}
-      aria-label={t('List update mode')}
-    >
-      {options.map((option) => (
-        <ToggleGroupItem key={option.value} value={option.value}>
-          {option.label}
-        </ToggleGroupItem>
-      ))}
-    </ToggleGroup>
-  )
-}
-
-type BatchRateLimitFieldProps = {
-  id: string
-  label: string
-  mode: ChannelBatchRateLimitMode
-  value: string
-  onModeChange: (mode: ChannelBatchRateLimitMode) => void
-  onValueChange: (value: string) => void
-}
-
-function BatchRateLimitField(props: BatchRateLimitFieldProps) {
-  const { t } = useTranslation()
-
-  return (
-    <Field className='py-3'>
-      <FieldLabel htmlFor={`${props.id}-mode`}>{props.label}</FieldLabel>
-      <div className='grid gap-2 sm:grid-cols-2'>
-        <Select
-          value={props.mode}
-          onValueChange={(value) =>
-            props.onModeChange(value as ChannelBatchRateLimitMode)
-          }
-        >
-          <SelectTrigger id={`${props.id}-mode`} className='w-full'>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value='keep'>{t('Keep unchanged')}</SelectItem>
-            <SelectItem value='clear'>{t('Clear limit')}</SelectItem>
-            <SelectItem value='custom'>{t('Custom limit')}</SelectItem>
-          </SelectContent>
-        </Select>
-        {props.mode === 'custom' && (
-          <Input
-            id={`${props.id}-value`}
-            type='number'
-            min={1}
-            max={2_147_483_647}
-            step={1}
-            value={props.value}
-            onChange={(event) => props.onValueChange(event.target.value)}
-            placeholder={t('Limit value')}
-            aria-label={`${props.label} ${t('Limit value')}`}
-          />
-        )}
-      </div>
-    </Field>
-  )
 }
 
 function getApiErrorMessage(error: unknown): string | undefined {

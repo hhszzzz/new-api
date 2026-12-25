@@ -2857,7 +2857,7 @@ test('on wide screens redirecting a fetched model opens the floating panel besid
   })
   // The window floats; the sheet keeps its full width.
   expect(document.querySelector('[data-slot="sheet-content"]')).toHaveClass(
-    'sm:max-w-7xl'
+    'sm:max-w-[min(96vw,1800px)]'
   )
   expect(
     screen.getByRole('tab', { name: /Connection & Models/ })

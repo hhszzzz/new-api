@@ -19,7 +19,6 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Database,
-  Edit,
   Loader2,
   Play,
   Plus,
@@ -32,7 +31,6 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -56,14 +54,6 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import {
   createModelLabAdminCase,
@@ -77,12 +67,8 @@ import {
 } from '@/features/model-lab/api'
 import { AdminSelfTestPanel } from '@/features/model-lab/components/admin-self-test-panel'
 import { CaseEditorDialog } from '@/features/model-lab/components/case-editor-dialog'
-import {
-  modelLabCaseTitle,
-  modelLabCategoryLabel,
-  modelLabEvaluatorLabel,
-  modelLabRunStatusLabel,
-} from '@/features/model-lab/lib/display'
+import { ModelLabAdminCasesCard } from './model-lab-admin-cases-card'
+import { modelLabRunStatusLabel } from '@/features/model-lab/lib/display'
 import type {
   AdminCasePayload,
   InspectionTarget,
@@ -1309,140 +1295,21 @@ export function ModelLabSettingsSection() {
           </CardContent>
         </Card>
 
-        {/* Degradation Cases CRUD */}
-        <Card>
-          <CardHeader>
-            <div className='flex items-center justify-between gap-2'>
-              <div>
-                <CardTitle className='text-base'>
-                  {t('Degradation Benchmark Cases')}
-                </CardTitle>
-                <CardDescription>
-                  {t(
-                    'Built-in and custom questions used for degradation testing. Built-in cases can be customized or disabled.'
-                  )}
-                </CardDescription>
-              </div>
-              <Button
-                type='button'
-                size='sm'
-                onClick={() => {
-                  setEditingCase(null)
-                  setCaseDialogOpen(true)
-                }}
-              >
-                <Plus className='mr-1.5 size-4' />
-                {t('New Case')}
-              </Button>
-            </div>
-          </CardHeader>
-          <CardContent className='overflow-x-auto'>
-            {casesQuery.isError && (
-              <ErrorState
-                title={t('Failed to load degradation cases')}
-                onRetry={() => void casesQuery.refetch()}
-                className='min-h-0 py-6'
-              />
-            )}
-            {!casesQuery.isError && casesQuery.isLoading && (
-              <div className='space-y-2 py-2' aria-hidden='true'>
-                {Array.from({ length: 4 }, (_, index) => (
-                  <Skeleton key={index} className='h-10 w-full' />
-                ))}
-              </div>
-            )}
-            {!casesQuery.isError &&
-              !casesQuery.isLoading &&
-              cases.length === 0 && (
-                <EmptyState
-                  title={t('No degradation cases found')}
-                  className='min-h-0 py-6'
-                />
-              )}
-            {!casesQuery.isError &&
-              !casesQuery.isLoading &&
-              cases.length > 0 && (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>{t('Title')}</TableHead>
-                      <TableHead>{t('Category')}</TableHead>
-                      <TableHead>{t('Evaluator')}</TableHead>
-                      <TableHead>{t('Scope')}</TableHead>
-                      <TableHead>{t('Status')}</TableHead>
-                      <TableHead className='text-right'>
-                        {t('Actions')}
-                      </TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {cases.map((item) => (
-                      <TableRow key={item.id}>
-                        <TableCell>
-                          <div className='font-medium'>
-                            {modelLabCaseTitle(item.title, t)}
-                          </div>
-                          <div className='text-muted-foreground font-mono text-xs'>
-                            {item.case_key}
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant='outline'>
-                            {modelLabCategoryLabel(item.category, t)}
-                          </Badge>
-                        </TableCell>
-                        <TableCell className='font-mono text-xs'>
-                          {modelLabEvaluatorLabel(item.evaluator_type, t)}
-                        </TableCell>
-                        <TableCell>
-                          <div className='flex flex-wrap gap-1'>
-                            {item.include_in_board ? (
-                              <Badge variant='secondary'>{t('Board')}</Badge>
-                            ) : null}
-                            {item.allow_self_test ? (
-                              <Badge variant='secondary'>
-                                {t('Self-Test')}
-                              </Badge>
-                            ) : null}
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant={item.enabled ? 'default' : 'outline'}>
-                            {item.enabled ? t('Enabled') : t('Disabled')}
-                          </Badge>
-                        </TableCell>
-                        <TableCell className='text-right'>
-                          <div className='flex justify-end gap-1'>
-                            <Button
-                              size='icon'
-                              variant='ghost'
-                              aria-label={t('Edit')}
-                              onClick={() => {
-                                setEditingCase(item)
-                                setCaseDialogOpen(true)
-                              }}
-                            >
-                              <Edit className='size-4' />
-                            </Button>
-                            {item.source !== 'builtin' ? (
-                              <Button
-                                size='icon'
-                                variant='ghost'
-                                aria-label={t('Delete')}
-                                onClick={() => setDeletingCase(item)}
-                              >
-                                <Trash2 className='text-destructive size-4' />
-                              </Button>
-                            ) : null}
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
-          </CardContent>
-        </Card>
+        <ModelLabAdminCasesCard
+          cases={cases}
+          loading={casesQuery.isLoading}
+          failed={casesQuery.isError}
+          onRetry={() => void casesQuery.refetch()}
+          onCreate={() => {
+            setEditingCase(null)
+            setCaseDialogOpen(true)
+          }}
+          onEdit={(item) => {
+            setEditingCase(item)
+            setCaseDialogOpen(true)
+          }}
+          onDelete={setDeletingCase}
+        />
 
         <AdminSelfTestPanel settings={settingsQuery.data?.settings ?? null} />
       </div>

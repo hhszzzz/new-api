@@ -81,6 +81,10 @@ import {
 } from '../lib/admission'
 import type { Channel } from '../types'
 import { ChannelAdmissionLiveRefreshSelect } from './channel-admission-live-refresh'
+import {
+  ChannelAdmissionRpmUserCard,
+  type AdmissionRpmUserRow,
+} from './channel-admission-rpm-user-card'
 import { ChannelAdmissionSettingsPanel } from './channel-admission-settings-panel'
 import { ChannelAdmissionTrendChart } from './channel-admission-trend-chart'
 
@@ -577,70 +581,8 @@ export function ChannelAdmissionMonitor(props: {
   } else if (statsQuery.isLoading) {
     content = <LoadingState />
   } else {
-    const renderRpmUserCard = (row: {
-      user_id: number
-      username?: string
-      count: number
-    }) => {
-      const userLimit = userRpmLimits.get(row.user_id) ?? 0
-      const name = row.username || `${t('User')} #${row.user_id}`
-      const atLimit = userLimit > 0 && row.count >= userLimit
-      let ratio = 0
-      let barClass = 'bg-success'
-      let sharePercent: number | null = null
-      if (userLimit > 0) {
-        ratio = Math.min(100, Math.round((row.count / userLimit) * 100))
-        if (atLimit) {
-          barClass = 'bg-destructive'
-        } else if (ratio >= 80) {
-          barClass = 'bg-warning'
-        }
-      } else if (rpmLimit > 0) {
-        ratio = Math.min(100, Math.round((row.count / rpmLimit) * 100))
-        sharePercent = ratio
-        barClass = 'bg-primary/80'
-      }
-      return (
-        <div
-          key={row.user_id}
-          className='bg-background/85 shrink-0 rounded-lg px-2.5 py-1.5 shadow-2xs'
-        >
-          <div className='flex items-center gap-2'>
-            <span className='min-w-0 flex-1 truncate text-xs font-medium'>
-              {name}
-            </span>
-            <span
-              className={cn(
-                'shrink-0 font-mono text-[11px] tabular-nums',
-                atLimit ? 'text-destructive font-semibold' : 'text-foreground'
-              )}
-            >
-              {formatCount(row.count)}
-              {userLimit > 0 && (
-                <span className='text-muted-foreground'>
-                  {' / '}
-                  {formatCount(userLimit)}
-                </span>
-              )}
-              {sharePercent !== null && (
-                <span className='text-muted-foreground ml-1 text-[10px]'>
-                  {sharePercent}%
-                </span>
-              )}
-            </span>
-          </div>
-          {(userLimit > 0 || rpmLimit > 0) && (
-            <Progress
-              value={ratio}
-              aria-label={name}
-              className='mt-1.5 w-full'
-              trackClassName='h-1 bg-foreground/10'
-              indicatorClassName={barClass}
-            />
-          )}
-        </div>
-      )
-    }
+    const formatRpmUserCount = (value: number | undefined) =>
+      formatCount(value)
 
     content = (
       <>
@@ -966,7 +908,15 @@ export function ChannelAdmissionMonitor(props: {
                       </header>
                       <div className='hover-scrollbar mt-2 flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5'>
                         {rpmRows.length > 0 ? (
-                          rpmRows.map(renderRpmUserCard)
+                          rpmRows.map((row: AdmissionRpmUserRow) => (
+                            <ChannelAdmissionRpmUserCard
+                              key={row.user_id}
+                              row={row}
+                              userLimit={userRpmLimits.get(row.user_id) ?? 0}
+                              rpmLimit={rpmLimit}
+                              formatCount={formatRpmUserCount}
+                            />
+                          ))
                         ) : (
                           <div className='text-muted-foreground m-auto text-xs'>
                             {t('No RPM usage this minute')}
@@ -1064,7 +1014,15 @@ export function ChannelAdmissionMonitor(props: {
                             : 'sm:grid-cols-2 lg:grid-cols-3'
                         )}
                       >
-                        {rpmRows.map(renderRpmUserCard)}
+                        {rpmRows.map((row: AdmissionRpmUserRow) => (
+                          <ChannelAdmissionRpmUserCard
+                            key={row.user_id}
+                            row={row}
+                            userLimit={userRpmLimits.get(row.user_id) ?? 0}
+                            rpmLimit={rpmLimit}
+                            formatCount={formatRpmUserCount}
+                          />
+                        ))}
                       </div>
                     ) : (
                       <div className='text-muted-foreground m-auto text-xs'>
