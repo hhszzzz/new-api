@@ -20,6 +20,8 @@ import (
 	"github.com/samber/hot"
 )
 
+const messageCacheNamespace cachex.Namespace = "protocol_bridge:messages:v1"
+
 type MessageSession struct {
 	Version            int                       `json:"version"`
 	UserID             int                       `json:"user_id"`

@@ -337,6 +337,29 @@ func TestRankingCacheDropsExpiredEntriesAndEnforcesCapacity(t *testing.T) {
 	assert.Equal(t, rankingCacheMaxEntries, cacheSize)
 }
 
+func TestLoadRankingsSnapshotEvictsOldestEntryAtCapacity(t *testing.T) {
+	InvalidateRankingsCache()
+	t.Cleanup(InvalidateRankingsCache)
+
+	for index := range rankingCacheMaxEntries + 1 {
+		cacheKey := fmt.Sprintf("cache-%03d", index)
+		_, err := loadRankingsSnapshot(cacheKey, func() (*RankingsResponse, error) {
+			return &RankingsResponse{TotalTokens: int64(index)}, nil
+		})
+		require.NoError(t, err)
+	}
+
+	rankingCacheMu.Lock()
+	_, oldestExists := rankingCache["cache-000"]
+	_, newestExists := rankingCache[fmt.Sprintf("cache-%03d", rankingCacheMaxEntries)]
+	cacheSize := len(rankingCache)
+	rankingCacheMu.Unlock()
+
+	assert.Equal(t, rankingCacheMaxEntries, cacheSize)
+	assert.False(t, oldestExists)
+	assert.True(t, newestExists)
+}
+
 func TestRankingBucketLabelUsesUTCToAvoidTimezoneInconsistency(t *testing.T) {
 	// 2026-08-16 12:00:00 UTC
 	bucket := int64(1786881600)

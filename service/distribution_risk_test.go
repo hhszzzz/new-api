@@ -1,6 +1,7 @@
 package service
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"net/http/httptest"
@@ -26,6 +27,52 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
 )
+
+func TestDistributionRiskHoldCachePrunesExpiredEntriesAndEnforcesCapacity(t *testing.T) {
+	resetDistributionRiskHoldCache()
+	t.Cleanup(resetDistributionRiskHoldCache)
+
+	now := time.Now()
+	storeDistributionRiskHoldCache(1, distributionRiskHoldCacheEntry{held: true, expiresAt: now.Add(-time.Second)})
+	pruneDistributionRiskHoldCache(now)
+	_, expiredExists := cachedDistributionRiskHoldValueAt(1, now)
+	assert.False(t, expiredExists)
+
+	for tokenID := 1; tokenID <= distributionRiskHoldCacheMaxEntries; tokenID++ {
+		expiresAt := now.Add(2 * time.Hour)
+		if tokenID == 1 {
+			expiresAt = now.Add(time.Hour)
+		}
+		storeDistributionRiskHoldCache(tokenID, distributionRiskHoldCacheEntry{held: tokenID%2 == 0, expiresAt: expiresAt})
+	}
+	storeDistributionRiskHoldCache(distributionRiskHoldCacheMaxEntries+1, distributionRiskHoldCacheEntry{
+		held:      true,
+		expiresAt: now.Add(2 * time.Hour),
+	})
+
+	distributionRiskHoldCacheMu.Lock()
+	cacheSize := distributionRiskHoldCacheSize
+	distributionRiskHoldCacheMu.Unlock()
+
+	_, oldestExists := cachedDistributionRiskHoldValueAt(1, now)
+	_, newestExists := cachedDistributionRiskHoldValueAt(distributionRiskHoldCacheMaxEntries+1, now)
+	assert.Equal(t, distributionRiskHoldCacheMaxEntries, cacheSize)
+	assert.False(t, oldestExists)
+	assert.True(t, newestExists)
+}
+
+func resetDistributionRiskHoldCache() {
+	distributionRiskHoldCacheMu.Lock()
+	defer distributionRiskHoldCacheMu.Unlock()
+	distributionRiskHoldCache.Range(func(key, _ any) bool {
+		distributionRiskHoldCache.LoadAndDelete(key)
+		return true
+	})
+	distributionRiskHoldCacheSize = 0
+	distributionRiskHoldCacheOrder.Init()
+	distributionRiskHoldCacheOrderIndex = make(map[int]*list.Element)
+	distributionRiskHoldCacheLastPrune.Store(0)
+}
 
 func TestAssessDistributionRiskCategory(t *testing.T) {
 	tests := []struct {
@@ -89,11 +136,11 @@ func TestDistributionRiskCachesNegativeHoldChecks(t *testing.T) {
 	tokenID := 980_001
 	model.DB = nil
 	common.RedisEnabled = false
-	distributionRiskHoldCache.Store(tokenID, distributionRiskHoldCacheEntry{
+	storeDistributionRiskHoldCache(tokenID, distributionRiskHoldCacheEntry{
 		held: false, expiresAt: time.Now().Add(distributionRiskDBCacheTTL),
 	})
 	t.Cleanup(func() {
-		distributionRiskHoldCache.Delete(tokenID)
+		deleteDistributionRiskHoldCache(tokenID)
 		model.DB = previousDB
 		common.RedisEnabled = previousRedisEnabled
 	})
@@ -387,7 +434,7 @@ func TestCheckDistributionRiskEnforcesAndKeepsPersistedHoldWithoutRedis(t *testi
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	common.RDB = client
 	common.RedisEnabled = true
-	distributionRiskHoldCache.Delete(41)
+	deleteDistributionRiskHoldCache(41)
 	distributionRiskLastPrune.Store(0)
 
 	_, err = config.GlobalConfig.Update("distribution_risk_setting", map[string]string{
@@ -416,7 +463,7 @@ func TestCheckDistributionRiskEnforcesAndKeepsPersistedHoldWithoutRedis(t *testi
 		common.RDB = previousRedis
 		common.RedisEnabled = previousRedisEnabled
 		common.SetMainDatabaseType(previousDatabaseType)
-		distributionRiskHoldCache.Delete(41)
+		deleteDistributionRiskHoldCache(41)
 		distributionRiskLastPrune.Store(previousLastPrune)
 	})
 
@@ -468,7 +515,7 @@ func TestCheckDistributionRiskEnforcesAndKeepsPersistedHoldWithoutRedis(t *testi
 	require.NoError(t, err)
 	assert.True(t, held)
 
-	distributionRiskHoldCache.Store(41, distributionRiskHoldCacheEntry{
+	storeDistributionRiskHoldCache(41, distributionRiskHoldCacheEntry{
 		held: false, expiresAt: time.Now().Add(time.Hour),
 	})
 	server.Close()
@@ -495,7 +542,7 @@ func TestRefreshDistributionRiskHoldCacheRetainsOtherPendingIncident(t *testing.
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	common.RDB = client
 	common.RedisEnabled = true
-	distributionRiskHoldCache.Store(41, distributionRiskHoldCacheEntry{held: false, expiresAt: time.Now().Add(time.Minute)})
+	storeDistributionRiskHoldCache(41, distributionRiskHoldCacheEntry{held: false, expiresAt: time.Now().Add(time.Minute)})
 	require.NoError(t, client.SAdd(context.Background(), distributionRiskHoldEventsKey(41), "legacy-pending-hold").Err())
 	t.Cleanup(func() {
 		assert.NoError(t, client.Close())
@@ -505,7 +552,7 @@ func TestRefreshDistributionRiskHoldCacheRetainsOtherPendingIncident(t *testing.
 		common.RDB = previousRedis
 		common.RedisEnabled = previousRedisEnabled
 		common.SetMainDatabaseType(previousDatabaseType)
-		distributionRiskHoldCache.Delete(41)
+		deleteDistributionRiskHoldCache(41)
 	})
 
 	first := &model.DistributionRiskEvent{UserID: 7, ScopeKind: "token", ScopeID: 41}
@@ -611,7 +658,7 @@ func TestCheckDistributionRiskReappliesThrottleForDuplicateEvent(t *testing.T) {
 		common.RDB = previousRedis
 		common.RedisEnabled = previousRedisEnabled
 		common.SetMainDatabaseType(previousDatabaseType)
-		distributionRiskHoldCache.Delete(41)
+		deleteDistributionRiskHoldCache(41)
 		distributionRiskLastPrune.Store(previousLastPrune)
 	})
 
