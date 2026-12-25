@@ -18,8 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
-import { DegradationTestPage } from '@/features/model-lab/degradation'
 import { canAccessResourceModule } from '@/lib/sidebar-resources-registry'
+import { ensureModelLabAccess } from '@/routes/_authenticated/model-lab'
 import { useAuthStore } from '@/stores/auth-store'
 
 export function ensureDegradationTestAccess() {
@@ -30,6 +30,13 @@ export function ensureDegradationTestAccess() {
 }
 
 export const Route = createFileRoute('/_authenticated/degradation-test/')({
-  beforeLoad: ensureDegradationTestAccess,
-  component: DegradationTestPage,
+  beforeLoad: () => {
+    ensureDegradationTestAccess()
+    ensureModelLabAccess()
+    throw redirect({
+      to: '/model-lab',
+      search: { tab: 'degradation' },
+      replace: true,
+    })
+  },
 })

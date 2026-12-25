@@ -108,13 +108,12 @@ describe('streamModelLabSelfTest', () => {
 })
 
 describe('Unified Sidebar Resources Registry', () => {
-  test('registers accountPool, degradationTest, and fingerprintTest in schema & URL map', () => {
+  test('registers accountPool and one Model Lab entry in schema & URL map', () => {
     const ids = RESOURCE_MODULES.map((m) => m.id)
-    expect(ids).toEqual(['accountPool', 'degradationTest', 'fingerprintTest'])
+    expect(ids).toEqual(['accountPool', 'modelLab'])
 
     expect(SIDEBAR_MODULES_DEFAULT.resources.accountPool).toBe(true)
-    expect(SIDEBAR_MODULES_DEFAULT.resources.degradationTest).toBe(true)
-    expect(SIDEBAR_MODULES_DEFAULT.resources.fingerprintTest).toBe(true)
+    expect(SIDEBAR_MODULES_DEFAULT.resources.modelLab).toBe(true)
 
     expect(SIDEBAR_URL_TO_CONFIG_MAP['/account-pool']).toEqual({
       section: 'resources',
@@ -122,11 +121,15 @@ describe('Unified Sidebar Resources Registry', () => {
     })
     expect(SIDEBAR_URL_TO_CONFIG_MAP['/degradation-test']).toEqual({
       section: 'resources',
-      module: 'degradationTest',
+      module: 'modelLab',
     })
     expect(SIDEBAR_URL_TO_CONFIG_MAP['/fingerprint-test']).toEqual({
       section: 'resources',
-      module: 'fingerprintTest',
+      module: 'modelLab',
+    })
+    expect(SIDEBAR_URL_TO_CONFIG_MAP['/model-lab']).toEqual({
+      section: 'resources',
+      module: 'modelLab',
     })
   })
 
@@ -149,6 +152,23 @@ describe('Unified Sidebar Resources Registry', () => {
       JSON.stringify({ console: { enabled: true, accountPool: false } })
     )
     expect(migratedUser?.resources.accountPool).toBe(false)
+  })
+
+  test('merges legacy Model Lab sidebar toggles into one resource entry', () => {
+    const migrated = parseSidebarModulesAdmin(
+      JSON.stringify({
+        resources: { enabled: true, degradationTest: false },
+      })
+    )
+    expect(migrated.resources.modelLab).toBe(false)
+    expect(migrated.resources.degradationTest).toBeUndefined()
+
+    const enabled = parseSidebarModulesUser(
+      JSON.stringify({
+        resources: { enabled: true, fingerprintTest: true },
+      })
+    )
+    expect(enabled?.resources.modelLab).toBe(true)
   })
 
   test('canAccessResourceModule supports new resources permissions and legacy account_pool fallback', () => {
@@ -177,6 +197,19 @@ describe('Unified Sidebar Resources Registry', () => {
     )
     expect(
       getResourceCapability(newUser, 'degradation_test', 'self_test')
+    ).toBe(false)
+
+    const legacyModelLabUser = {
+      id: 3,
+      username: 'legacy-model-lab',
+      role: 1,
+      permissions: { degradation_test: true, fingerprint_test: false },
+    } as unknown as AuthUser
+    expect(
+      canAccessResourceModule(legacyModelLabUser, 'degradation_test')
+    ).toBe(true)
+    expect(
+      canAccessResourceModule(legacyModelLabUser, 'fingerprint_test')
     ).toBe(false)
 
     const legacyUser = {

@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Brain, FingerprintPattern, Timeline } from 'lucide-react'
+import { Brain, Timeline } from 'lucide-react'
 import type { ElementType } from 'react'
 
 import type { AuthUser } from '@/stores/auth-store'
@@ -26,10 +26,16 @@ export type ResourceModuleDefinition = {
   id: string
   /** Key evaluated in user.permissions.resources[permissionKey] */
   permissionKey: string
+  /** Additional capability keys accepted for grouped resources. */
+  permissionKeys?: readonly string[]
   /** Legacy top-level boolean key on user.permissions, if any */
   legacyPermissionKey?: 'account_pool'
+  /** Legacy top-level boolean keys accepted for grouped resources. */
+  legacyPermissionKeys?: readonly string[]
   /** Legacy section/module location in historical SidebarModulesAdmin JSON */
   legacyConfigAlias?: { section: string; module: string }
+  /** Legacy section/module locations in historical SidebarModules JSON */
+  legacyConfigAliases?: readonly { section: string; module: string }[]
   url: string
   activeUrls?: string[]
   icon: ElementType
@@ -57,23 +63,19 @@ export const RESOURCE_MODULES: readonly ResourceModuleDefinition[] = [
     userConfigurable: false,
   },
   {
-    id: 'degradationTest',
+    id: 'modelLab',
     permissionKey: 'degradation_test',
-    url: '/degradation-test',
+    permissionKeys: ['degradation_test', 'fingerprint_test'],
+    legacyPermissionKeys: ['degradation_test', 'fingerprint_test'],
+    legacyConfigAliases: [
+      { section: 'resources', module: 'degradationTest' },
+      { section: 'resources', module: 'fingerprintTest' },
+    ],
+    url: '/model-lab',
+    activeUrls: ['/model-lab', '/degradation-test', '/fingerprint-test'],
     icon: Brain,
-    titleKey: 'Degradation Test',
-    descriptionKey:
-      'Inspect and self-test model degradation with Pelican SVG, candy, and logic benchmarks.',
-    userConfigurable: true,
-  },
-  {
-    id: 'fingerprintTest',
-    permissionKey: 'fingerprint_test',
-    url: '/fingerprint-test',
-    icon: FingerprintPattern,
-    titleKey: 'Fingerprint Detection',
-    descriptionKey:
-      'Identify the underlying language model using numeric fingerprint distributions and optional tokenizer probes.',
+    titleKey: 'Model Lab',
+    descriptionKey: 'Account pool, model diagnostics, and extension tools.',
     userConfigurable: true,
   },
 ] as const
@@ -82,17 +84,26 @@ export function canAccessResourceModule(
   user: AuthUser | null | undefined,
   permissionKey: string
 ): boolean {
-  const resourceEntry = user?.permissions?.resources?.[permissionKey]
-  if (resourceEntry !== undefined) {
-    return resourceEntry.enabled === true
+  const requestedResourceEntry = user?.permissions?.resources?.[permissionKey]
+  if (requestedResourceEntry !== undefined) {
+    return requestedResourceEntry.enabled === true
   }
-  const mod = RESOURCE_MODULES.find(
-    (entry) => entry.permissionKey === permissionKey
-  )
-  if (mod?.legacyPermissionKey) {
-    return user?.permissions?.[mod.legacyPermissionKey] === true
+  const requestedLegacyPermission = (
+    user?.permissions as Record<string, unknown> | undefined
+  )?.[permissionKey]
+  if (typeof requestedLegacyPermission === 'boolean') {
+    return requestedLegacyPermission
   }
   return false
+}
+
+export function canAccessAnyResourceModule(
+  user: AuthUser | null | undefined,
+  permissionKeys: readonly string[]
+): boolean {
+  return permissionKeys.some((permissionKey) =>
+    canAccessResourceModule(user, permissionKey)
+  )
 }
 
 export function getResourceCapability(

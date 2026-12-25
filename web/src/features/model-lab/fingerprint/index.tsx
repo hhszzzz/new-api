@@ -47,6 +47,7 @@ import {
 } from '../components/board-overview-banner'
 import { CandidateBars } from '../components/candidate-bars'
 import { ModelIdentityCell } from '../components/model-identity-cell'
+import { ModelLabNavigation } from '../components/model-lab-navigation'
 import { FingerprintVerdictBadge } from '../components/result-status-badge'
 import {
   buildFingerprintTargetRows,
@@ -56,7 +57,7 @@ import {
   type FingerprintSlotStatus,
   type FingerprintTargetRow,
 } from '../lib/timeline'
-import type { BoardResultDTO, FingerprintDetails } from '../types'
+import type { BoardResultDTO, FingerprintDetails, ModelLabTab } from '../types'
 import { FingerprintRowDetail } from './fingerprint-row-detail'
 
 function asFingerprintDetails(
@@ -94,7 +95,10 @@ function fingerprintVerdictLabelKey(verdict?: string): string {
   return 'Inconclusive'
 }
 
-export function FingerprintTestPage() {
+export function FingerprintTestPage(props?: {
+  activeTab?: ModelLabTab
+  onTabChange?: (tab: ModelLabTab) => void
+}) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
@@ -266,6 +270,14 @@ export function FingerprintTestPage() {
       </SectionPageLayout.Actions>
 
       <SectionPageLayout.Content>
+        {props?.activeTab && props.onTabChange ? (
+          <div className='mb-4'>
+            <ModelLabNavigation
+              activeTab={props.activeTab}
+              onTabChange={props.onTabChange}
+            />
+          </div>
+        ) : null}
         {boardQuery.isLoading ? <LoadingState /> : null}
         {boardQuery.isError ? (
           <ErrorState
