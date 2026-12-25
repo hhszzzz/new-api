@@ -16,7 +16,7 @@ const defaultUserGroup = "default"
 
 type UserGroupMembership struct {
 	Id        int    `json:"id"`
-	UserId    int    `json:"user_id" gorm:"not null;uniqueIndex:idx_user_group_membership,priority:1;index"`
+	UserId    int    `json:"user_id" gorm:"not null;uniqueIndex:idx_user_group_membership,priority:1"`
 	GroupName string `json:"group_name" gorm:"type:varchar(64);not null;uniqueIndex:idx_user_group_membership,priority:2;index"`
 	SortOrder int    `json:"sort_order" gorm:"not null;default:0;index:idx_user_group_membership_order,priority:1"`
 	CreatedAt int64  `json:"created_at" gorm:"bigint"`
@@ -34,14 +34,14 @@ func (m *UserGroupMembership) BeforeCreate(tx *gorm.DB) error {
 
 type UserModelPermission struct {
 	Id        int    `json:"id"`
-	UserId    int    `json:"user_id" gorm:"not null;uniqueIndex:idx_user_model_permission,priority:1;index"`
+	UserId    int    `json:"user_id" gorm:"not null;uniqueIndex:idx_user_model_permission,priority:1"`
 	ModelName string `json:"model_name" gorm:"type:varchar(191);not null;uniqueIndex:idx_user_model_permission,priority:2;index"`
 	CreatedAt int64  `json:"created_at" gorm:"bigint"`
 }
 
 type UserModelBlock struct {
 	Id        int    `json:"id"`
-	UserId    int    `json:"user_id" gorm:"not null;uniqueIndex:idx_user_model_block,priority:1;index"`
+	UserId    int    `json:"user_id" gorm:"not null;uniqueIndex:idx_user_model_block,priority:1"`
 	ModelName string `json:"model_name" gorm:"type:varchar(191);not null;uniqueIndex:idx_user_model_block,priority:2;index"`
 	CreatedAt int64  `json:"created_at" gorm:"bigint"`
 }
