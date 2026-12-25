@@ -117,7 +117,7 @@ const config: PromptAuditConfig = {
 }
 const clients: QueryClient[] = []
 
-function renderManagement(content: ReactNode) {
+function renderManagement(content: ReactNode, path = '/') {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
@@ -129,7 +129,7 @@ function renderManagement(content: ReactNode) {
   })
   const router = createRouter({
     routeTree: root,
-    history: createMemoryHistory({ initialEntries: ['/'] }),
+    history: createMemoryHistory({ initialEntries: [path] }),
   })
   return render(<RouterProvider router={router} />)
 }
@@ -158,7 +158,7 @@ afterEach(() => {
 })
 
 describe('wordlist management', () => {
-  test('only keeps audit records and storage tabs in prompt logs navigation', async () => {
+  test('keeps all prompt audit sections in one navigation', async () => {
     renderManagement(<PromptAuditNavigation />)
 
     expect(
@@ -168,17 +168,28 @@ describe('wordlist management', () => {
       screen.getByRole('tab', { name: 'Storage and archives' })
     ).toBeVisible()
     expect(
-      screen.queryByRole('tab', { name: 'Settings' })
-    ).not.toBeInTheDocument()
-    expect(
-      screen.queryByRole('tab', { name: 'Wordlists' })
-    ).not.toBeInTheDocument()
+      screen.getByRole('tab', { name: 'Prompt audit settings' })
+    ).toBeVisible()
+    expect(screen.getByRole('tab', { name: 'Wordlists' })).toBeVisible()
     expect(
       screen.queryByRole('tab', { name: 'Inspection rules' })
     ).not.toBeInTheDocument()
     expect(
       screen.queryByRole('tab', { name: 'Audit nodes' })
     ).not.toBeInTheDocument()
+  })
+
+  test.each([
+    ['/prompt-audit', 'Audit records'],
+    ['/prompt-audit/wordlists', 'Wordlists'],
+    ['/prompt-audit/storage', 'Storage and archives'],
+    ['/prompt-audit/settings', 'Prompt audit settings'],
+  ])('selects the navigation tab for %s', async (path, activeLabel) => {
+    renderManagement(<PromptAuditNavigation />, path)
+
+    expect(
+      await screen.findByRole('tab', { name: activeLabel, selected: true })
+    ).toBeVisible()
   })
 
   test('changing one source preserves the other sources and their model audit', async () => {

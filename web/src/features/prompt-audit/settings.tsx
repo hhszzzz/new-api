@@ -29,7 +29,6 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { RequestProcessingBreadcrumb } from '@/features/request-plugins/components/request-processing-breadcrumb'
 import {
   SettingsPageFooterStartPortal,
   SettingsPageFormActions,
@@ -47,6 +46,7 @@ import {
 import { AdvancedLimitsSection } from './components/advanced-limits-section'
 import { AuditModelsSection } from './components/audit-models-section'
 import { EnforcementSection } from './components/enforcement-section'
+import { PromptAuditNavigation } from './components/prompt-audit-navigation'
 import { ScopePoliciesSection } from './components/scope-policies-section'
 import {
   FULL_PROMPT_DEFAULT_RUNES,
@@ -497,9 +497,6 @@ function PromptAuditSettingsForm({
 
   return (
     <SectionPageLayout>
-      <SectionPageLayout.Breadcrumb>
-        <RequestProcessingBreadcrumb current={t('Prompt audit settings')} />
-      </SectionPageLayout.Breadcrumb>
       <SectionPageLayout.Title>
         {t('Prompt audit settings')}
       </SectionPageLayout.Title>
@@ -514,6 +511,7 @@ function PromptAuditSettingsForm({
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <div className='flex w-full flex-col gap-6'>
+          <PromptAuditNavigation />
           {librariesQuery.isPending && <LoadingState />}
           {librariesQuery.isError && (
             <ErrorState
@@ -683,14 +681,14 @@ export function PromptAuditSettings() {
   ) {
     return (
       <SectionPageLayout>
-        <SectionPageLayout.Breadcrumb>
-          <RequestProcessingBreadcrumb current={t('Prompt audit settings')} />
-        </SectionPageLayout.Breadcrumb>
         <SectionPageLayout.Title>
           {t('Prompt audit settings')}
         </SectionPageLayout.Title>
         <SectionPageLayout.Content>
-          <LoadingState />
+          <div className='flex w-full flex-col gap-6'>
+            <PromptAuditNavigation />
+            <LoadingState />
+          </div>
         </SectionPageLayout.Content>
       </SectionPageLayout>
     )
@@ -700,21 +698,23 @@ export function PromptAuditSettings() {
   if (error || !configQuery.data?.data) {
     return (
       <SectionPageLayout>
-        <SectionPageLayout.Breadcrumb>
-          <RequestProcessingBreadcrumb current={t('Prompt audit settings')} />
-        </SectionPageLayout.Breadcrumb>
         <SectionPageLayout.Title>
           {t('Prompt audit settings')}
         </SectionPageLayout.Title>
         <SectionPageLayout.Content>
-          <ErrorState
-            description={
-              error?.message || t('Prompt log settings are unavailable')
-            }
-            onRetry={() =>
-              void queryClient.invalidateQueries({ queryKey: ['prompt-audit'] })
-            }
-          />
+          <div className='flex w-full flex-col gap-6'>
+            <PromptAuditNavigation />
+            <ErrorState
+              description={
+                error?.message || t('Prompt log settings are unavailable')
+              }
+              onRetry={() =>
+                void queryClient.invalidateQueries({
+                  queryKey: ['prompt-audit'],
+                })
+              }
+            />
+          </div>
         </SectionPageLayout.Content>
       </SectionPageLayout>
     )

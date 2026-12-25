@@ -36,7 +36,6 @@ import { Button } from '@/components/ui/button'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { RequestProcessingBreadcrumb } from '@/features/request-plugins/components/request-processing-breadcrumb'
 import {
   SettingsControlGroup,
   SettingsSwitchField,
@@ -56,6 +55,7 @@ import {
   updatePromptWordlist,
 } from './api'
 import { ManualWordlistDialog } from './components/manual-wordlist-dialog'
+import { PromptAuditNavigation } from './components/prompt-audit-navigation'
 import { WordlistImportDialog } from './components/wordlist-import-dialog'
 import { WordlistTestCard } from './components/wordlist-test-card'
 import {
@@ -450,9 +450,6 @@ function PromptWordlistsView(props: {
 
   return (
     <SectionPageLayout>
-      <SectionPageLayout.Breadcrumb>
-        <RequestProcessingBreadcrumb current={t('Wordlists')} />
-      </SectionPageLayout.Breadcrumb>
       <SectionPageLayout.Title>{t('Wordlists')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         <Button onClick={() => setImportOpen(true)}>
@@ -461,6 +458,7 @@ function PromptWordlistsView(props: {
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <div className='w-full space-y-4'>
+          <PromptAuditNavigation />
           {sourcesContent}
           <WordlistTestCard />
         </div>

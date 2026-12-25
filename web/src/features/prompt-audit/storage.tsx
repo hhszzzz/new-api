@@ -245,7 +245,7 @@ export function PromptAuditStorage() {
             <Button
               size='sm'
               variant='outline'
-              render={<Link to='/request-processing/wordlists' />}
+              render={<Link to='/prompt-audit/wordlists' />}
             >
               <BookText data-icon='inline-start' />
               {t('Wordlists')}
@@ -253,7 +253,7 @@ export function PromptAuditStorage() {
             <Button
               size='sm'
               variant='outline'
-              render={<Link to='/request-processing/prompt-audit' />}
+              render={<Link to='/prompt-audit/settings' />}
             >
               <Settings2 data-icon='inline-start' />
               {t('Prompt audit settings')}

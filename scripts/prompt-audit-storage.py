@@ -25,6 +25,7 @@ DEFAULTS = {
     "CONTAINER_ROOT": "/data/prompt-audit-maintenance",
     "AGE_KEY": "/root/.config/age/keys.txt", "BAIDU_CLI": "/usr/local/bin/BaiduPCS-Go",
     "REMOTE_ROOT": "/ccs-backup/prompt-audit",
+    "R2_LIFECYCLE_ONLY": "false",
     "LEGACY_REMOTE_ROOT": "/ccs-backup/prompt-audit",
     "NOTIFY": "/usr/local/bin/ccs-backup-notify.sh", "DISK_PATH": "/opt/new-api",
 }
@@ -259,6 +260,14 @@ def container_path(config, path):
 def notify(config, level, message):
     if Path(config["NOTIFY"]).is_file():
         subprocess.run([config["NOTIFY"], level, message], check=False, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def remote_expiry_managed(config):
+    if config.get("R2_LIFECYCLE_ONLY", "false").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    if not config.get("REMOTE_ROOT", "").startswith("r2:"):
+        raise RuntimeError("R2_LIFECYCLE_ONLY requires an R2 REMOTE_ROOT")
+    return True
 
 
 def remote_download(config, remote, directory, name, size, checksum):
@@ -614,16 +623,21 @@ def backup(config, stage, defer_cleanup=False, archive_only=False, window_second
     if defer_cleanup:
         result = backup_snapshot(config, stage, defer_cleanup, archive_only)
     else:
+        lifecycle_managed = remote_expiry_managed(config)
         windows = archive_windows(config, window_seconds)
         if archive_only:
             result = {"recovery_complete": True, **windows}
         else:
             print(json.dumps({"phase": "consistent-database-snapshot"}), flush=True)
             result = backup_snapshot(config, stage)
+        if lifecycle_managed:
+            print(json.dumps({"phase": "r2-lifecycle-managed-remote-expiry"}), flush=True)
         print(json.dumps({"phase": "verified-body-cleanup"}), flush=True)
         cleanup = cli(config, "cleanup", "--batch", "500")
         verify_prompt_audit_content_integrity(config)
         result["cleanup"] = cleanup
+        if lifecycle_managed:
+            result["remote_expiry"] = "r2-lifecycle"
     print(json.dumps(result), flush=True)
     return result
 
@@ -955,9 +969,14 @@ def main():
             cleanup_workers(config)
         return
     # Backup and viewing imports share one heavy-task lock; disk alerts still run.
-    lock_name = "disk-check.lock" if args.command == "disk-check" else "stats.lock" if args.command == "stats" else "body-maintenance.lock"
+    task_lock_names = {"disk-check": "disk-check.lock", "stats": "stats.lock"}
+    lock_name = task_lock_names.get(args.command, "body-maintenance.lock")
     with (root/lock_name).open("w") as lock, (root/"host-backup.lock").open("w") as host_lock:
-        wait_seconds = HOST_LOCK_WAIT_SECONDS if args.command in ("backup", "cleanup") else 300 if args.command == "stats" else 0
+        wait_seconds = {
+            "backup": HOST_LOCK_WAIT_SECONDS,
+            "cleanup": HOST_LOCK_WAIT_SECONDS,
+            "stats": 300,
+        }.get(args.command, 0)
         deadline = time.monotonic()+wait_seconds
         try:
             # Every task takes the host lock before its own lock. A cleanup
@@ -1004,6 +1023,7 @@ def main():
             elif args.command == "stats":
                 cli(config, "stats")
             elif args.command == "cleanup":
+                remote_expiry_managed(config)
                 result = cli(config, "cleanup", "--batch", "500")
                 verify_prompt_audit_content_integrity(config)
                 print(json.dumps({"cleanup": result}), flush=True)

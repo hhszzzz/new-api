@@ -425,6 +425,26 @@ class PromptAuditHostContracts(unittest.TestCase):
             self.assertEqual(proof["bytes"], archive.stat().st_size)
             self.assertEqual(proof["sha256"], storage.file_digest(archive))
 
+    def test_r2_lifecycle_mode_keeps_local_body_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(
+                storage.DEFAULTS,
+                HOST_ROOT=directory,
+                REMOTE_ROOT="r2:ccs-backups/prompt-audit",
+                R2_LIFECYCLE_ONLY="true",
+            )
+            with patch.object(storage, "configuration", return_value=config), \
+                    patch.object(storage, "maintenance_resources_available", return_value=True), \
+                    patch.object(storage, "verify_prompt_audit_content_integrity"), \
+                    patch.object(storage, "cli", return_value={"evicted": 4}) as command, \
+                    patch("sys.argv", ["maintenance", "cleanup"]):
+                storage.main()
+            command.assert_called_once_with(config, "cleanup", "--batch", "500")
+            self.assertTrue(storage.remote_expiry_managed(config))
+            config["REMOTE_ROOT"] = "baidu:/ccs-backup/prompt-audit"
+            with self.assertRaisesRegex(RuntimeError, "requires an R2 REMOTE_ROOT"):
+                storage.remote_expiry_managed(config)
+
     def test_upload_timeout_requires_remote_proof_and_can_resume(self):
         for committed_before_timeout in (False, True):
             with self.subTest(committed_before_timeout=committed_before_timeout), tempfile.TemporaryDirectory() as directory:

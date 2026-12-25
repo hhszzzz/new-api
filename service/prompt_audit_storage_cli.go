@@ -121,31 +121,11 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 	case "archives":
 		var archives []model.PromptAuditArchive
 		archives, err = model.ListPromptAuditArchives(db)
-		items := make([]map[string]any, 0, len(archives))
-		for _, archive := range archives {
-			// Keep an empty manifest an empty list, matching the HTTP list, so CLI
-			// consumers never iterate a nil slice.
-			volumes := make([]model.PromptAuditArchiveVolume, 0)
-			_ = common.UnmarshalJsonStr(string(archive.Volumes), &volumes)
-			if volumes == nil {
-				volumes = make([]model.PromptAuditArchiveVolume, 0)
-			}
-			items = append(items, map[string]any{"archive": archive, "volumes": volumes})
-		}
-		result = items
+		result = promptAuditArchiveCLIItems(archives)
 	case "needed":
 		var archives []model.PromptAuditArchive
 		archives, err = model.PromptAuditArchivesNeededForExport(db)
-		items := make([]map[string]any, 0, len(archives))
-		for _, archive := range archives {
-			volumes := make([]model.PromptAuditArchiveVolume, 0)
-			_ = common.UnmarshalJsonStr(string(archive.Volumes), &volumes)
-			if volumes == nil {
-				volumes = make([]model.PromptAuditArchiveVolume, 0)
-			}
-			items = append(items, map[string]any{"archive": archive, "volumes": volumes})
-		}
-		result = items
+		result = promptAuditArchiveCLIItems(archives)
 	case "cleanup":
 		var total int64
 		days, daysErr := model.PromptAuditRetentionDays(db)
@@ -238,6 +218,20 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, string(data))
 	return 0
+}
+
+func promptAuditArchiveCLIItems(archives []model.PromptAuditArchive) []map[string]any {
+	items := make([]map[string]any, 0, len(archives))
+	for _, archive := range archives {
+		// Keep an empty manifest an empty list, matching the HTTP list contract.
+		volumes := make([]model.PromptAuditArchiveVolume, 0)
+		_ = common.UnmarshalJsonStr(string(archive.Volumes), &volumes)
+		if volumes == nil {
+			volumes = make([]model.PromptAuditArchiveVolume, 0)
+		}
+		items = append(items, map[string]any{"archive": archive, "volumes": volumes})
+	}
+	return items
 }
 
 func configurePromptAuditMaintenanceDB(db *gorm.DB) error {

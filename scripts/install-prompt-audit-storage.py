@@ -242,7 +242,7 @@ def main():
     }
     config = "etc/ccs-prompt-audit-storage.conf"
     if not (root/config).exists():
-        changes[config] = "HOST_ROOT=/opt/new-api/data/prompt-audit-maintenance\nCONTAINER_ROOT=/data/prompt-audit-maintenance\nREMOTE_ROOT=/ccs-backup/prompt-audit\nAGE_KEY=/root/.config/age/keys.txt\n"
+        changes[config] = "HOST_ROOT=/opt/new-api/data/prompt-audit-maintenance\nCONTAINER_ROOT=/data/prompt-audit-maintenance\nREMOTE_ROOT=/ccs-backup/prompt-audit\nR2_LIFECYCLE_ONLY=false\nAGE_KEY=/root/.config/age/keys.txt\n"
     for command, interval, timeout, minute, hour in (("import-jobs", 1, 7200, None, None), ("stats", 60, 900, 5, None), ("disk-check", 60, 900, None, None), ("cleanup", 60, 43200, 30, 19)):
         changes[f"etc/systemd/system/ccs-prompt-audit-{command}.service"] = unit(command, timeout)
         changes[f"etc/systemd/system/ccs-prompt-audit-{command}.timer"] = timer(command, interval, minute, hour)

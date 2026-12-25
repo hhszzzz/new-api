@@ -38,8 +38,12 @@ export function PromptAuditNavigation() {
     ADMIN_PERMISSION_ACTIONS.READ
   )
   let active = 'records'
-  if (location.pathname === '/prompt-audit/storage') {
+  if (location.pathname === '/prompt-audit/wordlists') {
+    active = 'wordlists'
+  } else if (location.pathname === '/prompt-audit/storage') {
     active = 'storage'
+  } else if (location.pathname === '/prompt-audit/settings') {
+    active = 'settings'
   }
 
   return (
@@ -49,8 +53,12 @@ export function PromptAuditNavigation() {
         onValueChange={(value) => {
           if (value === 'records') {
             void navigate({ to: '/prompt-audit' })
+          } else if (value === 'wordlists') {
+            void navigate({ to: '/prompt-audit/wordlists' })
           } else if (value === 'storage') {
             void navigate({ to: '/prompt-audit/storage' })
+          } else if (value === 'settings') {
+            void navigate({ to: '/prompt-audit/settings' })
           }
         }}
       >
@@ -58,8 +66,12 @@ export function PromptAuditNavigation() {
           {canRead && (
             <>
               <TabsTrigger value='records'>{t('Audit records')}</TabsTrigger>
+              <TabsTrigger value='wordlists'>{t('Wordlists')}</TabsTrigger>
               <TabsTrigger value='storage'>
                 {t('Storage and archives')}
+              </TabsTrigger>
+              <TabsTrigger value='settings'>
+                {t('Prompt audit settings')}
               </TabsTrigger>
             </>
           )}

@@ -404,24 +404,23 @@ describe('request processing sidebar entry', () => {
       )
     }
 
-    expect(RequestProcessingPromptAuditRoute.options.beforeLoad).toBeUndefined()
-    expect(RequestProcessingPromptAuditRoute.options.component).toBeTypeOf(
-      'function'
-    )
-    expect(RequestProcessingWordlistsRoute.options.beforeLoad).toBeUndefined()
-    expect(RequestProcessingWordlistsRoute.options.component).toBeTypeOf(
-      'function'
-    )
-
     for (const [route, target] of [
-      [PromptAuditSettingsAliasRoute, '/request-processing/prompt-audit'],
-      [PromptAuditWordlistsAliasRoute, '/request-processing/wordlists'],
+      [RequestProcessingPromptAuditRoute, '/prompt-audit/settings'],
+      [RequestProcessingWordlistsRoute, '/prompt-audit/wordlists'],
     ] as const) {
       expect(() => route.options.beforeLoad?.({} as never)).toThrow(
         expect.objectContaining({
           options: expect.objectContaining({ to: target }),
         })
       )
+    }
+
+    for (const route of [
+      PromptAuditSettingsAliasRoute,
+      PromptAuditWordlistsAliasRoute,
+    ]) {
+      expect(route.options.beforeLoad).toBeUndefined()
+      expect(route.options.component).toBeTypeOf('function')
     }
   })
 
@@ -765,7 +764,13 @@ describe('model pricing badge', () => {
       within(entries)
         .getAllByRole('listitem')
         .map((item) => item.textContent)
-    ).toEqual(expect.arrayContaining(['Request plugins', 'Prompt audit', 'Distribution risk']))
+    ).toEqual(
+      expect.arrayContaining([
+        'Request plugins',
+        'Prompt audit',
+        'Distribution risk',
+      ])
+    )
   })
 
   it('honors prompt audit module visibility in the shared workspace', async () => {

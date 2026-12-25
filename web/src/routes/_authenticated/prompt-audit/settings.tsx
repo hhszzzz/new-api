@@ -16,10 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { createFileRoute, redirect } from '@tanstack/react-router'
+import { createFileRoute } from '@tanstack/react-router'
+
+import { PromptAuditSettings } from '@/features/prompt-audit/settings'
 
 export const Route = createFileRoute('/_authenticated/prompt-audit/settings')({
-  beforeLoad: () => {
-    throw redirect({ to: '/request-processing/prompt-audit', replace: true })
-  },
+  component: PromptAuditSettings,
 })

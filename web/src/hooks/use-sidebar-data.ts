@@ -98,6 +98,8 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
     '/prompt-audit/settings',
     '/prompt-audit/wordlists',
     '/prompt-audit/storage',
+    '/request-processing/prompt-audit',
+    '/request-processing/wordlists',
   ]
 
   return {
