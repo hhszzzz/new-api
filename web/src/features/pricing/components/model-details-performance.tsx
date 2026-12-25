@@ -190,7 +190,7 @@ export function ModelDetailsPerformance(props: {
     [props.status]
   )
   const availabilitySeries = useMemo<
-    Pick<UptimeDayPoint, 'date' | 'uptime_pct'>[]
+    Pick<UptimeDayPoint, 'date' | 'uptime_pct' | 'incidents'>[]
   >(
     () =>
       normalizeStatusTimeline(
@@ -201,6 +201,7 @@ export function ModelDetailsPerformance(props: {
         .map((point) => ({
           date: new Date(point.ts * 1000).toISOString(),
           uptime_pct: toUptimePct(point.success_rate ?? 0),
+          incidents: point.status === 'degraded' || point.status === 'failed' ? 1 : 0,
         })),
     [initialTimestamp, props.generatedAt, props.status]
   )
@@ -250,9 +251,14 @@ export function ModelDetailsPerformance(props: {
   ).length
   const successRateHint =
     affectedHourCount > 0
-      ? t('{{count}} affected hours in the last 24 hours', {
+      ? t(
+          props.selectedGroup
+            ? '{{count}} affected hours in the last 24 hours'
+            : '{{count}} incidents in the last 24 hours',
+          {
           count: formatNumber(affectedHourCount, locale),
-        })
+          }
+        )
       : t('No affected hours in the last 24 hours')
 
   return (

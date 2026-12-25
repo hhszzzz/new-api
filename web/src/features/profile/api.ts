@@ -84,7 +84,11 @@ export async function updateUserSettings(
     return { success: false, message: profile.message }
   }
   const settings = normalizeUserSettings(profile.data.setting)
-  const res = await api.put('/api/user/setting', { ...settings, ...data })
+  const mergedSettings = { ...settings, ...data }
+  for (const key of Object.keys(data) as Array<keyof UpdateUserSettingsRequest>) {
+    if (data[key] === undefined) delete mergedSettings[key]
+  }
+  const res = await api.put('/api/user/setting', mergedSettings)
   return res.data
 }
 

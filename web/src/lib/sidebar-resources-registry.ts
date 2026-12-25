@@ -73,7 +73,7 @@ export const RESOURCE_MODULES: readonly ResourceModuleDefinition[] = [
       { section: 'resources', module: 'fingerprintTest' },
     ],
     url: '/model-lab',
-    activeUrls: ['/model-lab', '/degradation-test', '/fingerprint-test'],
+    activeUrls: ['/model-lab'],
     icon: Brain,
     titleKey: 'Model Lab',
     descriptionKey: 'Account pool, model diagnostics, and extension tools.',

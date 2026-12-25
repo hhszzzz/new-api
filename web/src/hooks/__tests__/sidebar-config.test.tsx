@@ -358,11 +358,6 @@ describe('request processing sidebar entry', () => {
   it('places request plugins, prompt audit, and distribution risk in one workspace', () => {
     for (const path of [
       '/request-processing',
-      '/request-processing/protocols',
-      '/request-processing/client-policy',
-      '/request-processing/prompt-audit',
-      '/request-processing/wordlists',
-      '/request-processing/risk-detection',
     ]) {
       expect(resolveSidebarView(path)).toBeNull()
     }

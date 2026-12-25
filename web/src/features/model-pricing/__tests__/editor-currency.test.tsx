@@ -227,6 +227,7 @@ it('previews legacy conversion in the selected currency and applies only after c
     model_name: 'currency-model',
     pricing: {
       'billing_setting.billing_mode': 'ratio',
+      'billing_setting.model_multiplier': 1,
       ModelRatio: 1,
       CompletionRatio: 2,
       CacheRatio: 0,
@@ -992,7 +993,7 @@ it('does not block saving valid prices when a preview quantity has a fractional 
     },
     schema
   )
-  fireEvent.change(screen.getByRole('spinbutton'), {
+  fireEvent.change(screen.getByRole('spinbutton', { name: 'Usage · seconds' }), {
     target: { value: '0.5' },
   })
   expect(await commit(editor.ref)).toMatchObject({

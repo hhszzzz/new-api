@@ -122,14 +122,6 @@ describe('Unified Sidebar Resources Registry', () => {
       section: 'resources',
       module: 'accountPool',
     })
-    expect(SIDEBAR_URL_TO_CONFIG_MAP['/degradation-test']).toEqual({
-      section: 'resources',
-      module: 'modelLab',
-    })
-    expect(SIDEBAR_URL_TO_CONFIG_MAP['/fingerprint-test']).toEqual({
-      section: 'resources',
-      module: 'modelLab',
-    })
     expect(SIDEBAR_URL_TO_CONFIG_MAP['/model-lab']).toEqual({
       section: 'resources',
       module: 'modelLab',

@@ -1,4 +1,4 @@
-import { useLocation, useNavigate } from '@tanstack/react-router'
+import { useNavigate } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -12,7 +12,6 @@ import { useAuthStore } from '@/stores/auth-store'
 export function DistributionRiskNavigation() {
   const { t } = useTranslation()
   const navigate = useNavigate()
-  const location = useLocation()
   const user = useAuthStore((state) => state.auth.user)
   const canRead = hasPermission(
     user,
@@ -25,7 +24,10 @@ export function DistributionRiskNavigation() {
     ADMIN_PERMISSION_ACTIONS.MANAGE
   )
   const active =
-    location.pathname === '/distribution-risk/settings' ? 'settings' : 'logs'
+    (typeof window !== 'undefined' ? window.location.pathname : '') ===
+    '/distribution-risk/settings'
+      ? 'settings'
+      : 'logs'
 
   return (
     <nav aria-label={t('Distribution risk')}>

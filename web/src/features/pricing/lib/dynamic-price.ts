@@ -337,7 +337,7 @@ export function getPricingTiersFromExpression(
   modelMultiplier = 1
 ): DynamicPricingTier[] {
   const parts = getBillingExpressionParts(expression, modelMultiplier)
-  const tiers = usageSchema
+  const tiers = usageSchema && Object.keys(usageSchema).length > 0
     ? getTaskPricingDisplayTiers(parts.billingExpr, usageSchema)
     : parseTiersFromExpr(parts.billingExpr)
   return tiers.map((tier) => scaleDynamicPricingTier(tier, parts.multiplier))
@@ -437,7 +437,11 @@ export function getDynamicPriceEntries(
     ]
   }
 
-  if (isTaskPricingTier(tier) && options.usageSchema) {
+  if (
+    isTaskPricingTier(tier) &&
+    options.usageSchema &&
+    Object.keys(options.usageSchema).length > 0
+  ) {
     const usageEntries: DynamicPriceEntry[] = getTaskNumberFields(
       options.usageSchema
     ).flatMap(([field, definition]) => {

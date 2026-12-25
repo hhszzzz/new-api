@@ -43,6 +43,7 @@ const calendarLocales = {
   zh: zhCN,
   'zh-TW': zhTW,
 } as const
+const CURRENT_YEAR = new Date().getFullYear()
 
 interface DateTimePickerProps {
   value?: Date
@@ -64,7 +65,7 @@ export function DateTimePicker({
     calendarLocales[language as keyof typeof calendarLocales] ??
     calendarLocales[language.split('-')[0] as keyof typeof calendarLocales] ??
     enUS
-  const currentYear = new Date().getFullYear()
+  const currentYear = CURRENT_YEAR
   const [open, setOpen] = React.useState(false)
   const [date, setDate] = React.useState<Date | undefined>(value)
   const [month, setMonth] = React.useState<Date | undefined>(value)

@@ -55,6 +55,10 @@ interface CheckinCalendarCardProps {
   turnstileEnabled: boolean
   turnstileSiteKey: string
 }
+const TODAY_STRING = (() => {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+})()
 
 export function CheckinCalendarCard({
   checkinEnabled,
@@ -115,10 +119,7 @@ export function CheckinCalendarCard({
     )
   }, [checkinData?.stats?.records])
 
-  const todayString = useMemo(() => {
-    const d = new Date()
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-  }, [])
+  const todayString = TODAY_STRING
 
   const checkedToday = checkinData?.stats?.checked_in_today === true
   const todayAward = checkinRecordsMap[todayString]

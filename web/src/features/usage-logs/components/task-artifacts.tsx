@@ -17,15 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import {
-  Alert02Icon,
-  Download01Icon,
-  File01Icon,
-  Image01Icon,
-  MusicNote01Icon,
-  RefreshIcon,
-  Video01Icon,
-} from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
+  AlertCircle,
+  Download,
+  File,
+  Image,
+  Music,
+  RefreshCw,
+  Video,
+} from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -72,17 +71,25 @@ import {
 import type { TaskArtifact, TaskArtifactType, TaskLog } from '../types'
 import { AudioPreviewDialog } from './dialogs/audio-preview-dialog'
 
-function artifactIcon(type: TaskArtifactType) {
-  switch (type) {
-    case 'image':
-      return Image01Icon
-    case 'video':
-      return Video01Icon
-    case 'audio':
-      return MusicNote01Icon
-    case 'file':
-      return File01Icon
-  }
+function ArtifactTypeIcon(props: {
+  type: TaskArtifactType
+  className?: string
+  strokeWidth?: number
+  'aria-hidden'?: 'true'
+}) {
+  const Icon = (() => {
+    switch (props.type) {
+      case 'image':
+        return Image
+      case 'video':
+        return Video
+      case 'audio':
+        return Music
+      case 'file':
+        return File
+    }
+  })()
+  return <Icon {...props} />
 }
 
 function artifactTypeLabel(type: TaskArtifactType): string {
@@ -119,8 +126,7 @@ function LegacyAudioPreview(props: { taskId: string }) {
         className='group flex items-center gap-1 text-left text-xs'
         onClick={() => setOpen(true)}
       >
-        <HugeiconsIcon
-          icon={MusicNote01Icon}
+        <Music
           className='text-muted-foreground size-3'
           strokeWidth={2}
           aria-hidden='true'
@@ -184,7 +190,7 @@ function MediaFailure(props: { onRetry: () => void }) {
   const { t } = useTranslation()
   return (
     <Alert variant='destructive'>
-      <HugeiconsIcon icon={Alert02Icon} strokeWidth={2} aria-hidden='true' />
+      <AlertCircle strokeWidth={2} aria-hidden='true' />
       <AlertTitle>{t('Media preview failed. Please try again.')}</AlertTitle>
       <AlertDescription>{t('Preview unavailable')}</AlertDescription>
       <AlertAction>
@@ -194,8 +200,7 @@ function MediaFailure(props: { onRetry: () => void }) {
           size='xs'
           onClick={props.onRetry}
         >
-          <HugeiconsIcon
-            icon={RefreshIcon}
+          <RefreshCw
             strokeWidth={2}
             data-icon='inline-start'
           />
@@ -210,7 +215,6 @@ function TaskArtifactCard(props: { artifact: TaskArtifact }) {
   const { t } = useTranslation()
   const [mediaFailed, setMediaFailed] = useState(false)
   const [mediaRevision, setMediaRevision] = useState(0)
-  const icon = artifactIcon(props.artifact.type)
   const isVisualArtifact =
     props.artifact.type === 'image' || props.artifact.type === 'video'
 
@@ -221,7 +225,7 @@ function TaskArtifactCard(props: { artifact: TaskArtifact }) {
         isVisualArtifact ? 'aspect-video min-h-48' : 'min-h-20'
       )}
     >
-      <HugeiconsIcon icon={icon} className='size-6' strokeWidth={1.5} />
+      <ArtifactTypeIcon type={props.artifact.type} className='size-6' strokeWidth={1.5} />
     </div>
   )
   if (mediaFailed) {
@@ -248,12 +252,7 @@ function TaskArtifactCard(props: { artifact: TaskArtifact }) {
     <Card size='sm'>
       <CardHeader>
         <CardTitle className='flex min-w-0 items-center gap-1.5'>
-          <HugeiconsIcon
-            icon={icon}
-            className='size-4 shrink-0'
-            strokeWidth={2}
-            aria-hidden='true'
-          />
+          <ArtifactTypeIcon type={props.artifact.type} className='size-4 shrink-0' strokeWidth={2} aria-hidden='true' />
           <span className='truncate'>
             {t(artifactTypeLabel(props.artifact.type))}
           </span>
@@ -284,8 +283,7 @@ function TaskArtifactCard(props: { artifact: TaskArtifact }) {
             />
           }
         >
-          <HugeiconsIcon
-            icon={Download01Icon}
+          <Download
             strokeWidth={2}
             data-icon='inline-start'
           />
@@ -326,7 +324,7 @@ function TaskArtifacts(props: TaskArtifactsProps) {
   if (artifactsQuery.isError) {
     return (
       <Alert variant='destructive'>
-        <HugeiconsIcon icon={Alert02Icon} strokeWidth={2} aria-hidden='true' />
+        <AlertCircle strokeWidth={2} aria-hidden='true' />
         <AlertTitle>{t('Failed to load artifacts')}</AlertTitle>
         <AlertDescription>{t('Preview unavailable')}</AlertDescription>
         <AlertAction>
@@ -340,8 +338,7 @@ function TaskArtifacts(props: TaskArtifactsProps) {
             {artifactsQuery.isFetching ? (
               <Spinner data-icon='inline-start' />
             ) : (
-              <HugeiconsIcon
-                icon={RefreshIcon}
+              <RefreshCw
                 strokeWidth={2}
                 data-icon='inline-start'
               />
@@ -381,7 +378,7 @@ function EmptyTaskArtifacts() {
     <Empty>
       <EmptyHeader>
         <EmptyMedia variant='icon'>
-          <HugeiconsIcon icon={File01Icon} strokeWidth={2} aria-hidden='true' />
+          <File strokeWidth={2} aria-hidden='true' />
         </EmptyMedia>
         <EmptyTitle>{t('Artifacts')}</EmptyTitle>
         <EmptyDescription>{t('None')}</EmptyDescription>
@@ -446,8 +443,7 @@ export function TaskArtifactsCell(props: { log: TaskLog }) {
           size='xs'
           onClick={() => setOpen(true)}
         >
-          <HugeiconsIcon
-            icon={File01Icon}
+          <File
             strokeWidth={2}
             data-icon='inline-start'
           />
@@ -462,8 +458,7 @@ export function TaskArtifactsCell(props: { log: TaskLog }) {
             t('Preview')
           ) : (
             <span className='flex items-center gap-2'>
-              <HugeiconsIcon
-                icon={File01Icon}
+              <File
                 className='text-muted-foreground size-4'
                 strokeWidth={2}
                 aria-hidden='true'

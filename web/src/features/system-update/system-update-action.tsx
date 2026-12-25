@@ -16,12 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  ArrowUp01Icon,
-  InformationCircleIcon,
-  RefreshIcon,
-} from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
+import { ArrowUp, Info, RefreshCw } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -55,6 +50,8 @@ function AdminSystemUpdateAction(props: SystemUpdateActionProps) {
   const [open, setOpen] = useState(false)
   const compact = props.compact ?? true
   const versionPresentation = props.presentation === 'version'
+  const ActionIcon = update.shouldNotify ? ArrowUp : RefreshCw
+  const VersionIcon = update.shouldNotify ? ArrowUp : Info
   const version = update.currentVersion?.trim() || t('Unknown version')
   const label = update.shouldNotify
     ? t('Update available')
@@ -84,8 +81,7 @@ function AdminSystemUpdateAction(props: SystemUpdateActionProps) {
       {update.checking ? (
         <Spinner data-icon='inline-start' aria-hidden='true' />
       ) : (
-        <HugeiconsIcon
-          icon={update.shouldNotify ? ArrowUp01Icon : RefreshIcon}
+        <ActionIcon
           data-icon='inline-start'
           aria-hidden='true'
         />
@@ -96,8 +92,7 @@ function AdminSystemUpdateAction(props: SystemUpdateActionProps) {
   if (versionPresentation) {
     triggerContent = (
       <>
-        <HugeiconsIcon
-          icon={update.shouldNotify ? ArrowUp01Icon : InformationCircleIcon}
+        <VersionIcon
           className={cn(
             '@min-[22rem]/system-brand:hidden',
             update.shouldNotify && 'text-primary'

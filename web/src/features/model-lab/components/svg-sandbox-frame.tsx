@@ -67,7 +67,6 @@ function buildSandboxedSvgSrcDoc(
   const safeSvg = svg.trim()
   const padding = compact ? '0' : '10px'
   const colorScheme = isDark ? 'dark' : 'light'
-  const background = isDark ? '#14171f' : '#f8fafc'
   return [
     '<!DOCTYPE html>',
     '<html>',
@@ -76,7 +75,7 @@ function buildSandboxedSvgSrcDoc(
     `<meta name="color-scheme" content="${colorScheme}" />`,
     `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;" />`,
     '<style>',
-    `html,body{margin:0;padding:${padding};width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:${background};color-scheme:${colorScheme};overflow:hidden;}`,
+    `html,body{margin:0;padding:${padding};width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:transparent;color-scheme:${colorScheme};overflow:hidden;}`,
     'svg{width:100%;height:100%;max-width:100%;max-height:100%;display:block;}',
     '</style>',
     '</head>',
@@ -114,7 +113,7 @@ export function SvgSandboxFrame(props: SvgSandboxFrameProps) {
   return (
     <div
       className={cn(
-        'overflow-hidden rounded-lg border bg-slate-50 dark:bg-[#14171f]',
+        'bg-muted overflow-hidden rounded-lg border',
         props.heightClassName ?? 'h-52',
         props.className
       )}
