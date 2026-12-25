@@ -25,15 +25,18 @@ DEFAULTS = {
     "CONTAINER_ROOT": "/data/prompt-audit-maintenance",
     "AGE_KEY": "/root/.config/age/keys.txt", "BAIDU_CLI": "/usr/local/bin/BaiduPCS-Go",
     "REMOTE_ROOT": "/ccs-backup/prompt-audit",
+    "LEGACY_REMOTE_ROOT": "/ccs-backup/prompt-audit",
     "NOTIFY": "/usr/local/bin/ccs-backup-notify.sh", "DISK_PATH": "/opt/new-api",
 }
 NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}$")
-LIMIT = 16 << 30
+LIMIT = 2 << 30
 VOLUME_BYTES = 512 << 20
 MAINTENANCE_FREE_BYTES = 768 << 20
 DIAGNOSTIC_BYTES = 2048
 SPACE_CHECK_BYTES = 64 << 20
-HOST_LOCK_WAIT_SECONDS = 3 * 60 * 60
+HOST_LOCK_WAIT_SECONDS = 6 * 60 * 60
+WINDOW_SECONDS = 900
+WINDOW_ARCHIVE_BYTES = 512 << 20
 PROXY_ENVIRONMENT = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 
@@ -162,7 +165,9 @@ def maintenance_worker(config, role, arguments):
         raise RuntimeError("the application and database have no shared maintenance network")
     environment = dict(item.split("=", 1) for item in app["Config"]["Env"] if "=" in item)
     values = {key: environment[key] for key in ("SQL_DSN", "SQLITE_PATH") if key in environment}
-    image, memory = app["Image"], "512m"
+    image, memory, cpu, heap = app["Image"], "512m", "0.35", "256MiB"
+    if role == "cli" and arguments[:1] == ["export"]:
+        memory, cpu, heap = "1g", "0.75", "768MiB"
     entrypoint, command = "nice", ["-n", "15", config["APP_BINARY"], "prompt-audit", *arguments]
     if role == "pg-dump":
         dsn = environment.get("SQL_DSN", "")
@@ -197,10 +202,10 @@ def maintenance_worker(config, role, arguments):
         file.write("".join(key+"="+value+"\n" for key, value in values.items()))
     invocation = os.environ.get("INVOCATION_ID", "")
     write_json(marker, {"pid": os.getpid(), "invocation": invocation})
-    arguments = ["docker", "run", "--log-driver", "json-file", "--name", name,
-                 "--label", "new-api.prompt-audit-worker="+name, "--cpus", "0.35",
+    arguments = ["docker", "run", "--log-driver", "none", "--name", name,
+                 "--label", "new-api.prompt-audit-worker="+name, "--cpus", cpu,
                  "--memory", memory, "--memory-swap", memory, "--network", networks[0],
-                 "--env-file", str(environment_file), "-e", "GOMAXPROCS=1", "-e", "GOMEMLIMIT=256MiB"]
+                 "--env-file", str(environment_file), "-e", "GOMAXPROCS=1", "-e", "GOMEMLIMIT="+heap]
     if role == "cli":
         arguments.append("-i")
     for mount in app.get("Mounts", []):
@@ -221,12 +226,9 @@ def maintenance_worker(config, role, arguments):
         process = subprocess.Popen(arguments)
         status = process.wait()
         if status:
-            raise RuntimeError("bounded maintenance container failed")
+            state = json.loads(run(["docker", "inspect", "--format", "{{json .State}}", name]))
+            raise RuntimeError(f"maintenance {role} worker exited {status}; OOMKilled={bool(state.get('OOMKilled'))}")
     finally:
-        if process is not None and status:
-            failure_log = Path(config["HOST_ROOT"])/(name+"-failure.log")
-            with failure_log.open("wb") as file:
-                subprocess.run(["docker", "logs", name], check=False, stdout=file, stderr=subprocess.STDOUT, timeout=60)
         if process is not None and process.poll() is None:
             process.terminate()
             try:
@@ -260,7 +262,8 @@ def notify(config, level, message):
 
 
 def remote_download(config, remote, directory, name, size, checksum):
-    if not remote.startswith(config["REMOTE_ROOT"].rstrip("/")+"/") or not NAME.fullmatch(name):
+    roots = (config["REMOTE_ROOT"], config.get("LEGACY_REMOTE_ROOT", ""))
+    if not NAME.fullmatch(name) or not any(root and remote == root.rstrip("/")+"/"+name for root in roots):
         raise RuntimeError("invalid archive remote path")
     if remote.startswith("r2:"):
         destination = Path(directory)/name
@@ -446,11 +449,11 @@ def resume_pending_archives(config):
         resume = json.loads(resume_path.read_text())
         archive_id = (resume.get("archive") or {}).get("id", "")
         archived = known.get(archive_id)
-        if not archived:
-            raise RuntimeError(f"resumable archive {archive_id or work.name} is missing from the catalog; encrypted files retained")
-        if archived.get("digest") != (resume.get("archive") or {}).get("digest"):
+        # The list contains only the newest 400 archives. An older pending
+        # archive is still checked by the transactional verify command below.
+        if archived and archived.get("digest") != (resume.get("archive") or {}).get("digest"):
             raise RuntimeError(f"resumable archive {archive_id} no longer matches the catalog; encrypted files retained")
-        if archived.get("status") == "verified":
+        if archived and archived.get("status") == "verified":
             shutil.rmtree(work)
             continue
         try:
@@ -473,17 +476,167 @@ def export_log_tail(path):
         return ""
 
 
-def backup(config, stage, defer_cleanup=False, archive_only=False):
+def archive_window(config, created_from, created_before):
+    root = Path(config["HOST_ROOT"])
+    work = root/("export-"+uuid.uuid4().hex)
+    work.mkdir(mode=0o700)
+    archive_path, log_path = work/"archive.tar.zst", work/"export.log"
+    exporter = encrypt = None
+    split = False
+    try:
+        if shutil.disk_usage(root).free < (1536 << 20):
+            raise RuntimeError("insufficient disk headroom for a prompt audit window")
+        day = dt.datetime.fromtimestamp(created_from, dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
+        with log_path.open("wb") as output:
+            os.chmod(log_path, 0o600)
+            exporter = subprocess.Popen(audit_command(config, "export", "--out", container_path(config, archive_path),
+                                        "--day", day, "--created-from", str(created_from), "--created-before", str(created_before)),
+                                        stdout=output, stderr=output)
+            while exporter.poll() is None:
+                if shutil.disk_usage(root).free < (1536 << 20):
+                    raise RuntimeError("prompt audit window stopped before disk headroom was exhausted")
+                if archive_path.exists() and archive_path.stat().st_size > WINDOW_ARCHIVE_BYTES:
+                    split = True
+                    break
+                time.sleep(1)
+        if not split:
+            if exporter.returncode:
+                raise RuntimeError("prompt audit window export failed: "+export_log_tail(log_path))
+            archive = None
+            for line in reversed(log_path.read_text(errors="replace").splitlines()):
+                try:
+                    value = json.loads(line)
+                    if isinstance(value, dict) and value.get("id"):
+                        archive = value
+                        break
+                except ValueError:
+                    continue
+            if not archive or not archive_path.is_file():
+                raise RuntimeError("prompt audit window returned no archive catalog entry")
+            if archive.get("record_count", 0) == 0:
+                return {"status": "unchanged", "records": 0}
+            split = archive_path.stat().st_size > WINDOW_ARCHIVE_BYTES
+        if not split:
+            if file_digest(archive_path) != archive.get("digest") or archive_path.stat().st_size != archive.get("bytes"):
+                raise RuntimeError("prompt audit window failed its local archive checksum")
+            prefix = "audit-"+day+"-window-"+str(created_from)+"-"+uuid.uuid4().hex
+            recipient = run(["age-keygen", "-y", config["AGE_KEY"]], timeout=30).decode().strip()
+            volumes = []
+            with archive_path.open("rb") as source:
+                encrypt = subprocess.Popen(["age", "-r", recipient], stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                for number in range(1, 10001):
+                    part = work/(prefix+f".tar.zst.age.part-{number:06d}")
+                    count = 0
+                    with part.open("wb") as output:
+                        os.chmod(part, 0o600)
+                        while count < VOLUME_BYTES:
+                            data = encrypt.stdout.read(min(1 << 16, VOLUME_BYTES-count))
+                            if not data:
+                                break
+                            output.write(data)
+                            count += len(data)
+                            if shutil.disk_usage(root).free < (1536 << 20):
+                                raise RuntimeError("insufficient disk headroom to encrypt prompt audit window")
+                    if count == 0:
+                        part.unlink()
+                        break
+                    volumes.append({"name": part.name, "bytes": count, "sha256": file_digest(part)})
+                    if count < VOLUME_BYTES:
+                        break
+                encrypt.stdout.close()
+                if encrypt.wait():
+                    raise RuntimeError("prompt audit window encryption failed")
+            if not volumes:
+                raise RuntimeError("prompt audit window produced no encrypted volumes")
+            archive_path.unlink()
+            resume = {"format": 1, "archive": archive, "manifest_name": prefix+".volumes.json", "volumes": volumes,
+                      "acknowledge": True, "created_at": int(time.time()), "updated_at": int(time.time())}
+            write_json(work/"resume.json", resume)
+            result = resume_archive(config, work, resume)
+            if not result.get("acknowledged"):
+                raise RuntimeError("prompt audit window was not acknowledged after remote verification")
+            return {"status": "verified", "archive": archive["id"], "records": archive["record_count"],
+                    "bytes": sum(volume["bytes"] for volume in volumes)}
+    finally:
+        if encrypt is not None and encrypt.poll() is None:
+            encrypt.kill()
+            encrypt.wait()
+        if exporter is not None and exporter.poll() is None:
+            exporter.terminate()
+            try:
+                exporter.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                exporter.kill()
+                exporter.wait()
+        cleanup_workers(config)
+        if work.exists() and not (work/"resume.json").exists():
+            shutil.rmtree(work)
+    if created_before-created_from <= 1:
+        raise RuntimeError(f"prompt audit window {created_from}-{created_before} exceeds its safe size limit; original bodies retained")
+    middle = (created_from+created_before)//2
+    first = archive_window(config, created_from, middle)
+    second = archive_window(config, middle, created_before)
+    return {"status": "split", "records": first["records"]+second["records"], "children": [first, second]}
+
+
+def archive_windows(config, window_seconds=WINDOW_SECONDS):
+    cutoff = int(time.time())
+    # This host adapter targets the PostgreSQL deployment. Export checks the
+    # current fingerprint in every window, including changes to older events.
+    query = ("SELECT (created_at/"+str(window_seconds)+")*"+str(window_seconds)+", count(*) "
+             "FROM prompt_audits WHERE content_manifest IS NOT NULL AND content_manifest <> '' "
+             "AND (archived_digest = '' OR updated_at > archived_at) "
+             "AND created_at < "+str(cutoff)+" GROUP BY 1 ORDER BY 1")
+    output = run(["docker", "exec", config["DB_CONTAINER"], "psql", "-X", "-v", "ON_ERROR_STOP=1", "-qAt",
+                  "-U", config["DB_USER"], "-d", config["DB_NAME"], "-F", "|", "-c", query], timeout=60)
+    windows = []
+    for line in output.decode().splitlines():
+        start, separator, count = line.partition("|")
+        if not separator or not start.isdecimal() or not count.isdecimal():
+            raise RuntimeError("invalid prompt audit archive window plan")
+        windows.append(int(start))
+    print(json.dumps({"phase": "window-archives", "windows": len(windows), "cutoff": cutoff}), flush=True)
+    total = 0
+    for index, start in enumerate(windows, 1):
+        result = archive_window(config, start, min(start+window_seconds, cutoff))
+        total += result["records"]
+        print(json.dumps({"phase": "window-archive", "index": index, "total": len(windows), "from": start,
+                          "before": min(start+window_seconds, cutoff), **result}), flush=True)
+    return {"windows": len(windows), "records": total, "cutoff": cutoff}
+
+
+def backup(config, stage, defer_cleanup=False, archive_only=False, window_seconds=WINDOW_SECONDS):
     root = Path(config["HOST_ROOT"])
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     resume_pending_archives(config)
+    with tempfile.TemporaryDirectory(prefix="previous-", dir=root) as work:
+        replenish_previous_packages(config, work)
+    if defer_cleanup:
+        result = backup_snapshot(config, stage, defer_cleanup, archive_only)
+    else:
+        windows = archive_windows(config, window_seconds)
+        if archive_only:
+            result = {"recovery_complete": True, **windows}
+        else:
+            print(json.dumps({"phase": "consistent-database-snapshot"}), flush=True)
+            result = backup_snapshot(config, stage)
+        print(json.dumps({"phase": "verified-body-cleanup"}), flush=True)
+        cleanup = cli(config, "cleanup", "--batch", "500")
+        verify_prompt_audit_content_integrity(config)
+        result["cleanup"] = cleanup
+    print(json.dumps(result), flush=True)
+    return result
+
+
+def backup_snapshot(config, stage, defer_cleanup=False, archive_only=False):
+    root = Path(config["HOST_ROOT"])
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     work = root/("export-"+uuid.uuid4().hex)
     work.mkdir(mode=0o700)
     release, state, fifo = work/"release", work/"snapshot.json", work/"archive.pipe"
     exporter = encrypt = None
     failure_detail = None
     try:
-        replenish_previous_packages(config, work)
         if shutil.disk_usage(root).free < (1536 << 20):
             raise RuntimeError("insufficient space for a verified prompt audit archive volume")
         os.mkfifo(fifo, 0o600)
@@ -523,7 +676,7 @@ def backup(config, stage, defer_cleanup=False, archive_only=False):
                         path.unlink(); break
                     total_bytes += count
                     if total_bytes > LIMIT:
-                        raise RuntimeError("encrypted audit archive exceeds the 16 GiB resumable limit")
+                        raise RuntimeError("snapshot delta exceeds 2 GiB; retry bounded window archives before the database snapshot")
                     if shutil.disk_usage(root).free < (1536 << 20):
                         raise RuntimeError("insufficient disk headroom to stage encrypted archive parts; original bodies retained")
                     volumes.append({"name": path.name, "bytes": count, "sha256": file_digest(path)})
@@ -558,7 +711,7 @@ def backup(config, stage, defer_cleanup=False, archive_only=False):
         write_json(work/"resume.json", resume)
         result = resume_archive(config, work, resume, stage)
         result.pop("manifest", None)
-        print(json.dumps(result))
+        return result
     except Exception as error:
         failure_detail = str(error)
         detail = export_log_tail(work/"export.log")
@@ -625,7 +778,7 @@ def import_jobs(config):
                 raise RuntimeError("the downloaded volume manifest is required")
             total = sum(entry["bytes"] for entry in files.values())
             if total > LIMIT:
-                raise RuntimeError("archive upload exceeds 16 GiB")
+                raise RuntimeError("archive upload exceeds 2 GiB")
             for name, entry in files.items():
                 path = directory/name
                 if not NAME.fullmatch(name) or path.is_symlink() or path.stat().st_size != entry["bytes"] or file_digest(path) != entry["sha256"]:
@@ -731,7 +884,7 @@ def acquire_host_lock(host_lock, wait_seconds):
             if time.monotonic() >= deadline:
                 raise
             if not waiting:
-                print("shared prompt-audit maintenance lock is busy; waiting", file=sys.stderr, flush=True)
+                print(f"prompt-audit {Path(host_lock.name).name} is busy; waiting", file=sys.stderr, flush=True)
                 waiting = True
             time.sleep(5)
 
@@ -742,11 +895,17 @@ def main():
     parser.add_argument("--stage")
     parser.add_argument("--defer-cleanup", action="store_true", help="retain local bodies while validating the initial recovery backup")
     parser.add_argument("--archive-only", action="store_true", help="upload a verified prompt audit archive without a full database dump")
+    parser.add_argument("--window-seconds", type=int, default=WINDOW_SECONDS, help="creation window size for independently verified archives")
+    parser.add_argument("--host-lock-fd", type=int, help="backup lock descriptor inherited from the full-server backup")
     parser.add_argument("--role", choices=["cli", "pg-dump"])
     parser.add_argument("--worker-config")
     args, arguments = parser.parse_known_args()
     if args.archive_only and args.command != "backup":
         parser.error("--archive-only requires backup")
+    if args.host_lock_fd is not None and args.command != "backup":
+        parser.error("--host-lock-fd requires backup")
+    if not 60 <= args.window_seconds <= 3600:
+        parser.error("--window-seconds must be between 60 and 3600")
     config = configuration()
     if args.command == "worker" and args.worker_config:
         values = json.loads(Path(args.worker_config).read_text())
@@ -798,23 +957,25 @@ def main():
     # Backup and viewing imports share one heavy-task lock; disk alerts still run.
     lock_name = "disk-check.lock" if args.command == "disk-check" else "stats.lock" if args.command == "stats" else "body-maintenance.lock"
     with (root/lock_name).open("w") as lock, (root/"host-backup.lock").open("w") as host_lock:
+        wait_seconds = HOST_LOCK_WAIT_SECONDS if args.command in ("backup", "cleanup") else 300 if args.command == "stats" else 0
+        deadline = time.monotonic()+wait_seconds
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if args.command == "stats":
-                acquire_host_lock(host_lock, 300)
-            elif args.command == "cleanup":
-                acquire_host_lock(host_lock, HOST_LOCK_WAIT_SECONDS)
-            elif args.command == "compact-manifests":
-                fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if args.command == "import-jobs":
-                # The core backup holds this lock through its final upload;
-                # its inner archive command already holds the body lock.
-                fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Every task takes the host lock before its own lock. A cleanup
+            # waiting for a full backup must leave the body lock available to
+            # that backup's inner archive process.
+            if args.command != "disk-check":
+                if args.host_lock_fd is not None:
+                    inherited = os.fstat(args.host_lock_fd)
+                    expected = os.fstat(host_lock.fileno())
+                    if (inherited.st_dev, inherited.st_ino) != (expected.st_dev, expected.st_ino):
+                        raise RuntimeError("inherited backup lock does not match the maintenance lock")
+                    fcntl.flock(args.host_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    acquire_host_lock(host_lock, max(0, deadline-time.monotonic()))
+            acquire_host_lock(lock, max(0, deadline-time.monotonic()))
         except BlockingIOError:
-            if args.command == "backup":
-                raise RuntimeError("audit body maintenance is already running; backup postponed")
-            if args.command == "cleanup":
-                message = "prompt-audit cleanup could not acquire the maintenance locks after waiting"
+            if args.command in ("backup", "cleanup"):
+                message = f"prompt-audit {args.command} could not acquire the maintenance locks within {wait_seconds}s"
                 notify(config, "fail", message)
                 raise RuntimeError(message)
             return
@@ -836,14 +997,16 @@ def main():
             if args.command == "backup":
                 if not args.stage:
                     parser.error("backup requires --stage")
-                backup(config, args.stage, args.defer_cleanup, args.archive_only)
+                backup(config, args.stage, args.defer_cleanup, args.archive_only, args.window_seconds)
             elif args.command == "import-jobs":
                 import_jobs(config)
                 resume_pending_archives(config)
             elif args.command == "stats":
                 cli(config, "stats")
             elif args.command == "cleanup":
-                cli(config, "cleanup")
+                result = cli(config, "cleanup", "--batch", "500")
+                verify_prompt_audit_content_integrity(config)
+                print(json.dumps({"cleanup": result}), flush=True)
             elif args.command == "compact-manifests":
                 cli(config, "compact-manifests", "--batch", "500")
             else:

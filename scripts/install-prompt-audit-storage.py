@@ -30,6 +30,19 @@ def patch_backup(text):
         if text.count(dump) != 1 or text.count(sanity) != 1:
             raise RuntimeError("the existing CCS backup script differs from the reviewed version")
         text = text.replace(dump, replacement).replace(sanity, revised)
+    inherited_invocation = invocation.replace('backup --stage', 'backup --host-lock-fd 9 --stage')
+    if invocation in text:
+        if text.count(invocation) != 1:
+            raise RuntimeError("the prompt audit backup command is ambiguous")
+        text = text.replace(invocation, inherited_invocation)
+    elif inherited_invocation not in text:
+        raise RuntimeError("the prompt audit backup command could not be identified")
+    successful_skip = '  rm -rf "$WORK"\n  exit 0\nfi'
+    failed_skip = '  rm -rf "$WORK"\n  exit 1\nfi'
+    if text.count(successful_skip) == 2:
+        text = text.replace(successful_skip, failed_skip)
+    elif text.count(successful_skip) or text.count(failed_skip) != 2:
+        raise RuntimeError("the low-disk backup skip branches differ from the reviewed version")
     legacy_dump = '    docker exec newapi-postgres pg_dump -U newapi -d newapi 2>/dev/null | gzip > "$STAGE/newapi-postgres.sql.gz"'
     full_dump = '    /usr/local/bin/ccs-prompt-audit-storage.py database-backup --stage "$STAGE" || { rm -rf "$WORK"; exit 1; }'
     if legacy_dump in text:
@@ -91,7 +104,7 @@ fi
 if [ -f /etc/ccs-prompt-audit-storage.conf ]; then
   mkdir -p /opt/new-api/data/prompt-audit-maintenance
   exec 9>/opt/new-api/data/prompt-audit-maintenance/host-backup.lock
-  if ! flock -w "${PROMPT_AUDIT_BACKUP_LOCK_WAIT_SECONDS:-10800}" 9; then
+  if ! flock -w "${PROMPT_AUDIT_BACKUP_LOCK_WAIT_SECONDS:-21600}" 9; then
     echo "CCS backup failed: prompt audit maintenance remained busy" >&2
     if [ -x /usr/local/bin/ccs-backup-notify.sh ]; then
       /usr/local/bin/ccs-backup-notify.sh fail "提示词维护锁持续占用，备份未完成，将由 systemd 重试" || true
@@ -201,13 +214,14 @@ WantedBy=timers.target
 
 def activate_systemd_timers():
     subprocess.run(["systemctl", "daemon-reload"], check=True)
-    legacy = subprocess.run(["systemctl", "show", "--property=FragmentPath", "--value",
-                            "ccs-prompt-audit-retention.timer"], check=True, capture_output=True, text=True)
-    if legacy.stdout.strip():
-        subprocess.run(["systemctl", "disable", "--now", "ccs-prompt-audit-retention.timer"], check=True)
+    for timer_name in ("ccs-prompt-audit-retention.timer", "ccs-prompt-audit-cleanup.timer"):
+        existing = subprocess.run(["systemctl", "show", "--property=FragmentPath", "--value", timer_name],
+                                  check=True, capture_output=True, text=True)
+        if existing.stdout.strip():
+            subprocess.run(["systemctl", "disable", "--now", timer_name], check=True)
     subprocess.run(["systemctl", "enable", "--now", "ccs-prompt-audit-import-jobs.timer",
                     "ccs-prompt-audit-stats.timer", "ccs-prompt-audit-disk-check.timer",
-                    "ccs-prompt-audit-cleanup.timer", "ccs-prompt-audit-compact.timer"], check=True)
+                    "ccs-prompt-audit-compact.timer"], check=True)
 
 
 def main():
@@ -229,10 +243,10 @@ def main():
     config = "etc/ccs-prompt-audit-storage.conf"
     if not (root/config).exists():
         changes[config] = "HOST_ROOT=/opt/new-api/data/prompt-audit-maintenance\nCONTAINER_ROOT=/data/prompt-audit-maintenance\nREMOTE_ROOT=/ccs-backup/prompt-audit\nAGE_KEY=/root/.config/age/keys.txt\n"
-    for command, interval, timeout, minute, hour in (("import-jobs", 1, 7200, None, None), ("stats", 60, 900, 5, None), ("disk-check", 60, 900, None, None), ("cleanup", 60, 14400, 30, 19)):
+    for command, interval, timeout, minute, hour in (("import-jobs", 1, 7200, None, None), ("stats", 60, 900, 5, None), ("disk-check", 60, 900, None, None), ("cleanup", 60, 43200, 30, 19)):
         changes[f"etc/systemd/system/ccs-prompt-audit-{command}.service"] = unit(command, timeout)
         changes[f"etc/systemd/system/ccs-prompt-audit-{command}.timer"] = timer(command, interval, minute, hour)
-    changes["etc/systemd/system/ccs-backup.service.d/prompt-audit.conf"] = "[Unit]\nStartLimitIntervalSec=6h\nStartLimitBurst=3\n\n[Service]\nMemoryHigh=384M\nMemoryMax=512M\nMemorySwapMax=0\nCPUQuota=50%\nNice=15\nIOSchedulingClass=idle\nTimeoutStartSec=21600\nRestart=on-failure\nRestartSec=10min\nExecStopPost=/usr/local/bin/ccs-prompt-audit-storage.py cleanup-workers\n"
+    changes["etc/systemd/system/ccs-backup.service.d/prompt-audit.conf"] = "[Unit]\nStartLimitIntervalSec=6h\nStartLimitBurst=3\n\n[Service]\nMemoryHigh=384M\nMemoryMax=512M\nMemorySwapMax=0\nCPUQuota=50%\nNice=15\nIOSchedulingClass=idle\nTimeoutStartSec=43200\nRestart=on-failure\nRestartSec=10min\nExecStopPost=/usr/local/bin/ccs-prompt-audit-storage.py cleanup-workers\n"
     subprocess.run(["bash", "-n"], input=changes["usr/local/bin/ccs-backup.sh"], text=True, capture_output=True, check=True)
     if args.activate:
         if root != Path("/") or not args.apply:
