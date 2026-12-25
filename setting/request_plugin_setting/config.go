@@ -13,6 +13,7 @@ import (
 // InstancesOption is the option key of the instance list.
 const InstancesOption = "request_plugin_setting.instances"
 const LegacyMigrationOption = "request_plugin_setting.native_migrated"
+const DefaultMigrationOption = "request_plugin_setting.defaults_migrated"
 
 // Instance is one configured use of a request plugin. Global instances run
 // on every request, group instances on the requests of their groups, and a
@@ -222,6 +223,18 @@ func LegacyBuiltInInstances() []Instance {
 		{ID: "native_prompt_audit", Name: "Prompt audit", Plugin: "prompt-audit", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
 		{ID: "native_prompt_wordlists", Name: "Prompt wordlists", Plugin: "prompt-wordlists", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
 		{ID: "native_distribution_risk", Name: "Distribution risk", Plugin: "distribution-risk", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
+	}
+}
+
+// DefaultRequestPluginInstances are installed JavaScript request policies that
+// should be visible in the request-processing workspace on first migration.
+// They start disabled so adding an instance does not silently change request
+// behavior or attempt to call an unconfigured external service.
+func DefaultRequestPluginInstances() []Instance {
+	return []Instance{
+		{ID: "default_auto_reasoning", Name: "Automatic reasoning", Plugin: "auto-reasoning", Enabled: false, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
+		{ID: "default_content_moderation", Name: "Content moderation", Plugin: "content-moderation", Enabled: false, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
+		{ID: "default_param_override", Name: "Global parameter override", Plugin: "param-override", Enabled: false, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
 	}
 }
 

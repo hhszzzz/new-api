@@ -343,22 +343,39 @@ func migrateLegacyRequestPluginInstances(options []*Option) ([]*Option, error) {
 		return options, nil
 	}
 	defaults := request_plugin_setting.LegacyBuiltInInstances()
+	requestDefaults := request_plugin_setting.DefaultRequestPluginInstances()
 	if err := DB.Transaction(func(tx *gorm.DB) error {
 		markerInsert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: request_plugin_setting.LegacyMigrationOption, Value: "[]"})
 		if markerInsert.Error != nil {
 			return markerInsert.Error
 		}
+		defaultMarkerInsert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: request_plugin_setting.DefaultMigrationOption, Value: "[]"})
+		if defaultMarkerInsert.Error != nil {
+			return defaultMarkerInsert.Error
+		}
 		var markerRow Option
 		if err := lockForUpdate(tx).Where(&Option{Key: request_plugin_setting.LegacyMigrationOption}).First(&markerRow).Error; err != nil {
+			return err
+		}
+		var defaultMarkerRow Option
+		if err := lockForUpdate(tx).Where(&Option{Key: request_plugin_setting.DefaultMigrationOption}).First(&defaultMarkerRow).Error; err != nil {
 			return err
 		}
 		var migrated []string
 		if err := common.UnmarshalJsonStr(markerRow.Value, &migrated); err != nil {
 			return fmt.Errorf("decode native request plugin migration markers: %w", err)
 		}
+		var defaultMigrated []string
+		if err := common.UnmarshalJsonStr(defaultMarkerRow.Value, &defaultMigrated); err != nil {
+			return fmt.Errorf("decode default request plugin migration markers: %w", err)
+		}
 		markerSet := make(map[string]struct{}, len(migrated))
 		for _, key := range migrated {
 			markerSet[key] = struct{}{}
+		}
+		defaultMarkerSet := make(map[string]struct{}, len(defaultMigrated))
+		for _, key := range defaultMigrated {
+			defaultMarkerSet[key] = struct{}{}
 		}
 
 		instances := []request_plugin_setting.Instance{}
@@ -389,6 +406,19 @@ func migrateLegacyRequestPluginInstances(options []*Option) ([]*Option, error) {
 			migrated = append(migrated, instance.Plugin)
 			migrationAdded = true
 		}
+		defaultMigrationAdded := false
+		for _, instance := range requestDefaults {
+			if _, exists := defaultMarkerSet[instance.Plugin]; exists {
+				continue
+			}
+			if _, exists := seen[instance.Plugin]; !exists {
+				instances = append(instances, instance)
+				seen[instance.Plugin] = struct{}{}
+			}
+			defaultMarkerSet[instance.Plugin] = struct{}{}
+			defaultMigrated = append(defaultMigrated, instance.Plugin)
+			defaultMigrationAdded = true
+		}
 		if migrationAdded {
 			sort.Strings(migrated)
 			encodedMarkers, err := common.Marshal(migrated)
@@ -396,6 +426,16 @@ func migrateLegacyRequestPluginInstances(options []*Option) ([]*Option, error) {
 				return err
 			}
 			if err = tx.Model(&Option{}).Where(&Option{Key: request_plugin_setting.LegacyMigrationOption}).Update("value", string(encodedMarkers)).Error; err != nil {
+				return err
+			}
+		}
+		if defaultMigrationAdded {
+			sort.Strings(defaultMigrated)
+			encodedMarkers, err := common.Marshal(defaultMigrated)
+			if err != nil {
+				return err
+			}
+			if err = tx.Model(&Option{}).Where(&Option{Key: request_plugin_setting.DefaultMigrationOption}).Update("value", string(encodedMarkers)).Error; err != nil {
 				return err
 			}
 		}

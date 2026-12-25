@@ -96,6 +96,7 @@ func TestRequestPluginMigrationMarkerIsHiddenAndReadOnly(t *testing.T) {
 	GetOptions(context)
 	assert.NotContains(t, recorder.Body.String(), request_plugin_setting.InstancesOption)
 	assert.NotContains(t, recorder.Body.String(), request_plugin_setting.LegacyMigrationOption)
+	assert.NotContains(t, recorder.Body.String(), request_plugin_setting.DefaultMigrationOption)
 	assert.Contains(t, recorder.Body.String(), "SystemName")
 
 	body := `{"key":"request_plugin_setting.native_migrated","value":"[]"}`

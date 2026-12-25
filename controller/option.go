@@ -89,7 +89,7 @@ func GetOptions(c *gin.Context) {
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" ||
-			k == request_plugin_setting.InstancesOption || k == request_plugin_setting.LegacyMigrationOption {
+			k == request_plugin_setting.InstancesOption || k == request_plugin_setting.LegacyMigrationOption || k == request_plugin_setting.DefaultMigrationOption {
 			continue
 		}
 		value := common.Interface2String(v)
