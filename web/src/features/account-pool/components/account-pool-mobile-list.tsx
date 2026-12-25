@@ -44,7 +44,7 @@ import { QuotaWindow } from './quota-window'
 type AccountPoolMobileListProps = {
   table: Table<AccountPoolAccount>
   isLoading: boolean
-  now: number
+  now?: number
   canManage?: boolean
   onAdjust?: (account: AccountPoolAccount) => void
 }

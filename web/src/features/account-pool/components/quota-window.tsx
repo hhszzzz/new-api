@@ -21,12 +21,12 @@ import { useTranslation } from 'react-i18next'
 import { Progress } from '@/components/ui/progress'
 import { cn } from '@/lib/utils'
 
-import { formatAccountPoolCountdown } from '../lib/quota'
 import type { AccountPoolWindow } from '../types'
+import { AccountPoolResetCountdown } from './account-pool-reset-countdown'
 
 type QuotaWindowProps = {
   window: AccountPoolWindow | null
-  now: number
+  now?: number
   label?: string
   compact?: boolean
 }
@@ -64,18 +64,6 @@ export function QuotaWindow(props: QuotaWindowProps) {
   const { t } = useTranslation()
   const remaining = props.window?.remaining_percent ?? null
   const tone = quotaTone(remaining)
-  const countdown = formatAccountPoolCountdown(
-    props.window?.reset_at ?? null,
-    props.now
-  )
-  const value = remaining ?? 0
-  let resetText = t('Reset time unknown')
-  if (countdown === '0s') {
-    resetText = t('Refreshing soon')
-  } else if (countdown !== null) {
-    resetText = t('Resets in {{time}}', { time: countdown })
-  }
-
   if (!props.window) {
     return (
       <div className='text-muted-foreground text-xs'>
@@ -98,7 +86,7 @@ export function QuotaWindow(props: QuotaWindowProps) {
         </span>
       </div>
       <Progress
-        value={value}
+        value={remaining ?? 0}
         aria-label={
           remaining === null
             ? t('Quota data unavailable')
@@ -118,7 +106,12 @@ export function QuotaWindow(props: QuotaWindowProps) {
                 percent: Math.round(props.window.used_percent * 10) / 10,
               })}
         </span>
-        <span>{resetText}</span>
+        <span>
+          <AccountPoolResetCountdown
+            target={props.window.reset_at ?? undefined}
+            now={props.now}
+          />
+        </span>
       </div>
     </div>
   )

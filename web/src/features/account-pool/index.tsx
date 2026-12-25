@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { AlertTriangle, Database, Settings2, ShieldX } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -46,7 +46,6 @@ import {
 } from './api'
 import { AccountPoolTable } from './components/account-pool-table'
 import { QuotaAdjustmentDialog } from './components/quota-adjustment-dialog'
-import { formatAccountPoolCountdown } from './lib/quota'
 import {
   getAccountPoolRefetchInterval,
   getAccountPoolServerNow,
@@ -122,7 +121,6 @@ export function AccountPool() {
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((state) => state.auth.user)
   const setUser = useAuthStore((state) => state.auth.setUser)
-  const [clientNow, setClientNow] = useState(() => Date.now())
   const [editingAccount, setEditingAccount] =
     useState<AccountPoolAccount | null>(null)
   const canManage = currentUser?.role === ROLE.SUPER_ADMIN
@@ -139,27 +137,6 @@ export function AccountPool() {
   })
   const snapshot = accountPoolQuery.data?.data
   const refetchAccountPool = accountPoolQuery.refetch
-
-  useEffect(() => {
-    let interval: number | undefined
-    const updateClock = () => {
-      if (document.visibilityState !== 'visible') {
-        if (interval !== undefined) window.clearInterval(interval)
-        interval = undefined
-        return
-      }
-      setClientNow(Date.now())
-      if (interval === undefined) {
-        interval = window.setInterval(() => setClientNow(Date.now()), 1000)
-      }
-    }
-    updateClock()
-    document.addEventListener('visibilitychange', updateClock)
-    return () => {
-      document.removeEventListener('visibilitychange', updateClock)
-      if (interval !== undefined) window.clearInterval(interval)
-    }
-  }, [])
 
   useEffect(() => {
     const handleVisibility = () => {
@@ -183,12 +160,6 @@ export function AccountPool() {
     snapshot?.next_refresh_at,
     snapshot?.server_time,
   ])
-
-  const serverNow = getAccountPoolServerNow(
-    snapshot?.server_time,
-    accountPoolQuery.dataUpdatedAt,
-    clientNow
-  )
 
   const refreshMutation = useMutation({
     mutationFn: refreshAccountPool,
@@ -227,22 +198,6 @@ export function AccountPool() {
     },
     onError: () => toast.error(t('Failed to clear quota adjustment')),
   })
-
-  const manualAvailableAt = snapshot?.manual_refresh_available_at
-    ? Date.parse(snapshot.manual_refresh_available_at)
-    : 0
-  const manualCooldown = Math.max(0, manualAvailableAt - serverNow)
-  const refreshDisabled = manualCooldown > 0
-  const refreshCountdown = formatAccountPoolCountdown(
-    snapshot?.manual_refresh_available_at ?? null,
-    serverNow
-  )
-  const refreshLabel = useMemo(() => {
-    if (refreshDisabled && refreshCountdown && refreshCountdown !== '0s') {
-      return t('Refresh in {{time}}', { time: refreshCountdown })
-    }
-    return t('Refresh all')
-  }, [refreshCountdown, refreshDisabled, t])
 
   const apiError = getAccountPoolApiError(accountPoolQuery.error)
   const hasFatalError = accountPoolQuery.isError && !snapshot
@@ -317,9 +272,9 @@ export function AccountPool() {
               isLoading={accountPoolQuery.isLoading && !snapshot}
               isFetching={accountPoolQuery.isFetching}
               isRefreshing={refreshMutation.isPending}
-              refreshDisabled={refreshDisabled}
-              refreshLabel={refreshLabel}
-              now={serverNow}
+              manualRefreshAt={snapshot?.manual_refresh_available_at}
+              serverTime={snapshot?.server_time}
+              dataUpdatedAt={accountPoolQuery.dataUpdatedAt}
               canManage={canManage}
               onRefresh={() => refreshMutation.mutate()}
               onAdjust={setEditingAccount}

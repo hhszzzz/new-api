@@ -35,6 +35,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
 
 import { ACCOUNT_POOL_PROVIDER_LABELS } from '../constants'
+import { useLiveAccountPoolNow } from '../hooks/use-live-account-pool-now'
 import {
   formatAccountPoolCountdown,
   getAccountPoolWindowGroupLabelKey,
@@ -57,9 +58,12 @@ type AccountPoolTableProps = {
   isLoading: boolean
   isFetching: boolean
   isRefreshing: boolean
-  refreshDisabled: boolean
-  refreshLabel: string
-  now: number
+  manualRefreshAt?: string
+  serverTime?: string
+  dataUpdatedAt?: number
+  now?: number
+  refreshDisabled?: boolean
+  refreshLabel?: string
   canManage?: boolean
   onRefresh: () => void
   onAdjust?: (account: AccountPoolAccount) => void
@@ -105,7 +109,7 @@ function useProviderTabs(snapshot?: AccountPoolSnapshot): ProviderTab[] {
 function QuotaWindowCell(props: {
   groups: AccountPoolWindowGroup[]
   pick: (group: AccountPoolWindowGroup) => AccountPoolWindow | null
-  now: number
+  now?: number
 }) {
   const { t } = useTranslation()
   if (props.groups.length <= 1) {
@@ -165,10 +169,6 @@ export function AccountPoolTable(props: AccountPoolTableProps) {
     unavailable: t('Unavailable'),
     disabled: t('Disabled'),
   }[statusFilter]
-  const nextRefreshCountdown = formatAccountPoolCountdown(
-    props.snapshot?.next_refresh_at ?? null,
-    props.now
-  )
 
   const canManage = props.canManage
   const onAdjust = props.onAdjust
@@ -355,14 +355,17 @@ export function AccountPoolTable(props: AccountPoolTableProps) {
                 </time>
               </div>
             ) : null}
-            {props.snapshot?.next_refresh_at && nextRefreshCountdown ? (
+            {props.snapshot?.next_refresh_at ? (
               <time
                 dateTime={props.snapshot.next_refresh_at}
                 className='text-muted-foreground text-xs tabular-nums'
               >
-                {t('Next refresh in {{time}}', {
-                  time: nextRefreshCountdown,
-                })}
+                <NextRefreshCountdown
+                  target={props.snapshot.next_refresh_at}
+                  serverTime={props.serverTime}
+                  dataUpdatedAt={props.dataUpdatedAt}
+                  now={props.now}
+                />
               </time>
             ) : null}
             {props.snapshot?.refreshing ? (
@@ -377,20 +380,16 @@ export function AccountPoolTable(props: AccountPoolTableProps) {
                 {t('Refreshing...')}
               </span>
             ) : null}
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              onClick={props.onRefresh}
-              disabled={props.refreshDisabled || props.isRefreshing}
-              aria-label={props.refreshLabel}
-            >
-              <RefreshCw
-                className={cn('size-4', props.isRefreshing && 'animate-spin')}
-                aria-hidden='true'
-              />
-              {props.refreshLabel}
-            </Button>
+            <AccountPoolRefreshButton
+              target={props.manualRefreshAt}
+              serverTime={props.serverTime}
+              dataUpdatedAt={props.dataUpdatedAt}
+              now={props.now}
+              disabled={props.refreshDisabled}
+              label={props.refreshLabel}
+              isRefreshing={props.isRefreshing}
+              onRefresh={props.onRefresh}
+            />
           </div>
         </div>
       }
@@ -404,5 +403,67 @@ export function AccountPoolTable(props: AccountPoolTableProps) {
         />
       }
     />
+  )
+}
+
+function NextRefreshCountdown(props: {
+  target: string
+  serverTime?: string
+  dataUpdatedAt?: number
+  now?: number
+}) {
+  const { t } = useTranslation()
+  const localNow = useLiveAccountPoolNow(
+    props.target,
+    props.serverTime,
+    props.dataUpdatedAt
+  )
+  const now = props.now ?? localNow
+  const countdown = formatAccountPoolCountdown(props.target, now)
+  return t('Next refresh in {{time}}', {
+    time: countdown,
+  })
+}
+
+function AccountPoolRefreshButton(props: {
+  target?: string
+  serverTime?: string
+  dataUpdatedAt?: number
+  now?: number
+  disabled?: boolean
+  label?: string
+  isRefreshing: boolean
+  onRefresh: () => void
+}) {
+  const { t } = useTranslation()
+  const now = useLiveAccountPoolNow(
+    props.target,
+    props.serverTime,
+    props.dataUpdatedAt
+  )
+  const cooldownActive = Boolean(props.target && Date.parse(props.target) > now)
+  const countdown = formatAccountPoolCountdown(props.target ?? null, now)
+  const label =
+    props.label ??
+    (cooldownActive
+      ? t('Refresh in {{time}}', {
+          time: countdown,
+        })
+      : t('Refresh all'))
+  return (
+    <Button
+      type='button'
+      size='sm'
+      variant='outline'
+      onClick={props.onRefresh}
+      disabled={(props.disabled ?? cooldownActive) || props.isRefreshing}
+      aria-label={label}
+    >
+      <RefreshCw
+        className={cn('size-4', props.isRefreshing && 'animate-spin')}
+        aria-hidden='true'
+      />
+      {label}
+    </Button>
   )
 }
