@@ -16,11 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { ArrowLeft01Icon, ArrowRight01Icon } from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
 import { Link } from '@tanstack/react-router'
 import { VChart } from '@visactor/react-vchart'
-import { BarChart3, LogIn, Users } from 'lucide-react'
+import { ArrowLeft, ArrowRight, BarChart3, LogIn, Users } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -52,17 +50,11 @@ import type {
 const USER_PAGE_SIZE = 10
 
 const USER_COLOURS = [
-  '#0ea5e9',
-  '#10b981',
-  '#f97316',
-  '#8b5cf6',
-  '#e11d48',
-  '#14b8a6',
-  '#eab308',
-  '#6366f1',
-  '#ec4899',
-  '#84cc16',
-  '#94a3b8',
+  'var(--chart-1)',
+  'var(--chart-2)',
+  'var(--chart-3)',
+  'var(--chart-4)',
+  'var(--chart-5)',
 ]
 
 type UserUsageSectionProps = {
@@ -73,6 +65,11 @@ type UserUsageSectionProps = {
 export function UserUsageSection(props: UserUsageSectionProps) {
   const { t } = useTranslation()
   const { resolvedTheme, themeReady } = useChartTheme()
+  const chartStyles = getComputedStyle(document.body)
+  const chartPaletteKey = USER_COLOURS.map((token) => {
+    const cssToken = token.slice(5, -1)
+    return chartStyles.getPropertyValue(cssToken).trim() || token
+  }).join('|')
   const [page, setPage] = useState(1)
   const users = props.usage?.users ?? EMPTY_USERS
   const totalPages = Math.max(1, Math.ceil(users.length / USER_PAGE_SIZE))
@@ -120,7 +117,12 @@ export function UserUsageSection(props: UserUsageSectionProps) {
       ),
     [slices]
   )
-  const chartColourMap = colourMap
+  const chartColourMap = useMemo(() => {
+    const palette = chartPaletteKey.split('|')
+    return Object.fromEntries(
+      slices.map((slice, index) => [slice.key, palette[index % palette.length]])
+    )
+  }, [chartPaletteKey, slices])
   const chartSpec = useMemo(() => {
     if (displaySlices.length === 0) return null
     return {
@@ -316,8 +318,8 @@ export function UserUsageSection(props: UserUsageSectionProps) {
                     onClick={() => changePage(currentPage - 1)}
                     disabled={currentPage <= 1}
                   >
-                    <HugeiconsIcon
-                      icon={ArrowLeft01Icon}
+                    <ArrowLeft
+                      className='size-3.5'
                       strokeWidth={2}
                       data-icon='inline-start'
                       aria-hidden='true'
@@ -333,8 +335,8 @@ export function UserUsageSection(props: UserUsageSectionProps) {
                     disabled={currentPage >= totalPages}
                   >
                     {t('Next page')}
-                    <HugeiconsIcon
-                      icon={ArrowRight01Icon}
+                    <ArrowRight
+                      className='size-3.5'
                       strokeWidth={2}
                       data-icon='inline-end'
                       aria-hidden='true'
@@ -519,7 +521,7 @@ function UserRow(props: {
         <span
           aria-hidden
           className='size-2.5 shrink-0 rounded-full'
-          style={{ backgroundColor: props.colour ?? '#94a3b8' }}
+          style={{ backgroundColor: props.colour ?? 'var(--chart-5)' }}
         />
         <span className='min-w-0 flex-1 truncate'>
           <span className='text-foreground truncate text-sm font-medium'>
@@ -533,7 +535,7 @@ function UserRow(props: {
               className='block h-full rounded-full'
               style={{
                 width: `${Math.max(2, Math.min(100, props.share * 100))}%`,
-                backgroundColor: props.colour ?? '#94a3b8',
+                backgroundColor: props.colour ?? 'var(--chart-5)',
               }}
             />
           </span>

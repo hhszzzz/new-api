@@ -105,6 +105,8 @@ For commercial licensing, please contact support@quantumnous.com
    * (before the provider writes `data-theme-font`) already carries the
    * editorial default and does not flash sans. */
   --font-body: var(--font-serif);
+  /* Dense controls and numeric data use a crisp sans face in Auto mode. */
+  --font-data: var(--font-public-sans);
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);
   --card: oklch(1 0 0);

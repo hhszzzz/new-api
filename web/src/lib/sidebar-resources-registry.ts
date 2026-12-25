@@ -53,7 +53,8 @@ export const RESOURCE_MODULES: readonly ResourceModuleDefinition[] = [
     url: '/account-pool',
     icon: Timeline,
     titleKey: 'Account Pool',
-    descriptionKey: 'Read-only Codex quota visibility for allowed groups.',
+    descriptionKey:
+      'Read-only Codex, Claude, and Antigravity account pool visibility for allowed groups.',
     userConfigurable: false,
   },
   {

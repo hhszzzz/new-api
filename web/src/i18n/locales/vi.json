@@ -7080,7 +7080,7 @@
     "Read prompt audits": "Xem nhật ký kiểm duyệt prompt",
     "Read the plugin code before installing it.": "Hãy đọc mã plugin trước khi cài đặt.",
     "Read upstream resource": "Đọc tài nguyên từ nhà cung cấp",
-    "Read-only Codex quota visibility for allowed groups.": "Hiển thị hạn mức Codex chỉ đọc cho các nhóm được phép.",
+    "Read-only Codex, Claude, and Antigravity account pool visibility for allowed groups.": "Hiển thị chỉ đọc nhóm tài khoản Codex, Claude và Antigravity cho các nhóm được phép.",
     "Ready": "Sẵn sàng",
     "Ready to initialize": "Sẵn sàng khởi tạo",
     "Ready to simplify": "Sẵn sàng đơn giản hóa",

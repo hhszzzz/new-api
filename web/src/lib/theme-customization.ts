@@ -96,15 +96,14 @@ export type ContentLayout = 'full' | 'centered'
 /**
  * Font axis for the theme.
  *
- * - `default` — resolve at runtime from the active preset
- *   (see `PRESET_DEFAULT_FONT`). Every preset resolves to serif unless
- *   it lists a different choice, so the editorial Lora voice is the
- *   out-of-the-box typography. Mirrors how `radius: 'default'` defers
- *   to a per-preset hint.
+ * - `default` — resolve display typography at runtime from the active preset
+ *   (see `PRESET_DEFAULT_FONT`). The default and Anthropic presets use the
+ *   editorial Lora voice, while dense data surfaces use sans for readability.
+ *   Mirrors how `radius: 'default'` defers to a per-preset hint.
  * - `sans` — humanist sans (Public Sans), the project's UI fallback.
- * - `serif` — editorial serif (Lora + CJK fallbacks), the project's
- *   "soul" typography. Inherits across the whole UI; monospace contexts
- *   keep their own family via Tailwind preflight and `.font-mono`.
+ * - `serif` — editorial serif (Lora + CJK fallbacks), including dense data
+ *   surfaces when explicitly selected. Monospace contexts keep their own
+ *   family via Tailwind preflight and `.font-mono`.
  */
 export type ThemeFont = 'default' | 'sans' | 'serif'
 

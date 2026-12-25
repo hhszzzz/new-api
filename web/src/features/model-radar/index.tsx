@@ -16,10 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { RefreshIcon } from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
 import { useQuery } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
+import { RefreshCw } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -254,11 +253,7 @@ function RadarError(props: {
     <Empty className='my-6 min-h-64 border' role='alert' aria-label={title}>
       <EmptyHeader>
         <EmptyMedia variant='icon'>
-          <HugeiconsIcon
-            icon={RefreshIcon}
-            strokeWidth={2}
-            aria-hidden='true'
-          />
+          <RefreshCw className='size-4' strokeWidth={2} aria-hidden='true' />
         </EmptyMedia>
         <EmptyTitle>{title}</EmptyTitle>
         <EmptyDescription>{description}</EmptyDescription>
@@ -271,8 +266,8 @@ function RadarError(props: {
           disabled={props.isRetrying}
           onClick={props.onRetry}
         >
-          <HugeiconsIcon
-            icon={RefreshIcon}
+          <RefreshCw
+            className='size-3.5'
             data-icon='inline-start'
             strokeWidth={2}
             aria-hidden='true'
@@ -294,11 +289,7 @@ function RadarEmpty() {
     >
       <EmptyHeader>
         <EmptyMedia variant='icon'>
-          <HugeiconsIcon
-            icon={RefreshIcon}
-            strokeWidth={2}
-            aria-hidden='true'
-          />
+          <RefreshCw className='size-4' strokeWidth={2} aria-hidden='true' />
         </EmptyMedia>
         <EmptyTitle>{t('No model radar data')}</EmptyTitle>
         <EmptyDescription>

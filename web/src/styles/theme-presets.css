@@ -630,26 +630,17 @@ For commercial licensing, please contact support@quantumnous.com
   --font-body: var(--font-serif);
 }
 
-/* ── Serif typography refinements ────────────────────────────────────────
- * When the body runs in serif, three things happen:
- *   1. Editorial OpenType features (kern/liga + tabular numerals so numeric
- *      columns stay grid-aligned even with proportional serif glyphs).
- *   2. Every UI surface inherits the editorial voice — buttons, inputs,
- *      tabs, sidebar, table headers, badges, pagination, popovers — all
- *      through Tailwind preflight's `button, input, ... { font: inherit }`
- *      rule plus natural HTML inheritance. We intentionally do NOT carry
- *      a per-slot opt-out list: it adds maintenance cost and only blunts
- *      the Anthropic editorial intent. Monospace contexts are excluded
- *      automatically because:
- *        - `<code>`, `<kbd>`, `<pre>`, `<samp>` are typed monospace by
- *          Tailwind preflight (specificity wins over body inheritance).
- *        - `.font-mono` and `.tabular-nums` utilities declare their own
- *          font-family / font-variant-numeric on the element itself.
- *   3. Headings adopt the Anthropic display setting (medium weight, slight
- *      negative tracking).
- *
- * All keyed off `[data-theme-font='serif']` so they apply to any preset
- * paired with the serif font — not just Anthropic. */
+/* Auto mode keeps dense data readable while the page retains its preset's
+ * display typography. Explicit font choices also apply to dense surfaces. */
+[data-theme-font-choice='sans'] {
+  --font-data: var(--font-public-sans);
+}
+[data-theme-font-choice='serif'] {
+  --font-data: var(--font-serif);
+}
+
+/* Serif display typography keeps editorial OpenType features and consistent
+ * heading weight/tracking. Dense data surfaces use `--font-data` above. */
 [data-theme-font='serif'] {
   font-feature-settings:
     'kern' 1,

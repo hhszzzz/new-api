@@ -111,6 +111,9 @@ describe('Unified Sidebar Resources Registry', () => {
   test('registers accountPool, degradationTest, and fingerprintTest in schema & URL map', () => {
     const ids = RESOURCE_MODULES.map((m) => m.id)
     expect(ids).toEqual(['accountPool', 'degradationTest', 'fingerprintTest'])
+    expect(RESOURCE_MODULES[0]?.descriptionKey).toBe(
+      'Read-only Codex, Claude, and Antigravity account pool visibility for allowed groups.'
+    )
 
     expect(SIDEBAR_MODULES_DEFAULT.resources.accountPool).toBe(true)
     expect(SIDEBAR_MODULES_DEFAULT.resources.degradationTest).toBe(true)

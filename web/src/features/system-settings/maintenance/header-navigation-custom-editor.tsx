@@ -16,13 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  Add01Icon,
-  ArrowDown01Icon,
-  ArrowUp01Icon,
-  Delete02Icon,
-} from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
+import { ArrowDown, ArrowUp, Link2, Plus, Trash2 } from 'lucide-react'
 import { nanoid } from 'nanoid'
 import { useFieldArray, useWatch, type UseFormReturn } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -40,7 +34,6 @@ import {
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { REACT_ICON_NAME_MAX_LENGTH } from '@/lib/react-icon-name'
-import { TOP_NAV_ICONS } from '@/lib/top-nav-icons'
 
 import { getCustomHeaderNavOrderKey } from './config'
 import type { HeaderNavFormValues } from './header-navigation-form'
@@ -140,8 +133,8 @@ export function HeaderNavigationCustomEditor(
             onClick={addCustomNavigation}
             disabled={customNavigationFields.fields.length >= 20}
           >
-            <HugeiconsIcon
-              icon={Add01Icon}
+            <Plus
+              className='size-3.5'
               data-icon='inline-start'
               strokeWidth={2}
               aria-hidden='true'
@@ -189,10 +182,10 @@ export function HeaderNavigationCustomEditor(
                             <ReactIconByName
                               name={field.value}
                               fallback={
-                                <HugeiconsIcon
-                                  icon={TOP_NAV_ICONS.custom}
+                                <Link2
                                   className='size-4'
                                   strokeWidth={2}
+                                  aria-hidden='true'
                                 />
                               }
                               className='size-4'
@@ -263,8 +256,8 @@ export function HeaderNavigationCustomEditor(
                     title={t('Remove navigation')}
                     onClick={() => removeCustomNavigation(index)}
                   >
-                    <HugeiconsIcon
-                      icon={Delete02Icon}
+                    <Trash2
+                      className='size-3.5'
                       strokeWidth={2}
                       aria-hidden='true'
                     />
@@ -300,8 +293,8 @@ export function HeaderNavigationCustomEditor(
                   disabled={index === 0}
                   onClick={() => moveNavigation(key, -1)}
                 >
-                  <HugeiconsIcon
-                    icon={ArrowUp01Icon}
+                  <ArrowUp
+                    className='size-3.5'
                     strokeWidth={2}
                     aria-hidden='true'
                   />
@@ -315,8 +308,8 @@ export function HeaderNavigationCustomEditor(
                   disabled={index === navigationOrder.length - 1}
                   onClick={() => moveNavigation(key, 1)}
                 >
-                  <HugeiconsIcon
-                    icon={ArrowDown01Icon}
+                  <ArrowDown
+                    className='size-3.5'
                     strokeWidth={2}
                     aria-hidden='true'
                   />

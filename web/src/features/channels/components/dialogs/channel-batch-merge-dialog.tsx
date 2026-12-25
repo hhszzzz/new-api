@@ -17,9 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { CombineIcon } from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Combine } from 'lucide-react'
 import { useMemo } from 'react'
 import { Controller, useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -228,8 +227,8 @@ export function ChannelBatchMergeDialog(props: Props) {
             {mutation.isPending ? (
               <Spinner data-icon='inline-start' />
             ) : (
-              <HugeiconsIcon
-                icon={CombineIcon}
+              <Combine
+                className='size-3.5'
                 strokeWidth={2}
                 data-icon='inline-start'
               />

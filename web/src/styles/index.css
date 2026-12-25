@@ -117,6 +117,19 @@ For commercial licensing, please contact support@quantumnous.com
     font-family: var(--font-body);
   }
 
+  :is(
+    table,
+    [data-slot='table'],
+    input,
+    select,
+    textarea,
+    [data-slot='badge'],
+    .tabular-nums
+  ) {
+    font-family: var(--font-data);
+    font-variant-numeric: tabular-nums;
+  }
+
   /* Keep sticky headers stable while primitives lock body scrolling. */
   body[data-scroll-locked] {
     overflow: unset !important;
