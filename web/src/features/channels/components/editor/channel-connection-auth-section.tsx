@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-// @ts-nocheck
 import {
   AlertCircle,
   Puzzle,
@@ -825,7 +824,7 @@ export function ChannelConnectionAuthSection(props: ChannelEditorSectionProps) {
                               onClick={() =>
                                 props.form.setValue(
                                   'base_url',
-                                  props.boundTaskPlugin.baseUrl ?? '',
+                                  props.boundTaskPlugin?.baseUrl ?? '',
                                   {
                                     shouldDirty: true,
                                     shouldValidate: true,

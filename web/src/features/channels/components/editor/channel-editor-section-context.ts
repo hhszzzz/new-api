@@ -19,8 +19,16 @@ For commercial licensing, please contact support@quantumnous.com
 import { cn } from '@/lib/utils'
 
 import type { ChannelConfigurationStatus } from '../../lib/channel-configuration'
+import type { useChannelEditorController } from '../drawers/use-channel-editor-form'
 
-export type ChannelEditorSectionProps = Record<string, unknown>
+/** The shared, strongly typed view of the channel editor state. */
+export type ChannelEditorSectionContext = ReturnType<
+  typeof useChannelEditorController
+>
+
+export type ChannelEditorSectionProps = ChannelEditorSectionContext & {
+  area?: 'request' | 'other'
+}
 
 export function channelConfigurationBlockClassName(
   status: ChannelConfigurationStatus,
