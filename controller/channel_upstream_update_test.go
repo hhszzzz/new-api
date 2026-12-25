@@ -347,19 +347,114 @@ func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {
 	channel.SetOtherSettings(settings)
 	require.NoError(t, db.Create(channel).Error)
 
-	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, true, true)
+	state := model.GetChannelUpstreamModelState(channel)
+	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, &state, true, true)
 	require.ErrorContains(t, err, "no valid model IDs")
 	require.False(t, modelsChanged)
 	require.Zero(t, autoAdded)
-	require.Empty(t, settings.UpstreamModelUpdateLastDetectedModels)
-	require.Empty(t, settings.UpstreamModelUpdateLastRemovedModels)
+	require.Empty(t, state.LastDetectedModels)
+	require.Empty(t, state.LastRemovedModels)
+
+	reloaded, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	persistedState := model.GetChannelUpstreamModelState(reloaded)
+	require.Empty(t, persistedState.LastDetectedModels)
+	require.Empty(t, persistedState.LastRemovedModels)
+	require.Equal(t, "gpt-4.1,o3", reloaded.Models)
+}
+
+func TestChannelUpstreamRuntimeStateSurvivesConcurrentSettingsSave(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	legacySettings := map[string]any{
+		"upstream_model_update_check_enabled":        true,
+		"upstream_model_update_last_check_time":      123,
+		"upstream_model_update_last_detected_models": []string{"legacy-model"},
+		"upstream_model_update_last_removed_models":  []string{"legacy-old-model"},
+	}
+	legacyJSON, err := common.Marshal(legacySettings)
+	require.NoError(t, err)
+	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "runtime state concurrency", OtherSettings: string(legacyJSON)}
+	require.NoError(t, db.Create(channel).Error)
+
+	loaded, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	settings := loaded.GetOtherSettings()
+	assert.True(t, settings.UpstreamModelUpdateCheckEnabled)
+	state := model.GetChannelUpstreamModelState(loaded)
+	assert.Equal(t, int64(123), state.LastCheckTime)
+	assert.Equal(t, []string{"legacy-model"}, state.LastDetectedModels)
+
+	state.LastCheckTime = 456
+	state.LastDetectedModels = []string{"detected-after-read"}
+	state.LastRemovedModels = []string{"removed-after-read"}
+	require.NoError(t, model.SaveChannelUpstreamModelState(channel.Id, state))
+
+	// The administrator saves a settings snapshot loaded before the detector
+	// write. Runtime fields are stripped from the static JSON column.
+	settings.AllowSpeed = true
+	loaded.SetOtherSettings(settings)
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("settings", loaded.OtherSettings).Error)
 
 	reloaded, err := model.GetChannelById(channel.Id, true)
 	require.NoError(t, err)
 	persistedSettings := reloaded.GetOtherSettings()
-	require.Empty(t, persistedSettings.UpstreamModelUpdateLastDetectedModels)
-	require.Empty(t, persistedSettings.UpstreamModelUpdateLastRemovedModels)
-	require.Equal(t, "gpt-4.1,o3", reloaded.Models)
+	persistedState := model.GetChannelUpstreamModelState(reloaded)
+	assert.True(t, persistedSettings.AllowSpeed)
+	assert.Equal(t, int64(456), persistedState.LastCheckTime)
+	assert.Equal(t, []string{"detected-after-read"}, persistedState.LastDetectedModels)
+	assert.Equal(t, []string{"removed-after-read"}, persistedState.LastRemovedModels)
+	assert.NotContains(t, reloaded.OtherSettings, "upstream_model_update_last_check_time")
+	assert.NotContains(t, reloaded.OtherSettings, "upstream_model_update_last_detected_models")
+
+	require.NoError(t, model.HydrateChannelUpstreamModelSettingsForResponse([]*model.Channel{reloaded}))
+	var responseSettings struct {
+		hostdto.ChannelOtherSettings
+		hostdto.ChannelUpstreamModelState
+	}
+	require.NoError(t, common.UnmarshalJsonStr(reloaded.OtherSettings, &responseSettings))
+	assert.Equal(t, int64(456), responseSettings.LastCheckTime)
+	assert.Equal(t, []string{"detected-after-read"}, responseSettings.LastDetectedModels)
+}
+
+func TestUpdateChannelMigratesLegacyRuntimeStateAndIgnoresSubmittedValues(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	channel := &model.Channel{
+		Type: constant.ChannelTypeOpenAI, Name: "legacy upstream state", Key: "key", Models: "model-a", Group: "default",
+		OtherSettings: `{"upstream_model_update_check_enabled":true,"upstream_model_update_last_check_time":123,"upstream_model_update_last_detected_models":["trusted-model"]}`,
+	}
+	require.NoError(t, db.Create(channel).Error)
+
+	body, err := common.Marshal(map[string]any{
+		"id":       channel.Id,
+		"type":     channel.Type,
+		"name":     channel.Name,
+		"key":      channel.Key,
+		"models":   channel.Models,
+		"group":    channel.Group,
+		"settings": `{"upstream_model_update_check_enabled":true,"upstream_model_update_last_check_time":999,"upstream_model_update_last_detected_models":["client-value"],"allow_speed":true}`,
+	})
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("id", 1)
+	ctx.Set("role", common.RoleRootUser)
+	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", bytes.NewReader(body))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	UpdateChannel(ctx)
+
+	var response struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success, response.Message)
+
+	reloaded, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.NotContains(t, reloaded.OtherSettings, "upstream_model_update_last_check_time")
+	state := model.GetChannelUpstreamModelState(reloaded)
+	assert.Equal(t, int64(123), state.LastCheckTime)
+	assert.Equal(t, []string{"trusted-model"}, state.LastDetectedModels)
 }
 
 func TestScheduledUpstreamModelDetectionSkipsUnavailableChannelsButManualDetectionDoesNot(t *testing.T) {
@@ -421,9 +516,9 @@ func TestScheduledUpstreamModelDetectionIncludesDisabledChannels(t *testing.T) {
 	reloaded, err := model.GetChannelById(channel.Id, true)
 	require.NoError(t, err)
 	assert.Equal(t, common.ChannelStatusManuallyDisabled, reloaded.Status)
-	persistedSettings := reloaded.GetOtherSettings()
-	assert.Equal(t, []string{"new-model"}, persistedSettings.UpstreamModelUpdateLastDetectedModels)
-	assert.Equal(t, []string{"old-model"}, persistedSettings.UpstreamModelUpdateLastRemovedModels)
+	persistedState := model.GetChannelUpstreamModelState(reloaded)
+	assert.Equal(t, []string{"new-model"}, persistedState.LastDetectedModels)
+	assert.Equal(t, []string{"old-model"}, persistedState.LastRemovedModels)
 }
 
 func TestFetchModelsUsesSharedChannelFetchBehavior(t *testing.T) {
@@ -545,9 +640,9 @@ func TestApplySelectedModelChanges(t *testing.T) {
 }
 
 func TestCollectPendingApplyUpstreamModelChanges(t *testing.T) {
-	settings := hostdto.ChannelOtherSettings{
-		UpstreamModelUpdateLastDetectedModels: []string{" gpt-4o ", "gpt-4o", "gpt-4.1"},
-		UpstreamModelUpdateLastRemovedModels:  []string{" old-model ", "", "old-model"},
+	settings := hostdto.ChannelUpstreamModelState{
+		LastDetectedModels: []string{" gpt-4o ", "gpt-4o", "gpt-4.1"},
+		LastRemovedModels:  []string{" old-model ", "", "old-model"},
 	}
 
 	pendingAddModels, pendingRemoveModels := collectPendingApplyUpstreamModelChanges(settings)

@@ -69,6 +69,10 @@ func GetChannelAggregateChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if err := model.HydrateChannelUpstreamModelSettingsForResponse(channels); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	canViewSensitiveConfig := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
 	for _, channel := range channels {
 		clearChannelInfo(channel)

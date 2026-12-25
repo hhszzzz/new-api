@@ -479,6 +479,9 @@ func MaterializeAggregateInheritance(child *Channel, aggregate *ChannelAggregate
 		}
 		otherSettings := child.GetOtherSettings()
 		otherSettings.ClientPolicy = policy
+		if err := MigrateLegacyChannelUpstreamModelState(child); err != nil {
+			return err
+		}
 		child.SetOtherSettings(otherSettings)
 	}
 	if child.InheritAggregateHeaderOverride && strings.TrimSpace(aggregate.HeaderOverride) != "" {

@@ -596,36 +596,25 @@ func sendChannelRequest(channel *model.Channel, request *http.Request) (*http.Re
 	return noRedirects.Do(request)
 }
 
-func updateChannelUpstreamModelSettings(channel *model.Channel, settings hostdto.ChannelOtherSettings, updateModels bool) error {
-	channel.SetOtherSettings(settings)
-	updates := map[string]any{
-		"settings": channel.OtherSettings,
-	}
-	if updateModels {
-		updates["models"] = channel.Models
-	}
-	return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
-}
-
 func checkAndPersistChannelUpstreamModelUpdates(
 	channel *model.Channel,
 	settings *hostdto.ChannelOtherSettings,
+	state *hostdto.ChannelUpstreamModelState,
 	force bool,
 	allowAutoApply bool,
 ) (modelsChanged bool, autoAdded int, err error) {
 	now := common.GetTimestamp()
 	if !force {
 		minInterval := getUpstreamModelUpdateMinCheckIntervalSeconds()
-		if settings.UpstreamModelUpdateLastCheckTime > 0 &&
-			now-settings.UpstreamModelUpdateLastCheckTime < minInterval {
+		if state.LastCheckTime > 0 && now-state.LastCheckTime < minInterval {
 			return false, 0, nil
 		}
 	}
 
 	pendingAddModels, pendingRemoveModels, fetchErr := collectPendingUpstreamModelChanges(channel, *settings)
-	settings.UpstreamModelUpdateLastCheckTime = now
+	state.LastCheckTime = now
 	if fetchErr != nil {
-		if err = updateChannelUpstreamModelSettings(channel, *settings, false); err != nil {
+		if err = model.SaveChannelUpstreamModelState(channel.Id, *state); err != nil {
 			return false, 0, err
 		}
 		return false, 0, fetchErr
@@ -639,13 +628,17 @@ func checkAndPersistChannelUpstreamModelUpdates(
 			autoAdded = len(mergedModels) - len(originModels)
 			modelsChanged = true
 		}
-		settings.UpstreamModelUpdateLastDetectedModels = []string{}
+		state.LastDetectedModels = []string{}
 	} else {
-		settings.UpstreamModelUpdateLastDetectedModels = pendingAddModels
+		state.LastDetectedModels = pendingAddModels
 	}
-	settings.UpstreamModelUpdateLastRemovedModels = pendingRemoveModels
+	state.LastRemovedModels = pendingRemoveModels
 
-	if err = updateChannelUpstreamModelSettings(channel, *settings, modelsChanged); err != nil {
+	channelUpdates := map[string]any(nil)
+	if modelsChanged {
+		channelUpdates = map[string]any{"models": channel.Models}
+	}
+	if err = model.SaveChannelUpstreamModelStateAndChannelUpdates(channel.Id, *state, channelUpdates); err != nil {
 		return false, autoAdded, err
 	}
 	if modelsChanged {
@@ -847,6 +840,7 @@ scanLoop:
 			break
 		}
 		lastID = channels[len(channels)-1].Id
+		states := model.GetChannelUpstreamModelStates(channels)
 
 		for _, channel := range channels {
 			if channel == nil {
@@ -865,20 +859,21 @@ scanLoop:
 			}
 
 			settings := channel.GetOtherSettings()
+			state := states[channel.Id]
 			if !settings.UpstreamModelUpdateCheckEnabled {
 				continue
 			}
 
 			checkedChannels++
-			modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, force, allowAutoApply)
+			modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, &state, force, allowAutoApply)
 			if err != nil {
 				failedChannels++
 				failedChannelIDs = append(failedChannelIDs, channel.Id)
 				common.SysLog(common.LogText("upstream model update check failed: channel_id=%d channel_name=%s err=%v", channel.Id, channel.Name, err))
 				continue
 			}
-			currentAddModels := normalizeModelNames(settings.UpstreamModelUpdateLastDetectedModels)
-			currentRemoveModels := normalizeModelNames(settings.UpstreamModelUpdateLastRemovedModels)
+			currentAddModels := normalizeModelNames(state.LastDetectedModels)
+			currentRemoveModels := normalizeModelNames(state.LastRemovedModels)
 			currentAddCount := len(currentAddModels) + autoAdded
 			currentRemoveCount := len(currentRemoveModels)
 			detectedAddModels += currentAddCount
@@ -989,8 +984,8 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	beforeSettings := channel.GetOtherSettings()
-	ignoredModels := intersectModelNames(req.IgnoreModels, beforeSettings.UpstreamModelUpdateLastDetectedModels)
+	beforeState := model.GetChannelUpstreamModelState(channel)
+	ignoredModels := intersectModelNames(req.IgnoreModels, beforeState.LastDetectedModels)
 
 	addedModels, removedModels, remainingModels, remainingRemoveModels, modelsChanged, err := applyChannelUpstreamModelUpdates(
 		channel,
@@ -1005,6 +1000,10 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 
 	if modelsChanged {
 		refreshChannelRuntimeCache()
+	}
+	if err := model.HydrateChannelUpstreamModelSettingsForResponse([]*model.Channel{channel}); err != nil {
+		common.ApiError(c, err)
+		return
 	}
 
 	recordManageAudit(c, "channel.upstream_apply", map[string]any{
@@ -1044,7 +1043,8 @@ func DetectChannelUpstreamModelUpdates(c *gin.Context) {
 	}
 
 	settings := channel.GetOtherSettings()
-	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, true, false)
+	state := model.GetChannelUpstreamModelState(channel)
+	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, &state, true, false)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1059,9 +1059,9 @@ func DetectChannelUpstreamModelUpdates(c *gin.Context) {
 		"data": detectChannelUpstreamModelUpdatesResult{
 			ChannelID:       channel.Id,
 			ChannelName:     channel.Name,
-			AddModels:       normalizeModelNames(settings.UpstreamModelUpdateLastDetectedModels),
-			RemoveModels:    normalizeModelNames(settings.UpstreamModelUpdateLastRemovedModels),
-			LastCheckTime:   settings.UpstreamModelUpdateLastCheckTime,
+			AddModels:       normalizeModelNames(state.LastDetectedModels),
+			RemoveModels:    normalizeModelNames(state.LastRemovedModels),
+			LastCheckTime:   state.LastCheckTime,
 			AutoAddedModels: autoAdded,
 		},
 	})
@@ -1081,8 +1081,9 @@ func applyChannelUpstreamModelUpdates(
 	err error,
 ) {
 	settings := channel.GetOtherSettings()
-	pendingAddModels := normalizeModelNames(settings.UpstreamModelUpdateLastDetectedModels)
-	pendingRemoveModels := normalizeModelNames(settings.UpstreamModelUpdateLastRemovedModels)
+	state := model.GetChannelUpstreamModelState(channel)
+	pendingAddModels := normalizeModelNames(state.LastDetectedModels)
+	pendingRemoveModels := normalizeModelNames(state.LastRemovedModels)
 	addModels := intersectModelNames(addModelsInput, pendingAddModels)
 	ignoreModels := intersectModelNames(ignoreModelsInput, pendingAddModels)
 	removeModels := intersectModelNames(removeModelsInput, pendingRemoveModels)
@@ -1101,11 +1102,16 @@ func applyChannelUpstreamModelUpdates(
 	}
 	remainingModels = subtractModelNames(pendingAddModels, append(addModels, ignoreModels...))
 	remainingRemoveModels = subtractModelNames(pendingRemoveModels, removeModels)
-	settings.UpstreamModelUpdateLastDetectedModels = remainingModels
-	settings.UpstreamModelUpdateLastRemovedModels = remainingRemoveModels
-	settings.UpstreamModelUpdateLastCheckTime = common.GetTimestamp()
+	state.LastDetectedModels = remainingModels
+	state.LastRemovedModels = remainingRemoveModels
+	state.LastCheckTime = common.GetTimestamp()
 
-	if err := updateChannelUpstreamModelSettings(channel, settings, modelsChanged); err != nil {
+	channel.SetOtherSettings(settings)
+	channelUpdates := map[string]any{"settings": channel.OtherSettings}
+	if modelsChanged {
+		channelUpdates["models"] = channel.Models
+	}
+	if err := model.SaveChannelUpstreamModelStateAndChannelUpdates(channel.Id, state, channelUpdates); err != nil {
 		return nil, nil, nil, nil, false, err
 	}
 
@@ -1119,8 +1125,8 @@ func applyChannelUpstreamModelUpdates(
 	return addModels, removeModels, remainingModels, remainingRemoveModels, modelsChanged, nil
 }
 
-func collectPendingApplyUpstreamModelChanges(settings hostdto.ChannelOtherSettings) (pendingAddModels []string, pendingRemoveModels []string) {
-	return normalizeModelNames(settings.UpstreamModelUpdateLastDetectedModels), normalizeModelNames(settings.UpstreamModelUpdateLastRemovedModels)
+func collectPendingApplyUpstreamModelChanges(state hostdto.ChannelUpstreamModelState) (pendingAddModels []string, pendingRemoveModels []string) {
+	return normalizeModelNames(state.LastDetectedModels), normalizeModelNames(state.LastRemovedModels)
 }
 
 func findEnabledChannelsAfterID(lastID int, batchSize int) ([]*model.Channel, error) {
@@ -1160,6 +1166,7 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 			break
 		}
 		lastID = channels[len(channels)-1].Id
+		states := model.GetChannelUpstreamModelStates(channels)
 
 		for _, channel := range channels {
 			if channel == nil {
@@ -1171,7 +1178,8 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 				continue
 			}
 
-			pendingAddModels, pendingRemoveModels := collectPendingApplyUpstreamModelChanges(settings)
+			state := states[channel.Id]
+			pendingAddModels, pendingRemoveModels := collectPendingApplyUpstreamModelChanges(state)
 			if len(pendingAddModels) == 0 && len(pendingRemoveModels) == 0 {
 				continue
 			}
