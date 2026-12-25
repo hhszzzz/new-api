@@ -16,8 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Shield01Icon, Wrench01Icon } from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
+import { Shield, Wrench } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -168,8 +167,7 @@ export function TaskDetailsDialog(props: TaskDetailsDialogProps) {
           <DetailSection
             label={t('Admin Only')}
             icon={
-              <HugeiconsIcon
-                icon={Shield01Icon}
+              <Shield
                 className='size-3.5 text-blue-500'
                 strokeWidth={2}
               />
@@ -231,8 +229,7 @@ export function TaskDetailsDialog(props: TaskDetailsDialogProps) {
           <DetailSection
             label={t('Root Diagnostics')}
             icon={
-              <HugeiconsIcon
-                icon={Wrench01Icon}
+              <Wrench
                 className='size-3.5 text-amber-500'
                 strokeWidth={2}
               />

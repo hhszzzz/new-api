@@ -96,6 +96,7 @@ const announcementSchema = z.object({
 })
 
 type AnnouncementFormValues = z.infer<typeof announcementSchema>
+const DEFAULT_ANNOUNCEMENT_DATE = new Date().toISOString()
 
 function parseAnnouncements(
   raw: string,
@@ -179,14 +180,18 @@ export function AnnouncementsSection({
     useState<Announcement | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<'single' | 'batch'>('single')
 
-  const form = useForm<AnnouncementFormValues>({
-    resolver: zodResolver(announcementSchema),
-    defaultValues: {
+  const defaultFormValues = useMemo<AnnouncementFormValues>(
+    () => ({
       content: '',
-      publishDate: new Date().toISOString(),
+      publishDate: DEFAULT_ANNOUNCEMENT_DATE,
       type: 'default',
       extra: '',
-    },
+    }),
+    []
+  )
+  const form = useForm<AnnouncementFormValues>({
+    resolver: zodResolver(announcementSchema),
+    defaultValues: defaultFormValues,
   })
 
   const handleToggleEnabled = async (checked: boolean) => {

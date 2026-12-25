@@ -49,9 +49,7 @@ export function ScopePoliciesSection(props: ScopePoliciesSectionProps) {
     { value: MODEL_AUDIT_OPTION, label: t('Model audit') },
     ...props.libraries.map((library) => ({
       value: library.id,
-      label:
-        (library.id === 'manual' ? t('Custom wordlist') : library.name) +
-        (library.enabled ? '' : ' (' + t('Disabled') + ')'),
+      label: `${library.id === 'manual' ? t('Custom wordlist') : library.name}${library.enabled ? '' : ` (${t('Disabled')})`}`,
     })),
   ]
   return (

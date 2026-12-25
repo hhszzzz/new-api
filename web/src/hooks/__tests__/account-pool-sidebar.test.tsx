@@ -95,7 +95,7 @@ describe('account pool sidebar capability', () => {
     expect(resources?.items[0]).toMatchObject({
       title: 'Model Lab',
       url: '/model-lab',
-      activeUrls: ['/model-lab', '/degradation-test', '/fingerprint-test'],
+      activeUrls: ['/model-lab'],
     })
   })
 })

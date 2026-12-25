@@ -140,6 +140,7 @@ function QuotaLimitSection(props: QuotaLimitSectionProps) {
                 onCheckedChange={field.onChange}
                 disabled={props.pending}
                 aria-label={`${props.title} ${t('Pin remaining at 100%')}`}
+                aria-labelledby=''
               />
             </FormControl>
           </FormItem>

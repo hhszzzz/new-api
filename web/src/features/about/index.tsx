@@ -29,9 +29,11 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getAboutContent } from './api'
 
+const CURRENT_YEAR = new Date().getFullYear()
+
 function EmptyAboutState() {
   const { t } = useTranslation()
-  const currentYear = new Date().getFullYear()
+  const currentYear = CURRENT_YEAR
 
   return (
     <div className='flex min-h-[60vh] items-center justify-center p-8'>

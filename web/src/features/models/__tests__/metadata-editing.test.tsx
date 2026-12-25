@@ -131,7 +131,11 @@ describe('model pricing entry', () => {
           {
             model_name: 'channel-only',
             expected_version: 'v1',
-            pricing: { ModelPrice: 0, 'billing_setting.billing_mode': 'ratio' },
+            pricing: {
+              ModelPrice: 0,
+              'billing_setting.billing_mode': 'ratio',
+              'billing_setting.model_multiplier': 1,
+            },
             reset: false,
           },
         ],
@@ -624,7 +628,11 @@ describe('metadata editing', () => {
           {
             model_name: 'example-model',
             expected_version: 'v1',
-            pricing: { ModelPrice: 0, 'billing_setting.billing_mode': 'ratio' },
+            pricing: {
+              ModelPrice: 0,
+              'billing_setting.billing_mode': 'ratio',
+              'billing_setting.model_multiplier': 1,
+            },
             reset: false,
           },
         ],
@@ -647,7 +655,11 @@ describe('metadata editing', () => {
           {
             model_name: 'example-model',
             expected_version: 'v2',
-            pricing: { ModelPrice: 0, 'billing_setting.billing_mode': 'ratio' },
+            pricing: {
+              ModelPrice: 0,
+              'billing_setting.billing_mode': 'ratio',
+              'billing_setting.model_multiplier': 1,
+            },
             reset: false,
           },
         ],

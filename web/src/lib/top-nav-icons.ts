@@ -17,23 +17,23 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import {
-  Activity03Icon,
-  AiBrain01Icon,
-  BookOpen01Icon,
-  DashboardBrowsingIcon,
-  InformationCircleIcon,
-  LinkSquare01Icon,
-  Radar01Icon,
-  RankingIcon,
-} from '@hugeicons/core-free-icons'
+  Activity,
+  Brain,
+  BookOpen,
+  LayoutDashboard,
+  Info,
+  ExternalLink,
+  Radar,
+  Trophy,
+} from 'lucide-react'
 
 export const TOP_NAV_ICONS = {
-  console: DashboardBrowsingIcon,
-  pricing: AiBrain01Icon,
-  modelStatus: Activity03Icon,
-  modelRadar: Radar01Icon,
-  rankings: RankingIcon,
-  docs: BookOpen01Icon,
-  about: InformationCircleIcon,
-  custom: LinkSquare01Icon,
+  console: LayoutDashboard,
+  pricing: Brain,
+  modelStatus: Activity,
+  modelRadar: Radar,
+  rankings: Trophy,
+  docs: BookOpen,
+  about: Info,
+  custom: ExternalLink,
 } as const

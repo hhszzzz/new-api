@@ -42,6 +42,7 @@ interface FooterProps {
   copyright?: string
   className?: string
 }
+const CURRENT_YEAR = new Date().getFullYear()
 
 const NEW_API_FOOTER_ATTRIBUTION_KEY = [
   'footer',
@@ -162,7 +163,7 @@ export function Footer(props: FooterProps) {
   const displayLogo = systemLogo || props.logo || '/logo.png'
   const displayName = systemName || props.name || 'New API'
   const isDemoSiteMode = Boolean(demoSiteEnabled)
-  const currentYear = new Date().getFullYear()
+  const currentYear = CURRENT_YEAR
 
   const fallbackColumns = useMemo<FooterColumnProps[]>(
     () => [

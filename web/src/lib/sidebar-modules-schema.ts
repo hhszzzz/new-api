@@ -100,25 +100,21 @@ function buildUrlToConfigMap(): Record<
     '/redemption-codes': { section: 'admin', module: 'redemption' },
     '/subscriptions': { section: 'admin', module: 'subscription' },
     '/request-processing': { section: 'admin', module: 'requestProcessing' },
-    '/request-processing/protocols': {
+    '/system-settings/models/protocols': {
       section: 'admin',
       module: 'models',
     },
-    '/request-processing/client-policy': {
+    '/system-settings/security/client-policy': {
       section: 'admin',
       module: 'setting',
     },
-    '/request-processing/prompt-audit': {
+    '/prompt-audit/settings': {
       section: 'admin',
       module: 'promptAudit',
     },
-    '/request-processing/wordlists': {
+    '/prompt-audit/wordlists': {
       section: 'admin',
       module: 'promptAudit',
-    },
-    '/request-processing/risk-detection': {
-      section: 'admin',
-      module: 'distributionRisk',
     },
     '/distribution-risk': { section: 'admin', module: 'distributionRisk' },
     '/distribution-risk/settings': {
@@ -128,14 +124,6 @@ function buildUrlToConfigMap(): Record<
     '/system-settings/security/distribution-risk': {
       section: 'admin',
       module: 'distributionRisk',
-    },
-    '/system-settings/security/client-policy': {
-      section: 'admin',
-      module: 'setting',
-    },
-    '/system-settings/models/protocols': {
-      section: 'admin',
-      module: 'models',
     },
     '/system-settings/request-policies': {
       section: 'admin',
@@ -150,8 +138,6 @@ function buildUrlToConfigMap(): Record<
       module: 'setting',
     },
     '/prompt-audit': { section: 'admin', module: 'promptAudit' },
-    '/prompt-audit/settings': { section: 'admin', module: 'promptAudit' },
-    '/prompt-audit/wordlists': { section: 'admin', module: 'promptAudit' },
     '/prompt-audit/storage': { section: 'admin', module: 'promptAudit' },
     '/system-settings': { section: 'admin', module: 'setting' },
     '/system-settings/site': { section: 'admin', module: 'setting' },

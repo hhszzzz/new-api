@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Bell, Loader2, Mail, Server, Webhook } from 'lucide-react'
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -86,6 +86,7 @@ export function NotificationTab({
     return threshold ? String(quotaUnitsToDollars(threshold)) : ''
   })
   const [syncedProfile, setSyncedProfile] = useState(profile)
+  const touchedFieldsRef = useRef(new Set<string>())
   if (profile !== syncedProfile) {
     setSyncedProfile(profile)
     if (profile?.setting) {
@@ -105,6 +106,7 @@ export function NotificationTab({
       field: K,
       value: (typeof settings)[K]
     ) => {
+      touchedFieldsRef.current.add(String(field))
       setSettings((prev) => ({ ...prev, [field]: value }))
     },
     []
@@ -114,6 +116,30 @@ export function NotificationTab({
     try {
       setLoading(true)
       const { record_ip_log: _recordIpLog, ...notificationSettings } = settings
+      const rawSettings = (() => {
+        try {
+          const parsed = JSON.parse(profile?.setting || '{}')
+          return parsed && typeof parsed === 'object' ? parsed : {}
+        } catch {
+          return {}
+        }
+      })()
+      if (
+        !Object.hasOwn(rawSettings, 'channel_notify_enabled') &&
+        ((role >= ROLE.SUPER_ADMIN &&
+          settings.channel_notify_enabled !== false) ||
+          (role < ROLE.SUPER_ADMIN &&
+            !touchedFieldsRef.current.has('channel_notify_enabled') &&
+            settings.channel_notify_enabled === false))
+      ) {
+        notificationSettings.channel_notify_enabled = undefined
+      }
+      if (
+        !Object.hasOwn(rawSettings, 'quota_warning_enabled') &&
+        settings.quota_warning_enabled !== false
+      ) {
+        notificationSettings.quota_warning_enabled = undefined
+      }
       const response = await updateUserSettings(notificationSettings)
 
       if (response.success) {
