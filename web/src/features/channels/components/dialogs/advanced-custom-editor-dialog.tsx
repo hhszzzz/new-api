@@ -22,6 +22,7 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
 import { useProtocolCatalog } from '@/features/protocols/api'
+import type { ProtocolCatalog } from '@/features/protocols/types'
 
 import { AdvancedCustomEditorBody } from './advanced-custom-editor-dialog/advanced-custom-editor-body'
 import type { AdvancedCustomEditorDialogProps } from './advanced-custom-editor-dialog/advanced-custom-editor-dialog-utils'
@@ -33,7 +34,26 @@ export function AdvancedCustomEditorDialog(
 ) {
   const catalogQuery = useProtocolCatalog(props.open)
   const catalog = catalogQuery.data?.catalog
-  const state = useAdvancedCustomEditorState({ ...props, catalog })
+  return (
+    <AdvancedCustomEditorDialogSession
+      key={`${props.open}:${props.value}`}
+      props={props}
+      catalog={catalog}
+      catalogQuery={catalogQuery}
+    />
+  )
+}
+
+function AdvancedCustomEditorDialogSession(props: {
+  props: AdvancedCustomEditorDialogProps
+  catalog?: ProtocolCatalog
+  catalogQuery: ReturnType<typeof useProtocolCatalog>
+}) {
+  const state = useAdvancedCustomEditorState({
+    ...props.props,
+    catalog: props.catalog,
+  })
+  const catalogQuery = props.catalogQuery
   const header = getAdvancedCustomEditorHeader(state.t)
   const {
     applySelectedTemplate,
@@ -46,8 +66,8 @@ export function AdvancedCustomEditorDialog(
 
   return (
     <Dialog
-      open={props.open}
-      onOpenChange={props.onOpenChange}
+      open={props.props.open}
+      onOpenChange={props.props.onOpenChange}
       title={header.title}
       description={header.description}
       contentClassName='flex max-h-[min(90dvh,var(--dialog-available-height))] flex-col gap-0 p-0 sm:max-w-5xl'
@@ -59,14 +79,14 @@ export function AdvancedCustomEditorDialog(
           <Button
             type='button'
             variant='outline'
-            onClick={() => props.onOpenChange(false)}
+            onClick={() => props.props.onOpenChange(false)}
           >
             {state.t('Cancel')}
           </Button>
           <Button
             type='button'
             onClick={state.saveConfig}
-            disabled={!catalog || catalogQuery.isError}
+            disabled={!props.catalog || catalogQuery.isError}
           >
             <Check data-icon='inline-start' />
             {state.t('Save changes')}

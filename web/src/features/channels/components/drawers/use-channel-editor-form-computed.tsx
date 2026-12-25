@@ -61,6 +61,7 @@ export function useChannelEditorComputedState(base: ChannelEditorBaseState) {
     canEditSensitive,
     channelData,
     channelId,
+    clearLoadedForm,
     currentAggregate,
     currentBaseUrl,
     currentInheritAggregateBaseURL,
@@ -94,6 +95,7 @@ export function useChannelEditorComputedState(base: ChannelEditorBaseState) {
     supportsMultiKeyAddMode,
     t,
     taskPluginOptionsQuery,
+    updateLoadedForm,
   } = base
   const selectProvider = useCallback(
     (target: ChannelProviderTarget) => {
@@ -348,7 +350,7 @@ export function useChannelEditorComputedState(base: ChannelEditorBaseState) {
     if (!open) {
       setModelConfiguration(null)
       form.reset(CHANNEL_FORM_DEFAULT_VALUES)
-      loadedForm.current = null
+      clearLoadedForm()
       setProviderTarget(null)
       setChoosingProvider(true)
       setConfigurationSection('connection')
@@ -369,10 +371,10 @@ export function useChannelEditorComputedState(base: ChannelEditorBaseState) {
       const defaults = transformChannelToFormDefaults(channelData.data)
       form.reset(defaults)
       resetModelMappingSync(defaults.model_mapping, defaults.models)
-      loadedForm.current = {
+      updateLoadedForm({
         channelId: channelData.data.id,
         snapshot: JSON.stringify(form.getValues()),
-      }
+      })
       setProviderTarget(
         defaults.type === CHANNEL_TYPE_TASK_PLUGIN
           ? { kind: 'plugin', key: defaults.task_plugin_key || '' }
@@ -411,8 +413,8 @@ export function useChannelEditorComputedState(base: ChannelEditorBaseState) {
     setConfigurationSection,
     setPendingErrorFocus,
     loadedForm,
-    loadedForm.current?.channelId,
-    loadedForm.current?.snapshot,
+    clearLoadedForm,
+    updateLoadedForm,
     initialModelsRef,
     initialModelMappingRef,
     initialStatusCodeMappingRef,
@@ -540,8 +542,7 @@ export function useChannelEditorComputedState(base: ChannelEditorBaseState) {
     }, 500)
 
     return () => clearTimeout(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentBaseUrl])
+  }, [currentBaseUrl, t])
 
   // Handle key deduplication
   const handleDeduplicateKeys = () => {

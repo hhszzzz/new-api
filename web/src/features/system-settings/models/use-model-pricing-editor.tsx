@@ -96,6 +96,47 @@ export type ModelPricingEditorHookOptions = {
   embedded?: boolean
 }
 
+function buildModelPricingSubmitData(
+  values: ModelPricingFormValues,
+  options: {
+    pricingMode: PricingMode
+    requestRuleExpr: string
+    billingExpr: string
+    pluginBillingExpr?: Record<string, string>
+    pluginBillingMultiplier?: Record<string, number>
+    modelMultiplier: number
+    includePluginBillingExpr: boolean
+    includePluginBillingMultiplier: boolean
+  }
+): ModelRatioData {
+  const data: ModelRatioData = {
+    name: values.name.trim(),
+    ...(options.includePluginBillingExpr
+      ? { pluginBillingExpr: options.pluginBillingExpr }
+      : {}),
+    ...(options.includePluginBillingMultiplier
+      ? { pluginBillingMultiplier: options.pluginBillingMultiplier }
+      : {}),
+    billingMode: options.pricingMode,
+    modelMultiplier: options.modelMultiplier,
+    price: values.price || '',
+    ratio: values.ratio || '',
+    cacheRatio: values.cacheRatio || '',
+    createCacheRatio: values.createCacheRatio || '',
+    completionRatio: values.completionRatio || '',
+    imageRatio: values.imageRatio || '',
+    audioRatio: values.audioRatio || '',
+    audioCompletionRatio: values.audioCompletionRatio || '',
+  }
+
+  if (options.pricingMode === 'tiered_expr') {
+    data.billingExpr = options.billingExpr
+    data.requestRuleExpr = options.requestRuleExpr
+  }
+
+  return data
+}
+
 export function useModelPricingEditor(
   options: ModelPricingEditorHookOptions,
   ref: ForwardedRef<ModelPricingEditorPanelHandle>
@@ -524,94 +565,68 @@ export function useModelPricingEditor(
     }
   }
 
-  // oxlint-disable-next-line react/preserve-manual-memoization
-  const previewRows = useMemo(() => {
-    let previewLanes = {
-      promptPrice,
-      prices: lanePrices,
-      enabled: laneEnabled,
-    }
-    if (pricingMode === 'per-token' && effectivePreview) {
-      previewLanes = createInitialLaneState(
-        pricingRow(watchedValues.name, effectivePreview.effective)
-      )
-    }
-    return buildPreviewRows(
-      watchedValues,
-      pricingMode,
-      resolvedBillingExpr,
-      requestRuleExpr,
-      previewLanes.promptPrice,
-      previewLanes.prices,
-      previewLanes.enabled,
-      t,
-      currency,
-      effectivePreview?.cacheWriteMode,
-      effectivePreview?.billingDetails,
-      modelMultiplier
-    )
-  }, [
-    // oxlint-disable-next-line react/preserve-manual-memoization
-    resolvedBillingExpr,
-    laneEnabled,
-    lanePrices,
-    pricingMode,
+  let previewLanes = {
     promptPrice,
-    requestRuleExpr,
-    modelMultiplier,
-    t,
+    prices: lanePrices,
+    enabled: laneEnabled,
+  }
+  if (pricingMode === 'per-token' && effectivePreview) {
+    previewLanes = createInitialLaneState(
+      pricingRow(watchedValues.name, effectivePreview.effective)
+    )
+  }
+  const previewRows = buildPreviewRows(
     watchedValues,
+    pricingMode,
+    resolvedBillingExpr,
+    requestRuleExpr,
+    previewLanes.promptPrice,
+    previewLanes.prices,
+    previewLanes.enabled,
+    t,
     currency,
-    effectivePreview,
-  ])
+    effectivePreview?.cacheWriteMode,
+    effectivePreview?.billingDetails,
+    modelMultiplier
+  )
 
-  // oxlint-disable-next-line react/preserve-manual-memoization
-  const warnings = useMemo(() => {
-    const nextWarnings: string[] = []
-    const hasConflict =
-      !!editData?.price &&
-      [
-        editData.ratio,
-        editData.completionRatio,
-        editData.cacheRatio,
-        editData.createCacheRatio,
-        editData.imageRatio,
-        editData.audioRatio,
-        editData.audioCompletionRatio,
-      ].some(hasValue)
+  const warnings: string[] = []
+  const hasConflict =
+    !!editData?.price &&
+    [
+      editData.ratio,
+      editData.completionRatio,
+      editData.cacheRatio,
+      editData.createCacheRatio,
+      editData.imageRatio,
+      editData.audioRatio,
+      editData.audioCompletionRatio,
+    ].some(hasValue)
 
-    if (hasConflict) {
-      nextWarnings.push(
-        t(
-          'This model has both fixed-price and token-price settings. Saving the current mode will rewrite the conflicting fields.'
-        )
+  if (hasConflict) {
+    warnings.push(
+      t(
+        'This model has both fixed-price and token-price settings. Saving the current mode will rewrite the conflicting fields.'
       )
-    }
+    )
+  }
 
-    if (
-      pricingMode === 'per-token' &&
-      toNumberOrNull(promptPrice) === null &&
-      laneConfigs.some(
-        ({ key }) => laneEnabled[key] && hasValue(lanePrices[key])
-      )
-    ) {
-      nextWarnings.push(
-        t('Input price is required before saving dependent prices.')
-      )
-    }
+  if (
+    pricingMode === 'per-token' &&
+    toNumberOrNull(promptPrice) === null &&
+    laneConfigs.some(({ key }) => laneEnabled[key] && hasValue(lanePrices[key]))
+  ) {
+    warnings.push(t('Input price is required before saving dependent prices.'))
+  }
 
-    if (
-      pricingMode === 'per-token' &&
-      laneEnabled.audioOutput &&
-      !hasValue(lanePrices.audioInput)
-    ) {
-      nextWarnings.push(t('Audio output price requires an audio input price.'))
-    }
+  if (
+    pricingMode === 'per-token' &&
+    laneEnabled.audioOutput &&
+    !hasValue(lanePrices.audioInput)
+  ) {
+    warnings.push(t('Audio output price requires an audio input price.'))
+  }
 
-    return nextWarnings
-  }, [editData, laneEnabled, lanePrices, pricingMode, promptPrice, t])
-
-  // oxlint-disable-next-line react/preserve-manual-memoization
   const validatePricingValues = useCallback(() => {
     if (
       pricingMode === 'per-token' &&
@@ -658,55 +673,27 @@ export function useModelPricingEditor(
     return true
   }, [form, laneEnabled, lanePrices, pricingMode, promptPrice, t])
 
-  // oxlint-disable-next-line react/preserve-manual-memoization
-  const buildSubmitData = useCallback(
-    (values: ModelPricingFormValues) => {
-      const data: ModelRatioData = {
-        name: values.name.trim(),
-        ...(editData?.pluginBillingExpr ||
-        pluginVariants?.length ||
-        Object.keys(pluginExpressions).length ||
-        Object.keys(pluginMultipliers).length
-          ? { pluginBillingExpr: pluginExpressions }
-          : {}),
-        ...(editData?.pluginBillingMultiplier ||
-        pluginVariants?.length ||
-        Object.keys(pluginExpressions).length ||
-        Object.keys(pluginMultipliers).length
-          ? { pluginBillingMultiplier: pluginMultipliers }
-          : {}),
-        billingMode: pricingMode,
-        modelMultiplier,
-        price: values.price || '',
-        ratio: values.ratio || '',
-        cacheRatio: values.cacheRatio || '',
-        createCacheRatio: values.createCacheRatio || '',
-        completionRatio: values.completionRatio || '',
-        imageRatio: values.imageRatio || '',
-        audioRatio: values.audioRatio || '',
-        audioCompletionRatio: values.audioCompletionRatio || '',
-      }
-
-      if (pricingMode === 'tiered_expr') {
-        data.billingExpr = resolvedBillingExpr
-        data.requestRuleExpr = requestRuleExpr
-      }
-
-      return data
-    },
-    [
-      // oxlint-disable-next-line react/preserve-manual-memoization
+  const buildSubmitData = (values: ModelPricingFormValues) =>
+    buildModelPricingSubmitData(values, {
       pricingMode,
       requestRuleExpr,
-      // oxlint-disable-next-line react/preserve-manual-memoization
-      resolvedBillingExpr,
-      pluginExpressions,
-      pluginMultipliers,
+      billingExpr: resolvedBillingExpr,
+      pluginBillingExpr: pluginExpressions,
+      pluginBillingMultiplier: pluginMultipliers,
       modelMultiplier,
-      editData,
-      pluginVariants,
-    ]
-  )
+      includePluginBillingExpr: Boolean(
+        editData?.pluginBillingExpr ||
+        pluginVariants?.length ||
+        Object.keys(pluginExpressions).length ||
+        Object.keys(pluginMultipliers).length
+      ),
+      includePluginBillingMultiplier: Boolean(
+        editData?.pluginBillingMultiplier ||
+        pluginVariants?.length ||
+        Object.keys(pluginExpressions).length ||
+        Object.keys(pluginMultipliers).length
+      ),
+    })
 
   const convertPricing = async () => {
     if (
@@ -802,10 +789,41 @@ export function useModelPricingEditor(
         }
         const isValid = await form.trigger()
         if (!isValid || !validatePricingValues()) return null
-        return buildSubmitData(form.getValues())
+        return buildModelPricingSubmitData(form.getValues(), {
+          pricingMode,
+          requestRuleExpr,
+          billingExpr: resolvedBillingExpr,
+          pluginBillingExpr: pluginExpressions,
+          pluginBillingMultiplier: pluginMultipliers,
+          modelMultiplier,
+          includePluginBillingExpr: Boolean(
+            editData?.pluginBillingExpr ||
+            pluginVariants?.length ||
+            Object.keys(pluginExpressions).length ||
+            Object.keys(pluginMultipliers).length
+          ),
+          includePluginBillingMultiplier: Boolean(
+            editData?.pluginBillingMultiplier ||
+            pluginVariants?.length ||
+            Object.keys(pluginExpressions).length ||
+            Object.keys(pluginMultipliers).length
+          ),
+        })
       },
     }),
-    [form, validatePricingValues, buildSubmitData]
+    [
+      form,
+      validatePricingValues,
+      pricingMode,
+      requestRuleExpr,
+      resolvedBillingExpr,
+      pluginExpressions,
+      pluginMultipliers,
+      modelMultiplier,
+      editData?.pluginBillingExpr,
+      editData?.pluginBillingMultiplier,
+      pluginVariants?.length,
+    ]
   )
 
   const configureOrdinaryPricing = () => {

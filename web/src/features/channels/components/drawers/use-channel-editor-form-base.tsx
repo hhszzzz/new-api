@@ -252,6 +252,15 @@ export function useChannelEditorBaseState(props: {
   const loadedForm = useRef<{ channelId: number; snapshot: string } | null>(
     null
   )
+  const clearLoadedForm = useCallback(() => {
+    loadedForm.current = null
+  }, [])
+  const updateLoadedForm = useCallback(
+    (value: { channelId: number; snapshot: string }) => {
+      loadedForm.current = value
+    },
+    []
+  )
 
   const { data: defaultBaseURLs } = useQuery({
     queryKey: channelsQueryKeys.defaultBaseURLs(),
@@ -689,6 +698,8 @@ export function useChannelEditorBaseState(props: {
     keyAddModeOptions,
     keyMode,
     loadedForm,
+    clearLoadedForm,
+    updateLoadedForm,
     loginChannelId,
     loginRequest,
     mappingDraftRequest,
