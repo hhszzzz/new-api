@@ -356,6 +356,7 @@ func migrateDB() error {
 		&GroupNameHistory{},
 		&ChannelAggregate{},
 		&Channel{},
+		&ChannelUpstreamModelStateRecord{},
 		&Token{},
 		&User{},
 		&UserGroupMembership{},

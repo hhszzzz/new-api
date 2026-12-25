@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -259,6 +260,78 @@ func TestInferencePresetSettingsAndDatabaseRoundTrip(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+func TestChannelUpstreamModelStateDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(filepath.Join(t.TempDir(), "channel-state.db"))
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			var version string
+			versionQuery := "select version()"
+			if dialect == "sqlite" {
+				versionQuery = "select sqlite_version()"
+			}
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			previousDB := DB
+			DB = db
+			t.Cleanup(func() {
+				DB = previousDB
+				require.NoError(t, sqlDB.Close())
+			})
+
+			for range 2 {
+				require.NoError(t, DB.AutoMigrate(&ChannelUpstreamModelStateRecord{}))
+			}
+			channelID := int(time.Now().UnixNano()%1_000_000_000) + 1_000_000_000
+			t.Cleanup(func() {
+				_ = DB.Where("channel_id = ?", channelID).Delete(&ChannelUpstreamModelStateRecord{}).Error
+			})
+			channel := &Channel{Id: channelID, OtherSettings: `{"upstream_model_update_check_enabled":true,"upstream_model_update_last_check_time":123,"upstream_model_update_last_detected_models":["legacy-model"]}`}
+			legacyState := GetChannelUpstreamModelState(channel)
+			assert.Equal(t, int64(123), legacyState.LastCheckTime)
+			assert.Equal(t, []string{"legacy-model"}, legacyState.LastDetectedModels)
+			require.NoError(t, MigrateLegacyChannelUpstreamModelState(channel))
+			editedChannel := &Channel{Id: channelID, OtherSettings: `{"allow_speed":true,"future_setting":{"enabled":true},"upstream_model_update_last_check_time":999}`}
+			require.NoError(t, StripLegacyChannelUpstreamModelStateFields(editedChannel))
+			assert.NotContains(t, editedChannel.OtherSettings, "upstream_model_update_last_check_time")
+			assert.Contains(t, editedChannel.OtherSettings, `"future_setting":{"enabled":true}`)
+			assert.Equal(t, legacyState, GetChannelUpstreamModelState(editedChannel))
+
+			persistedState := hostdto.ChannelUpstreamModelState{
+				LastCheckTime: 456, LastDetectedModels: []string{"new-model"}, LastRemovedModels: []string{"old-model"},
+			}
+			require.NoError(t, SaveChannelUpstreamModelState(channelID, persistedState))
+			assert.Equal(t, persistedState, GetChannelUpstreamModelState(channel))
+			require.NoError(t, HydrateChannelUpstreamModelSettingsForResponse([]*Channel{channel}))
+			var responseSettings struct {
+				hostdto.ChannelOtherSettings
+				hostdto.ChannelUpstreamModelState
+			}
+			require.NoError(t, common.UnmarshalJsonStr(channel.OtherSettings, &responseSettings))
+			assert.Equal(t, persistedState, responseSettings.ChannelUpstreamModelState)
 		})
 	}
 }

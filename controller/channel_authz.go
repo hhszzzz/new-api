@@ -3,6 +3,7 @@ package controller
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 
 	"github.com/QuantumNous/new-api/common"
 	hostdto "github.com/QuantumNous/new-api/dto"
@@ -40,6 +41,17 @@ func redactChannelReadSettings(callerID, callerRole int, channels []*model.Chann
 	for _, channel := range channels {
 		redactChannelSensitivePromptReplacements(channel)
 	}
+}
+
+func equalChannelOtherSettingsJSON(left, right string) bool {
+	if left == right {
+		return true
+	}
+	var leftSettings, rightSettings map[string]any
+	if common.UnmarshalJsonStr(left, &leftSettings) != nil || common.UnmarshalJsonStr(right, &rightSettings) != nil {
+		return false
+	}
+	return reflect.DeepEqual(leftSettings, rightSettings)
 }
 
 // preserveUnspecifiedSensitivePromptReplacements keeps redacted rules from
@@ -113,7 +125,7 @@ func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, re
 	if _, ok := requestData["other"]; ok && channel.Other != origin.Other {
 		return true
 	}
-	if _, ok := requestData["settings"]; ok && channel.OtherSettings != origin.OtherSettings {
+	if _, ok := requestData["settings"]; ok && !equalChannelOtherSettingsJSON(channel.OtherSettings, origin.OtherSettings) {
 		return true
 	}
 	if _, ok := requestData["key_mode"]; ok && channel.KeyMode != nil {

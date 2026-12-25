@@ -193,9 +193,10 @@ func TestBatchUpdateChannelsMergesClientPolicyAndUpstreamSettings(t *testing.T) 
 	assert.True(t, settings.UpstreamModelUpdateCheckEnabled)
 	assert.True(t, settings.UpstreamModelUpdateAutoSyncEnabled)
 	assert.Equal(t, []string{"gpt-old", "regex:^legacy-.*"}, settings.UpstreamModelUpdateIgnoredModels)
-	assert.Equal(t, int64(123), settings.UpstreamModelUpdateLastCheckTime)
-	assert.Equal(t, []string{"new-model"}, settings.UpstreamModelUpdateLastDetectedModels)
-	assert.Equal(t, []string{"old-model"}, settings.UpstreamModelUpdateLastRemovedModels)
+	state := GetChannelUpstreamModelState(&stored)
+	assert.Equal(t, int64(123), state.LastCheckTime)
+	assert.Equal(t, []string{"new-model"}, state.LastDetectedModels)
+	assert.Equal(t, []string{"old-model"}, state.LastRemovedModels)
 
 	settingsRecord := map[string]any{}
 	require.NoError(t, common.UnmarshalJsonStr(stored.OtherSettings, &settingsRecord))

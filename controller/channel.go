@@ -350,6 +350,10 @@ func GetAllChannels(c *gin.Context) {
 		}
 	}
 
+	if err := model.HydrateChannelUpstreamModelSettingsForResponse(channelData); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	for _, datum := range channelData {
 		clearChannelInfo(datum)
 	}
@@ -507,6 +511,10 @@ func SearchChannels(c *gin.Context) {
 			common.ApiErrorI18n(c, i18n.MsgChannelQueryFailed)
 			return
 		}
+		if err := model.HydrateChannelUpstreamModelSettingsForResponse(channels); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 		for _, channel := range channels {
 			clearChannelInfo(channel)
 		}
@@ -619,6 +627,10 @@ func SearchChannels(c *gin.Context) {
 
 	pagedData := channelData[startIdx:endIdx]
 
+	if err := model.HydrateChannelUpstreamModelSettingsForResponse(pagedData); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	for _, datum := range pagedData {
 		clearChannelInfo(datum)
 	}
@@ -649,6 +661,10 @@ func GetChannel(c *gin.Context) {
 		return
 	}
 	if channel != nil {
+		if err := model.HydrateChannelUpstreamModelSettingsForResponse([]*model.Channel{channel}); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 		clearChannelInfo(channel)
 		redactChannelReadSettings(c.GetInt("id"), c.GetInt("role"), []*model.Channel{channel})
 		channel.PopulateScheduleStateAt(time.Now())
@@ -1520,6 +1536,14 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if err := model.MigrateLegacyChannelUpstreamModelState(originChannel); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.StripLegacyChannelUpstreamModelStateFields(originChannel); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	if _, aggregateProvided := requestData["aggregate_id"]; !aggregateProvided {
 		channel.AggregateId = originChannel.AggregateId
 	}
@@ -1615,6 +1639,10 @@ func UpdateChannel(c *gin.Context) {
 	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
 	channel.ChannelInfo = originChannel.ChannelInfo
 
+	if err := model.StripLegacyChannelUpstreamModelStateFields(&channel.Channel); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	if channelHasSensitiveChanges(&channel, originChannel, requestData) && !canWriteSensitive {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
@@ -1847,6 +1875,10 @@ func UpdateChannel(c *gin.Context) {
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
 	channel.Key = ""
+	if err := model.HydrateChannelUpstreamModelSettingsForResponse([]*model.Channel{&channel.Channel}); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	clearChannelInfo(&channel.Channel)
 	if !canWriteSensitive {
 		redactChannelSensitivePromptReplacements(&channel.Channel)
