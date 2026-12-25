@@ -35,6 +35,14 @@ func respondChannelBatchFilterError(c *gin.Context, err error) {
 	c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 }
 
+func isChannelBatchValidationError(err error) bool {
+	message := err.Error()
+	return strings.HasPrefix(message, "channel batch update has no ") ||
+		strings.HasPrefix(message, "channel ") ||
+		message == "one or more target channels no longer exist" ||
+		message == "channel groups changed during batch update; retry the operation"
+}
+
 type channelBatchFilter struct {
 	Keyword     string `json:"keyword"`
 	Group       string `json:"group"`
@@ -99,6 +107,10 @@ func BatchUpdateChannels(c *gin.Context) {
 	}
 	updated, err := model.BatchUpdateChannels(ids, request.Updates)
 	if err != nil {
+		if isChannelBatchValidationError(err) {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+			return
+		}
 		logger.LogError(c, "channel batch update failed: "+err.Error())
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Failed to update channels"})
 		return

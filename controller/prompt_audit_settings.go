@@ -27,6 +27,10 @@ func logPromptAuditFailure(c *gin.Context, operation string, err error) {
 }
 
 func respondPromptAuditInternalError(c *gin.Context, operation string, err error, status int) {
+	if strings.HasPrefix(err.Error(), "failed to update config prompt_audit:") {
+		c.JSON(status, gin.H{"success": false, "message": err.Error()})
+		return
+	}
 	logPromptAuditFailure(c, operation, err)
 	c.JSON(status, gin.H{"success": false, "message": promptAuditInternalError})
 }
