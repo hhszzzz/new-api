@@ -39,9 +39,9 @@ const (
 // stageEffects are the effect types each stage may return. egress is
 // read-only.
 var stageEffects = map[string][]string{
-	StageIngress:  {requestpatch.EffectJSONPatch, requestpatch.EffectMediaText},
+	StageIngress:  {requestpatch.EffectJSONPatch, requestpatch.EffectTextReplace, requestpatch.EffectMediaText},
 	StageRequest:  {requestpatch.EffectReasoningSet},
-	StageOutbound: {requestpatch.EffectJSONPatch, requestpatch.EffectHeaderPatch, requestpatch.EffectMediaReencode, requestpatch.EffectMediaText},
+	StageOutbound: {requestpatch.EffectJSONPatch, requestpatch.EffectTextReplace, requestpatch.EffectHeaderPatch, requestpatch.EffectMediaReencode, requestpatch.EffectMediaText, requestpatch.EffectParamOverride},
 	StageEgress:   nil,
 }
 
@@ -534,7 +534,7 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		hookCtx = jsplugin.WithFetcher(ctx, service.RequestPluginFetcher(plugin, instance.Config))
 	}
 	attachments := newCallMedia(&p.media, view, media, call.form)
-	result, err := plugin.CallTransform(hookCtx, jsplugin.TransformContext{
+	tctx := jsplugin.TransformContext{
 		Stage:         call.Stage,
 		Format:        call.Format,
 		Path:          call.Path,
@@ -549,7 +549,8 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		// Saving the instance validated its config and applied the defaults.
 		Config: instance.Config,
 		Media:  attachments,
-	}, request)
+	}
+	result, err := plugin.CallTransform(hookCtx, tctx, request)
 	if err != nil {
 		class := jsplugin.TransformErrorFailed
 		var transformErr *jsplugin.TransformError
@@ -582,12 +583,16 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	if err != nil {
 		return change{}, errorInvalidEffect, err
 	}
+	if slices.ContainsFunc(effects, func(effect requestpatch.Effect) bool { return effect.Type == requestpatch.EffectParamOverride }) && len(effects) != 1 {
+		return change{}, errorInvalidEffect, errors.New("a param.override effect must be the only effect of a result")
+	}
 	next.effects = len(effects)
 	// mediaOps are the json.patch operations of media.reencode and
 	// media.text effects.
 	var mediaOps []requestpatch.Operation
 	var rewritten []int
 	var patches []requestpatch.Effect
+	var paramOverride *requestpatch.Effect
 	refused := false
 	for index := 0; index < len(effects); index++ {
 		effect := effects[index]
@@ -644,30 +649,54 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 			mediaOps = append(mediaOps, ops...)
 			rewritten = append(rewritten, effect.Media)
 		case requestpatch.EffectJSONPatch:
-			for _, op := range effect.Ops {
-				if mediaPlaceholder.Match(op.Value) {
+			for _, operation := range effect.Ops {
+				if mediaPlaceholder.Match(operation.Value) {
 					return change{}, errorInvalidEffect, fmt.Errorf("effects[%d]: a json.patch value must not contain a media placeholder", index)
+				}
+			}
+			patches = append(patches, effect)
+		case requestpatch.EffectTextReplace:
+			for _, textChange := range effect.Changes {
+				if mediaPlaceholder.MatchString(textChange.Value) {
+					return change{}, errorInvalidEffect, fmt.Errorf("effects[%d]: a text.replace value must not contain a media placeholder", index)
 				}
 			}
 			patches = append(patches, effect)
 		case requestpatch.EffectHeaderPatch:
 			patches = append(patches, effect)
 			next.headers = append(next.headers, effect)
+		case requestpatch.EffectParamOverride:
+			paramOverride = &effects[index]
 		}
 	}
 	if refused {
 		next.record.Attachments, next.record.MoreAttachments = attachments.record()
 	}
-	// Media effects apply first: they address media by the paths the plugin
-	// saw.
-	if len(mediaOps) > 0 {
-		patches = append([]requestpatch.Effect{{Type: requestpatch.EffectJSONPatch, Ops: mediaOps}}, patches...)
-	}
-	if len(patches) == 0 {
-		return next, "", nil
-	}
-	if next.body, _, err = requestpatch.Apply(body, nil, patches, relaycommon.IsRequestPluginProtectedHeader); err != nil {
-		return change{}, errorInvalidEffect, err
+	if paramOverride != nil {
+		applied, applyErr := runParamOverrideEffect(tctx, body, paramOverride.ParamOverride)
+		if applyErr != nil {
+			return change{}, errorInvalidEffect, fmt.Errorf("effects[0]: %w", applyErr)
+		}
+		if applied.reject != nil {
+			next.reject = applied.reject
+			return next, "", nil
+		}
+		next.body = applied.body
+		if applied.headers != nil {
+			next.headers = append(next.headers, *applied.headers)
+		}
+	} else {
+		// Media effects apply first: they address media by the paths the plugin
+		// saw.
+		if len(mediaOps) > 0 {
+			patches = append([]requestpatch.Effect{{Type: requestpatch.EffectJSONPatch, Ops: mediaOps}}, patches...)
+		}
+		if len(patches) == 0 {
+			return next, "", nil
+		}
+		if next.body, _, err = requestpatch.Apply(body, nil, patches, relaycommon.IsRequestPluginProtectedHeader); err != nil {
+			return change{}, errorInvalidEffect, err
+		}
 	}
 	if call.form != nil {
 		if err = call.form.check(body, next.body); err != nil {
@@ -698,7 +727,11 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 			return change{}, errorGuard, err
 		}
 	}
-	next.record.Changes, next.record.MoreChanges = describeChanges(effects, body, next.body)
+	if paramOverride != nil {
+		next.record.Changes, next.record.MoreChanges = describeBodyChanges(body, next.body)
+	} else {
+		next.record.Changes, next.record.MoreChanges = describeChanges(effects, body, next.body)
+	}
 	next.record.Headers = describeHeaders(next.headers)
 	if len(rewritten) > 0 {
 		for _, index := range rewritten {

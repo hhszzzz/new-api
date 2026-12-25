@@ -28,14 +28,22 @@ const (
 	EffectReasoningSet  = "reasoning.set"
 	EffectMediaReencode = "media.reencode"
 	EffectMediaText     = "media.text"
+	// EffectTextReplace replaces existing string fields of the JSON body by
+	// JSON Pointer without rewriting unchanged subtrees or media placeholders.
+	EffectTextReplace = "text.replace"
+	// EffectParamOverride applies the new-api parameter override language to
+	// the outbound body. The request processing host runs it.
+	EffectParamOverride = "param.override"
 )
 
 // Bounds on one effects list.
 const (
-	MaxEffects    = 32
-	MaxOperations = 512
-	MaxHeaders    = 64
-	maxDepth      = 128
+	MaxEffects           = 32
+	MaxOperations        = 512
+	MaxHeaders           = 64
+	MaxTextReplacements  = 4096
+	MaxParamOverrideSize = 1 << 20
+	maxDepth             = 128
 	// maxEffortLength bounds a reasoning.set effort; the host maps the value.
 	maxEffortLength = 32
 	// MaxMediaTextBytes bounds the UTF-8 text of a media.text effect.
@@ -63,6 +71,17 @@ type Effect struct {
 	Quality int
 	MaxSide int
 	Text    string
+	// Changes are the field replacements of a text.replace effect.
+	Changes []TextChange
+	// ParamOverride is the parameter override language of a param.override
+	// effect.
+	ParamOverride json.RawMessage
+}
+
+// TextChange is one string field replacement of a text.replace effect.
+type TextChange struct {
+	Path  string
+	Value string
 }
 
 // Operation is one RFC 6902 operation.
@@ -205,12 +224,73 @@ func decodeEffects(data []byte, allowed ...string) ([]Effect, error) {
 			if len(effect.Text) > MaxMediaTextBytes {
 				return nil, fmt.Errorf("effects[%d].text must not exceed %d bytes", index, MaxMediaTextBytes)
 			}
+		case EffectTextReplace:
+			if err = onlyMembers(members, fmt.Sprintf("effects[%d]", index), "type", "changes"); err != nil {
+				return nil, err
+			}
+			effect.Changes, err = decodeTextChanges(members["changes"], index)
+			if err != nil {
+				return nil, err
+			}
+		case EffectParamOverride:
+			if err = onlyMembers(members, fmt.Sprintf("effects[%d]", index), "type", "override"); err != nil {
+				return nil, err
+			}
+			raw, ok := members["override"]
+			if !ok || isNull(raw) || !gjson.ParseBytes(raw).IsObject() {
+				return nil, fmt.Errorf("effects[%d].override must be a JSON object", index)
+			}
+			if len(raw) > MaxParamOverrideSize {
+				return nil, fmt.Errorf("effects[%d].override must not exceed %d bytes", index, MaxParamOverrideSize)
+			}
+			effect.ParamOverride = append(json.RawMessage(nil), raw...)
 		default:
 			return nil, fmt.Errorf("effects[%d].type %q is not supported", index, effect.Type)
 		}
 		effects = append(effects, effect)
 	}
 	return effects, nil
+}
+
+func decodeTextChanges(data json.RawMessage, effectIndex int) ([]TextChange, error) {
+	if first := bytes.TrimSpace(data); len(first) == 0 || first[0] != '[' {
+		return nil, fmt.Errorf("effects[%d].changes must be an array", effectIndex)
+	}
+	var items []json.RawMessage
+	if err := common.Unmarshal(data, &items); err != nil || data == nil {
+		return nil, fmt.Errorf("effects[%d].changes must be an array", effectIndex)
+	}
+	if len(items) > MaxTextReplacements {
+		return nil, fmt.Errorf("effects[%d].changes must not exceed %d entries", effectIndex, MaxTextReplacements)
+	}
+	changes := make([]TextChange, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for index, item := range items {
+		subject := fmt.Sprintf("effects[%d].changes[%d]", effectIndex, index)
+		members, err := objectMembers(item, subject)
+		if err != nil {
+			return nil, err
+		}
+		if err = onlyMembers(members, subject, "path", "value"); err != nil {
+			return nil, err
+		}
+		var change TextChange
+		if err = decodeString(members["path"], &change.Path); err != nil || !strings.HasPrefix(change.Path, "/") {
+			return nil, fmt.Errorf("%s.path must be a non-empty JSON Pointer", subject)
+		}
+		if _, err = parsePointer(change.Path); err != nil {
+			return nil, fmt.Errorf("%s.path: %w", subject, err)
+		}
+		if err = decodeString(members["value"], &change.Value); err != nil {
+			return nil, fmt.Errorf("%s.value must be a string", subject)
+		}
+		if _, duplicate := seen[change.Path]; duplicate {
+			return nil, fmt.Errorf("%s.path %q is listed more than once", subject, change.Path)
+		}
+		seen[change.Path] = struct{}{}
+		changes = append(changes, change)
+	}
+	return changes, nil
 }
 
 func decodeOperations(data json.RawMessage, effectIndex int) ([]Operation, error) {
@@ -362,6 +442,24 @@ func Apply(body []byte, header http.Header, effects []Effect, protected func(nam
 			if err := applyHeaderPatch(nextHeader, effect, protected); err != nil {
 				return nil, nil, fmt.Errorf("effects[%d]: %w", index, err)
 			}
+		case EffectTextReplace:
+			if document == nil {
+				parsed, err := parseDocument(body)
+				if err != nil {
+					return nil, nil, fmt.Errorf("effects[%d]: %w", index, err)
+				}
+				document = parsed
+			}
+			if err := applyTextChanges(document, effect.Changes); err != nil {
+				return nil, nil, fmt.Errorf("effects[%d]: %w", index, err)
+			}
+			exact := document.encodedSize(MaxBodyBytes())
+			if exact > MaxBodyBytes() {
+				return nil, nil, fmt.Errorf("effects[%d]: the patched body would exceed %d MB: %w", index, MaxBodyBytes()>>20, common.ErrRequestBodyTooLarge)
+			}
+			size = exact
+		case EffectParamOverride:
+			return nil, nil, fmt.Errorf("effects[%d].type %q is applied by the request processing host", index, effect.Type)
 		default:
 			return nil, nil, fmt.Errorf("effects[%d].type %q is not supported", index, effect.Type)
 		}
@@ -688,6 +786,49 @@ func applyOperations(document *node, operations []Operation, size *int64) (*node
 		}
 	}
 	return root, nil
+}
+
+func applyTextChanges(document *node, changes []TextChange) error {
+	for index, change := range changes {
+		tokens, err := parsePointer(change.Path)
+		if err != nil {
+			return fmt.Errorf("changes[%d]: %w", index, err)
+		}
+		if len(tokens) == 0 {
+			return fmt.Errorf("changes[%d]: path must name a field", index)
+		}
+		parent, err := resolve(document, tokens[:len(tokens)-1])
+		if err != nil {
+			return fmt.Errorf("changes[%d] %s: %w", index, change.Path, err)
+		}
+		last := tokens[len(tokens)-1]
+		var target *node
+		switch parent.kind {
+		case '{':
+			member := parent.member(last)
+			if member < 0 {
+				return fmt.Errorf("changes[%d] %s: member %q does not exist", index, change.Path, last)
+			}
+			target = parent.values[member]
+		case '[':
+			member, err := arrayIndex(last, len(parent.values), false)
+			if err != nil {
+				return fmt.Errorf("changes[%d] %s: %w", index, change.Path, err)
+			}
+			target = parent.values[member]
+		default:
+			return fmt.Errorf("changes[%d] %s: cannot replace %q inside a scalar", index, change.Path, last)
+		}
+		if target.kind != 0 || !strings.HasPrefix(strings.TrimSpace(target.raw), "\"") {
+			return fmt.Errorf("changes[%d] %s: value is not a string field", index, change.Path)
+		}
+		encoded, err := common.Marshal(change.Value)
+		if err != nil {
+			return fmt.Errorf("changes[%d] %s: %w", index, change.Path, err)
+		}
+		target.raw = string(encoded)
+	}
+	return nil
 }
 
 func applyOperation(root *node, operation Operation, size *int64) (*node, error) {

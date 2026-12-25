@@ -114,6 +114,27 @@ func injectGlobals(runtime *moejs.Runtime, identity func() string, now func() ti
 			}
 			return moejs.Bool(HasCapability(name)), nil
 		}),
+		"regexWindow": runtime.Function("regexWindow", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			pattern, err := stringValue(r, moejs.Arg(args, 0))
+			if err != nil {
+				return moejs.Undefined(), err
+			}
+			if len(pattern) > 1<<20 {
+				return moejs.Undefined(), r.RangeError("utils.regexWindow pattern exceeds 1 MiB")
+			}
+			window, finite := RegexWindow(pattern)
+			return plainObject(r,
+				jsMember{"window", moejs.Int(int64(window))},
+				jsMember{"finite", moejs.Bool(finite)},
+			)
+		}),
+		"textFields": runtime.Function("textFields", 0, func(r *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			call := currentCall()
+			if call == nil {
+				return moejs.Undefined(), fmt.Errorf("utils.textFields is not available outside hooks")
+			}
+			return call.textFields(r)
+		}),
 		"json": jsonTools,
 		"unixNow": runtime.Function("unixNow", 0, func(*moejs.Realm, moejs.Value, []moejs.Value) (moejs.Value, error) {
 			return moejs.Int(now().Unix()), nil

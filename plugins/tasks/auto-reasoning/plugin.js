@@ -19,7 +19,7 @@ export const meta = {
     en: "Sets reasoning effort from request size and tool use",
     zh: "根据请求规模和工具使用设置推理强度",
   },
-  version: "1.0.0",
+  version: "2.0.0",
   author: { name: "QuantumNous" },
   // A failure keeps the effort the request has, which is safe.
   optional: true,
@@ -90,22 +90,20 @@ export const meta = {
               unit: "character",
               minimum: 0,
             },
-            hasImages: {
-              type: "boolean",
-              title: { en: "Images only", zh: "仅限含图片" },
+            images: {
+              type: "string",
+              title: { en: "Image content", zh: "图片内容" },
               description: {
-                en: "Whether only requests with images match",
-                zh: "是否仅在请求含图片时命中",
+                en: "Which requests match by whether they contain images",
+                zh: "按请求是否包含图片命中",
               },
-            },
-            hasNoImages: {
-              type: "boolean",
-              title: { en: "Requests without images only", zh: "仅限不含图片" },
-              description: {
-                en: "Whether only requests without images match",
-                zh: "是否仅在请求不含图片时命中",
-              },
-              default: false,
+              enum: ["any", "with", "without"],
+              enumTitles: [
+                { en: "Any", zh: "不限" },
+                { en: "With images", zh: "含图片" },
+                { en: "Without images", zh: "不含图片" },
+              ],
+              default: "any",
             },
             effort: {
               type: "string",
@@ -248,14 +246,24 @@ export const meta = {
   ],
 };
 
+// imageRequirement reads the new images enum and the hasImages / hasNoImages
+// fields of saved older configs.
+function imageRequirement(rule) {
+  if (rule.images === "with" || rule.images === "without") return rule.images;
+  if (rule.hasImages === true) return "with";
+  if (rule.hasNoImages === true) return "without";
+  return "any";
+}
+
 // Each condition must hold, and a rule without conditions always matches.
 function ruleMatches(rule, summary) {
   if (rule.minMessages !== undefined && (summary.messageCount || 0) < rule.minMessages) return false;
   if (rule.minTools !== undefined && (summary.toolCount || 0) < rule.minTools) return false;
   if (rule.minLastUserChars !== undefined && (summary.lastUserTextLength || 0) < rule.minLastUserChars) return false;
   if (rule.minTotalChars !== undefined && (summary.totalTextLength || 0) < rule.minTotalChars) return false;
-  if (rule.hasImages === true && summary.hasImages !== true) return false;
-  if (rule.hasNoImages === true && summary.hasImages !== false) return false;
+  const images = imageRequirement(rule);
+  if (images === "with" && summary.hasImages !== true) return false;
+  if (images === "without" && summary.hasImages === true) return false;
   return true;
 }
 

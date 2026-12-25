@@ -135,16 +135,18 @@ func readForm(boundary string, raw []byte) (*formBody, []byte, error) {
 }
 
 // checkFormEffects refuses the effects a form body cannot take: anything
-// other than json.patch replace operations with a string value.
+// other than replacements of text fields with string values (json.patch
+// replace operations or text.replace changes) or media.text.
 func checkFormEffects(effects []requestpatch.Effect) error {
 	for index, effect := range effects {
-		if effect.Type == requestpatch.EffectMediaText {
+		switch effect.Type {
+		case requestpatch.EffectMediaText, requestpatch.EffectTextReplace:
 			// A form file takes no new text; the host records it as not
-			// rewritten.
+			// rewritten. A text.replace always writes string values.
 			continue
-		}
-		if effect.Type != requestpatch.EffectJSONPatch {
-			return fmt.Errorf("effects[%d]: a form body takes json.patch effects only", index)
+		case requestpatch.EffectJSONPatch:
+		default:
+			return fmt.Errorf("effects[%d]: a form body takes text field replacements only", index)
 		}
 		for _, op := range effect.Ops {
 			if op.Op != "replace" || gjson.ParseBytes(op.Value).Type != gjson.String {

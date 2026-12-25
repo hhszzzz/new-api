@@ -40,6 +40,10 @@ export interface HostUtils {
   mediaText(ref: string, options?: {maxChars?: number}): {text: string; truncated: boolean} | {unchecked: MediaTextUnchecked} | null;
   /** Stage hooks, reply and report: the distinct keywords of the instance config property field (format "keywords") that text contains, as the list spells them, in the order they end in text, at most 32. Letter case is ignored unless caseSensitive is true. */
   keywords(field: string, text: string, options?: {caseSensitive?: boolean}): string[];
+  /** Stage hooks only, on the body the hook receives: the canonical content fields of the request in ctx.format. Exact inline media placeholders are not fields. A json field holds serialized JSON whose tokens carry UTF-16 offsets into text; unchecked is invalid or too_deep when it could not be scanned. */
+  textFields(): RequestTextField[];
+  /** Conservative upper bound in UTF-16 code units on how much text a match can depend on. finite is false for unbounded repetition, backreferences, whole-stream anchors, negative lookarounds and malformed patterns; the result is capped at 8193. */
+  regexWindow(pattern: string): {window: number; finite: boolean};
 }
 /** A file of the request. ref ("[media:N]") names inline media and form files, size is then its decoded size in bytes; a file the request names by file id, file URL or remote URL has none, and url holds its URL when the body gives one. path is its JSON Pointer in req.body, or the field name of a form file. rewritable marks a text file of the JSON body that media.text can rewrite. mime is "" when the request does not say. */
 export interface Attachment {ref?: string; kind: AttachmentKind; mime: string; size?: number; filename?: string; url?: string; path: string; rewritable?: true}
@@ -50,6 +54,10 @@ export interface MediaInfo {kind: AttachmentKind; mime: string; size: number; fi
 export type MediaTextUnchecked = "unsupported" | "no_text" | "too_large" | "unreadable" | "limit" | "busy";
 /** How ctx.config and validateConfig read a property of format "keywords": the number of distinct non-empty trimmed lines and the UTF-16 length of the longest. The list itself stays in the host; see utils.keywords. */
 export interface KeywordsSummary {count: number; longest: number}
+/** One canonical request content field. path is its JSON Pointer; a text or number field is a request value, a key names an object member inside content JSON and points at its object, and a json field is a string holding serialized JSON. */
+export interface RequestTextField {path: string; kind: "text" | "number" | "key" | "json"; text: string; tokens?: readonly RequestTextToken[]; unchecked?: "invalid" | "too_deep"}
+/** A decoded string value, object key or number spelling inside a json field, with UTF-16 code unit offsets into the field text, quotes included. */
+export interface RequestTextToken {kind: "string" | "key" | "number"; text: string; start: number; end: number}
 /** POST and body are available only in login, refresh, revoke, exchangeKey, scheduled, ingress, egress, reply and report, which always verify TLS. body is at most 1 MiB. */
 export interface FetchRequest {url: string; method?: "GET" | "HEAD" | "POST"; headers?: Record<string, string>; body?: string; responseType?: "json" | "bytes"}
 /** headers holds the first value of each header under its canonical name; body is parsed JSON when the response parses, otherwise text, and "" for HEAD; with responseType "bytes" it is an ArrayBuffer of the response bytes. */
@@ -287,10 +295,10 @@ export type TransformStage = "ingress" | "request" | "outbound" | "egress";
 export interface TransformContext {stage: TransformStage | "reply" | "report"; /** The protocol name of req.body. A hook returns continue for a name it does not handle. */ format: RelayFormat | (string & {}); path: string; model: string; upstreamModel?: string; /** new-api only. */ group?: string; /** new-api only. */ channel?: {id: number; type: number}; attempt: number; /** new-api only. */ user?: {id: number; username: string}; /** new-api only. */ token?: {id: number; name: string}; /** Host-specific: the client application the host recognized; new-api never sets it. */ client?: string; /** Host-specific: the client session; new-api never sets it. */ session?: {id: string; turn: number}; instance: {id: string; name: string}; /** A property of format "keywords" reads as a KeywordsSummary. */ config: Readonly<Record<string, JSONValue>>}
 /** An inline image of req.body, which holds "[media:<index>]" in its place. path is its JSON Pointer; bytes is its decoded size; width and height are given at outbound only. */
 export interface TransformMedia {index: number; path: string; mimeType: string; bytes: number; width?: number; height?: number}
-/** headers: outbound and egress, the headers earlier instances of the attempt set with header.patch. summary: request only; reasoningEffort is "" when the client and the model modifiers set none. form: ingress, set when body is the text fields of a multipart form body, each a string or, for a repeated field, an array of strings; its only effects are json.patch replace operations that set a field to a string, and media.text, which leaves a form file as it is. */
+/** headers: outbound and egress, the headers earlier instances of the attempt set with header.patch. summary: request only; reasoningEffort is "" when the client and the model modifiers set none. form: ingress, set when body is the text fields of a multipart form body, each a string or, for a repeated field, an array of strings; its only effects are json.patch replace operations or text.replace changes that set an existing field to a string, and media.text, which leaves a form file as it is. */
 export interface TransformRequest {body: JSONValue; headers?: Readonly<Record<string, string>>; media?: readonly TransformMedia[]; summary?: {messageCount: number; toolCount: number; lastUserTextLength: number; totalTextLength: number; hasImages: boolean; reasoningEffort: string}; form?: true}
 export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-/** ingress: json.patch, keeping model and stream, and media.text. request: reasoning.set. outbound: json.patch (keeping the billing members), header.patch, media.reencode and media.text. egress: none. */
+/** ingress: json.patch, text.replace (keeping model and stream), and media.text. request: reasoning.set. outbound: json.patch, text.replace (keeping the billing members), header.patch, media.reencode, media.text, and param.override alone in its result. egress: none. */
 export type TransformEffect =
   | RequestEffect
   | {type: "reasoning.set"; effort: ReasoningEffort; override?: boolean}
@@ -298,14 +306,20 @@ export type TransformEffect =
   | {type: "media.text"; media: number; text: string}
   | {type: "media.reencode"; media: number; format: "auto" | "jpeg" | "png"; quality?: number; maxSide?: number}
   /** Lossless WebP; it takes no quality. */
-  | {type: "media.reencode"; media: number; format: "webp"; maxSide?: number};
+  | {type: "media.reencode"; media: number; format: "webp"; maxSide?: number}
+  /** Replaces existing string fields by JSON Pointer, up to 4096 changes; values must not contain a media reference. */
+  | {type: "text.replace"; changes: readonly TextChange[]}
+  /** Runs the new-api parameter override language on the outbound body; outbound only and the only effect of its result. */
+  | {type: "param.override"; override: Readonly<Record<string, JSONValue>>};
+/** One text.replace change: path names an existing string field and value is its new text. */
+export interface TextChange {path: string; value: string}
 /** What matched, by rule and count, never the matched text. rule, category and path are at most 256 characters. */
 export interface TransformFinding {rule: string; category?: string; path?: string; count: number}
 /** At most 64 findings. code matches ^[a-z0-9_.-]{1,64}$; message and ruleId are at most 256 characters. notice is shown to the user in the log as it is: at most 8 locales of at most 200 characters. */
 export type TransformResult =
   | {action: "continue"; effects?: readonly TransformEffect[]; findings?: readonly TransformFinding[]; notice?: LocalizedText}
   | {action: "reject"; code: string; message?: string; ruleId?: string; findings?: readonly TransformFinding[]; notice?: LocalizedText};
-/** Optional. Runs when an instance is saved, after the schema check, on the config with its defaults ({} without a configSchema), a property of format "keywords" read as a KeywordsSummary. A throw refuses the config with its message, cut to 256 characters; the return value is ignored. utils.fetch and utils.paramOverride throw here. */
+/** Optional. Runs when an instance is saved, after the schema check, on the config with its defaults ({} without a configSchema), a property of format "keywords" read as a KeywordsSummary. A throw refuses the config with its message, cut to 256 characters; the return value is ignored. utils.fetch, utils.paramOverride and utils.textFields throw here. */
 export declare function validateConfig(config: Readonly<Record<string, JSONValue>>): void;
 /** May call utils.fetch, as egress may. */
 export declare function ingress(ctx: TransformContext, req: TransformRequest): TransformResult;

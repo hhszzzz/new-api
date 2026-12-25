@@ -105,7 +105,9 @@ func applyEffects(t *testing.T, body string, result jsplugin.TransformResult) (s
 	if result.Effects == nil {
 		return body, http.Header{}
 	}
-	effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectJSONPatch, requestpatch.EffectHeaderPatch)
+	effects, err := requestpatch.DecodeTransformEffects(result.Effects,
+		requestpatch.EffectJSONPatch, requestpatch.EffectHeaderPatch, requestpatch.EffectTextReplace,
+		requestpatch.EffectMediaReencode, requestpatch.EffectMediaText)
 	require.NoError(t, err)
 	patched, header, err := requestpatch.Apply([]byte(body), http.Header{}, effects, requestpatch.IsProtectedHeader)
 	require.NoError(t, err)
@@ -239,6 +241,28 @@ func TestRequestFilterPlugin(t *testing.T) {
 		assert.Equal(t, "request_filter_unchecked", result.Code)
 		assert.Equal(t, "serialized_json_unchecked", result.RuleID)
 	})
+	t.Run("unreadable serialized JSON follows the unreadable policy", func(t *testing.T) {
+		nested := strings.Repeat("[", 130) + `"alice@example.com"` + strings.Repeat("]", 130)
+		bodyBytes, err := common.Marshal(map[string]any{
+			"input": []any{map[string]any{"type": "function_call_output", "output": nested}},
+		})
+		require.NoError(t, err)
+		result := runRequestPluginWithFormatAndMedia(t, "request-filter", "ingress", "openai_responses",
+			`{"keywords":"alice@example.com"}`, jsplugin.TransformRequest{Body: bodyBytes}, nil)
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "request_filter_unchecked", result.Code)
+		assert.Equal(t, "serialized_json_unchecked", result.RuleID)
+
+		result = runRequestPluginWithFormatAndMedia(t, "request-filter", "ingress", "openai_responses",
+			`{"keywords":"alice@example.com","unreadable":"allow"}`, jsplugin.TransformRequest{Body: bodyBytes}, nil)
+		assert.Equal(t, "reject", result.Action, "allowed unreadable content is still searched as raw text")
+		assert.Equal(t, "request_filtered", result.Code)
+		assert.Equal(t, "keywords", result.RuleID)
+
+		result = runRequestPluginWithFormatAndMedia(t, "request-filter", "ingress", "openai_responses",
+			`{"keywords":"no-match","unreadable":"allow"}`, jsplugin.TransformRequest{Body: bodyBytes}, nil)
+		assert.Equal(t, "continue", result.Action)
+	})
 	t.Run("passes ordinary bracketed tool output", func(t *testing.T) {
 		body := `{"input":[{"type":"function_call_output","output":"[DEBUG] ready"}]}`
 		result := runRequestPluginWithFormatAndMedia(t, "request-filter", "ingress", "openai_responses",
@@ -252,6 +276,36 @@ func TestRequestFilterPlugin(t *testing.T) {
 		assert.Equal(t, "reject", result.Action)
 		assert.Equal(t, "rule-2", result.RuleID)
 	})
+}
+
+func TestRequestPluginsReadFormTextFields(t *testing.T) {
+	callIngress := func(key, config string, body string) jsplugin.TransformResult {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
+		require.True(t, found, key)
+		validated, err := plugin.ValidateConfig(json.RawMessage(config))
+		require.NoError(t, err)
+		result, err := plugin.CallTransform(t.Context(), jsplugin.TransformContext{
+			Stage: "ingress", Format: "openai_image", Path: "/v1/images/edits", Model: "gpt-image-1", UpstreamModel: "gpt-image-1", Group: "default",
+			Instance: jsplugin.TransformInstance{ID: "rp_test0001", Name: "test"},
+			Config:   validated,
+		}, jsplugin.TransformRequest{Body: json.RawMessage(body), Form: true})
+		require.NoError(t, err)
+		return result
+	}
+
+	body := `{"model":"gpt-image-1","prompt":"safe","tag":["blocked words","other"]}`
+	filtered := callIngress("request-filter", `{"keywords":"blocked"}`, body)
+	require.Equal(t, "reject", filtered.Action)
+	assert.Equal(t, "request_filtered", filtered.Code)
+	assert.Equal(t, "keywords", filtered.RuleID)
+
+	redacted := callIngress("request-redact", `{"categories":["email"]}`,
+		`{"model":"gpt-image-1","prompt":"safe","tag":["mail alice@example.com","other"]}`)
+	require.Equal(t, "continue", redacted.Action)
+	effects, err := requestpatch.DecodeTransformEffects(redacted.Effects, requestpatch.EffectTextReplace)
+	require.NoError(t, err)
+	require.Len(t, effects, 1)
+	assert.Equal(t, []requestpatch.TextChange{{Path: "/tag/0", Value: "mail [REDACTED]"}}, effects[0].Changes)
 }
 
 func TestRequestRedactPlugin(t *testing.T) {
@@ -559,7 +613,7 @@ func TestRequestRedactPlugin(t *testing.T) {
 		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`,
 			jsplugin.TransformRequest{Body: json.RawMessage(body)})
 		require.Equal(t, "continue", result.Action)
-		arguments := gjson.GetBytes(result.Effects, "0.ops.0.value").Str
+		arguments := gjson.GetBytes(result.Effects, "0.changes.0.value").Str
 		assert.Equal(t, `{"large":9007199254740993,"email":"[REDACTED]","email":"[REDACTED]"}`, arguments)
 		patched, _ := applyEffects(t, body, result)
 		assert.Equal(t, `{"large":9007199254740993,"email":"[REDACTED]","email":"[REDACTED]"}`, gjson.Get(patched, "input.0.arguments").Str)
@@ -579,6 +633,62 @@ func TestRequestRedactPlugin(t *testing.T) {
 			jsplugin.TransformRequest{Body: json.RawMessage(body)})
 		assert.Equal(t, "reject", result.Action)
 		assert.Equal(t, "serialized_json_unchecked", result.RuleID)
+	})
+	t.Run("unreadable serialized JSON follows the unreadable policy", func(t *testing.T) {
+		nested := strings.Repeat("[", 130) + `"alice@example.com"` + strings.Repeat("]", 130)
+		bodyBytes, err := common.Marshal(map[string]any{
+			"input": []any{map[string]any{"type": "function_call_output", "output": nested}},
+		})
+		require.NoError(t, err)
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`,
+			jsplugin.TransformRequest{Body: bodyBytes})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "serialized_json_unchecked", result.RuleID)
+
+		result = runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"],"unreadable":"allow"}`,
+			jsplugin.TransformRequest{Body: bodyBytes})
+		assert.Equal(t, "continue", result.Action)
+		assert.JSONEq(t, `[]`, string(result.Effects))
+	})
+	t.Run("sensitive JSON keys and numbers follow the unrewritable policy", func(t *testing.T) {
+		bodyBytes, err := common.Marshal(map[string]any{
+			"input": []any{map[string]any{"type": "function_call_output", "output": `{"phone":13812345678}`}},
+		})
+		require.NoError(t, err)
+		result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["phone"]}`,
+			jsplugin.TransformRequest{Body: bodyBytes})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "phone", result.RuleID)
+
+		result = runRequestPlugin(t, "request-redact", "ingress", `{"categories":["phone"],"unrewritable":"allow","verify":false}`,
+			jsplugin.TransformRequest{Body: bodyBytes})
+		require.Equal(t, "continue", result.Action)
+		assert.JSONEq(t, `[]`, string(result.Effects))
+		assert.Equal(t, []jsplugin.TransformFinding{{Rule: "phone", Category: "phone", Count: 1}}, result.Findings)
+	})
+	t.Run("a saved finalCheck off config keeps its old behavior", func(t *testing.T) {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
+		require.True(t, found)
+		legacy := json.RawMessage(`{"categories":["email"],"finalCheck":"off"}`)
+		nested := strings.Repeat("[", 130) + `"alice@example.com"` + strings.Repeat("]", 130)
+		bodyBytes, err := common.Marshal(map[string]any{
+			"input": []any{map[string]any{"type": "function_call_output", "output": nested}},
+		})
+		require.NoError(t, err)
+		result, err := plugin.CallTransform(t.Context(), jsplugin.TransformContext{
+			Stage: "ingress", Format: "openai_responses", Path: "/v1/responses", Model: "gpt-test", UpstreamModel: "gpt-test", Group: "default",
+			Instance: jsplugin.TransformInstance{ID: "rp_test0001", Name: "test"},
+			Config:   legacy,
+		}, jsplugin.TransformRequest{Body: bodyBytes})
+		require.NoError(t, err)
+		assert.Equal(t, "continue", result.Action)
+		egress, err := plugin.CallTransform(t.Context(), jsplugin.TransformContext{
+			Stage: "egress", Format: "openai", Path: "/v1/chat/completions", Model: "gpt-test", UpstreamModel: "gpt-test", Group: "default",
+			Instance: jsplugin.TransformInstance{ID: "rp_test0001", Name: "test"},
+			Config:   legacy,
+		}, jsplugin.TransformRequest{Body: json.RawMessage(`{"messages":[{"role":"user","content":"call 13812345678"}]}`)})
+		require.NoError(t, err)
+		assert.Equal(t, "continue", egress.Action)
 	})
 	t.Run("treats ordinary bracketed tool output as text", func(t *testing.T) {
 		body := `{"input":[{"type":"function_call_output","output":"[DEBUG] ready"}]}`
@@ -683,7 +793,7 @@ func TestRequestRedactPlugin(t *testing.T) {
 		{"sensitive text brought back is rejected", `{}`, "call [REDACTED] or 13812345678", "phone"},
 		{"a custom rule is checked too", `{"rules": [{"id": "employee", "pattern": "EMP-\\d{6}"}]}`, "EMP-123456", "employee"},
 		{"redacted text passes", `{}`, "call [REDACTED]", ""},
-		{"the final check can be off", `{"finalCheck": "off"}`, "call 13812345678", ""},
+		{"the final check can be off", `{"verify": false}`, "call 13812345678", ""},
 	}
 	for _, tc := range egress {
 		t.Run("egress: "+tc.name, func(t *testing.T) {
@@ -706,9 +816,24 @@ func TestRequestRedactPlugin(t *testing.T) {
 		assert.Equal(t, "sensitive_content", result.Code)
 		assert.Equal(t, "email", result.RuleID)
 	})
-	t.Run("egress rejects a matching value even if replacement leaves it unchanged", func(t *testing.T) {
+	t.Run("saving rejects replacements that match an active rule", func(t *testing.T) {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
+		require.True(t, found)
+		for _, tc := range []struct {
+			name, config, message string
+		}{
+			{"default replacement", `{"categories":["email"],"replacement":"alice@example.com"}`, `Replacement text matches rule "email"`},
+			{"rule replacement", `{"categories":["email"],"rules":[{"pattern":"safe","replacement":"alice@example.com"}]}`, `Replacement for rule "rule-1" matches rule "email"`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := plugin.ValidateConfig(json.RawMessage(tc.config))
+				require.ErrorContains(t, err, tc.message)
+			})
+		}
+	})
+	t.Run("egress rejects a matching value that a rejected replacement left", func(t *testing.T) {
 		body := `{"input":[{"type":"function_call_output","output":"{\"email\":\"alice@example.com\"}"}]}`
-		result := runRequestPlugin(t, "request-redact", "egress", `{"categories":["email"],"replacement":"alice@example.com"}`,
+		result := runRequestPlugin(t, "request-redact", "egress", `{"categories":["email"]}`,
 			jsplugin.TransformRequest{Body: json.RawMessage(body)})
 		assert.Equal(t, "reject", result.Action)
 		assert.Equal(t, "email", result.RuleID)
@@ -730,40 +855,39 @@ func TestRequestRedactPlugin(t *testing.T) {
 			assert.Equal(t, "reject", result.Action, body)
 			assert.Equal(t, "sensitive_content", result.Code, body)
 
-			result = runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"],"finalCheck":"off"}`,
+			result = runRequestPlugin(t, "request-redact", "ingress",
+				`{"categories":["email"],"unreadable":"allow","unrewritable":"allow","verify":false}`,
 				jsplugin.TransformRequest{Body: json.RawMessage(body)})
 			assert.Equal(t, "continue", result.Action, body)
 			assert.JSONEq(t, `[]`, string(result.Effects), body)
 		}
 	})
-	t.Run("ingress rejects sensitive text that remains after replacement", func(t *testing.T) {
-		for _, tc := range []struct {
-			name, config, body string
-		}{
-			{"text input", `{"categories":["email"],"replacement":"alice@example.com"}`, `{"messages":[{"role":"user","content":"alice@example.com"}]}`},
-			{"serialized tool output", `{"categories":["email"],"replacement":"alice@example.com"}`, `{"input":[{"type":"function_call_output","output":"{\"email\":\"alice@example.com\"}"}]}`},
-			{"replacement introduces another sensitive value", `{"categories":["email"],"rules":[{"pattern":"safe","replacement":"alice@example.com"}]}`, `{"messages":[{"role":"user","content":"safe"}]}`},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				result := runRequestPlugin(t, "request-redact", "ingress", tc.config,
-					jsplugin.TransformRequest{Body: json.RawMessage(tc.body)})
-				assert.Equal(t, "reject", result.Action)
-				assert.Equal(t, "sensitive_content", result.Code)
-				assert.Equal(t, "email", result.RuleID)
-			})
-		}
+	t.Run("ingress rejects a match left after replacement even when the config was valid", func(t *testing.T) {
+		// Neither replacement matches a rule on its own; adjacent replacements
+		// form the text the earlier rule looks for.
+		config := `{"categories":[],"rules":[{"id":"bb","pattern":"bb"},{"id":"a","pattern":"a","replacement":"b"}]}`
+		result := runRequestPlugin(t, "request-redact", "ingress", config,
+			jsplugin.TransformRequest{Body: json.RawMessage(`{"messages":[{"role":"user","content":"aa"}]}`)})
+		assert.Equal(t, "reject", result.Action)
+		assert.Equal(t, "sensitive_content", result.Code)
+		assert.Equal(t, "bb", result.RuleID)
 	})
 }
 
 func TestParamOverridePlugin(t *testing.T) {
-	// Use the production adapter so the test covers the same host helper,
-	// condition context and error-code normalization as a live request.
-	jsplugin.SetParamOverrideFunc(requestplugin.ParamOverride)
-	t.Cleanup(func() { jsplugin.SetParamOverrideFunc(nil) })
-
 	const body = `{"model": "gpt-test", "temperature": 1, "metadata": {"user": "u1"}, "messages": [
 		{"role": "user", "content": [{"type": "text", "text": "what is this"}, {"type": "image_url", "image_url": {"url": "[media:0]"}}]}
 	]}`
+
+	t.Run("returns one param.override effect", func(t *testing.T) {
+		result := runRequestPlugin(t, "param-override", "outbound", `{"override": {"top_p": 0.5}}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
+		require.Equal(t, "continue", result.Action)
+		effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectParamOverride)
+		require.NoError(t, err)
+		require.Len(t, effects, 1)
+		assert.JSONEq(t, `{"top_p":0.5}`, string(effects[0].ParamOverride))
+	})
+
 	cases := []struct {
 		name     string
 		override string
@@ -799,19 +923,17 @@ func TestParamOverridePlugin(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+tc.override+`}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
-			require.Equal(t, "continue", result.Action)
-			// A patch value may not carry a media placeholder, so unchanged
-			// parts of the body are never rewritten.
-			assert.NotContains(t, string(result.Effects), "[media:")
-			patched, header := applyEffects(t, body, result)
-			assert.JSONEq(t, tc.body, patched)
-			for name, value := range tc.header {
-				assert.Equal(t, value, header.Get(name))
-			}
+			result := dryRunBuiltInRaw(t, "param-override", "openai", "/v1/chat/completions", "gpt-test",
+				`{"override": `+tc.override+`}`, body)
+			require.Nil(t, result.Failed)
+			require.Nil(t, result.Rejected)
+			assert.JSONEq(t, tc.body, string(result.Body))
 			if tc.header == nil {
-				assert.Empty(t, header)
+				assert.Empty(t, result.Headers.Set)
+			} else {
+				assert.Equal(t, tc.header, result.Headers.Set)
 			}
+			assert.Empty(t, result.Headers.Remove)
 		})
 	}
 
@@ -827,10 +949,12 @@ func TestParamOverridePlugin(t *testing.T) {
 	}
 	for _, tc := range rejects {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+tc.override+`}`, jsplugin.TransformRequest{Body: json.RawMessage(body)})
-			assert.Equal(t, "reject", result.Action)
-			assert.Equal(t, tc.code, result.Code)
-			assert.Equal(t, tc.message, result.Message)
+			result := dryRunBuiltInRaw(t, "param-override", "openai", "/v1/chat/completions", "gpt-test",
+				`{"override": `+tc.override+`}`, body)
+			require.Nil(t, result.Failed)
+			require.NotNil(t, result.Rejected)
+			assert.Equal(t, tc.code, result.Rejected.Code)
+			assert.Equal(t, tc.message, result.Rejected.Message)
 		})
 	}
 
@@ -839,33 +963,16 @@ func TestParamOverridePlugin(t *testing.T) {
 		assert.Equal(t, "continue", result.Action)
 		assert.Nil(t, result.Effects)
 	})
-	t.Run("allows exactly 512 JSON patch operations", func(t *testing.T) {
-		metadata := make(map[string]any, 512)
-		operations := make([]any, 0, 512)
-		for index := range 512 {
-			key := fmt.Sprintf("field_%03d", index)
-			metadata[key] = "before"
-			operations = append(operations, map[string]any{"path": "metadata." + key, "mode": "set", "value": "after"})
-		}
-		bodyBytes, err := common.Marshal(map[string]any{
-			"metadata": metadata,
-			"messages": []any{map[string]any{"content": []any{"[media:0]"}}},
-		})
-		require.NoError(t, err)
-		overrideBytes, err := common.Marshal(map[string]any{"operations": operations})
-		require.NoError(t, err)
-		result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+string(overrideBytes)+`}`, jsplugin.TransformRequest{Body: bodyBytes})
-		require.Equal(t, "continue", result.Action)
-		effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectJSONPatch)
-		require.NoError(t, err)
-		require.Len(t, effects, 1)
-		assert.Len(t, effects[0].Ops, 512)
+	t.Run("saving rejects an override that is not an object", func(t *testing.T) {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get("param-override")
+		require.True(t, found)
+		_, err := plugin.ValidateConfig(json.RawMessage(`{"override":[]}`))
+		require.Error(t, err)
 	})
-
-	t.Run("folds more than 512 changes without rewriting media", func(t *testing.T) {
-		metadata := make(map[string]any, 513)
-		operations := make([]any, 0, 513)
-		for index := range 513 {
+	t.Run("applies more than 512 changes without rewriting media", func(t *testing.T) {
+		metadata := make(map[string]any, 600)
+		operations := make([]any, 0, 600)
+		for index := range 600 {
 			key := fmt.Sprintf("field_%03d", index)
 			metadata[key] = "before"
 			operations = append(operations, map[string]any{
@@ -883,52 +990,33 @@ func TestParamOverridePlugin(t *testing.T) {
 		require.NoError(t, err)
 		overrideBytes, err := common.Marshal(map[string]any{"operations": operations})
 		require.NoError(t, err)
-		result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+string(overrideBytes)+`}`, jsplugin.TransformRequest{Body: bodyBytes})
-		require.Equal(t, "continue", result.Action)
-		effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectJSONPatch)
-		require.NoError(t, err)
-		require.Len(t, effects, 1)
-		assert.LessOrEqual(t, len(effects[0].Ops), 512)
-		assert.NotContains(t, string(result.Effects), "[media:")
-		patched, _ := applyEffects(t, string(bodyBytes), result)
-		assert.Equal(t, "[media:0]", gjson.Get(patched, "messages.0.content.0").Str)
-		assert.Equal(t, "after", gjson.Get(patched, "metadata.field_512").Str)
+		result := dryRunBuiltInRaw(t, "param-override", "openai", "/v1/chat/completions", "gpt-test",
+			`{"override": `+string(overrideBytes)+`}`, string(bodyBytes))
+		require.Nil(t, result.Failed)
+		require.Nil(t, result.Rejected)
+		assert.Equal(t, "before", gjson.GetBytes(bodyBytes, "metadata.field_000").Str)
+		assert.Equal(t, "after", gjson.GetBytes(result.Body, "metadata.field_599").Str)
+		assert.Equal(t, "[media:0]", gjson.GetBytes(result.Body, "messages.0.content.0").Str)
 	})
-	t.Run("rejects changes that cannot be folded around media references", func(t *testing.T) {
-		items := make([]any, 513)
-		operations := make([]any, 0, 513)
-		for index := range items {
-			items[index] = map[string]any{"image": "[media:0:0123456789abcdef0123456789abcdef]", "value": "before"}
-			operations = append(operations, map[string]any{
-				"path":  fmt.Sprintf("metadata.items.%d.value", index),
-				"mode":  "set",
-				"value": "after",
-			})
-		}
-		bodyBytes, err := common.Marshal(map[string]any{"metadata": map[string]any{"items": items}})
-		require.NoError(t, err)
-		overrideBytes, err := common.Marshal(map[string]any{"operations": operations})
-		require.NoError(t, err)
-		result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+string(overrideBytes)+`}`, jsplugin.TransformRequest{Body: bodyBytes})
-		assert.Equal(t, "reject", result.Action)
-		assert.Equal(t, "param_override_too_many_changes", result.Code)
-	})
-	t.Run("does not fold a large subtree containing an unsafe integer", func(t *testing.T) {
-		metadata := make(map[string]any, 514)
-		operations := make([]any, 0, 513)
+	t.Run("preserves large integers while applying many changes", func(t *testing.T) {
+		metadata := make(map[string]any, 602)
+		operations := make([]any, 0, 600)
 		metadata["large"] = json.Number("9007199254740993")
-		for index := range 513 {
+		for index := range 600 {
 			key := fmt.Sprintf("field_%03d", index)
 			metadata[key] = "before"
 			operations = append(operations, map[string]any{"path": "metadata." + key, "mode": "set", "value": "after"})
 		}
-		bodyBytes, err := common.Marshal(map[string]any{"metadata": metadata})
+		bodyBytes, err := common.Marshal(map[string]any{"model": "gpt-test", "metadata": metadata})
 		require.NoError(t, err)
 		overrideBytes, err := common.Marshal(map[string]any{"operations": operations})
 		require.NoError(t, err)
-		result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+string(overrideBytes)+`}`, jsplugin.TransformRequest{Body: bodyBytes})
-		assert.Equal(t, "reject", result.Action)
-		assert.Equal(t, "param_override_too_many_changes", result.Code)
+		result := dryRunBuiltInRaw(t, "param-override", "openai", "/v1/chat/completions", "gpt-test",
+			`{"override": `+string(overrideBytes)+`}`, string(bodyBytes))
+		require.Nil(t, result.Failed)
+		require.Nil(t, result.Rejected)
+		assert.Contains(t, string(result.Body), `"large":9007199254740993`)
+		assert.Equal(t, "after", gjson.GetBytes(result.Body, "metadata.field_599").Str)
 	})
 	t.Run("bounds the combined header patch count", func(t *testing.T) {
 		for _, count := range []int{64, 65} {
@@ -942,24 +1030,25 @@ func TestParamOverridePlugin(t *testing.T) {
 			}
 			overrideBytes, err := common.Marshal(map[string]any{"operations": operations})
 			require.NoError(t, err)
-			result := runRequestPlugin(t, "param-override", "outbound", `{"override": `+string(overrideBytes)+`}`,
-				jsplugin.TransformRequest{Body: json.RawMessage(`{"model":"gpt-test"}`)})
+			result := dryRunBuiltInRaw(t, "param-override", "openai", "/v1/chat/completions", "gpt-test",
+				`{"override": `+string(overrideBytes)+`}`, `{"model":"gpt-test"}`)
+			require.Nil(t, result.Failed)
 			if count == 64 {
-				assert.Equal(t, "continue", result.Action)
-				_, header := applyEffects(t, `{"model":"gpt-test"}`, result)
-				assert.Len(t, header, 64)
+				require.Nil(t, result.Rejected)
+				assert.Len(t, result.Headers.Set, 64)
 				continue
 			}
-			assert.Equal(t, "reject", result.Action)
-			assert.Equal(t, "param_override_too_many_headers", result.Code)
+			require.NotNil(t, result.Rejected)
+			assert.Equal(t, "param_override_too_many_headers", result.Rejected.Code)
 		}
 	})
 
 	t.Run("rejects an override that injects a media placeholder", func(t *testing.T) {
-		result := runRequestPlugin(t, "param-override", "outbound", `{"override":{"image":"[media:0]"}}`,
-			jsplugin.TransformRequest{Body: json.RawMessage(`{"model":"gpt-test"}`)})
-		assert.Equal(t, "reject", result.Action)
-		assert.Equal(t, "param_override_media_reference", result.Code)
+		result := dryRunBuiltInRaw(t, "param-override", "openai", "/v1/chat/completions", "gpt-test",
+			`{"override":{"image":"[media:0]"}}`, `{"model":"gpt-test"}`)
+		require.Nil(t, result.Failed)
+		require.NotNil(t, result.Rejected)
+		assert.Equal(t, "param_override_media_reference", result.Rejected.Code)
 	})
 }
 
@@ -967,7 +1056,7 @@ func TestAutoReasoningPlugin(t *testing.T) {
 	const rules = `[
 		{"minTools": 1, "effort": "high"},
 		{"minTotalChars": 2000, "minMessages": 3, "effort": "medium"},
-		{"hasImages": true, "effort": "low"},
+		{"images": "with", "effort": "low"},
 		{"minLastUserChars": 500, "effort": "xhigh"}
 	]`
 	cases := []struct {
@@ -984,12 +1073,12 @@ func TestAutoReasoningPlugin(t *testing.T) {
 		{"no default leaves the request alone", `{"rules": ` + rules + `}`, jsplugin.TransformSummary{MessageCount: 1}, "", false},
 		{"the request's own effort is kept", `{"rules": ` + rules + `}`, jsplugin.TransformSummary{ToolCount: 2, ReasoningEffort: "low"}, "", false},
 		{"the request's own effort is replaced when asked", `{"rules": ` + rules + `, "overrideClient": true}`, jsplugin.TransformSummary{ToolCount: 2, ReasoningEffort: "low"}, "high", true},
-		{"legacy hasImages false remains unrestricted", `{"rules":[{"hasImages":false,"effort":"low"}]}`, jsplugin.TransformSummary{HasImages: true}, "low", false},
+		{"any image content leaves the rule open", `{"rules":[{"images":"any","effort":"low"}]}`, jsplugin.TransformSummary{HasImages: true}, "low", false},
 		{"minimum does not replace client effort by itself", `{"minEffort":"high","rules":[{"effort":"low"}]}`, jsplugin.TransformSummary{ReasoningEffort: "low"}, "", false},
 		{"the highest effort caps a rule", `{"rules": [{"effort": "max"}], "maxEffort": "high"}`, jsplugin.TransformSummary{}, "high", false},
 		{"the lowest effort raises the default", `{"defaultEffort": "none", "minEffort": "low"}`, jsplugin.TransformSummary{}, "low", false},
-		{"a rule can target requests without images", `{"rules":[{"hasNoImages":true,"effort":"minimal"}]}`, jsplugin.TransformSummary{HasImages: false}, "minimal", false},
-		{"a no-image rule skips requests with images", `{"rules":[{"hasNoImages":true,"effort":"minimal"}]}`, jsplugin.TransformSummary{HasImages: true}, "", false},
+		{"a rule can target requests without images", `{"rules":[{"images":"without","effort":"minimal"}]}`, jsplugin.TransformSummary{HasImages: false}, "minimal", false},
+		{"a no-image rule skips requests with images", `{"rules":[{"images":"without","effort":"minimal"}]}`, jsplugin.TransformSummary{HasImages: true}, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1010,6 +1099,45 @@ func TestAutoReasoningPlugin(t *testing.T) {
 			assert.Equal(t, tc.override, effects[0].Override)
 		})
 	}
+
+	t.Run("saved older image booleans still apply", func(t *testing.T) {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get("auto-reasoning")
+		require.True(t, found)
+		summary := jsplugin.TransformSummary{HasImages: true}
+		result, err := plugin.CallTransform(t.Context(), jsplugin.TransformContext{
+			Stage: "request", Format: "openai", Path: "/v1/chat/completions", Model: "gpt-test", UpstreamModel: "gpt-test", Group: "default",
+			Instance: jsplugin.TransformInstance{ID: "rp_test0001", Name: "test"},
+			Config:   json.RawMessage(`{"rules":[{"hasImages":true,"effort":"low"}],"defaultEffort":""}`),
+		}, jsplugin.TransformRequest{Body: json.RawMessage(`{}`), Summary: &summary})
+		require.NoError(t, err)
+		assert.Equal(t, "continue", result.Action)
+		effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectReasoningSet)
+		require.NoError(t, err)
+		require.Len(t, effects, 1)
+		assert.Equal(t, "low", effects[0].Effort)
+
+		noImages := jsplugin.TransformSummary{HasImages: false}
+		result, err = plugin.CallTransform(t.Context(), jsplugin.TransformContext{
+			Stage: "request", Format: "openai", Path: "/v1/chat/completions", Model: "gpt-test", UpstreamModel: "gpt-test", Group: "default",
+			Instance: jsplugin.TransformInstance{ID: "rp_test0001", Name: "test"},
+			Config:   json.RawMessage(`{"rules":[{"hasNoImages":true,"effort":"minimal"}],"defaultEffort":""}`),
+		}, jsplugin.TransformRequest{Body: json.RawMessage(`{}`), Summary: &noImages})
+		require.NoError(t, err)
+		effects, err = requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectReasoningSet)
+		require.NoError(t, err)
+		require.Len(t, effects, 1)
+		assert.Equal(t, "minimal", effects[0].Effort)
+
+		summary = jsplugin.TransformSummary{HasImages: true}
+		result, err = plugin.CallTransform(t.Context(), jsplugin.TransformContext{
+			Stage: "request", Format: "openai", Path: "/v1/chat/completions", Model: "gpt-test", UpstreamModel: "gpt-test", Group: "default",
+			Instance: jsplugin.TransformInstance{ID: "rp_test0001", Name: "test"},
+			Config:   json.RawMessage(`{"rules":[{"hasNoImages":true,"effort":"minimal"}],"defaultEffort":""}`),
+		}, jsplugin.TransformRequest{Body: json.RawMessage(`{}`), Summary: &summary})
+		require.NoError(t, err)
+		assert.Equal(t, "continue", result.Action)
+		assert.Empty(t, result.Effects)
+	})
 }
 
 func TestImageCompressPlugin(t *testing.T) {
@@ -1329,7 +1457,7 @@ func TestRequestRedactHandlesOpaqueMediaRefsAndEffectLimits(t *testing.T) {
 	assert.Equal(t, "sensitive_content", result.Code)
 	assert.Equal(t, "email", result.RuleID)
 
-	result = runRequestPluginWithMedia(t, "request-redact", "ingress", `{"categories":["email"],"finalCheck":"off"}`, request, media)
+	result = runRequestPluginWithMedia(t, "request-redact", "ingress", `{"categories":["email"],"unrewritable":"allow","verify":false}`, request, media)
 	require.Equal(t, "continue", result.Action)
 	require.NoError(t, common.Unmarshal(result.Effects, &effects))
 	assert.Len(t, effects, 32, "the plugin stays within the host's maximum result size")
@@ -1367,11 +1495,11 @@ func TestAutoReasoningDefaultRules(t *testing.T) {
 	require.True(t, found)
 	_, err := plugin.ValidateConfig(json.RawMessage(`{"minEffort":"high","maxEffort":"low"}`))
 	require.ErrorContains(t, err, "Lowest effort must not exceed highest effort")
-	_, err = plugin.ValidateConfig(json.RawMessage(`{"rules":[{"hasImages":true,"hasNoImages":true,"effort":"high"}]}`))
-	require.ErrorContains(t, err, "cannot require and exclude images")
+	_, err = plugin.ValidateConfig(json.RawMessage(`{"rules":[{"images":"both","effort":"high"}]}`))
+	require.Error(t, err)
 	config, err := plugin.ValidateConfig(nil)
 	require.NoError(t, err)
-	assert.JSONEq(t, `[{"minTools":1,"effort":"high","hasNoImages":false},{"minTotalChars":4000,"effort":"high","hasNoImages":false}]`, gjson.GetBytes(config, "rules").Raw)
+	assert.JSONEq(t, `[{"minTools":1,"effort":"high","images":"any"},{"minTotalChars":4000,"effort":"high","images":"any"}]`, gjson.GetBytes(config, "rules").Raw)
 	assert.Equal(t, "", gjson.GetBytes(config, "defaultEffort").Str)
 	for _, tc := range []struct {
 		summary jsplugin.TransformSummary
@@ -1495,20 +1623,20 @@ func TestRequestPluginsReadTaskSubmissions(t *testing.T) {
 	result = runRequestPlugin(t, "request-filter", "ingress", filter, jsplugin.TransformRequest{Body: json.RawMessage(`{"prompt": "a cat", "content": "Project Falcon"}`)})
 	assert.Equal(t, "continue", result.Action)
 
-	// On a form body the redactions are replace operations with string
-	// values, the only change a form takes.
+	// On a form body every text field except the routing fields is read, and
+	// the redactions are text.replace changes with string values.
 	form := `{"model": "sora-2", "prompt": "mail a@example.com", "seconds": "8", "tag": ["b@example.com", "x"]}`
 	result = runRequestPlugin(t, "request-redact", "ingress", `{"categories": ["email"]}`, jsplugin.TransformRequest{Body: json.RawMessage(form), Form: true})
-	effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectJSONPatch)
+	effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectTextReplace)
 	require.NoError(t, err)
-	for _, effect := range effects {
-		for _, op := range effect.Ops {
-			assert.Equal(t, "replace", op.Op)
-			assert.Equal(t, gjson.String, gjson.ParseBytes(op.Value).Type)
-		}
-	}
+	require.Len(t, effects, 1)
+	assert.Equal(t, requestpatch.EffectTextReplace, effects[0].Type)
+	assert.Equal(t, []requestpatch.TextChange{
+		{Path: "/prompt", Value: "mail [REDACTED]"},
+		{Path: "/tag/0", Value: "[REDACTED]"},
+	}, effects[0].Changes)
 	patched, _ = applyEffects(t, form, result)
-	assert.JSONEq(t, `{"model": "sora-2", "prompt": "mail [REDACTED]", "seconds": "8", "tag": ["b@example.com", "x"]}`, patched)
+	assert.JSONEq(t, `{"model": "sora-2", "prompt": "mail [REDACTED]", "seconds": "8", "tag": ["[REDACTED]", "x"]}`, patched)
 }
 
 // dryRunBuiltIn runs one instance of a built-in plugin through the host's
@@ -1531,6 +1659,18 @@ func dryRunBuiltInAs(t *testing.T, key, format, path string, config map[string]a
 		Body: []byte(body), Instance: &request_plugin_setting.Instance{ID: "try", Name: "Try", Plugin: key, Config: validated}})
 	require.Nil(t, result.Failed)
 	return result
+}
+
+// dryRunBuiltInRaw is dryRunBuiltInAs with the plugin config given as raw JSON,
+// for configs whose numbers must not pass through a Go map.
+func dryRunBuiltInRaw(t *testing.T, key, format, path, model, config, body string) requestplugin.DryRunResult {
+	t.Helper()
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
+	require.True(t, found, key)
+	validated, err := plugin.ValidateConfig(json.RawMessage(config))
+	require.NoError(t, err)
+	return requestplugin.DryRun(t.Context(), requestplugin.DryRunInput{Format: format, Path: path, Model: model, Group: "default",
+		Body: []byte(body), Instance: &request_plugin_setting.Instance{ID: "try", Name: "Try", Plugin: key, Config: validated}})
 }
 
 func TestRequestPluginsIgnoreUnknownFormats(t *testing.T) {
@@ -1770,26 +1910,55 @@ func TestRequestRedactAttachments(t *testing.T) {
 	assert.Equal(t, "sensitive_content", result.Rejected.Code)
 	assert.Equal(t, "attachment_truncated", result.Steps[0].RuleID)
 
-	result = dryRunBuiltIn(t, "request-redact", map[string]any{"replacement": "jane.doe@example.com"}, userContent(text))
-	require.NotNil(t, result.Rejected)
-	assert.Equal(t, "sensitive_content", result.Rejected.Code)
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
+	require.True(t, found)
+	_, err := plugin.ValidateConfig(json.RawMessage(`{"replacement":"jane.doe@example.com"}`))
+	require.ErrorContains(t, err, `Replacement text matches rule "email"`)
 
 	fileWithPlaceholder := fileAttachment("notes.txt", "text/plain", []byte("mail jane.doe@example.com [media:0]"))
 	body := userContent(fileWithPlaceholder)
-	result = dryRunBuiltIn(t, "request-redact", map[string]any{"finalCheck": "off"}, body)
+	result = dryRunBuiltIn(t, "request-redact", map[string]any{"verify": false}, body)
 	require.Nil(t, result.Rejected)
 	assert.JSONEq(t, body, string(result.Body), "a skipped media-reference replacement must not produce an invalid media.text effect")
 
 	body = userContent(pdf)
-	result = dryRunBuiltIn(t, "request-redact", map[string]any{"finalCheck": "off"}, body)
+	result = dryRunBuiltIn(t, "request-redact", map[string]any{"unrewritable": "allow", "verify": false}, body)
 	require.Nil(t, result.Rejected)
 	assert.JSONEq(t, body, string(result.Body))
 	assert.Equal(t, []relaycommon.RequestPluginAttachment{{Kind: "document", Mime: "application/pdf", Status: "unchecked", Reason: "not_rewritable"}}, result.Record[0].Attachments)
 }
 
+func TestRequestRedactTextChangeLimit(t *testing.T) {
+	const count = 4097
+	var body strings.Builder
+	body.WriteString(`{"messages":[`)
+	for index := range count {
+		if index > 0 {
+			body.WriteByte(',')
+		}
+		fmt.Fprintf(&body, `{"role":"user","content":"mail user%d@example.com"}`, index)
+	}
+	body.WriteString(`]}`)
+	result := runRequestPlugin(t, "request-redact", "ingress", `{"categories":["email"]}`,
+		jsplugin.TransformRequest{Body: json.RawMessage(body.String())})
+	assert.Equal(t, "reject", result.Action)
+	assert.Equal(t, "sensitive_content", result.Code)
+	assert.Equal(t, "email", result.RuleID)
+
+	result = runRequestPlugin(t, "request-redact", "ingress",
+		`{"categories":["email"],"unrewritable":"allow","verify":false}`,
+		jsplugin.TransformRequest{Body: json.RawMessage(body.String())})
+	require.Equal(t, "continue", result.Action)
+	effects, err := requestpatch.DecodeTransformEffects(result.Effects, requestpatch.EffectTextReplace)
+	require.NoError(t, err)
+	require.Len(t, effects, 1)
+	assert.Len(t, effects[0].Changes, 4096)
+	assert.Equal(t, []jsplugin.TransformFinding{{Rule: "email", Category: "email", Count: count}}, result.Findings)
+}
+
 // More changed texts than the host takes json.patch operations still redact
-// every one: the changes are written as replaces of the arrays that hold
-// them, with the files of those arrays kept where they were.
+// every one: text.replace writes the fields in place and the record lists the
+// first changes with a count of the rest.
 func TestRequestRedactManyChanges(t *testing.T) {
 	const count = 600
 	messages := func(withImage bool) (string, string) {
@@ -1822,7 +1991,12 @@ func TestRequestRedactManyChanges(t *testing.T) {
 	require.Nil(t, result.Rejected)
 	assert.JSONEq(t, want, string(result.Body))
 	assert.Equal(t, []relaycommon.RequestPluginCount{{Category: "email", Count: count + 1}}, result.Record[0].Findings)
-	assert.Equal(t, []string{"replace messages", "replace system"}, changeSummaries(result.Record[0].Changes))
+	wantChanges := make([]string, 20)
+	for index := range wantChanges {
+		wantChanges[index] = fmt.Sprintf("replace messages[%d].content", index)
+	}
+	assert.Equal(t, wantChanges, changeSummaries(result.Record[0].Changes))
+	assert.Equal(t, count+1-20, result.Record[0].MoreChanges, "only the first 20 changes are recorded")
 
 	body, want = messages(true)
 	result = dryRunBuiltIn(t, "request-redact", map[string]any{}, body)

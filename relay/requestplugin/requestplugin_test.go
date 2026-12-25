@@ -209,6 +209,128 @@ func TestOutboundEffectsAndAudit(t *testing.T) {
 	assert.NotContains(t, string(record), "r1")
 }
 
+func TestOutboundParamOverrideEffect(t *testing.T) {
+	setupPlugins(t, `[]`)
+	body := []byte(`{"model":"gpt-up","temperature":1,"metadata":{"user":"u1"},"messages":[]}`)
+	call := Call{Stage: StageOutbound, Format: "openai", Path: "/v1/chat/completions", Model: "gpt-up", UpstreamModel: "gpt-up", Group: "default", Body: body}
+
+	t.Run("applies the override and records the changes", func(t *testing.T) {
+		setInstances(t, `[{"id":"po","name":"PO","plugin":"rp-stages","enabled":true,"global":true,"config":{"noticeOnly":true,"effects":{"outbound":[
+			{"type":"param.override","override":{"operations":[
+				{"path":"temperature","mode":"set","value":0.2,"conditions":[{"path":"model","mode":"prefix","value":"gpt-"}]},
+				{"path":"metadata","mode":"delete"},
+				{"path":"X-Plugin-Test","mode":"set_header","value":"ok"}
+			]}}
+		]}}}]`)
+		outcome := NewPlan().Run(context.Background(), call)
+		require.Nil(t, outcome.Failed)
+		require.Nil(t, outcome.Rejected)
+		assert.JSONEq(t, `{"model":"gpt-up","temperature":0.2,"messages":[]}`, string(outcome.Body))
+		require.Len(t, outcome.Headers, 1)
+		assert.Equal(t, map[string]string{"x-plugin-test": "ok"}, outcome.Headers[0].Set)
+		require.Len(t, outcome.Record, 1)
+		record := outcome.Record[0]
+		require.Len(t, record.Changes, 2)
+		assert.Equal(t, "replace", record.Changes[0].Op)
+		assert.Equal(t, "temperature", record.Changes[0].Path)
+		assert.JSONEq(t, `0.2`, string(record.Changes[0].Value))
+		assert.Equal(t, "remove", record.Changes[1].Op)
+		assert.Equal(t, "metadata", record.Changes[1].Path)
+		assert.Equal(t, &relaycommon.RequestPluginHeaderChange{Set: []string{"x-plugin-test"}}, record.Headers)
+	})
+
+	t.Run("a condition that does not hold leaves the body alone", func(t *testing.T) {
+		setInstances(t, `[{"id":"po","name":"PO","plugin":"rp-stages","enabled":true,"global":true,"config":{"noticeOnly":true,"effects":{"outbound":[
+			{"type":"param.override","override":{"operations":[{"path":"temperature","mode":"set","value":0.2,"conditions":[{"path":"model","mode":"prefix","value":"claude-"}]}]}}
+		]}}}]`)
+		outcome := NewPlan().Run(context.Background(), call)
+		require.Nil(t, outcome.Failed)
+		require.Nil(t, outcome.Rejected)
+		assert.Equal(t, string(body), string(outcome.Body))
+		assert.Empty(t, outcome.Record)
+	})
+
+	t.Run("return_error rejects without changing the body", func(t *testing.T) {
+		setInstances(t, `[{"id":"po","name":"PO","plugin":"rp-stages","enabled":true,"global":true,"config":{"noticeOnly":true,"effects":{"outbound":[
+			{"type":"param.override","override":{"operations":[{"mode":"return_error","value":{"message":"Model not allowed","code":"Model_Blocked"}}]}}
+		]}}}]`)
+		outcome := NewPlan().Run(context.Background(), call)
+		require.Nil(t, outcome.Failed)
+		require.NotNil(t, outcome.Rejected)
+		assert.Equal(t, "model_blocked", outcome.Rejected.Code)
+		assert.Equal(t, "Model not allowed", outcome.Rejected.Message)
+		assert.Equal(t, string(body), string(outcome.Body))
+	})
+
+	t.Run("a changed billing parameter is refused", func(t *testing.T) {
+		setInstances(t, `[{"id":"po","name":"PO","plugin":"rp-stages","enabled":true,"global":true,"config":{"noticeOnly":true,"effects":{"outbound":[
+			{"type":"param.override","override":{"operations":[{"path":"n","mode":"set","value":4}]}}
+		]}}}]`)
+		billingCall := call
+		billingCall.Body = []byte(`{"model":"gpt-up","n":1}`)
+		billingCall.BillingInputs = billingexpr.RequestInputDependencies{ParamPaths: []string{"n"}}
+		outcome := NewPlan().Run(context.Background(), billingCall)
+		require.Nil(t, outcome.Rejected)
+		require.NotNil(t, outcome.Failed)
+		assert.Equal(t, errorGuard, outcome.Failed.Class)
+		assert.Equal(t, string(billingCall.Body), string(outcome.Body))
+	})
+
+	t.Run("a changed billing header is refused", func(t *testing.T) {
+		setInstances(t, `[{"id":"po","name":"PO","plugin":"rp-stages","enabled":true,"global":true,"config":{"noticeOnly":true,"effects":{"outbound":[
+			{"type":"param.override","override":{"operations":[{"mode":"set_header","path":"X-Cost","value":"2"}]}}
+		]}}}]`)
+		billingCall := call
+		billingCall.BillingInputs = billingexpr.RequestInputDependencies{HeaderNames: []string{"X-Cost"}}
+		outcome := NewPlan().Run(context.Background(), billingCall)
+		require.Nil(t, outcome.Rejected)
+		require.NotNil(t, outcome.Failed)
+		assert.Equal(t, errorGuard, outcome.Failed.Class)
+		assert.Equal(t, string(body), string(outcome.Body))
+	})
+
+	t.Run("injected media references are rejected", func(t *testing.T) {
+		setInstances(t, `[{"id":"po","name":"PO","plugin":"rp-stages","enabled":true,"global":true,"config":{"noticeOnly":true,"effects":{"outbound":[
+			{"type":"param.override","override":{"image":"[media:0]"}}
+		]}}}]`)
+		outcome := NewPlan().Run(context.Background(), call)
+		require.Nil(t, outcome.Failed)
+		require.NotNil(t, outcome.Rejected)
+		assert.Equal(t, "param_override_media_reference", outcome.Rejected.Code)
+	})
+}
+
+func TestOutboundTextReplaceEffect(t *testing.T) {
+	setupPlugins(t, `[{"id":"tr","name":"TR","plugin":"rp-stages","enabled":true,"global":true,"config":{"noticeOnly":true,"effects":{"outbound":[{"type":"text.replace","changes":[
+		{"path":"/messages/0/content","value":"safe [REDACTED]"},
+		{"path":"/messages/1/content/0/text","value":"changed"}
+	]}]}}}]`)
+	body := []byte(`{"model":"gpt-up","messages":[{"role":"user","content":"secret"},{"role":"user","content":[{"type":"text","text":"old"},{"type":"image_url","image_url":{"url":"[media:0]"}}]}],"n":12345678901234567890}`)
+	call := Call{Stage: StageOutbound, Format: "openai", Path: "/v1/chat/completions", Model: "gpt-up", UpstreamModel: "gpt-up", Group: "default", Body: body}
+	outcome := NewPlan().Run(context.Background(), call)
+	require.Nil(t, outcome.Failed)
+	require.Nil(t, outcome.Rejected)
+	assert.JSONEq(t, `{"model":"gpt-up","messages":[{"role":"user","content":"safe [REDACTED]"},{"role":"user","content":[{"type":"text","text":"changed"},{"type":"image_url","image_url":{"url":"[media:0]"}}]}],"n":12345678901234567890}`, string(outcome.Body))
+	require.Len(t, outcome.Record, 1)
+	record := outcome.Record[0]
+	require.Len(t, record.Changes, 2)
+	for index, expected := range []struct {
+		path   string
+		length int
+	}{
+		{"messages[0].content", len("safe [REDACTED]")},
+		{"messages[1].content[0].text", len("changed")},
+	} {
+		change := record.Changes[index]
+		assert.Equal(t, "replace", change.Op)
+		assert.Equal(t, expected.path, change.Path)
+		assert.Equal(t, "string", change.Type)
+		require.NotNil(t, change.Length)
+		assert.Equal(t, expected.length, *change.Length)
+		assert.Empty(t, change.Value, "text values are not written to logs")
+	}
+}
+
 func TestOutboundHookFormatMatchesTheBodyProtocol(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -382,11 +504,17 @@ func TestStageGuardsAndFailures(t *testing.T) {
 	}{
 		"ingress changes model":                     {StageIngress, `{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"replace","path":"/model","value":"other"}]}]}}`, errorGuard},
 		"ingress changes stream":                    {StageIngress, `{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"add","path":"/stream","value":true}]}]}}`, errorGuard},
+		"ingress text.replace changes model":        {StageIngress, `{"effects":{"ingress":[{"type":"text.replace","changes":[{"path":"/model","value":"other"}]}]}}`, errorGuard},
 		"outbound changes billing":                  {StageOutbound, `{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"add","path":"/n","value":4}]}]}}`, errorGuard},
 		"egress returns an effect":                  {StageEgress, `{"effects":{"egress":[{"type":"json.patch","ops":[{"op":"add","path":"/x","value":1}]}]}}`, errorInvalidEffect},
 		"ingress returns a header":                  {StageIngress, `{"effects":{"ingress":[{"type":"header.patch","set":{"X-A":"1"}}]}}`, errorInvalidEffect},
+		"ingress returns param.override":            {StageIngress, `{"effects":{"ingress":[{"type":"param.override","override":{}}]}}`, errorInvalidEffect},
+		"param.override with another effect":        {StageOutbound, `{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"add","path":"/x","value":1}]},{"type":"param.override","override":{}}]}}`, errorInvalidEffect},
+		"param.override protected header":           {StageOutbound, `{"effects":{"outbound":[{"type":"param.override","override":{"operations":[{"mode":"set_header","path":"Authorization","value":"x"}]}}]}}`, errorInvalidEffect},
 		"media placeholder in patch":                {StageOutbound, `{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"add","path":"/x","value":"[media:0]"}]}]}}`, errorInvalidEffect},
 		"collision-safe media placeholder in patch": {StageOutbound, `{"effects":{"outbound":[{"type":"json.patch","ops":[{"op":"add","path":"/x","value":"[media:0:0123456789abcdef0123456789abcdef]"}]}]}}`, errorInvalidEffect},
+		"media placeholder in text.replace":         {StageOutbound, `{"effects":{"outbound":[{"type":"text.replace","changes":[{"path":"/messages/0/content","value":"[media:0]"}]}]}}`, errorInvalidEffect},
+		"text.replace changes missing field":        {StageOutbound, `{"effects":{"outbound":[{"type":"text.replace","changes":[{"path":"/missing","value":"x"}]}]}}`, errorInvalidEffect},
 		"hook throws":                               {StageOutbound, `{"throw":"outbound"}`, jsplugin.TransformErrorThrow},
 		"hook runs out of memory":                   {StageOutbound, `{"alloc":"outbound"}`, jsplugin.TransformErrorMemory},
 	}
@@ -2204,6 +2332,17 @@ func TestFormBodyIngress(t *testing.T) {
 	}
 	assert.Equal(t, []string{"prompt", "tag[1]"}, paths)
 
+	// text.replace writes the same text fields of the form.
+	setInstances(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[{"type":"text.replace","changes":[
+		{"path":"/prompt","value":"call [phone]"},{"path":"/tag/1","value":"2"}]}]}}}]`)
+	c = formContext()
+	steps, record, apiErr = Ingress(c, relaytypes.RelayFormatOpenAIImage)
+	require.Nil(t, apiErr)
+	assert.Equal(t, "continue", steps[0].Action)
+	patched = storedBody(t, c)
+	assert.Equal(t, strings.Replace(strings.Replace(string(raw), "call 555 now", "call [phone]", 1), "two", "2", 1), string(patched))
+	assert.Equal(t, []string{"prompt", "tag[1]"}, []string{record[0].Changes[0].Path, record[0].Changes[1].Path})
+
 	// A form no hook changed keeps its bytes.
 	setInstances(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true}]`)
 	c = formContext()
@@ -2226,6 +2365,18 @@ func TestFormBodyIngress(t *testing.T) {
 		assert.Equal(t, types.ErrorCodeRequestPluginFailed, apiErr.GetErrorCode(), ops)
 		assert.Equal(t, errorInvalidEffect, steps[0].Error, ops)
 		assert.Equal(t, raw, storedBody(t, c), ops)
+	}
+	for _, changes := range []string{
+		`[{"path":"/extra","value":"x"}]`,
+		`[{"path":"/tag","value":"x"}]`,
+	} {
+		setInstances(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[{"type":"text.replace","changes":`+changes+`}]}}}]`)
+		c = formContext()
+		steps, _, apiErr = Ingress(c, relaytypes.RelayFormatOpenAIImage)
+		require.NotNil(t, apiErr, changes)
+		assert.Equal(t, types.ErrorCodeRequestPluginFailed, apiErr.GetErrorCode(), changes)
+		assert.Equal(t, errorInvalidEffect, steps[0].Error, changes)
+		assert.Equal(t, raw, storedBody(t, c), changes)
 	}
 }
 

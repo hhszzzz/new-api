@@ -422,6 +422,7 @@ func (p *LoadedPlugin) CallTransform(ctx context.Context, tctx TransformContext,
 	// utils.paramOverride reads the stage from tctx.
 	tctx.keywordFields = p.Meta.ConfigSchema.KeywordFields()
 	callCtx := context.WithValue(ctx, transformContextKey{}, &tctx)
+	callCtx = context.WithValue(callCtx, transformRequestBodyKey{}, transformRequestBody{body: []byte(req.Body), form: req.Form})
 	result, effects, err := p.Engine.CallPathWithMemberJSON(callCtx, 0, "effects", tctx.Stage, nil, p.transformHookContext(&tctx), request)
 	if err != nil {
 		failure.classify(err)

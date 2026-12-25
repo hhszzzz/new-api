@@ -6,7 +6,7 @@ export const meta = {
     en: "Compresses large images in requests before they are sent upstream",
     zh: "发送到上游前压缩请求中的大图片",
   },
-  version: "1.0.0",
+  version: "1.1.0",
   author: { name: "QuantumNous" },
   // A failure sends the images as they are, which is safe.
   optional: true,
@@ -31,8 +31,8 @@ export const meta = {
         type: "integer",
         title: { en: "Minimum image size", zh: "最小图片大小" },
         description: {
-          en: "Images at least this large are compressed",
-          zh: "不小于此大小的图片会被压缩",
+          en: "Compress images at least this large, and images with a longer side",
+          zh: "压缩不小于此大小的图片，以及边长超过限制的图片",
         },
         unit: "byte",
         minimum: 0,

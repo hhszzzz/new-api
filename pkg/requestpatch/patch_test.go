@@ -1,6 +1,7 @@
 package requestpatch
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -274,4 +275,157 @@ func TestAddAndReplaceStopAtTheBodyLimit(t *testing.T) {
 			require.ErrorIs(t, err, common.ErrRequestBodyTooLarge)
 		})
 	}
+}
+
+func TestDecodeTextReplaceAndParamOverrideEffects(t *testing.T) {
+	allowed := []string{EffectTextReplace, EffectParamOverride, EffectJSONPatch}
+	t.Run("text.replace", func(t *testing.T) {
+		effects, err := DecodeTransformEffects([]byte(`[{"type":"text.replace","changes":[{"path":"/a","value":"new \"text\""},{"path":"/list/1","value":""}]}]`), allowed...)
+		require.NoError(t, err)
+		assert.Equal(t, []Effect{{Type: EffectTextReplace, Changes: []TextChange{
+			{Path: "/a", Value: `new "text"`},
+			{Path: "/list/1", Value: ""},
+		}}}, effects)
+	})
+	t.Run("param.override", func(t *testing.T) {
+		effects, err := DecodeTransformEffects([]byte(`[{"type":"param.override","override":{"operations":[{"path":"temperature","mode":"set","value":0.2}]}}]`), allowed...)
+		require.NoError(t, err)
+		require.Len(t, effects, 1)
+		assert.Equal(t, EffectParamOverride, effects[0].Type)
+		assert.JSONEq(t, `{"operations":[{"path":"temperature","mode":"set","value":0.2}]}`, string(effects[0].ParamOverride))
+	})
+	t.Run("prepareRequest keeps its own effects", func(t *testing.T) {
+		_, err := DecodeEffects([]byte(`[{"type":"text.replace","changes":[{"path":"/a","value":"x"}]}]`))
+		require.ErrorContains(t, err, "is not supported")
+		_, err = DecodeEffects([]byte(`[{"type":"param.override","override":{}}]`))
+		require.ErrorContains(t, err, "is not supported")
+	})
+
+	manyChanges := func(count int) string {
+		parts := make([]string, count)
+		for index := range parts {
+			parts[index] = `{"path":"/f` + strconv.Itoa(index) + `","value":"x"}`
+		}
+		return `[{"type":"text.replace","changes":[` + strings.Join(parts, ",") + `]}]`
+	}
+	_, err := DecodeTransformEffects([]byte(manyChanges(MaxTextReplacements)), allowed...)
+	require.NoError(t, err)
+	_, err = DecodeTransformEffects([]byte(manyChanges(MaxTextReplacements+1)), allowed...)
+	require.ErrorContains(t, err, "must not exceed 4096 entries")
+
+	oversizedOverride := `[{"type":"param.override","override":{"pad":"` + strings.Repeat("x", MaxParamOverrideSize) + `"}}]`
+	for name, tc := range map[string]struct {
+		text    string
+		message string
+	}{
+		"text.replace missing changes":  {`[{"type":"text.replace"}]`, "effects[0].changes must be an array"},
+		"text.replace null changes":     {`[{"type":"text.replace","changes":null}]`, "effects[0].changes must be an array"},
+		"text.replace object changes":   {`[{"type":"text.replace","changes":{}}]`, "effects[0].changes must be an array"},
+		"text.replace null item":        {`[{"type":"text.replace","changes":[null]}]`, "effects[0].changes[0] must be an object"},
+		"text.replace item extra":       {`[{"type":"text.replace","changes":[{"path":"/a","value":"x","extra":1}]}]`, `effects[0].changes[0] has unknown member "extra"`},
+		"text.replace missing path":     {`[{"type":"text.replace","changes":[{"value":"x"}]}]`, "effects[0].changes[0].path must be a non-empty JSON Pointer"},
+		"text.replace path no slash":    {`[{"type":"text.replace","changes":[{"path":"a","value":"x"}]}]`, "effects[0].changes[0].path must be a non-empty JSON Pointer"},
+		"text.replace path empty":       {`[{"type":"text.replace","changes":[{"path":"","value":"x"}]}]`, "effects[0].changes[0].path must be a non-empty JSON Pointer"},
+		"text.replace bad pointer":      {`[{"type":"text.replace","changes":[{"path":"/a~2","value":"x"}]}]`, "effects[0].changes[0].path"},
+		"text.replace missing value":    {`[{"type":"text.replace","changes":[{"path":"/a"}]}]`, "effects[0].changes[0].value must be a string"},
+		"text.replace number value":     {`[{"type":"text.replace","changes":[{"path":"/a","value":1}]}]`, "effects[0].changes[0].value must be a string"},
+		"text.replace duplicate path":   {`[{"type":"text.replace","changes":[{"path":"/a","value":"x"},{"path":"/a","value":"y"}]}]`, `effects[0].changes[1].path "/a" is listed more than once`},
+		"text.replace unknown member":   {`[{"type":"text.replace","changes":[],"extra":1}]`, `effects[0] has unknown member "extra"`},
+		"param.override missing":        {`[{"type":"param.override"}]`, "effects[0].override must be a JSON object"},
+		"param.override null":           {`[{"type":"param.override","override":null}]`, "effects[0].override must be a JSON object"},
+		"param.override array":          {`[{"type":"param.override","override":[]}]`, "effects[0].override must be a JSON object"},
+		"param.override string":         {`[{"type":"param.override","override":"x"}]`, "effects[0].override must be a JSON object"},
+		"param.override unknown member": {`[{"type":"param.override","override":{},"extra":1}]`, `effects[0] has unknown member "extra"`},
+		"param.override too large":      {oversizedOverride, "effects[0].override must not exceed 1048576 bytes"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodeTransformEffects([]byte(tc.text), allowed...)
+			require.ErrorContains(t, err, tc.message)
+		})
+	}
+}
+
+func TestApplyTextReplace(t *testing.T) {
+	body := []byte(`{"z":"1","a":"2","b":"old","n":12345678901234567890,"slash/name":"old","list":["x","y"],"media":"[media:0]"}`)
+	effects := decodeTransform(t, `[{"type":"text.replace","changes":[
+		{"path":"/b","value":"new \"quote\"\nend"},
+		{"path":"/a","value":"changed"},
+		{"path":"/list/1","value":"z"},
+		{"path":"/slash~1name","value":"ok"}
+	]}]`, EffectTextReplace)
+	patched, _, err := Apply(body, nil, effects, nil)
+	require.NoError(t, err)
+	assert.Equal(t, `{"z":"1","a":"changed","b":"new \"quote\"\nend","n":12345678901234567890,"slash/name":"ok","list":["x","z"],"media":"[media:0]"}`, string(patched))
+}
+
+func TestApplyTextReplaceChainsWithJSONPatch(t *testing.T) {
+	body := []byte(`{"a":1}`)
+	effects := decodeTransform(t, `[
+		{"type":"json.patch","ops":[{"op":"add","path":"/added","value":"old"}]},
+		{"type":"text.replace","changes":[{"path":"/added","value":"new"}]}
+	]`, EffectJSONPatch, EffectTextReplace)
+	patched, _, err := Apply(body, nil, effects, nil)
+	require.NoError(t, err)
+	assert.Equal(t, `{"a":1,"added":"new"}`, string(patched))
+
+	effects = decodeTransform(t, `[
+		{"type":"text.replace","changes":[{"path":"/a","value":"now string"}]},
+		{"type":"json.patch","ops":[{"op":"replace","path":"/a","value":"patched"}]}
+	]`, EffectJSONPatch, EffectTextReplace)
+	patched, _, err = Apply([]byte(`{"a":"before"}`), nil, effects, nil)
+	require.NoError(t, err)
+	assert.Equal(t, `{"a":"patched"}`, string(patched))
+}
+
+func TestApplyTextReplaceFailuresAreAtomic(t *testing.T) {
+	body := []byte(`{"a":"value","n":1,"obj":{},"list":["x"]}`)
+	header := http.Header{"X-Keep": {"1"}}
+	cases := map[string][]TextChange{
+		"missing member":     {{Path: "/missing", Value: "x"}},
+		"not a string":       {{Path: "/n", Value: "x"}},
+		"object value":       {{Path: "/obj", Value: "x"}},
+		"array out of range": {{Path: "/list/1", Value: "x"}},
+		"array dash":         {{Path: "/list/-", Value: "x"}},
+		"bad pointer":        {{Path: "/a~2", Value: "x"}},
+		"root path":          {{Path: "", Value: "x"}},
+		"one of many fails":  {{Path: "/a", Value: "changed"}, {Path: "/missing", Value: "x"}},
+	}
+	for name, changes := range cases {
+		t.Run(name, func(t *testing.T) {
+			effects := []Effect{{Type: EffectHeaderPatch, Set: map[string]string{"X-New": "1"}}, {Type: EffectTextReplace, Changes: changes}}
+			patched, patchedHeader, err := Apply(body, header, effects, nil)
+			require.Error(t, err)
+			assert.Nil(t, patched)
+			assert.Nil(t, patchedHeader)
+			assert.Equal(t, http.Header{"X-Keep": {"1"}}, header)
+		})
+	}
+
+	t.Run("malformed body", func(t *testing.T) {
+		_, _, err := Apply([]byte(`{"a":`), nil, []Effect{{Type: EffectTextReplace, Changes: []TextChange{{Path: "/a", Value: "x"}}}}, nil)
+		require.ErrorContains(t, err, "needs a JSON body")
+	})
+	t.Run("duplicate object members", func(t *testing.T) {
+		_, _, err := Apply([]byte(`{"a":"x","a":"y"}`), nil, []Effect{{Type: EffectTextReplace, Changes: []TextChange{{Path: "/a", Value: "z"}}}}, nil)
+		require.ErrorContains(t, err, "duplicate member")
+	})
+	t.Run("body limit", func(t *testing.T) {
+		limit := constant.MaxRequestBodyMB
+		constant.MaxRequestBodyMB = 1
+		t.Cleanup(func() { constant.MaxRequestBodyMB = limit })
+		effects := []Effect{{Type: EffectTextReplace, Changes: []TextChange{{Path: "/padding", Value: strings.Repeat("x", 1<<20)}}}}
+		_, _, err := Apply([]byte(`{"padding":"short"}`), nil, effects, nil)
+		require.ErrorIs(t, err, common.ErrRequestBodyTooLarge)
+	})
+	t.Run("param.override is applied by the host", func(t *testing.T) {
+		_, _, err := Apply(body, nil, []Effect{{Type: EffectParamOverride, ParamOverride: json.RawMessage(`{}`)}}, nil)
+		require.ErrorContains(t, err, "applied by the request processing host")
+	})
+}
+
+func decodeTransform(t *testing.T, text string, allowed ...string) []Effect {
+	t.Helper()
+	effects, err := DecodeTransformEffects([]byte(text), allowed...)
+	require.NoError(t, err)
+	return effects
 }

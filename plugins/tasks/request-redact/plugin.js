@@ -2,11 +2,10 @@ const CATEGORIES = ["email", "phone", "id_card", "bank_card", "api_key", "ipv4"]
 // IPv4 is off by default: version numbers and sample addresses look the same.
 const DEFAULT_CATEGORIES = ["email", "phone", "id_card", "bank_card", "api_key"];
 const MAX_REPLY_HOLD = 8192;
-const MAX_REPLY_MATCH_LENGTH = MAX_REPLY_HOLD;
 const MAX_REPLY_MASKS = 1024;
 const MAX_PLUGIN_EFFECTS = 32;
 const MAX_STREAM_API_KEY_LENGTH = 1024;
-const MAX_SERIALIZED_JSON_DEPTH = 128;
+const MAX_TEXT_CHANGES = 4096;
 
 export const meta = {
   apiVersion: 1,
@@ -16,7 +15,7 @@ export const meta = {
     en: "Redacts personal data and keys in readable requests, with optional reply masking",
     zh: "脱敏可读取请求内容中的个人信息和密钥，并可选遮盖模型回复",
   },
-  version: "1.0.1",
+  version: "2.0.0",
   author: { name: "QuantumNous" },
   configSchema: {
     type: "object",
@@ -76,8 +75,8 @@ export const meta = {
               type: "string",
               title: { en: "Replacement text", zh: "替换文本" },
               description: {
-                en: "When final check is on, the result must not match an active rule",
-                zh: "启用发送前检查时，替换结果不能再次命中启用的规则",
+                en: "Text that replaces a match; must not contain a media reference or match an active rule",
+                zh: "用于替换匹配的文本，不能包含媒体引用或再次命中已启用的规则",
               },
               maxLength: 64,
               examples: ["[EMPLOYEE_ID]"],
@@ -99,26 +98,49 @@ export const meta = {
         type: "string",
         title: { en: "Default replacement text", zh: "默认替换文本" },
         description: {
-          en: "When final check is on, replacement text must not match an active rule",
-          zh: "启用发送前检查时，替换文本不能再次命中启用的规则",
+          en: "Text that replaces a match; must not contain a media reference or match an active rule",
+          zh: "用于替换匹配的文本，不能包含媒体引用或再次命中已启用的规则",
         },
         default: "[REDACTED]",
         minLength: 1,
         maxLength: 64,
       },
-      finalCheck: {
+      unreadable: {
         type: "string",
-        title: { en: "Check before sending", zh: "发送前检查" },
+        title: { en: "Unreadable content", zh: "无法读取的内容" },
         description: {
-          en: "Action when checked content still matches or cannot be safely rewritten",
-          zh: "已检查内容仍有命中或无法安全改写时的处理方式",
+          en: "Action when a document or serialized tool JSON cannot be inspected",
+          zh: "文档或工具 JSON 无法检查时的处理方式",
         },
-        enum: ["reject", "off"],
+        enum: ["reject", "allow"],
         enumTitles: [
           { en: "Reject the request", zh: "拒绝请求" },
-          { en: "Off", zh: "关闭" },
+          { en: "Allow it", zh: "放行" },
         ],
         default: "reject",
+      },
+      unrewritable: {
+        type: "string",
+        title: { en: "Unrewritable matches", zh: "无法改写的命中" },
+        description: {
+          en: "Action when matching content cannot be rewritten safely",
+          zh: "命中的内容无法安全改写时的处理方式",
+        },
+        enum: ["reject", "allow"],
+        enumTitles: [
+          { en: "Reject the request", zh: "拒绝请求" },
+          { en: "Allow it", zh: "放行" },
+        ],
+        default: "reject",
+      },
+      verify: {
+        type: "boolean",
+        title: { en: "Verify before sending", zh: "发送前检查" },
+        description: {
+          en: "Whether the redacted request is checked again for remaining matches",
+          zh: "是否再次检查脱敏后的请求中是否仍有命中",
+        },
+        default: true,
       },
       replies: {
         type: "boolean",
@@ -242,8 +264,6 @@ const BUILT_IN_RULES = {
 };
 const BUILT_IN_ORDER = ["api_key", "email", "id_card", "bank_card", "phone", "ipv4"];
 const BUILT_IN_REPLY_WINDOW = {
-  // Very long credentials are stopped before the hold window can slide past
-  // their prefix. This keeps normal reply latency bounded.
   api_key: MAX_STREAM_API_KEY_LENGTH,
   email: 665,
   id_card: 18,
@@ -252,8 +272,6 @@ const BUILT_IN_REPLY_WINDOW = {
   ipv4: 15,
 };
 
-const TEXT_PART_TYPES = ["text", "input_text", "output_text"];
-const MEDIA_PLACEHOLDER = /^\[media:[0-9]{1,6}(?::[0-9a-f]{32})?\]$/;
 const MEDIA_REFERENCE = /\[media:[0-9]{1,6}(?::[0-9a-f]{32})?\]/;
 const SUPPORTED_FORMATS = [
   "openai",
@@ -273,12 +291,8 @@ const SUPPORTED_FORMATS = [
 ];
 const SUPPORTED_REPLY_FORMATS = ["openai", "openai_responses", "claude", "gemini", "openai_realtime"];
 
-function escapePointerSegment(value) {
-  return String(value).replace(/~/g, "~0").replace(/\//g, "~1");
-}
-
-function unescapePointerSegment(value) {
-  return value.replace(/~1/g, "/").replace(/~0/g, "~");
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function mediaIndex(ref) {
@@ -288,370 +302,19 @@ function mediaIndex(ref) {
   return Number.isSafeInteger(index) && String(index) === match[1] ? index : null;
 }
 
-function isObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function pushText(fields, path, value) {
-  if (typeof value === "string" && value !== "" && !MEDIA_PLACEHOLDER.test(value)) {
-    fields.push({ path: path, text: value });
-  }
-}
-
-function collectJSONText(fields, path, value) {
-  if (typeof value === "string") {
-    pushText(fields, path, value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      collectJSONText(fields, path + "/" + i, value[i]);
-    }
-    return;
-  }
-  if (!isObject(value)) return;
-  for (const key of Object.keys(value)) {
-    const escaped = escapePointerSegment(key);
-    collectJSONText(fields, path + "/" + escaped, value[key]);
-  }
-}
-
-const TOOL_RESULT_CONTROL_KEYS = new Set(["type", "id", "tool_use_id", "call_id", "role", "status"]);
-
-function collectToolResultText(fields, path, value) {
-  if (typeof value === "string") {
-    pushText(fields, path, value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) collectToolResultText(fields, path + "/" + i, value[i]);
-    return;
-  }
-  if (!isObject(value)) return;
-  for (const key of Object.keys(value)) {
-    if (!TOOL_RESULT_CONTROL_KEYS.has(key)) {
-      collectToolResultText(fields, path + "/" + escapePointerSegment(key), value[key]);
-    }
-  }
-}
-
-function collectSerializedJSONText(fields, path, value) {
-  if (typeof value !== "string") {
-    collectJSONText(fields, path, value);
-    return;
-  }
-  try {
-    JSON.parse(value);
-    fields.push({ path: path, text: value, serializedJSON: value });
-  } catch {
-    const first = value.trimStart()[0];
-    if ((first === "{" || first === "[" || first === '"') && /\\u[0-9a-fA-F]{4}/.test(value)) {
-      fields.push({ path: path, text: value, serializedJSONInvalid: true });
-    } else {
-      pushText(fields, path, value);
-    }
-  }
-}
-
-// Rewrites only JSON string value tokens inside serialized tool arguments or
-// outputs. Sensitive keys and number tokens are reported as unrewritable. This
-// leaves numeric tokens, duplicate object keys and other source formatting
-// byte-for-byte intact while a sensitive string is redacted.
-function redactSerializedJSON(rules, source, checkRemaining) {
-  JSON.parse(source);
-  const edits = [];
-  let firstRule = "";
-  let unrewritableRule = "";
-  let remainingRule = "";
-  let index = 0;
-
-  function skipWhitespace() {
-    while (index < source.length && /[\t\n\r ]/.test(source[index])) index++;
-  }
-
-  function parseString(isKey) {
-    const start = index++;
-    while (index < source.length) {
-      if (source[index] === "\\") {
-        index += 2;
-        continue;
-      }
-      if (source[index] === '"') {
-        index++;
-        const raw = source.slice(start, index);
-        const value = JSON.parse(raw);
-        if (isKey) {
-          const keyResult = redact(rules, value);
-          if (unrewritableRule === "") unrewritableRule = keyResult.ruleId;
-          if (firstRule === "" && keyResult.ruleId !== "") firstRule = keyResult.ruleId;
-          return;
-        }
-        const result = redact(rules, value);
-        if (firstRule === "" && result.ruleId !== "") firstRule = result.ruleId;
-        if (checkRemaining && remainingRule === "") remainingRule = firstRemainingMatch(rules, result.text);
-        if (result.text !== value) edits.push({ start: start, end: index, text: JSON.stringify(result.text) });
-        return;
-      }
-      index++;
-    }
-    throw new Error("Invalid serialized JSON string");
-  }
-
-  function parseValue(depth) {
-    if (depth > MAX_SERIALIZED_JSON_DEPTH) throw new Error("Serialized JSON is nested too deeply to redact safely");
-    skipWhitespace();
-    const character = source[index];
-    if (character === '"') {
-      parseString(false);
-      return;
-    }
-    if (character === "{") {
-      index++;
-      skipWhitespace();
-      if (source[index] === "}") {
-        index++;
-        return;
-      }
-      while (index < source.length) {
-        skipWhitespace();
-        parseString(true);
-        skipWhitespace();
-        index++;
-        parseValue(depth + 1);
-        skipWhitespace();
-        if (source[index] === "}") {
-          index++;
-          return;
-        }
-        index++;
-      }
-      throw new Error("Invalid serialized JSON object");
-    }
-    if (character === "[") {
-      index++;
-      skipWhitespace();
-      if (source[index] === "]") {
-        index++;
-        return;
-      }
-      while (index < source.length) {
-        parseValue(depth + 1);
-        skipWhitespace();
-        if (source[index] === "]") {
-          index++;
-          return;
-        }
-        index++;
-      }
-      throw new Error("Invalid serialized JSON array");
-    }
-    const start = index;
-    while (index < source.length && !/[\t\n\r ,}\]]/.test(source[index])) index++;
-    const token = source.slice(start, index);
-    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(token)) {
-      const result = redact(rules, token);
-      if (unrewritableRule === "") unrewritableRule = result.ruleId;
-      if (firstRule === "" && result.ruleId !== "") firstRule = result.ruleId;
-    }
-  }
-
-  parseValue(0);
-  skipWhitespace();
-  if (index !== source.length) throw new Error("Invalid serialized JSON trailing data");
-  if (edits.length === 0) return { text: source, changed: false, ruleId: firstRule, unrewritableRule: unrewritableRule, remainingRule: remainingRule };
-  const fragments = [];
-  let sourcePosition = 0;
-  for (const edit of edits) {
-    fragments.push(source.slice(sourcePosition, edit.start), edit.text);
-    sourcePosition = edit.end;
-  }
-  fragments.push(source.slice(sourcePosition));
-  const text = fragments.join("");
-  return { text: text, changed: true, ruleId: firstRule, unrewritableRule: unrewritableRule, remainingRule: remainingRule };
-}
-
-// Message content: a string, or parts in the OpenAI, Responses, Claude or
-// Gemini shape. Claude tool results nest their own content, and a Claude
-// document may carry its text in the body.
-function collectContent(fields, path, content, inToolResult) {
-  if (typeof content === "string") {
-    pushText(fields, path, content);
-    return;
-  }
-  if (!Array.isArray(content)) return;
-  for (let i = 0; i < content.length; i++) {
-    const part = content[i];
-    const partPath = path + "/" + i;
-    if (typeof part === "string") {
-      pushText(fields, partPath, part);
-      continue;
-    }
-    if (!isObject(part) || part.thought === true) continue;
-    if (typeof part.text === "string" && (part.type === undefined || TEXT_PART_TYPES.includes(part.type))) {
-      pushText(fields, partPath + "/text", part.text);
-    } else if (part.type === "tool_result") {
-      collectContent(fields, partPath + "/content", part.content, true);
-    } else if (part.type === "tool_use") {
-      collectJSONText(fields, partPath + "/input", part.input);
-    } else if (isObject(part.functionCall) || isObject(part.function_call)) {
-      const callKey = isObject(part.functionCall) ? "functionCall" : "function_call";
-      const call = part[callKey];
-      collectJSONText(fields, partPath + "/" + callKey + "/args", call.args);
-    } else if (isObject(part.functionResponse) || isObject(part.function_response)) {
-      const responseKey = isObject(part.functionResponse) ? "functionResponse" : "function_response";
-      const response = part[responseKey];
-      collectJSONText(fields, partPath + "/" + responseKey + "/response", response.response);
-    } else if (isObject(part.executableCode)) {
-      pushText(fields, partPath + "/executableCode/code", part.executableCode.code);
-    } else if (isObject(part.codeExecutionResult)) {
-      pushText(fields, partPath + "/codeExecutionResult/output", part.codeExecutionResult.output);
-    } else if (part.type === "document" && isObject(part.source)) {
-      if (part.source.type === "text") pushText(fields, partPath + "/source/data", part.source.data);
-      else if (part.source.type === "content") collectContent(fields, partPath + "/source/content", part.source.content);
-    } else if (inToolResult && part.type !== "image") {
-      collectToolResultText(fields, partPath, part);
-    }
-  }
-}
-
-// Task text fields beside prompt: negative prompts, and song lyrics and
-// descriptions.
-const TASK_TEXT_KEYS = ["negative_prompt", "negativePrompt", "lyrics", "gpt_description_prompt"];
-
-// The user-visible text of a request in any of the four formats, with the
-// JSON Pointer of each string: chat messages, Claude system, Responses
-// instructions and input, Gemini contents and system instruction, and the
-// prompt of image and completion requests. Task submissions add their
-// prompts: at the top level, under input or parameters, in instances and in
-// content parts.
-function collectTexts(body) {
-  const fields = [];
-  if (!isObject(body)) return fields;
-  if (Array.isArray(body.messages)) {
-    for (let i = 0; i < body.messages.length; i++) {
-      const message = body.messages[i];
-      if (isObject(message)) {
-        collectContent(fields, "/messages/" + i + "/content", message.content);
-        pushText(fields, "/messages/" + i + "/refusal", message.refusal);
-        if (isObject(message.function_call)) {
-          collectSerializedJSONText(fields, "/messages/" + i + "/function_call/arguments", message.function_call.arguments);
-        }
-        if (Array.isArray(message.tool_calls)) {
-          for (let j = 0; j < message.tool_calls.length; j++) {
-            const call = message.tool_calls[j];
-            if (!isObject(call)) continue;
-            if (isObject(call.function)) {
-              collectSerializedJSONText(fields, "/messages/" + i + "/tool_calls/" + j + "/function/arguments", call.function.arguments);
-            } else if (isObject(call.custom)) {
-              collectJSONText(fields, "/messages/" + i + "/tool_calls/" + j + "/custom", call.custom);
-            }
-          }
-        }
-      }
-    }
-  }
-  collectContent(fields, "/system", body.system);
-  if (Array.isArray(body.instructions)) {
-    for (let i = 0; i < body.instructions.length; i++) {
-      const item = body.instructions[i];
-      if (isObject(item) && item.content !== undefined) {
-        collectContent(fields, "/instructions/" + i + "/content", item.content);
-      } else {
-        collectJSONText(fields, "/instructions/" + i, item);
-      }
-    }
-  } else {
-    pushText(fields, "/instructions", body.instructions);
-  }
-  if (isObject(body.prompt)) collectJSONText(fields, "/prompt", body.prompt);
-  else collectContent(fields, "/prompt", body.prompt);
-  if (typeof body.input === "string") pushText(fields, "/input", body.input);
-  else if (Array.isArray(body.input)) {
-    for (let i = 0; i < body.input.length; i++) {
-      const item = body.input[i];
-      const itemPath = "/input/" + i;
-      if (typeof item === "string") {
-        pushText(fields, itemPath, item);
-        continue;
-      }
-      if (!isObject(item)) continue;
-      if (item.content !== undefined) collectContent(fields, itemPath + "/content", item.content);
-      else if (item.type === "function_call") collectSerializedJSONText(fields, itemPath + "/arguments", item.arguments);
-      else if (item.type === "custom_tool_call") collectJSONText(fields, itemPath + "/input", item.input);
-      else if (item.type === "function_call_output" || item.type === "custom_tool_call_output" || item.type === "local_shell_call_output") {
-        collectSerializedJSONText(fields, itemPath + "/output", item.output);
-      } else if (item.type === "reasoning" && Array.isArray(item.summary)) {
-        for (let j = 0; j < item.summary.length; j++) {
-          if (isObject(item.summary[j])) pushText(fields, itemPath + "/summary/" + j + "/text", item.summary[j].text);
-        }
-      } else if (item.type === "refusal") {
-        pushText(fields, itemPath + "/refusal", item.refusal);
-      } else if (TEXT_PART_TYPES.includes(item.type)) pushText(fields, itemPath + "/text", item.text);
-    }
-  }
-  if (Array.isArray(body.contents)) {
-    for (let i = 0; i < body.contents.length; i++) {
-      const content = body.contents[i];
-      if (isObject(content)) collectContent(fields, "/contents/" + i + "/parts", content.parts);
-    }
-  }
-  for (const key of ["systemInstruction", "system_instruction"]) {
-    if (isObject(body[key])) collectContent(fields, "/" + key + "/parts", body[key].parts);
-  }
-  if (isObject(body.content)) collectContent(fields, "/content/parts", body.content.parts);
-  if (Array.isArray(body.requests)) {
-    for (let i = 0; i < body.requests.length; i++) {
-      const request = body.requests[i];
-      if (isObject(request) && isObject(request.content)) {
-        collectContent(fields, "/requests/" + i + "/content/parts", request.content.parts);
-      }
-    }
-  }
-  for (const key of TASK_TEXT_KEYS) collectContent(fields, "/" + key, body[key]);
-  if (isObject(body.input)) {
-    collectContent(fields, "/input/prompt", body.input.prompt);
-    pushText(fields, "/input/negative_prompt", body.input.negative_prompt);
-    pushText(fields, "/input/negativePrompt", body.input.negativePrompt);
-    if (Array.isArray(body.input.messages)) {
-      for (let i = 0; i < body.input.messages.length; i++) {
-        const message = body.input.messages[i];
-        if (isObject(message)) collectContent(fields, "/input/messages/" + i + "/content", message.content);
-      }
-    }
-  }
-  if (isObject(body.parameters)) pushText(fields, "/parameters/negative_prompt", body.parameters.negative_prompt);
-  if (Array.isArray(body.instances)) {
-    for (let i = 0; i < body.instances.length; i++) {
-      if (isObject(body.instances[i])) pushText(fields, "/instances/" + i + "/prompt", body.instances[i].prompt);
-    }
-  }
-  if (Array.isArray(body.content)) collectContent(fields, "/content", body.content);
-  // Rerank and search endpoints use query fields outside chat-style messages.
-  pushText(fields, "/query", body.query);
-  pushText(fields, "/ori_question", body.ori_question);
-  if (Array.isArray(body.documents)) {
-    for (let i = 0; i < body.documents.length; i++) {
-      collectJSONText(fields, "/documents/" + i, body.documents[i]);
-    }
-  }
-  if (isObject(body.commands)) collectJSONText(fields, "/commands/search_query", body.commands.search_query);
-
-  // The search endpoints may put additional user text under protocol-specific
-  // fields. Keep URLs as a whole text value, but do not rewrite model IDs or
-  // other routing fields.
-  for (const key of ["url", "text", "metadata", "ref_text", "tool_choice", "tools", "functions", "function_call", "response_format"]) {
-    if (body[key] !== undefined) collectJSONText(fields, "/" + key, body[key]);
-  }
-  if (Array.isArray(body.messages)) {
-    for (let i = 0; i < body.messages.length; i++) {
-      const message = body.messages[i];
-      if (!isObject(message)) continue;
-      for (const key of ["tools", "tool_choice"]) {
-        if (message[key] !== undefined) collectJSONText(fields, "/messages/" + i + "/" + key, message[key]);
-      }
-    }
-  }
-  return fields;
+// policies resolves the explicit options and the finalCheck off value of
+// saved older configs, which allowed unchecked and unrewritable content and
+// turned off the final verification.
+function policies(config) {
+  const legacyOff = config.finalCheck === "off";
+  const unreadable = config.unreadable !== undefined ? config.unreadable : legacyOff ? "allow" : "reject";
+  const unrewritable = config.unrewritable !== undefined ? config.unrewritable : legacyOff ? "allow" : "reject";
+  const verify = config.verify !== undefined ? config.verify === true : !legacyOff;
+  return {
+    unreadable: unreadable === "allow" ? "allow" : "reject",
+    unrewritable: unrewritable === "allow" ? "allow" : "reject",
+    verify: verify,
+  };
 }
 
 // Built-in types in their fixed order, then the custom rules. A custom rule
@@ -662,7 +325,7 @@ function activeRules(config) {
   if (MEDIA_REFERENCE.test(defaultReplacement)) {
     throw new Error("Replacement text must not contain a media reference");
   }
-  const categories = config.categories || DEFAULT_CATEGORIES;
+  const categories = Array.isArray(config.categories) ? config.categories : DEFAULT_CATEGORIES;
   const rules = [];
   for (const category of BUILT_IN_ORDER) {
     if (!categories.includes(category)) continue;
@@ -677,9 +340,10 @@ function activeRules(config) {
       count: 0,
       replyWindow: BUILT_IN_REPLY_WINDOW[category],
       replyWindowFinite: category !== "api_key",
+      streamLongToken: category === "api_key",
     });
   }
-  const customRules = config.rules || [];
+  const customRules = Array.isArray(config.rules) ? config.rules : [];
   for (let i = 0; i < customRules.length; i++) {
     const rule = customRules[i];
     if (!isObject(rule) || !rule.pattern) continue;
@@ -688,7 +352,7 @@ function activeRules(config) {
     if (MEDIA_REFERENCE.test(replacement)) {
       throw new Error('Replacement for rule "' + id + '" must not contain a media reference');
     }
-    let source = rule.pattern;
+    let source = String(rule.pattern);
     let flags = "g";
     if (source.startsWith("(?i)")) {
       source = source.slice(4);
@@ -700,7 +364,7 @@ function activeRules(config) {
     } catch {
       throw new Error('Rule "' + id + '" has an invalid regular expression');
     }
-    const replyWindow = regexReplyWindow(source);
+    const window = utils.regexWindow(source);
     rules.push({
       id: id,
       category: "custom",
@@ -708,150 +372,29 @@ function activeRules(config) {
       keepPrefix: false,
       replacement: replacement,
       count: 0,
-      replyWindow: replyWindow.replyWindow,
-      replyWindowFinite: replyWindow.replyWindowFinite,
+      replyWindow: window.window,
+      replyWindowFinite: window.finite,
+      streamLongToken: false,
     });
   }
   return rules;
 }
 
-// regexReplyWindow bounds the text needed to decide a match across streamed
-// chunks. Assertions count toward the window. Unbounded repetition,
-// backreferences, negative lookaheads and whole-stream anchors are not safe in
-// a rolling window.
-function regexReplyWindow(pattern) {
-  const overflow = MAX_REPLY_MATCH_LENGTH + 1;
-  let index = 0;
-  let finite = true;
-
-  function unbounded() {
-    finite = false;
-    return overflow;
+function ruleMatchesText(rule, text) {
+  const flags = rule.regex.flags.includes("g") ? rule.regex.flags : rule.regex.flags + "g";
+  const regex = new RegExp(rule.regex.source, flags);
+  for (const match of text.matchAll(regex)) {
+    if (match[0] === "") continue;
+    if (!rule.valid || rule.valid(match[0])) return true;
   }
-
-  function add(left, right) {
-    return Math.min(overflow, left + right);
-  }
-
-  function multiply(width, count) {
-    if (width === 0 || count === 0) return 0;
-    if (width > overflow / count) return overflow;
-    return Math.min(overflow, width * count);
-  }
-
-  function characterClassWidth() {
-    while (index < pattern.length) {
-      const character = pattern[index++];
-      if (character === "\\") {
-        if (index < pattern.length) index++;
-      } else if (character === "]") {
-        return 1;
-      }
-    }
-    return unbounded();
-  }
-
-  function atomWidth() {
-    const character = pattern[index++];
-    if (character === "[") return characterClassWidth();
-    if (character === "\\") {
-      if (index >= pattern.length) return unbounded();
-      const escaped = pattern[index++];
-      if (/[1-9]/.test(escaped) || escaped === "k") return unbounded();
-      if (escaped === "x") index += 2;
-      else if (escaped === "u") {
-        if (pattern[index] === "{") return unbounded();
-        index += 4;
-      } else if (escaped === "c") index++;
-      // Word boundaries consume no text but need neighboring code units in
-      // the held window to decide a match at a chunk edge.
-      return 1;
-    }
-    // Whole-stream anchors cannot be applied to a bounded rolling window.
-    if (character === "^" || character === "$") return unbounded();
-    if (character !== "(") return 1;
-
-    if (pattern[index] === "?") {
-      index++;
-      const groupType = pattern[index];
-      if (groupType === ":" || groupType === "=") {
-        index++;
-      } else if (groupType === "!") {
-        index++;
-        expressionWidth(true);
-        if (pattern[index] === ")") index++;
-        return unbounded();
-      } else if (groupType === "<") {
-        if (pattern[index + 1] === "=" || pattern[index + 1] === "!") {
-          index += 2;
-        } else {
-          const end = pattern.indexOf(">", index + 1);
-          if (end < 0) return unbounded();
-          index = end + 1;
-        }
-      } else {
-        return unbounded();
-      }
-    }
-
-    const width = expressionWidth(true);
-    if (pattern[index] !== ")") return unbounded();
-    index++;
-    return width;
-  }
-
-  function quantifiedWidth(width) {
-    const character = pattern[index];
-    if (character === "*" || character === "+") return unbounded();
-    if (character === "?") {
-      index++;
-      return width;
-    }
-    if (character !== "{") return width;
-
-    const end = pattern.indexOf("}", index + 1);
-    if (end < 0) return width;
-    const quantifier = pattern.slice(index + 1, end);
-    const bounds = /^(\d+)(?:,(\d*)?)?$/.exec(quantifier);
-    if (!bounds) return width;
-    if (quantifier.includes(",") && bounds[2] === "") return unbounded();
-
-    const maximum = Number(quantifier.includes(",") ? bounds[2] : bounds[1]);
-    if (!Number.isSafeInteger(maximum)) return unbounded();
-    index = end + 1;
-    if (pattern[index] === "?") index++;
-    return multiply(width, maximum);
-  }
-
-  function expressionWidth(stopAtGroup) {
-    let branch = 0;
-    let longest = 0;
-    while (index < pattern.length) {
-      const character = pattern[index];
-      if (character === ")" && stopAtGroup) break;
-      if (character === "|") {
-        longest = Math.max(longest, branch);
-        branch = 0;
-        index++;
-        continue;
-      }
-      branch = add(branch, quantifiedWidth(atomWidth()));
-    }
-    return Math.max(longest, branch);
-  }
-
-  const replyWindow = expressionWidth(false);
-  return {
-    replyWindow: index === pattern.length ? replyWindow : unbounded(),
-    replyWindowFinite: finite,
-  };
+  return false;
 }
 
 function replyHold(config, rules) {
   if (config.replies !== true) return 0;
   let longest = 0;
   for (const rule of rules) {
-    if (!rule.replyWindowFinite && rule.category !== "api_key") {
+    if (!rule.replyWindowFinite && !rule.streamLongToken) {
       throw new Error("Reply rules must use a bounded, stream-safe regular expression");
     }
     longest = Math.max(longest, rule.replyWindow || 0);
@@ -876,11 +419,30 @@ function applyRule(text, rule) {
   return { text: result, count: count };
 }
 
-// Runs when an instance is saved, so a rule that cannot compile is refused
-// there instead of failing every request.
+// Runs when an instance is saved, so rules that cannot compile and
+// replacements that would match an active rule are refused there.
 export function validateConfig(config) {
   const normalized = config || {};
-  replyHold(normalized, activeRules(normalized));
+  const rules = activeRules(normalized);
+  replyHold(normalized, rules);
+  const referenceRules = activeRules(normalized);
+  const defaultReplacement = normalized.replacement || "[REDACTED]";
+  for (const rule of referenceRules) {
+    if (ruleMatchesText(rule, defaultReplacement)) {
+      throw new Error('Replacement text matches rule "' + rule.id + '"');
+    }
+  }
+  const customRules = Array.isArray(normalized.rules) ? normalized.rules : [];
+  for (let i = 0; i < customRules.length; i++) {
+    const rule = customRules[i];
+    if (!isObject(rule) || !rule.pattern || !rule.replacement) continue;
+    const id = rule.id || "rule-" + (i + 1);
+    for (const active of referenceRules) {
+      if (ruleMatchesText(active, rule.replacement)) {
+        throw new Error('Replacement for rule "' + id + '" matches rule "' + active.id + '"');
+      }
+    }
+  }
 }
 
 // redact applies every rule to text and returns the new text and the id of
@@ -898,56 +460,112 @@ function redact(rules, text) {
 
 function firstRemainingMatch(rules, text) {
   for (const rule of rules) {
-    const regex = new RegExp(rule.regex.source, rule.regex.flags);
-    for (const match of text.matchAll(regex)) {
-      if (match[0] !== "" && (!rule.valid || rule.valid(match[0]))) return rule.id;
-    }
+    if (ruleMatchesText(rule, text)) return rule.id;
   }
   return "";
 }
 
+function reject(ruleId) {
+  return { action: "reject", code: "sensitive_content", ruleId: ruleId || "sensitive_content" };
+}
+
+// redactSerialized rewrites only string tokens inside a serialized JSON value,
+// preserving number spellings, duplicate keys and all other source bytes.
+function redactSerialized(rules, field, verify) {
+  const tokens = Array.isArray(field.tokens) ? field.tokens : [];
+  const edits = [];
+  let ruleId = "";
+  let unrewritableRule = "";
+  let remainingRule = "";
+  const source = field.text;
+  for (const token of tokens) {
+    if (!isObject(token) || typeof token.text !== "string") continue;
+    if (token.kind === "key" || token.kind === "number") {
+      const result = redact(rules, token.text);
+      if (unrewritableRule === "" && result.ruleId !== "") unrewritableRule = result.ruleId;
+      if (ruleId === "" && result.ruleId !== "") ruleId = result.ruleId;
+      continue;
+    }
+    if (token.kind !== "string") continue;
+    if (typeof token.start !== "number" || typeof token.end !== "number" || token.start < 0 || token.end < token.start || token.end > source.length) {
+      continue;
+    }
+    const result = redact(rules, token.text);
+    if (ruleId === "" && result.ruleId !== "") ruleId = result.ruleId;
+    if (verify && remainingRule === "") remainingRule = firstRemainingMatch(rules, result.text);
+    if (result.text !== token.text) {
+      edits.push({ start: token.start, end: token.end, text: JSON.stringify(result.text) });
+    }
+  }
+  if (edits.length === 0) {
+    return { text: source, changed: false, ruleId: ruleId, unrewritableRule: unrewritableRule, remainingRule: remainingRule };
+  }
+  edits.sort((left, right) => left.start - right.start);
+  const fragments = [];
+  let position = 0;
+  for (const edit of edits) {
+    if (edit.start < position) continue;
+    fragments.push(source.slice(position, edit.start), edit.text);
+    position = edit.end;
+  }
+  fragments.push(source.slice(position));
+  return {
+    text: fragments.join(""),
+    changed: true,
+    ruleId: ruleId,
+    unrewritableRule: unrewritableRule,
+    remainingRule: remainingRule,
+  };
+}
+
 // Documents go by the same rules: text, PDF and DOCX files, as far as the
 // host reads them. A whole, rewritable text file takes the new text. Other
-// matched documents cannot be rewritten and fail the final check. With that
-// check off they go as they are, and the record says they could not be
-// rewritten. Images are not inspected. Document references by id or URL cannot
-// be read and fail the final check, or pass through when it is off.
-function redactAttachments(rules, finalCheck, effects) {
+// matched documents cannot be rewritten and follow the unrewritable policy.
+// Document references by id or URL cannot be read and follow unreadable.
+function redactAttachments(rules, policy, effects) {
   const seen = new Set();
   for (const attachment of utils.attachments()) {
     if (attachment.kind !== "document") continue;
     if (!attachment.ref) {
-      if (finalCheck !== "off") return "attachment_unchecked";
+      if (policy.unreadable !== "allow") return "attachment_unchecked";
       continue;
     }
     if (seen.has(attachment.ref)) continue;
     seen.add(attachment.ref);
     const read = utils.mediaText(attachment.ref);
     if (!read) {
-      if (finalCheck !== "off") return "attachment_unchecked";
+      if (policy.unreadable !== "allow") return "attachment_unchecked";
       continue;
     }
-    if (finalCheck !== "off" && (read.unchecked || typeof read.text !== "string")) return "attachment_unchecked";
-    if (finalCheck !== "off" && read.truncated) return "attachment_truncated";
-    if (typeof read.text !== "string") continue;
+    if (read.unchecked || typeof read.text !== "string") {
+      if (policy.unreadable !== "allow") return "attachment_unchecked";
+      continue;
+    }
+    if (read.truncated) {
+      if (policy.unreadable !== "allow") return "attachment_truncated";
+      continue;
+    }
     const redacted = redact(rules, read.text);
     if (redacted.ruleId === "") continue;
-    if (finalCheck !== "off") {
+    if (policy.verify) {
       const remainingRule = firstRemainingMatch(rules, redacted.text);
       if (remainingRule !== "") return remainingRule;
     }
-    if (finalCheck !== "off" && attachment.rewritable !== true) return redacted.ruleId;
+    if (attachment.rewritable !== true && policy.unrewritable !== "allow") return redacted.ruleId;
+    // An unrewritable document that the policy lets pass still gets the
+    // media.text effect: the host leaves the file as it is and records it as
+    // not rewritable.
     if (MEDIA_REFERENCE.test(redacted.text)) {
-      if (finalCheck !== "off") return redacted.ruleId;
+      if (policy.verify) return redacted.ruleId;
       continue;
     }
     if (effects.length >= MAX_PLUGIN_EFFECTS) {
-      if (finalCheck !== "off") return redacted.ruleId;
+      if (policy.unrewritable !== "allow") return redacted.ruleId;
       continue;
     }
     const index = mediaIndex(attachment.ref);
     if (index === null) {
-      if (finalCheck !== "off") return "attachment_unchecked";
+      if (policy.unreadable !== "allow") return "attachment_unchecked";
       continue;
     }
     effects.push({
@@ -959,214 +577,135 @@ function redactAttachments(rules, finalCheck, effects) {
   return "";
 }
 
-// Egress cannot rewrite attachments: it runs after outbound, the last stage
-// that accepts effects. It reads the final bytes and rejects content that a
-// prior hook introduced or failed to remove.
-function checkRedactedAttachments(rules) {
-  const seen = new Set();
-  for (const attachment of utils.attachments()) {
-    if (attachment.kind !== "document") continue;
-    if (!attachment.ref) return "attachment_unchecked";
-    if (seen.has(attachment.ref)) continue;
-    seen.add(attachment.ref);
-    const read = utils.mediaText(attachment.ref);
-    if (!read || read.unchecked || typeof read.text !== "string") return "attachment_unchecked";
-    if (read.truncated) return "attachment_truncated";
-    const result = redact(rules, read.text);
-    if (result.ruleId !== "") return result.ruleId;
-  }
-  return "";
-}
-
-// The host takes at most this many json.patch operations from one result.
-const MAX_PATCH_OPS = 512;
-// A json.patch value must not hold a file reference.
-const FILE_REF = /\[media:[0-9]{1,6}(?::[0-9a-f]{32})?\]/;
-// The body member that holds an array while its file items are moved into
-// it.
-const SCRATCH = "__request_redact";
-
-// foldedOps returns the operations that write value, already changed, at
-// path, as few as it can: a value without files is replaced whole, and
-// otherwise the changed members or items below it are written on their own.
-// A replace cannot carry a file, so an array held by an object member may
-// instead go into the scratch member without its file items, take them back
-// by move in their order and then replace the member.
-function foldedOps(path, value, changed, inObject) {
-  if (value === null || typeof value !== "object" || !FILE_REF.test(JSON.stringify(value))) {
-    return [{ op: "replace", path: path, value: value }];
-  }
-  const isArray = Array.isArray(value);
-  const separate = [];
-  const fileItemOps = [];
-  const fileItems = [];
-  const rest = [];
-  for (const key of Object.keys(value)) {
-    const itemPath = path + "/" + escapePointerSegment(key);
-    const ops = changed.has(itemPath) ? foldedOps(itemPath, value[key], changed, !isArray) : [];
-    separate.push(...ops);
-    if (isArray && FILE_REF.test(JSON.stringify(value[key]))) {
-      fileItems.push(Number(key));
-      fileItemOps.push(...ops);
-    } else if (isArray) {
-      rest.push(value[key]);
-    }
-  }
-  if (!isArray || !inObject || fileItems.length + fileItemOps.length + 2 >= separate.length) return separate;
-  const merged = [{ op: "add", path: "/" + SCRATCH, value: rest }];
-  // Each move takes an item out of the old array, which shifts the later
-  // ones down by one.
-  fileItems.forEach((index, moved) =>
-    merged.push({
-      op: "move",
-      from: path + "/" + (index - moved),
-      path: "/" + SCRATCH + "/" + index,
-    })
-  );
-  merged.push({ op: "move", from: "/" + SCRATCH, path: path });
-  return merged.concat(fileItemOps);
-}
-
-export function ingress(ctx, req) {
+export function ingress(ctx, _req) {
   if (!SUPPORTED_FORMATS.includes(ctx.format)) return { action: "continue" };
   const config = ctx.config || {};
   const rules = activeRules(config);
   if (rules.length === 0) return { action: "continue" };
+  const policy = policies(config);
+  const fields = utils.textFields();
   const changes = [];
-  for (const field of collectTexts(req.body)) {
-    if (field.serializedJSONInvalid === true) {
-      if (config.finalCheck !== "off") return { action: "reject", code: "sensitive_content", ruleId: "serialized_json_unchecked" };
-      const result = redact(rules, field.text);
-      if (result.text !== field.text && !MEDIA_REFERENCE.test(result.text)) changes.push({ path: field.path, text: result.text });
-      continue;
-    }
-    if (Object.prototype.hasOwnProperty.call(field, "serializedJSON")) {
-      let result;
-      try {
-        result = redactSerializedJSON(rules, field.serializedJSON, config.finalCheck !== "off");
-      } catch {
-        if (config.finalCheck !== "off") return { action: "reject", code: "sensitive_content", ruleId: "serialized_json_unchecked" };
+  let unrewritableRule = "";
+  let firstChangedRule = "";
+  for (const field of Array.isArray(fields) ? fields : []) {
+    if (!isObject(field) || typeof field.path !== "string" || typeof field.text !== "string") continue;
+    if (field.kind === "json") {
+      if (field.unchecked) {
+        if (policy.unreadable !== "allow") return reject("serialized_json_unchecked");
         continue;
       }
-      if (result.unrewritableRule !== "" && config.finalCheck !== "off") {
-        return { action: "reject", code: "sensitive_content", ruleId: result.unrewritableRule };
-      }
-      if (result.remainingRule !== "") return { action: "reject", code: "sensitive_content", ruleId: result.remainingRule };
+      const result = redactSerialized(rules, field, policy.verify);
+      if (unrewritableRule === "" && result.unrewritableRule !== "") unrewritableRule = result.unrewritableRule;
+      if (result.remainingRule !== "") return reject(result.remainingRule);
       if (result.changed) {
         if (MEDIA_REFERENCE.test(result.text)) {
-          if (config.finalCheck !== "off") {
-            return { action: "reject", code: "sensitive_content", ruleId: result.ruleId };
-          }
+          if (policy.verify) return reject(result.ruleId);
           continue;
         }
-        changes.push({ path: field.path, text: result.text });
+        if (firstChangedRule === "" && result.ruleId !== "") firstChangedRule = result.ruleId;
+        changes.push({ path: field.path, value: result.text });
       }
       continue;
     }
-    const result = redact(rules, field.text);
-    if (config.finalCheck !== "off") {
-      const ruleId = firstRemainingMatch(rules, result.text);
-      if (ruleId !== "") return { action: "reject", code: "sensitive_content", ruleId: ruleId };
-    }
-    if (result.text === field.text) continue;
-    if (MEDIA_REFERENCE.test(result.text)) {
-      if (config.finalCheck !== "off") {
-        return { action: "reject", code: "sensitive_content", ruleId: result.ruleId };
-      }
+    if (field.text === "") continue;
+    if (field.kind === "key" || field.kind === "number") {
+      const result = redact(rules, field.text);
+      if (unrewritableRule === "" && result.ruleId !== "") unrewritableRule = result.ruleId;
       continue;
     }
-    changes.push({ path: field.path, text: result.text });
-  }
-  let ops = changes.map((change) => ({
-    op: "replace",
-    path: change.path,
-    value: change.text,
-  }));
-  // Past the host's limit the changes are written into the body and folded
-  // into the members that hold them. A form body takes only replaces of its
-  // text fields. When they still do not fit, the request is rejected, or with
-  // the check before sending off the first changes are made and the rest
-  // goes as it is.
-  if (ops.length > MAX_PATCH_OPS) {
-    let folded = null;
-    if (req.form !== true && !(SCRATCH in req.body)) {
-      // Hook arguments are read-only snapshots under API v1. Work on a copy
-      // when folding writes, so this path follows the same rule as ordinary
-      // patch effects.
-      const body = JSON.parse(JSON.stringify(req.body));
-      const changed = new Set();
-      for (const change of changes) {
-        const pointerKeys = change.path.split("/").slice(1);
-        const keys = pointerKeys.map(unescapePointerSegment);
-        let parent = body;
-        for (let i = 0; i < keys.length - 1; i++) {
-          changed.add("/" + pointerKeys.slice(0, i + 1).join("/"));
-          parent = parent[keys[i]];
-        }
-        parent[keys[keys.length - 1]] = change.text;
-        changed.add(change.path);
-      }
-      folded = [];
-      for (const key of Object.keys(body)) {
-        const path = "/" + escapePointerSegment(key);
-        if (changed.has(path)) folded.push(...foldedOps(path, body[key], changed, true));
-      }
+    const applied = redact(rules, field.text);
+    if (policy.verify) {
+      const remainingRule = firstRemainingMatch(rules, applied.text);
+      if (remainingRule !== "") return reject(remainingRule);
     }
-    if (folded !== null && folded.length <= MAX_PATCH_OPS) ops = folded;
-    else if (config.finalCheck !== "off")
-      return {
-        action: "reject",
-        code: "sensitive_content",
-        ruleId: rules.find((rule) => rule.count > 0).id,
-      };
-    else ops = ops.slice(0, MAX_PATCH_OPS);
+    if (applied.text === field.text) continue;
+    if (MEDIA_REFERENCE.test(applied.text)) {
+      if (policy.verify) return reject(applied.ruleId);
+      continue;
+    }
+    if (firstChangedRule === "" && applied.ruleId !== "") firstChangedRule = applied.ruleId;
+    changes.push({ path: field.path, value: applied.text });
   }
-  const effects = ops.length > 0 ? [{ type: "json.patch", ops: ops }] : [];
-  const ruleId = redactAttachments(rules, config.finalCheck, effects);
-  if (ruleId !== "") return { action: "reject", code: "sensitive_content", ruleId: ruleId };
-  const findings = rules
-    .filter((rule) => rule.count > 0)
-    .map((rule) => ({
-      rule: rule.id,
-      category: rule.category,
-      count: rule.count,
-    }));
+  if (unrewritableRule !== "" && policy.unrewritable !== "allow") return reject(unrewritableRule);
+  if (changes.length > MAX_TEXT_CHANGES) {
+    if (policy.verify || policy.unrewritable !== "allow") {
+      const matched = rules.find((rule) => rule.count > 0);
+      return reject(firstChangedRule || (matched ? matched.id : "sensitive_content"));
+    }
+    changes.splice(MAX_TEXT_CHANGES);
+  }
+  const effects = [];
+  if (changes.length > 0) effects.push({ type: "text.replace", changes: changes });
+  const attachmentRule = redactAttachments(rules, policy, effects);
+  if (attachmentRule !== "") return reject(attachmentRule);
+  const findings = rules.filter((rule) => rule.count > 0).map((rule) => ({ rule: rule.id, category: rule.category, count: rule.count }));
   return { action: "continue", effects: effects, findings: findings };
+}
+
+function scanFieldsForMatch(fields, rules, policy) {
+  for (const field of Array.isArray(fields) ? fields : []) {
+    if (!isObject(field)) continue;
+    if (field.kind === "json") {
+      if (field.unchecked) {
+        if (policy.unreadable === "allow") continue;
+        return "serialized_json_unchecked";
+      }
+      for (const token of field.tokens || []) {
+        if (!isObject(token) || typeof token.text !== "string" || token.text === "") continue;
+        for (const rule of rules) {
+          if (ruleMatchesText(rule, token.text)) return rule.id;
+        }
+      }
+      continue;
+    }
+    if (typeof field.text !== "string" || field.text === "") continue;
+    for (const rule of rules) {
+      if (ruleMatchesText(rule, field.text)) return rule.id;
+    }
+  }
+  return "";
+}
+
+function checkRedactedAttachments(rules, policy) {
+  const seen = new Set();
+  for (const attachment of utils.attachments()) {
+    if (attachment.kind !== "document") continue;
+    if (!attachment.ref) {
+      if (policy.unreadable === "allow") continue;
+      return "attachment_unchecked";
+    }
+    if (seen.has(attachment.ref)) continue;
+    seen.add(attachment.ref);
+    const read = utils.mediaText(attachment.ref);
+    if (!read || read.unchecked || typeof read.text !== "string") {
+      if (policy.unreadable === "allow") continue;
+      return "attachment_unchecked";
+    }
+    if (read.truncated) {
+      if (policy.unreadable === "allow") continue;
+      return "attachment_truncated";
+    }
+    for (const rule of rules) {
+      if (ruleMatchesText(rule, read.text)) return rule.id;
+    }
+  }
+  return "";
 }
 
 // The final body may carry text added after ingress, such as a channel's
 // parameter override, or come from a channel whose instance never ran at
 // ingress.
-export function egress(ctx, req) {
+export function egress(ctx, _req) {
   if (!SUPPORTED_FORMATS.includes(ctx.format)) return { action: "continue" };
   const config = ctx.config || {};
-  if (config.finalCheck === "off") return { action: "continue" };
+  const policy = policies(config);
+  if (!policy.verify) return { action: "continue" };
   const rules = activeRules(config);
   if (rules.length === 0) return { action: "continue" };
-  for (const field of collectTexts(req.body)) {
-    if (field.serializedJSONInvalid === true) return { action: "reject", code: "sensitive_content", ruleId: "serialized_json_unchecked" };
-    if (Object.prototype.hasOwnProperty.call(field, "serializedJSON")) {
-      let result;
-      try {
-        result = redactSerializedJSON(rules, field.serializedJSON, true);
-      } catch {
-        return { action: "reject", code: "sensitive_content", ruleId: "serialized_json_unchecked" };
-      }
-      if (result.ruleId !== "" || result.unrewritableRule !== "" || result.remainingRule !== "") {
-        return { action: "reject", code: "sensitive_content", ruleId: result.ruleId || result.unrewritableRule || result.remainingRule };
-      }
-      continue;
-    }
-    for (const rule of rules) {
-      if (applyRule(field.text, rule).count > 0) {
-        return { action: "reject", code: "sensitive_content", ruleId: rule.id };
-      }
-    }
-  }
-  const attachmentRule = checkRedactedAttachments(rules);
-  if (attachmentRule !== "") {
-    return { action: "reject", code: "sensitive_content", ruleId: attachmentRule };
-  }
+  const ruleId = scanFieldsForMatch(utils.textFields(), rules, policy);
+  if (ruleId !== "") return reject(ruleId);
+  const attachmentRule = checkRedactedAttachments(rules, policy);
+  if (attachmentRule !== "") return reject(attachmentRule);
   return { action: "continue" };
 }
 
@@ -1181,28 +720,21 @@ export function reply(ctx, res) {
   const hold = replyHold(config, rules);
   for (const output of res.outputs) {
     for (const rule of rules) {
-      for (const match of output.text.matchAll(rule.regex)) {
+      const regex = new RegExp(rule.regex.source, rule.regex.flags);
+      for (const match of output.text.matchAll(regex)) {
         if (match[0] === "") continue;
         const start = match.index + (rule.keepPrefix && match[1] ? match[1].length : 0);
         const end = match.index + match[0].length;
         const atStreamBoundary = res.stream && !output.final && end === output.text.length;
-        const incompleteInputWindow = atStreamBoundary;
-        if (!rule.replyWindowFinite && atStreamBoundary && match[0].length > MAX_STREAM_API_KEY_LENGTH) {
+        if (rule.streamLongToken && atStreamBoundary && match[0].length > MAX_STREAM_API_KEY_LENGTH) {
           return {
             action: "stop",
             code: "sensitive_output_too_long",
             findings: [{ rule: rule.id, category: rule.category, count: 1 }],
           };
         }
-        if (rule.valid && !rule.valid(match[0])) {
-          // A random token may not contain a digit until later chunks arrive.
-          // Keep a plausible credential prefix intact until it is complete.
-          if (!rule.replyWindowFinite && atStreamBoundary) continue;
-          continue;
-        }
-        if (incompleteInputWindow) {
-          continue;
-        }
+        if (rule.valid && !rule.valid(match[0])) continue;
+        if (atStreamBoundary) continue;
         rule.count++;
         mask.push({ index: output.index, start, end, category: rule.category });
       }
