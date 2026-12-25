@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -57,7 +57,7 @@ export function useAdvancedCustomEditorState(props: {
   onSave: (value: string) => void
   catalog?: ProtocolCatalog
 }) {
-  const { open, value, onOpenChange, onSave, catalog } = props
+  const { value, onOpenChange, onSave, catalog } = props
   const { t } = useTranslation()
   const routeKeyCounterRef = useRef(0)
   const [config, setConfig] = useState<AdvancedCustomConfig>(
@@ -84,7 +84,14 @@ export function useAdvancedCustomEditorState(props: {
   )
   const [templateConfirmOpen, setTemplateConfirmOpen] = useState(false)
   const [expandedRouteGroups, setExpandedRouteGroups] = useState<Set<string>>(
-    () => new Set()
+    () => {
+      const initialConfig =
+        parseAdvancedCustomConfig(value) || createAdvancedCustomConfig()
+      const firstForwardingPath = (initialConfig.advanced_routes || [])
+        .map((route) => getRouteIncomingPath(route))
+        .find((path) => !isAdvancedCustomManagementPath(path))
+      return firstForwardingPath ? new Set([firstForwardingPath]) : new Set()
+    }
   )
 
   const normalizedConfig = useMemo(
@@ -149,28 +156,6 @@ export function useAdvancedCustomEditorState(props: {
       ) || ADVANCED_CUSTOM_TEMPLATE_OPTIONS[0],
     [templateKey]
   )
-
-  // Synchronize the draft only when the dialog opens or the source value changes.
-  // Route keys are disposable UI identity and do not belong in the saved config.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    if (!open) return
-    const parsed =
-      parseAdvancedCustomConfig(value) || createAdvancedCustomConfig()
-    const normalized = normalizeAdvancedCustomConfig(parsed)
-    setConfig(normalized)
-    setRouteKeys(createRouteKeys(normalized.advanced_routes?.length || 0))
-    setJsonText(stringifyAdvancedCustomConfig(normalized))
-    setJsonError('')
-    setActiveTab('forwarding')
-    setTemplateConfirmOpen(false)
-    const firstForwardingPath = (normalized.advanced_routes || [])
-      .map((route) => getRouteIncomingPath(route))
-      .find((path) => !isAdvancedCustomManagementPath(path))
-    setExpandedRouteGroups(
-      firstForwardingPath ? new Set([firstForwardingPath]) : new Set()
-    )
-  }, [open, value])
 
   const createRouteKey = () => {
     routeKeyCounterRef.current += 1

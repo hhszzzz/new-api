@@ -165,12 +165,18 @@ export function useModelRatioVisualEditor(
   const { t } = useTranslation()
   const { models: pricingModels } = usePricingData()
   const isMobile = useMediaQuery('(max-width: 767px)')
-  const [{ sheetOpen, editorOpen, editData }, setEditorState] = useState<{
-    sheetOpen: boolean
-    editorOpen: boolean
-    editData: ModelRatioData | null
-  }>({ sheetOpen: false, editorOpen: false, editData: null })
-  const [panelDirty, setPanelDirty] = useState(false)
+  const [{ sheetOpen, editorOpen, editData, panelDirty }, setEditorState] =
+    useState<{
+      sheetOpen: boolean
+      editorOpen: boolean
+      editData: ModelRatioData | null
+      panelDirty: boolean
+    }>({
+      sheetOpen: false,
+      editorOpen: false,
+      editData: null,
+      panelDirty: false,
+    })
   const pricingConfig = useModelPricing(
     editData?.name ? [editData.name] : [],
     Boolean(editData?.name)
@@ -186,10 +192,6 @@ export function useModelRatioVisualEditor(
   const [toolbarVersion, setToolbarVersion] = useState(0)
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
   const editorPanelRef = useRef<ModelPricingEditorPanelHandle>(null)
-  const editingModelNameRef = useRef<string | null>(null)
-  useEffect(() => {
-    editingModelNameRef.current = editData?.name ?? null
-  }, [editData])
   const [pagination, setPagination] = useState<PaginationState>(() => ({
     pageIndex: 0,
     pageSize: getInitialTablePageSize(
@@ -450,15 +452,19 @@ export function useModelRatioVisualEditor(
           pluginBillingExpr: editableModel.pluginBillingExpr,
           requestRuleExpr: editableModel.requestRuleExpr,
         },
+        panelDirty: false,
       })
-      setPanelDirty(false)
     },
     [isMobile]
   )
 
   const closeEditor = useCallback(() => {
-    setEditorState({ editData: null, editorOpen: false, sheetOpen: false })
-    setPanelDirty(false)
+    setEditorState({
+      editData: null,
+      editorOpen: false,
+      sheetOpen: false,
+      panelDirty: false,
+    })
   }, [])
 
   // The panel does not report when it closes, so only an open one counts.
@@ -468,9 +474,17 @@ export function useModelRatioVisualEditor(
   }, [editorShown, panelDirty, onEditorDirtyChange])
 
   const handleAdd = useCallback(() => {
-    setEditorState({ editData: null, editorOpen: true, sheetOpen: isMobile })
-    setPanelDirty(false)
+    setEditorState({
+      editData: null,
+      editorOpen: true,
+      sheetOpen: isMobile,
+      panelDirty: false,
+    })
   }, [isMobile])
+
+  const handleEditorDirtyChange = useCallback((dirty: boolean) => {
+    setEditorState((previous) => ({ ...previous, panelDirty: dirty }))
+  }, [])
 
   const handleGlobalFilterChange = useCallback<OnChangeFn<string>>(
     (updater) => {
@@ -481,8 +495,8 @@ export function useModelRatioVisualEditor(
             editData: null,
             editorOpen: false,
             sheetOpen: false,
+            panelDirty: false,
           })
-          setPanelDirty(false)
         }
         return next
       })
@@ -603,7 +617,12 @@ export function useModelRatioVisualEditor(
       // table cells and discard the user's text selection.
       setEditorState((previous) =>
         previous.editData?.name === name
-          ? { editData: null, editorOpen: false, sheetOpen: false }
+          ? {
+              editData: null,
+              editorOpen: false,
+              sheetOpen: false,
+              panelDirty: false,
+            }
           : previous
       )
     },
@@ -652,22 +671,52 @@ export function useModelRatioVisualEditor(
         }
         onChange(key, JSON.stringify(draft, null, 2))
       }
-      // The callback executes from the table's row action, outside render.
-      // oxlint-disable-next-line react/refs
-      if (editingModelNameRef.current !== name) return
       const saved = pricingRows(savedOptions).find((row) => row.name === name)
-      if (saved) handleEdit(buildModelRow(name, saved, saved))
-      else closeEditor()
+      setEditorState((previous) => {
+        if (previous.editData?.name !== name) return previous
+        if (!saved) {
+          return {
+            editData: null,
+            editorOpen: false,
+            sheetOpen: false,
+            panelDirty: false,
+          }
+        }
+
+        const editableModel = buildModelRow(name, saved, saved)
+        let billingMode: PricingMode = 'per-token'
+        if (editableModel.billingMode === 'tiered_expr') {
+          billingMode = 'tiered_expr'
+        } else if (editableModel.price && editableModel.price !== '') {
+          billingMode = 'per-request'
+        }
+        return {
+          sheetOpen: isMobile,
+          editorOpen: true,
+          editData: {
+            name: editableModel.name,
+            price: editableModel.price,
+            ratio: editableModel.ratio,
+            cacheRatio: editableModel.cacheRatio,
+            createCacheRatio: editableModel.createCacheRatio,
+            completionRatio: editableModel.completionRatio,
+            imageRatio: editableModel.imageRatio,
+            audioRatio: editableModel.audioRatio,
+            audioCompletionRatio: editableModel.audioCompletionRatio,
+            billingMode,
+            billingExpr: editableModel.billingExpr,
+            pluginBillingExpr: editableModel.pluginBillingExpr,
+            requestRuleExpr: editableModel.requestRuleExpr,
+          },
+          panelDirty: false,
+        }
+      })
     },
-    [draftOptions, savedOptions, onChange, handleEdit, closeEditor]
+    [draftOptions, savedOptions, onChange, isMobile]
   )
 
-  // This callback reads the ref only when a user activates the row action.
-  // Keep the stable column memo so opening the editor preserves table state.
-  // oxlint-disable-next-line react/refs
   const columns = useMemo(
     () =>
-      // oxlint-disable-next-line react/refs
       buildModelRatioColumns({
         onDelete: handleDelete,
         onRestore: handleRestore,
@@ -858,7 +907,7 @@ export function useModelRatioVisualEditor(
     )?.usage_schema,
     onSave,
     isSaving,
-    onEditorDirtyChange: setPanelDirty,
+    onEditorDirtyChange: handleEditorDirtyChange,
     isMobile,
     sheetOpen,
     onSheetOpenChange,

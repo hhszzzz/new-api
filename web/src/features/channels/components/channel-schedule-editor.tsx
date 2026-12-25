@@ -265,9 +265,7 @@ export function WeeklyScheduleEditor(props: WeeklyScheduleEditorProps) {
                         <>
                           {dayWindows.map((window, windowIndex) => (
                             <div
-                              // Schedule windows have no persisted identity and are fully controlled.
-                              // eslint-disable-next-line react/no-array-index-key
-                              key={`${weekday}-${windowIndex}`}
+                              key={`${weekday}-${window.start}-${window.end}`}
                               className='grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_2rem] items-center gap-2'
                             >
                               <Input

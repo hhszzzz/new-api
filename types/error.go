@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	kittypes "github.com/QuantumNous/new-api/relaykit/types"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -604,7 +605,7 @@ func ErrOptionWithErrorCode(errorCode ErrorCode) NewAPIErrorOptions {
 func ErrOptionWithHideErrMsg(replaceStr string) NewAPIErrorOptions {
 	return func(e *NewAPIError) {
 		if kitutil.Debug.Load() {
-			fmt.Printf("ErrOptionWithHideErrMsg: %s, origin error: %s", replaceStr, e.Err)
+			log.Printf("ErrOptionWithHideErrMsg: %s, origin error: %v\n", replaceStr, e.Err)
 		}
 		e.Err = errors.New(replaceStr)
 	}
