@@ -85,6 +85,10 @@ export type ModelRatioData = {
   requestRuleExpr?: string
 }
 
+export type ModelPricingEditorPanelHandle = {
+  commitDraft: () => Promise<ModelRatioData | null>
+}
+
 export function usesTaskModelPricing(
   data: ModelRatioData | null | undefined,
   schema: BillingUsageSchema | undefined,
