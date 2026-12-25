@@ -24,7 +24,22 @@ func respondPromptAuditStorageError(c *gin.Context, err error) {
 	case "invalid page", "invalid page size", "invalid event id", "invalid prompt audit content stage",
 		"invalid import job", "encrypted archive importer is not configured", "invalid archive filename",
 		"another archive upload is in progress", "duplicate archive volume", "archive upload staging exceeds 2 GiB",
-		"too many archive volumes", "archive files are required":
+		"too many archive volumes", "archive files are required", "only one archive creation window is supported",
+		"invalid archive creation window", "migrate legacy audit bodies before exporting an archive",
+		"active audit is missing its recovery payload", "unsupported prompt audit manifest version",
+		"invalid content length", "archive content length mismatch", "archive content checksum mismatch",
+		"content cache import cannot restore a database", "verified archive identity is required for content cache import",
+		"content cache import requires a verified archive from this database", "invalid archive entry",
+		"archive exceeds the 2 GiB viewing cache limit", "duplicate entry or trailing data in archive",
+		"truncated archive entry", "invalid archive record", "invalid audit identity", "invalid archive blob",
+		"cached content identity mismatch", "viewing cache is full (2 GiB)", "unexpected archive path",
+		"truncated compression frame or trailing archive data", "content archive does not match its verified catalog entry",
+		"content archive digest does not match its verified catalog entry", "missing or invalid archive checksum manifest",
+		"archive source does not match the database snapshot", "archive checksum mismatch",
+		"archive is not independently recoverable: a referenced body is missing",
+		"viewing cache including metadata exceeds 2 GiB", "verified remote volumes are required",
+		"invalid remote volume", "verified archive digest does not match", "archive recovery materials are incomplete",
+		"prompt audit content row is missing":
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
 		return
 	}
