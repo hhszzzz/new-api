@@ -371,7 +371,9 @@ func sanitizeCorpusString(text string, media map[string]legacyCorpusMedia) (stri
 			data, err = base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[2], "="))
 		}
 		if err != nil {
-			firstErr = err
+			// Keep malformed media text in the corpus record. Media extraction is
+			// best-effort and must not discard an otherwise usable prompt. CAS
+			// content integrity errors are still returned by readLegacyPromptAuditContent.
 			return match
 		}
 		digest := sha256.Sum256(data)

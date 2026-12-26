@@ -241,6 +241,14 @@ func TestLegacyCorpusRejectsNonemptyCorruptContent(t *testing.T) {
 	})
 }
 
+func TestLegacyCorpusKeepsMalformedMediaDataURI(t *testing.T) {
+	media := make(map[string]legacyCorpusMedia)
+	text, err := sanitizeCorpusString("keep data:image/png;base64,not-valid%%%", media)
+	require.NoError(t, err)
+	assert.Equal(t, "keep data:image/png;base64,not-valid%%%", text)
+	assert.Empty(t, media)
+}
+
 func TestLegacyCorpusBoundedExportResumesWithoutLossOrDuplicatePackages(t *testing.T) {
 	withLegacyCorpusDatabases(t, func(t *testing.T, db *gorm.DB) {
 		rows := []legacyPromptAuditRow{
