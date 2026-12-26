@@ -26,6 +26,7 @@ import { LoadingState } from '@/components/loading-state'
 
 import { getDistributionRiskConfig, updateDistributionRiskConfig } from './api'
 import { DistributionRiskNavigation } from './components/distribution-risk-navigation'
+import { DistributionRiskExemptions } from './components/distribution-risk-exemptions'
 import { DistributionRiskSettings } from './components/distribution-risk-settings'
 
 export function DistributionRiskSettingsSection() {
@@ -69,22 +70,15 @@ export function DistributionRiskSettingsSection() {
             />
           )}
           {configQuery.data && (
+            <>
             <DistributionRiskSettings
-              key={[
-                configQuery.data.enabled,
-                configQuery.data.started_at,
-                configQuery.data.ip_floor,
-                configQuery.data.user_agent_floor,
-                configQuery.data.session_floor,
-                configQuery.data.requests_per_minute_floor,
-                configQuery.data.concurrency_floor,
-                configQuery.data.min_requests,
-                configQuery.data.min_active_days,
-              ].join(':')}
+              key={JSON.stringify(configQuery.data)}
               config={configQuery.data}
               isSaving={updateMutation.isPending}
               onSave={(update) => updateMutation.mutate(update)}
             />
+            <DistributionRiskExemptions />
+            </>
           )}
         </div>
       </SectionPageLayout.Content>
@@ -127,17 +121,7 @@ export function DistributionRiskSettingsInlineContent() {
   if (!configQuery.data) return null
   return (
     <DistributionRiskSettings
-      key={[
-        configQuery.data.enabled,
-        configQuery.data.started_at,
-        configQuery.data.ip_floor,
-        configQuery.data.user_agent_floor,
-        configQuery.data.session_floor,
-        configQuery.data.requests_per_minute_floor,
-        configQuery.data.concurrency_floor,
-        configQuery.data.min_requests,
-        configQuery.data.min_active_days,
-      ].join(':')}
+      key={JSON.stringify(configQuery.data)}
       config={configQuery.data}
       isSaving={updateMutation.isPending}
       onSave={(update) => updateMutation.mutate(update)}

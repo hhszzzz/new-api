@@ -33,12 +33,13 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Field, FieldLabel } from '@/components/ui/field'
+import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { formatTimestampToDate } from '@/lib/format'
 
 import { getDistributionRiskEvent, reviewDistributionRiskEvent } from '../api'
 import { distributionRiskTokenLabel } from '../lib/format'
-import type { DistributionRiskEvent, DistributionRiskEvidence } from '../types'
+import type { DistributionRiskEvent, DistributionRiskEvidence, DistributionRiskFalsePositiveAction, DistributionRiskReviewRequest } from '../types'
 
 type Props = {
   eventID: number | null
@@ -54,18 +55,16 @@ export function DistributionRiskEventDialog(props: Props) {
   const [pendingDecision, setPendingDecision] = useState<
     'confirmed' | 'false_positive' | null
   >(null)
+  const [falsePositiveAction, setFalsePositiveAction] = useState<DistributionRiskFalsePositiveAction>('release_only')
+  const [exemptDays, setExemptDays] = useState(7)
   const detailQuery = useQuery({
     queryKey: ['distribution-risk', 'event', props.eventID],
     queryFn: () => getDistributionRiskEvent(props.eventID as number),
     enabled: props.eventID !== null,
   })
   const reviewMutation = useMutation({
-    mutationFn: (decision: 'confirmed' | 'false_positive') =>
-      reviewDistributionRiskEvent(
-        props.eventID as number,
-        decision,
-        reason.trim()
-      ),
+    mutationFn: (request: DistributionRiskReviewRequest) =>
+      reviewDistributionRiskEvent(props.eventID as number, request),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ['distribution-risk'] })
       toast.success(t('Distribution risk event reviewed'))
@@ -80,6 +79,7 @@ export function DistributionRiskEventDialog(props: Props) {
   const isOpen = props.eventID !== null
   const canReview = props.canManage && event?.status === 'pending'
   const evidence: DistributionRiskEvidence = {
+    ...event?.evidence,
     ips: event?.evidence?.ips ?? [],
     user_agents: event?.evidence?.user_agents ?? [],
     session_hashes: event?.evidence?.session_hashes ?? [],
@@ -90,8 +90,24 @@ export function DistributionRiskEventDialog(props: Props) {
   const hasEvidence = Boolean(
     evidence.ips?.length ||
     evidence.user_agents?.length ||
-    evidence.session_hashes?.length
+    evidence.session_hashes?.length ||
+    evidence.ip_prefixes?.length ||
+    evidence.client_families?.length ||
+    evidence.models?.length ||
+    evidence.active_hours?.length
   )
+  let confirmDescription = t('Release the hold for this event only.')
+  let confirmLabel = t('Release hold')
+  if (pendingDecision === 'confirmed') {
+    confirmDescription = t('All listed contributing tokens will be disabled.')
+    confirmLabel = t('Disable contributing tokens')
+  } else if (falsePositiveAction === 'exempt_temp') {
+    confirmDescription = t('Release the hold and exempt this user for {{days}} days.', { days: exemptDays })
+    confirmLabel = t('Release and exempt temporarily')
+  } else if (falsePositiveAction === 'exempt_permanent') {
+    confirmDescription = t('Release the hold and add this user to the permanent whitelist.')
+    confirmLabel = t('Add to permanent whitelist')
+  }
 
   return (
     <>
@@ -148,6 +164,10 @@ export function DistributionRiskEventDialog(props: Props) {
               onReasonChange={setReason}
               onDecision={setPendingDecision}
               isReviewing={reviewMutation.isPending}
+              falsePositiveAction={falsePositiveAction}
+              onFalsePositiveActionChange={setFalsePositiveAction}
+              exemptDays={exemptDays}
+              onExemptDaysChange={setExemptDays}
             />
           )}
         </DialogContent>
@@ -162,23 +182,26 @@ export function DistributionRiskEventDialog(props: Props) {
             ? t('Confirm distribution violation')
             : t('Release this event')
         }
-        desc={
-          pendingDecision === 'confirmed'
-            ? t('All listed contributing tokens will be disabled.')
-            : t(
-                'The hold will be released and this signal will be suppressed for 48 hours.'
-              )
-        }
+        desc={confirmDescription}
         destructive={pendingDecision === 'confirmed'}
-        disabled={!reason.trim() || reviewMutation.isPending}
-        isLoading={reviewMutation.isPending}
-        confirmText={
-          pendingDecision === 'confirmed'
-            ? t('Disable contributing tokens')
-            : t('Release hold')
+        disabled={
+          !reason.trim() ||
+          reviewMutation.isPending ||
+          (pendingDecision === 'false_positive' && falsePositiveAction === 'exempt_temp' && (!Number.isInteger(exemptDays) || exemptDays < 1 || exemptDays > 3650))
         }
+        isLoading={reviewMutation.isPending}
+        confirmText={confirmLabel}
         handleConfirm={() => {
-          if (pendingDecision) void reviewMutation.mutate(pendingDecision)
+          if (pendingDecision) {
+            void reviewMutation.mutate({
+              decision: pendingDecision,
+              reason: reason.trim(),
+              ...(pendingDecision === 'false_positive' ? {
+                false_positive_action: falsePositiveAction,
+                ...(falsePositiveAction === 'exempt_temp' ? { exempt_days: exemptDays } : {}),
+              } : {}),
+            })
+          }
         }}
       />
     </>
@@ -194,6 +217,10 @@ function EventDetail(props: {
   onReasonChange: (reason: string) => void
   onDecision: (decision: 'confirmed' | 'false_positive') => void
   isReviewing: boolean
+  falsePositiveAction: DistributionRiskFalsePositiveAction
+  onFalsePositiveActionChange: (action: DistributionRiskFalsePositiveAction) => void
+  exemptDays: number
+  onExemptDaysChange: (days: number) => void
 }) {
   const { t } = useTranslation()
   const event = props.event
@@ -261,6 +288,24 @@ function EventDetail(props: {
         </div>
       </section>
 
+      <section className='space-y-2'>
+        <h3 className='text-sm font-semibold'>{t('Matched rules')}</h3>
+        {event.rule_hits?.length ? (
+          <ul className='divide-y rounded-md border'>
+            {event.rule_hits.map((hit) => (
+              <li key={hit.rule} className='space-y-1 px-3 py-2 text-sm'>
+                <div className='flex flex-wrap items-center justify-between gap-2'>
+                  <span className='font-medium'>{hit.label || hit.rule}</span>
+                  <Badge variant='outline'>{t(categoryLabel(hit.category))}</Badge>
+                </div>
+                <p className='text-muted-foreground'>{t('Measured {{value}} against threshold {{threshold}} · +{{score}} points', { value: hit.value, threshold: hit.threshold, score: hit.score })}</p>
+                {hit.detail && <p className='text-muted-foreground'>{hit.detail}</p>}
+              </li>
+            ))}
+          </ul>
+        ) : <p className='text-muted-foreground text-sm'>{t('Rule details are unavailable for this historical event.')}</p>}
+      </section>
+
       <section className='space-y-3'>
         <h3 className='text-sm font-semibold'>{t('Client evidence')}</h3>
         {props.evidence.truncated && (
@@ -290,6 +335,10 @@ function EventDetail(props: {
               title={t('User agents')}
               values={props.evidence.user_agents ?? []}
             />
+            <EvidenceList title={t('Normalized IP prefixes')} values={props.evidence.ip_prefixes ?? []} />
+            <EvidenceList title={t('Client families')} values={props.evidence.client_families ?? []} />
+            <EvidenceList title={t('Models')} values={props.evidence.models ?? []} />
+            <EvidenceList title={t('24-hour active hours')} values={(props.evidence.active_hours ?? []).map(String)} />
             <EvidenceList
               title={t('Hashed session IDs')}
               values={props.evidence.session_hashes ?? []}
@@ -335,6 +384,24 @@ function EventDetail(props: {
             >
               {t('Confirm violation')}
             </Button>
+          </div>
+          <div className='space-y-2 rounded-md border p-3'>
+            <h4 className='text-sm font-medium'>{t('False-positive follow-up')}</h4>
+            <div className='grid gap-2 sm:grid-cols-3' role='group' aria-label={t('False-positive follow-up')}>
+              {([
+                ['release_only', 'Release this event only'],
+                ['exempt_temp', 'Temporary whitelist'],
+                ['exempt_permanent', 'Permanent whitelist'],
+              ] as const).map(([action, label]) => (
+                <Button key={action} type='button' size='sm' variant={props.falsePositiveAction === action ? 'default' : 'outline'} aria-pressed={props.falsePositiveAction === action} onClick={() => props.onFalsePositiveActionChange(action)}>{t(label)}</Button>
+              ))}
+            </div>
+            {props.falsePositiveAction === 'exempt_temp' && (
+              <Field className='max-w-48 gap-1.5'>
+                <FieldLabel htmlFor='distribution-risk-exempt-days'>{t('Exemption duration (days)')}</FieldLabel>
+                <Input id='distribution-risk-exempt-days' type='number' min='1' max='3650' value={props.exemptDays} onChange={(change) => props.onExemptDaysChange(Number(change.target.value))} />
+              </Field>
+            )}
           </div>
         </section>
       )}

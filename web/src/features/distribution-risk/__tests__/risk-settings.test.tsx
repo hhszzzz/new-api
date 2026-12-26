@@ -29,6 +29,9 @@ import type { DistributionRiskConfig } from '../types'
 vi.mock('../api', () => ({
   getDistributionRiskConfig: vi.fn(),
   updateDistributionRiskConfig: vi.fn(),
+  listDistributionRiskExemptions: vi.fn().mockResolvedValue([]),
+  createDistributionRiskExemption: vi.fn(),
+  deleteDistributionRiskExemption: vi.fn(),
 }))
 
 vi.mock('../components/distribution-risk-navigation', () => ({
@@ -38,15 +41,25 @@ vi.mock('../components/distribution-risk-navigation', () => ({
 const config: DistributionRiskConfig = {
   enabled: false,
   mode: 'disabled',
-  started_at: 0,
-  shadow_days: 7,
-  ip_floor: 3,
-  user_agent_floor: 3,
-  session_floor: 5,
-  requests_per_minute_floor: 60,
-  concurrency_floor: 20,
-  min_requests: 100,
-  min_active_days: 3,
+  preset: 'standard',
+  short_window_minutes: 5,
+  ip_prefix_threshold: 4,
+  concurrent_ip_prefix_threshold: 3,
+  client_family_threshold: 3,
+  model_diversity_threshold: 4,
+  rpm_threshold: 60,
+  concurrency_threshold: 15,
+  active_hours_threshold: 20,
+  baseline_min_days: 3,
+  baseline_min_requests: 100,
+  baseline_multiplier: 3,
+  alert_score: 60,
+  rate_limit_score: 75,
+  hold_score: 90,
+  rate_limit_rpm: 10,
+  rate_limit_concurrency: 2,
+  rate_limit_ttl_minutes: 15,
+  cascade_user_tokens: false,
 }
 
 const clients: QueryClient[] = []
@@ -89,13 +102,12 @@ test('shows a retryable error when risk settings fail to load', async () => {
   await user.click(screen.getByRole('button', { name: 'Retry' }))
 
   expect(
-    await screen.findByRole('switch', {
-      name: 'Enable distribution risk detection',
-    })
-  ).not.toBeChecked()
+    await screen.findByRole('combobox', { name: 'Running mode' })
+  ).toHaveTextContent('Disabled')
 })
 
-test('risk thresholds must be whole numbers inside the accepted range before saving', () => {
+test('risk mode and preset thresholds save the v2 config contract', async () => {
+  const user = userEvent.setup()
   const onSave = vi.fn()
   render(
     <DistributionRiskSettings
@@ -105,40 +117,178 @@ test('risk thresholds must be whole numbers inside the accepted range before sav
     />
   )
 
-  const input = screen.getByRole('spinbutton', { name: 'IP diversity floor' })
-  const enabled = screen.getByRole('switch', {
-    name: 'Enable distribution risk detection',
-  })
   const saveButton = screen.getByRole('button', { name: 'Save settings' })
-
-  expect(enabled).not.toBeChecked()
-  fireEvent.change(input, { target: { value: '1' } })
-  expect(input).toHaveAttribute('aria-invalid', 'true')
-  expect(screen.getByRole('alert')).toHaveTextContent(
-    'Enter a whole number between 2 and 1000.'
+  await user.click(
+    screen.getByRole('button', {
+      name: 'Advanced parameters and graduated actions',
+    })
   )
+  const input = screen.getByRole('spinbutton', {
+    name: 'Short window (minutes)',
+  })
+  const expectedRanges = [
+    ['Short window (minutes)', 1, 60],
+    ['Distinct IP prefixes', 2, 1000],
+    ['Concurrent IP prefixes', 2, 1000],
+    ['Client families', 2, 100],
+    ['Model diversity', 2, 100],
+    ['Requests per minute', 10, 100000],
+    ['Concurrency', 2, 10000],
+    ['Active hours', 8, 24],
+    ['Minimum baseline days', 1, 30],
+    ['Minimum baseline requests', 20, 1000000],
+    ['Baseline multiplier', 2, 20],
+    ['Alert score', 1, 98],
+    ['Soft rate-limit score', 2, 99],
+    ['Hold score', 3, 100],
+    ['Soft rate-limit RPM', 1, 1000],
+    ['Soft rate-limit concurrency', 1, 100],
+    ['Soft rate-limit duration (minutes)', 1, 1440],
+  ] as const
+  for (const [label, min, max] of expectedRanges) {
+    const field = screen.getByRole('spinbutton', { name: label })
+    expect(field).toHaveAttribute('min', String(min))
+    expect(field).toHaveAttribute('max', String(max))
+    expect(field).toHaveAttribute('step', '1')
+  }
+  const presetFieldLabels = {
+    short_window_minutes: 'Short window (minutes)',
+    ip_prefix_threshold: 'Distinct IP prefixes',
+    concurrent_ip_prefix_threshold: 'Concurrent IP prefixes',
+    client_family_threshold: 'Client families',
+    model_diversity_threshold: 'Model diversity',
+    rpm_threshold: 'Requests per minute',
+    concurrency_threshold: 'Concurrency',
+    active_hours_threshold: 'Active hours',
+    baseline_min_days: 'Minimum baseline days',
+    baseline_min_requests: 'Minimum baseline requests',
+    baseline_multiplier: 'Baseline multiplier',
+    alert_score: 'Alert score',
+    rate_limit_score: 'Soft rate-limit score',
+    hold_score: 'Hold score',
+    rate_limit_rpm: 'Soft rate-limit RPM',
+    rate_limit_concurrency: 'Soft rate-limit concurrency',
+    rate_limit_ttl_minutes: 'Soft rate-limit duration (minutes)',
+  } as const
+  const expectedPresets = {
+    Relaxed: {
+      short_window_minutes: 5,
+      ip_prefix_threshold: 8,
+      concurrent_ip_prefix_threshold: 5,
+      client_family_threshold: 5,
+      model_diversity_threshold: 6,
+      rpm_threshold: 120,
+      concurrency_threshold: 30,
+      active_hours_threshold: 22,
+      baseline_min_days: 3,
+      baseline_min_requests: 100,
+      baseline_multiplier: 4,
+      alert_score: 60,
+      rate_limit_score: 75,
+      hold_score: 90,
+      rate_limit_rpm: 10,
+      rate_limit_concurrency: 2,
+      rate_limit_ttl_minutes: 15,
+    },
+    Standard: {
+      short_window_minutes: 5,
+      ip_prefix_threshold: 4,
+      concurrent_ip_prefix_threshold: 3,
+      client_family_threshold: 3,
+      model_diversity_threshold: 4,
+      rpm_threshold: 60,
+      concurrency_threshold: 15,
+      active_hours_threshold: 20,
+      baseline_min_days: 3,
+      baseline_min_requests: 100,
+      baseline_multiplier: 3,
+      alert_score: 60,
+      rate_limit_score: 75,
+      hold_score: 90,
+      rate_limit_rpm: 10,
+      rate_limit_concurrency: 2,
+      rate_limit_ttl_minutes: 15,
+    },
+    Strict: {
+      short_window_minutes: 5,
+      ip_prefix_threshold: 3,
+      concurrent_ip_prefix_threshold: 2,
+      client_family_threshold: 2,
+      model_diversity_threshold: 3,
+      rpm_threshold: 30,
+      concurrency_threshold: 8,
+      active_hours_threshold: 18,
+      baseline_min_days: 3,
+      baseline_min_requests: 100,
+      baseline_multiplier: 2,
+      alert_score: 60,
+      rate_limit_score: 75,
+      hold_score: 90,
+      rate_limit_rpm: 10,
+      rate_limit_concurrency: 2,
+      rate_limit_ttl_minutes: 15,
+    },
+  } as const
+  for (const [preset, expectedValues] of Object.entries(expectedPresets)) {
+    await user.click(screen.getByRole('combobox', { name: 'Preset' }))
+    await user.click(screen.getByRole('option', { name: preset }))
+    for (const [key, value] of Object.entries(expectedValues)) {
+      const fieldLabel =
+        presetFieldLabels[key as keyof typeof presetFieldLabels]
+      expect(screen.getByRole('spinbutton', { name: fieldLabel })).toHaveValue(
+        value
+      )
+    }
+  }
+  await user.click(screen.getByRole('combobox', { name: 'Preset' }))
+  await user.click(screen.getByRole('option', { name: 'Relaxed' }))
+  expect(input).toHaveValue(5)
   expect(
-    screen.getByText('Enter a whole number between 2 and 1000.')
-  ).toBeVisible()
+    screen.getByRole('spinbutton', { name: 'Distinct IP prefixes' })
+  ).toHaveValue(8)
+  expect(
+    screen.getByRole('spinbutton', { name: 'Soft rate-limit RPM' })
+  ).toHaveValue(10)
+
+  fireEvent.change(input, { target: { value: '0' } })
+  expect(input).toHaveAttribute('aria-invalid', 'true')
   expect(saveButton).toBeDisabled()
   expect(onSave).not.toHaveBeenCalled()
 
-  fireEvent.change(input, { target: { value: '2.5' } })
+  fireEvent.change(input, { target: { value: '5.5' } })
   expect(input).toHaveAttribute('aria-invalid', 'true')
   expect(saveButton).toBeDisabled()
 
-  fireEvent.change(input, { target: { value: '2' } })
+  fireEvent.change(input, { target: { value: '5' } })
   expect(input).toHaveAttribute('aria-invalid', 'false')
   expect(saveButton).toBeEnabled()
-  fireEvent.click(saveButton)
-  expect(onSave).toHaveBeenCalledWith({
-    enabled: false,
-    ip_floor: 2,
-    user_agent_floor: 3,
-    session_floor: 5,
-    requests_per_minute_floor: 60,
-    concurrency_floor: 20,
-    min_requests: 100,
-    min_active_days: 3,
+  const baselineMultiplier = screen.getByRole('spinbutton', {
+    name: 'Baseline multiplier',
   })
+  fireEvent.change(baselineMultiplier, { target: { value: '4.5' } })
+  expect(baselineMultiplier).toHaveAttribute('aria-invalid', 'true')
+  fireEvent.change(baselineMultiplier, { target: { value: '4' } })
+  const holdScore = screen.getByRole('spinbutton', { name: 'Hold score' })
+  fireEvent.change(holdScore, { target: { value: '70' } })
+  expect(
+    screen.getByText(
+      'Score thresholds must satisfy alert < rate limit < hold, with values from 1 to 100.'
+    )
+  ).toBeVisible()
+  expect(saveButton).toBeDisabled()
+  fireEvent.change(holdScore, { target: { value: '90' } })
+  expect(saveButton).toBeEnabled()
+  await user.click(screen.getByRole('combobox', { name: 'Running mode' }))
+  await user.click(screen.getByRole('option', { name: 'Enforce' }))
+  await user.click(screen.getByRole('button', { name: 'Save settings' }))
+  expect(onSave).toHaveBeenCalledWith(
+    expect.objectContaining({
+      enabled: true,
+      mode: 'enforce',
+      preset: 'custom',
+      short_window_minutes: 5,
+      ip_prefix_threshold: 8,
+      cascade_user_tokens: false,
+    })
+  )
 })
