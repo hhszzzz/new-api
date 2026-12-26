@@ -151,6 +151,12 @@ func GetPromptAudit(c *gin.Context) {
 		return
 	}
 	if canViewFull && stage != model.PromptAuditContentStageMetadata {
+		if err := service.ResolvePromptAuditCorpusContent(audit, stage); err != nil {
+			respondPromptAuditInternalError(c, "prompt audit corpus read failed", err, http.StatusOK)
+			return
+		}
+	}
+	if canViewFull && stage != model.PromptAuditContentStageMetadata {
 		model.RecordOperationAuditLog(
 			c.GetInt("id"),
 			c.GetInt("role"),
@@ -225,7 +231,11 @@ func promptAuditConfigResponse(setting prompt_audit_setting.PromptAuditSetting) 
 		"worker_count":      setting.WorkerCount, "max_attempts": setting.MaxAttempts,
 		"retention_days": setting.RetentionDays, "global_concurrency": setting.GlobalConcurrency,
 		"shared_content_enabled": setting.SharedContentEnabled,
-		"endpoint_concurrency":   setting.EndpointConcurrency, "output_max_bytes": setting.OutputMaxBytes,
+		"corpus_enabled":         setting.CorpusEnabled, "corpus_dir": setting.CorpusDir,
+		"corpus_store_media": setting.CorpusStoreMedia, "corpus_media_max_mb": setting.CorpusMediaMaxMB,
+		"corpus_pack_max_mb": setting.CorpusPackMaxMB, "corpus_pack_max_hours": setting.CorpusPackMaxHours,
+		"corpus_max_local_gb": setting.CorpusMaxLocalGB, "corpus_hot_retention_hours": setting.CorpusHotRetentionHours,
+		"endpoint_concurrency": setting.EndpointConcurrency, "output_max_bytes": setting.OutputMaxBytes,
 		"output_memory_bytes": setting.OutputMemoryBytes, "full_prompt_max_runes": setting.FullPromptRetentionLimit(),
 		"config_version": setting.ConfigVersion,
 	}

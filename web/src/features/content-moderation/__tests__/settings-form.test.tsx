@@ -504,13 +504,12 @@ describe('prompt audit settings page', () => {
     })
   })
 
-  test('saves a shorter local retention period for shared bodies', async () => {
+  test('saves the PostgreSQL metadata retention period', async () => {
     const user = userEvent.setup()
     apiMock.get.mockImplementation(async (url: string) => {
       const data: Record<string, unknown> = {
         '/api/prompt-audit/config': {
           ...config,
-          shared_content_enabled: true,
           retention_days: 7,
         },
         '/api/prompt-audit/categories': categories,
@@ -526,9 +525,9 @@ describe('prompt audit settings page', () => {
     await user.click(
       screen.getByRole('button', { name: 'Advanced parameters' })
     )
-    const retention = screen.getByLabelText('Retention (days)')
-    expect(retention).toHaveAttribute('min', '1')
-    expect(retention).toHaveAttribute('max', '7')
+    const retention = screen.getByLabelText('Audit metadata retention (days)')
+    expect(retention).toHaveAttribute('min', '0')
+    expect(retention).toHaveAttribute('max', '3650')
     await user.clear(retention)
     await user.type(retention, '1')
     await user.click(await screen.findByRole('button', { name: /^Save/ }))
@@ -536,6 +535,57 @@ describe('prompt audit settings page', () => {
     await waitFor(() => {
       const put = apiMock.put.mock.calls.at(-1)
       expect(put?.[1]).toMatchObject({ retention_days: 1 })
+    })
+  })
+
+  test('saves every corpus collection setting together', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+    await screen.findByText('Enforcement policy')
+    await user.click(
+      screen.getByRole('button', { name: 'Advanced parameters' })
+    )
+    await screen.findByText('Training corpus collection')
+
+    await user.clear(screen.getByLabelText('Corpus directory'))
+    await user.type(
+      screen.getByLabelText('Corpus directory'),
+      '/data/test-corpus'
+    )
+    await user.click(
+      screen.getByLabelText('Enable training corpus collection', {
+        selector: 'span',
+      })
+    )
+    await user.click(
+      screen.getByLabelText('Keep multimodal media', { selector: 'span' })
+    )
+    for (const [label, value] of [
+      ['Media limit per item (MB)', '13'],
+      ['Pack size limit (MB)', '700'],
+      ['Pack age limit (hours)', '8'],
+      ['Local storage hard limit (GB)', '5'],
+      ['Hot pack retention (hours)', '72'],
+    ]) {
+      const input = screen.getByLabelText(label)
+      await user.clear(input)
+      await user.type(input, value)
+    }
+
+    await user.click(await screen.findByRole('button', { name: /^Save/ }))
+
+    await waitFor(() => {
+      const put = apiMock.put.mock.calls.at(-1)
+      expect(put?.[1]).toMatchObject({
+        corpus_enabled: true,
+        corpus_dir: '/data/test-corpus',
+        corpus_store_media: true,
+        corpus_media_max_mb: 13,
+        corpus_pack_max_mb: 700,
+        corpus_pack_max_hours: 8,
+        corpus_max_local_gb: 5,
+        corpus_hot_retention_hours: 72,
+      })
     })
   })
 

@@ -1,7 +1,6 @@
 package model
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"reflect"
@@ -52,14 +51,13 @@ func withPromptAuditTestDB(t *testing.T) *gorm.DB {
 
 func TestPromptAuditQueueLeaseRetryAndTerminalCleanup(t *testing.T) {
 	db := withPromptAuditTestDB(t)
+	expectedPayload := []byte(`{"version":1,"direction":"input","segments":[{"role":"user","scope":"user","text":"prompt text"}]}`)
+	workPayload, err := CompressPromptAuditWorkBody(expectedPayload)
+	require.NoError(t, err)
 	audit := &PromptAudit{
 		Status: PromptAuditStatusQueued, PromptHash: strings.Repeat("a", 64),
-		FullPrompt: []byte("prompt text"), ScanPayload: []byte("prompt text"),
-		ContentSnapshot:  []byte(`{"version":1,"direction":"input","segments":[{"role":"user","scope":"user","text":"prompt text"}]}`),
-		PolicyCategories: `["jailbreak"]`, MaxAttempts: 3,
+		WorkPayload: workPayload, PolicyCategories: `["jailbreak"]`, MaxAttempts: 3,
 	}
-	audit.ScanPayload = append([]byte(nil), audit.ContentSnapshot...)
-	expectedPayload := bytes.Clone(audit.ScanPayload)
 	require.NoError(t, CreatePromptAudit(audit))
 
 	claimed, ok, err := ClaimPromptAudit("node-a", 100, 200)
@@ -78,13 +76,15 @@ func TestPromptAuditQueueLeaseRetryAndTerminalCleanup(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, PromptAuditStatusRetry, retry.Status)
 	assert.Equal(t, int64(110), retry.NextAttemptAt)
-	assert.NotEmpty(t, retry.ScanPayload)
+	assert.Empty(t, retry.ScanPayload)
 
 	reclaimed, ok, err := ClaimPromptAudit("node-b", 110, 220)
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, 2, reclaimed.Attempts)
-	require.NoError(t, FailPromptAudit(audit.ID, "node-b", "invalid_response", 0, true))
+	flaggedBody, truncated, err := CompressPromptAuditFlaggedBody(string(expectedPayload))
+	require.NoError(t, err)
+	require.NoError(t, FailPromptAuditWithBody(audit.ID, "node-b", "invalid_response", 0, true, flaggedBody, truncated))
 
 	failed, err := GetPromptAudit(audit.ID)
 	require.NoError(t, err)
@@ -98,10 +98,10 @@ func TestPromptAuditQueueLeaseRetryAndTerminalCleanup(t *testing.T) {
 		"endpoint_id": "old-node", "latency_ms": int64(99), "chunk_count": 2,
 	}).Error)
 	require.NoError(t, RetryPromptAudit(audit.ID, 4))
-	retried, err := GetPromptAudit(audit.ID)
-	require.NoError(t, err)
+	var retried PromptAudit
+	require.NoError(t, db.First(&retried, audit.ID).Error)
 	assert.Equal(t, PromptAuditStatusQueued, retried.Status)
-	assert.JSONEq(t, string(expectedPayload), string(retried.ScanPayload))
+	assert.NotEmpty(t, retried.WorkPayload)
 	assert.Zero(t, retried.Attempts)
 	assert.Equal(t, 4, retried.MaxAttempts)
 	assert.Empty(t, retried.Safety)
@@ -112,6 +112,10 @@ func TestPromptAuditQueueLeaseRetryAndTerminalCleanup(t *testing.T) {
 	assert.Empty(t, retried.EndpointID)
 	assert.Zero(t, retried.LatencyMS)
 	assert.Zero(t, retried.ChunkCount)
+	claimed, ok, err = ClaimPromptAudit("manual-retry", common.GetTimestamp(), common.GetTimestamp()+60)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.JSONEq(t, string(expectedPayload), string(claimed.ScanPayload))
 }
 
 func TestPromptAuditCategoryArraysNeverSerializeAsNull(t *testing.T) {
@@ -126,359 +130,6 @@ func TestPromptAuditCategoryArraysNeverSerializeAsNull(t *testing.T) {
 	encoded, err := encodePromptAuditStrings(nil)
 	require.NoError(t, err)
 	assert.Equal(t, "[]", encoded)
-}
-
-func TestPromptAuditTerminalPayloadRetention(t *testing.T) {
-	db := withPromptAuditTestDB(t)
-	runPromptAuditTerminalPayloadRetention(t, db)
-}
-
-func TestPromptAuditStoredRecordsSQLite(t *testing.T) {
-	db := withPromptAuditTestDB(t)
-	var version string
-	require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
-	t.Logf("sqlite version: %s", version)
-	runPromptAuditStoredRecords(t, db)
-	runPromptAuditFullRetentionRecords(t, db)
-}
-
-func runPromptAuditStoredRecords(t *testing.T, db *gorm.DB) {
-	t.Helper()
-	require.NoError(t, db.Where("1=1").Delete(&PromptAudit{}).Error)
-	for range 2 {
-		row := &PromptAudit{
-			UserID: 7, GroupKey: "stored-question", RequestKind: "prompt", Direction: "input",
-			Status: PromptAuditStatusStored, PromptHash: strings.Repeat("e", 64),
-			FullPrompt: []byte("stored question"), ScanPayload: []byte(`{"version":1,"direction":"input","segments":[{"role":"user","text":"stored question"}]}`), CompletedAt: 10,
-		}
-		require.NoError(t, CreatePromptAudit(row))
-		response := row.ToResponse(false)
-		assert.Equal(t, "stored", response.InspectionType)
-		assert.Empty(t, response.Decision)
-		assert.Nil(t, response.FullPrompt)
-	}
-	withDecision := &PromptAudit{
-		UserID: 7, GroupKey: "stored-question", RequestKind: "prompt", Direction: "input",
-		Status: PromptAuditStatusStored, Decision: "block", Action: "block", WouldAction: "block",
-		Safety: "Unsafe", Categories: `["pii"]`, Scores: `{"pii":0.9}`, EndpointModel: "stale-guard",
-		PromptHash: strings.Repeat("e", 64), FullPrompt: []byte("stored with stale decision"), CompletedAt: 10,
-	}
-	require.NoError(t, CreatePromptAudit(withDecision))
-	response := withDecision.ToResponse(false)
-	assert.Empty(t, response.Decision)
-	assert.Empty(t, response.Action)
-	assert.Empty(t, response.WouldAction)
-	assert.Empty(t, response.Safety)
-	assert.Empty(t, response.Categories)
-	assert.Empty(t, response.Scores)
-	assert.Empty(t, response.EndpointModel)
-	_, claimed, err := ClaimPromptAudit("stored-worker", 100, 200)
-	require.NoError(t, err)
-	assert.False(t, claimed)
-	// Historical model decisions have no detector value. Preserve that fallback
-	// while excluding requests that have never been inspected.
-	legacy := &PromptAudit{Status: PromptAuditStatusDone, Decision: "pass", CompletedAt: 100}
-	require.NoError(t, CreatePromptAudit(legacy))
-	modelRows, total, err := ListPromptAudits(PromptAuditFilter{Detector: "model"}, 1, 20)
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, total)
-	require.Len(t, modelRows, 1)
-	assert.Equal(t, legacy.ID, modelRows[0].ID)
-	rows, total, err := ListPromptAudits(PromptAuditFilter{Status: "stored"}, 1, 20)
-	require.NoError(t, err)
-	assert.EqualValues(t, 3, total)
-	require.Len(t, rows, 3, "repeated requests stay visible independently")
-	stats, err := GetPromptAuditStats(PromptAuditFilter{Status: "stored"}, nil)
-	require.NoError(t, err)
-	assert.EqualValues(t, 3, stats.Total)
-	assert.EqualValues(t, 3, stats.Statuses["stored"])
-	purged, err := CleanupPromptAuditPromptsBefore(20, 20)
-	require.NoError(t, err)
-	assert.EqualValues(t, 3, purged)
-	stored, _, err := ListPromptAudits(PromptAuditFilter{Status: "stored"}, 1, 20)
-	require.NoError(t, err)
-	for _, row := range stored {
-		assert.Empty(t, row.FullPrompt)
-		assert.Empty(t, row.ScanPayload)
-	}
-}
-
-func runPromptAuditFullRetentionRecords(t *testing.T, db *gorm.DB) {
-	t.Helper()
-	require.NoError(t, db.Where("1=1").Delete(&PromptAudit{}).Error)
-	text := strings.Repeat("完整请求🙂\n", 18000)
-	payload, err := common.Marshal(map[string]any{
-		"version": 1, "direction": "output", "coverage_complete": true,
-		"segments": []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: text}},
-		"output":   "完整模型回复",
-	})
-	require.NoError(t, err)
-	require.Greater(t, len(payload), 64*1024)
-	row := &PromptAudit{
-		Status: PromptAuditStatusStored, Direction: "output", FullPrompt: []byte(text + "\n\n完整模型回复"),
-		ScanPayload: payload, ContentSnapshot: payload, CompletedAt: 10,
-	}
-	require.NoError(t, CreatePromptAudit(row))
-
-	stored, err := GetPromptAudit(row.ID)
-	require.NoError(t, err)
-	assert.Equal(t, "完整模型回复", string(stored.FullPrompt), "an output event exposes only its complete model reply")
-	response := stored.ToResponse(true)
-	require.NotNil(t, response.ScanPayload)
-	var visible struct {
-		Output   string                   `json:"output"`
-		Segments []dto.PromptAuditSegment `json:"segments"`
-	}
-	require.NoError(t, common.UnmarshalJsonStr(*response.ScanPayload, &visible))
-	assert.Equal(t, "完整模型回复", visible.Output)
-	assert.Empty(t, visible.Segments)
-	require.NotNil(t, response.FullPrompt)
-	assert.Equal(t, "完整模型回复", *response.FullPrompt)
-	assert.False(t, response.ScanPayloadTruncated)
-}
-
-func runPromptAuditTerminalPayloadRetention(t *testing.T, db *gorm.DB) {
-	t.Helper()
-	require.NoError(t, db.Where("1=1").Delete(&PromptAudit{}).Error)
-	text := strings.Repeat("中\"\n🙂", 20000)
-	output := "the generated reply must also survive"
-	payload, err := common.Marshal(map[string]any{"version": 1, "direction": "output", "coverage_complete": true, "segments": []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: text}}, "output": output})
-	require.NoError(t, err)
-	for _, retention := range []struct {
-		name   string
-		policy string
-		limit  int
-	}{
-		{name: "legacy_default", limit: prompt_audit_setting.DefaultFullPromptMaxRunes},
-		{name: "configured_cap", policy: `{"version":2,"full_prompt_max_runes":2048}`, limit: 2048},
-		{name: "complete", policy: `{"version":2,"full_prompt_max_runes":0}`},
-	} {
-		for _, terminal := range []string{"finish", "fail", "exhausted"} {
-			t.Run(retention.name+"/"+terminal, func(t *testing.T) {
-				snapshot, truncated := RetainPromptAuditPayload(payload, retention.limit)
-				row := &PromptAudit{
-					Status: PromptAuditStatusProcessing, LeaseOwner: terminal, LeaseUntil: 10, Attempts: 1, MaxAttempts: 1,
-					ScanPayload: payload, ContentSnapshot: snapshot, ScanPayloadTruncated: truncated, PolicySnapshot: retention.policy,
-				}
-				require.NoError(t, CreatePromptAudit(row))
-				queued, err := GetPromptAudit(row.ID)
-				require.NoError(t, err)
-				assert.JSONEq(t, string(payload), string(queued.ScanPayload), "queued work must remain complete in compact storage")
-				response := queued.ToResponse(true)
-				require.NotNil(t, response.ScanPayload)
-				assert.JSONEq(t, string(queued.ScanPayload), *response.ScanPayload, "details expose the stored structured content")
-				switch terminal {
-				case "finish":
-					require.NoError(t, FinishPromptAudit(row.ID, terminal, PromptAuditCompletion{Decision: "pass"}))
-				case "fail":
-					require.NoError(t, FailPromptAudit(row.ID, terminal, "timeout", 0, true))
-				default:
-					_, _, err = ClaimPromptAudit("replacement", 11, 100)
-					require.NoError(t, err)
-				}
-				stored, err := GetPromptAudit(row.ID)
-				require.NoError(t, err)
-				assert.Equal(t, retention.limit != 0, stored.ScanPayloadTruncated)
-				assert.Equal(t, stored.ScanPayload, stored.ContentSnapshot)
-				var decoded struct {
-					Segments []dto.PromptAuditSegment
-					Output   string
-				}
-				require.NoError(t, common.Unmarshal(stored.ScanPayload, &decoded))
-				require.Len(t, decoded.Segments, 1)
-				assert.NotEmpty(t, decoded.Segments[0].Text)
-				assert.True(t, strings.HasPrefix(text, decoded.Segments[0].Text))
-				assert.Equal(t, output, decoded.Output)
-				assert.True(t, utf8.Valid(stored.ScanPayload))
-				if retention.limit == 0 {
-					assert.JSONEq(t, string(payload), string(stored.ScanPayload))
-				} else {
-					assert.LessOrEqual(t, utf8.RuneCountInString(decoded.Segments[0].Text), retention.limit)
-					assert.LessOrEqual(t, utf8.RuneCountInString(decoded.Output), retention.limit)
-				}
-				response = stored.ToResponse(true)
-				require.NotNil(t, response.ScanPayload)
-				assert.Equal(t, string(stored.ScanPayload), *response.ScanPayload, "reading retained content must not impose another cap")
-				if terminal != "finish" {
-					if retention.limit != 0 {
-						assert.ErrorIs(t, RetryPromptAudit(row.ID, 3), ErrPromptAuditPayloadMissing)
-					} else {
-						require.NoError(t, RetryPromptAudit(row.ID, 3))
-						claimed, ok, err := ClaimPromptAudit("manual-retry", common.GetTimestamp(), common.GetTimestamp()+60)
-						require.NoError(t, err)
-						require.True(t, ok)
-						require.Equal(t, row.ID, claimed.ID)
-						assert.JSONEq(t, string(payload), string(claimed.ScanPayload))
-						require.NoError(t, FinishPromptAudit(row.ID, "manual-retry", PromptAuditCompletion{Decision: "pass"}))
-					}
-				}
-				require.NoError(t, db.Model(row).Update("completed_at", 10).Error)
-			})
-		}
-	}
-	purged, err := CleanupPromptAuditPromptsBefore(20, 10)
-	require.NoError(t, err)
-	assert.EqualValues(t, 9, purged)
-	var rows []PromptAudit
-	require.NoError(t, db.Find(&rows).Error)
-	for _, row := range rows {
-		assert.True(t, row.ContentEvicted)
-		assert.Empty(t, row.ScanPayload)
-		assert.Empty(t, row.ContentSnapshot)
-	}
-}
-
-func TestRetainPromptAuditPayloadReservesTheGeneratedReply(t *testing.T) {
-	type payloadShape struct {
-		Segments []dto.PromptAuditSegment `json:"segments"`
-		Output   string                   `json:"output"`
-	}
-	input := strings.Repeat("input ", 12000)
-	segment := []dto.PromptAuditSegment{{Scope: dto.PromptScopeUser, Role: "user", User: true, Text: input}}
-
-	// A request larger than the whole budget must not squeeze out a reply that
-	// fits comfortably on its own.
-	reply := strings.Repeat("reply ", 200)
-	payload, err := common.Marshal(map[string]any{
-		"version": 1, "direction": "output", "coverage_complete": true,
-		"segments": segment, "output": reply,
-	})
-	require.NoError(t, err)
-	require.Greater(t, len(payload), 64*1024)
-	retained, truncated := RetainPromptAuditPayload(payload, prompt_audit_setting.DefaultFullPromptMaxRunes)
-	require.True(t, truncated)
-	var decoded payloadShape
-	require.NoError(t, common.Unmarshal(retained, &decoded))
-	require.Len(t, decoded.Segments, 1)
-	assert.Equal(t, prompt_audit_setting.DefaultFullPromptMaxRunes, utf8.RuneCountInString(decoded.Segments[0].Text))
-	assert.Equal(t, len([]rune(reply)), utf8.RuneCountInString(decoded.Output))
-	assert.Equal(t, reply, decoded.Output)
-	assert.NotEmpty(t, decoded.Segments[0].Text)
-	assert.True(t, strings.HasPrefix(input, decoded.Segments[0].Text))
-
-	// A reply larger than its share stays present as a prefix beside the
-	// segments, so neither side of an output record vanishes.
-	hugeReply := strings.Repeat("answer ", 20000)
-	payload, err = common.Marshal(map[string]any{
-		"version": 1, "direction": "output", "coverage_complete": true,
-		"segments": segment, "output": hugeReply,
-	})
-	require.NoError(t, err)
-	retained, truncated = RetainPromptAuditPayload(payload, prompt_audit_setting.DefaultFullPromptMaxRunes)
-	require.True(t, truncated)
-	decoded = payloadShape{}
-	require.NoError(t, common.Unmarshal(retained, &decoded))
-	assert.NotEmpty(t, decoded.Output)
-	assert.True(t, strings.HasPrefix(hugeReply, decoded.Output))
-	require.NotEmpty(t, decoded.Segments)
-	assert.NotEmpty(t, decoded.Segments[0].Text)
-	for _, escapedReply := range []string{
-		strings.Repeat("中文🙂\n\"\\", 10000),
-		strings.Repeat("\x00<>&", 10000),
-	} {
-		payload, err = common.Marshal(map[string]any{
-			"version": 1, "direction": "output", "coverage_complete": true,
-			"segments": segment, "output": escapedReply,
-		})
-		require.NoError(t, err)
-		retained, truncated = RetainPromptAuditPayload(payload, prompt_audit_setting.DefaultFullPromptMaxRunes)
-		require.True(t, truncated)
-		decoded = payloadShape{}
-		require.NoError(t, common.Unmarshal(retained, &decoded))
-		require.NotEmpty(t, decoded.Segments)
-		assert.Equal(t, prompt_audit_setting.DefaultFullPromptMaxRunes, utf8.RuneCountInString(decoded.Segments[0].Text))
-		assert.Equal(t, len([]rune(escapedReply)), utf8.RuneCountInString(decoded.Output))
-		assert.NotEmpty(t, decoded.Output)
-		assert.True(t, utf8.ValidString(decoded.Output))
-		assert.True(t, strings.HasPrefix(escapedReply, decoded.Output))
-		assert.NotEmpty(t, decoded.Segments[0].Text)
-	}
-
-	// An input request carries no reply and keeps the previous shape.
-	payload, err = common.Marshal(map[string]any{
-		"version": 1, "direction": "input", "coverage_complete": true,
-		"segments": segment,
-	})
-	require.NoError(t, err)
-	retained, truncated = RetainPromptAuditPayload(payload, prompt_audit_setting.DefaultFullPromptMaxRunes)
-	require.True(t, truncated)
-	decoded = payloadShape{}
-	require.NoError(t, common.Unmarshal(retained, &decoded))
-	assert.Empty(t, decoded.Output)
-	require.NotEmpty(t, decoded.Segments)
-	assert.True(t, strings.HasPrefix(input, decoded.Segments[0].Text))
-}
-
-func TestRetainPromptAuditPayloadUsesConfiguredCharacterLimit(t *testing.T) {
-	for _, test := range []struct {
-		name      string
-		limit     int
-		input     string
-		truncated bool
-	}{
-		{name: "complete", input: strings.Repeat("中文🙂\n\"", 20000)},
-		{name: "large_configured_cap", limit: 150000, input: strings.Repeat("中文🙂\n\"", 20000)},
-		{name: "configured_cap", limit: 2048, input: strings.Repeat("中文🙂\n\"", 20000), truncated: true},
-		{name: "unicode_within_cap", limit: 2048, input: strings.Repeat("中文🙂\n\"", 300)},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			output := "  reply\x00\n🙂  "
-			payload, err := common.Marshal(map[string]any{
-				"version": 1, "direction": "output", "coverage_complete": true,
-				"segments": []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: test.input}},
-				"output":   output,
-			})
-			require.NoError(t, err)
-			retained, truncated := RetainPromptAuditPayload(payload, test.limit)
-			assert.Equal(t, test.truncated, truncated)
-			if !test.truncated {
-				assert.Equal(t, payload, retained)
-			} else {
-				var decoded struct {
-					Segments []dto.PromptAuditSegment
-					Output   string
-				}
-				require.NoError(t, common.Unmarshal(retained, &decoded))
-				require.Len(t, decoded.Segments, 1)
-				assert.Equal(t, output, decoded.Output)
-				assert.True(t, strings.HasPrefix(test.input, decoded.Segments[0].Text))
-				assert.LessOrEqual(t, utf8.RuneCountInString(decoded.Segments[0].Text), test.limit)
-				assert.LessOrEqual(t, utf8.RuneCountInString(decoded.Output), test.limit)
-			}
-			// Historical full snapshots must also remain readable; the detail
-			// response has no independent byte limit.
-			audit := &PromptAudit{ScanPayload: retained, ScanPayloadTruncated: truncated}
-			response := audit.ToResponse(true)
-			require.NotNil(t, response.ScanPayload)
-			assert.Equal(t, string(retained), *response.ScanPayload)
-			assert.Equal(t, truncated, response.ScanPayloadTruncated)
-			assert.Nil(t, audit.ToResponse(false).ScanPayload)
-		})
-	}
-}
-
-func TestRetainPromptAuditPayloadCapsEachSourceAndReplyIndependently(t *testing.T) {
-	payload, err := common.Marshal(map[string]any{
-		"version": 1, "direction": "output", "coverage_complete": true,
-		"segments": []dto.PromptAuditSegment{
-			{Role: "system", Scope: dto.PromptScopeSystem, Text: strings.Repeat("系", 96)},
-			{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: strings.Repeat("用", 96)},
-		},
-		"output": strings.Repeat("回", 96),
-	})
-	require.NoError(t, err)
-
-	retained, truncated := RetainPromptAuditPayload(payload, 64)
-	require.True(t, truncated)
-	var decoded struct {
-		Segments []dto.PromptAuditSegment
-		Output   string
-	}
-	require.NoError(t, common.Unmarshal(retained, &decoded))
-	require.Len(t, decoded.Segments, 2)
-	assert.Equal(t, strings.Repeat("系", 64), decoded.Segments[0].Text)
-	assert.Equal(t, strings.Repeat("用", 64), decoded.Segments[1].Text)
-	assert.Equal(t, strings.Repeat("回", 64), decoded.Output)
 }
 
 func TestPromptAuditListsRequestsIndependentlyWithTraceMetadata(t *testing.T) {
@@ -507,14 +158,17 @@ func TestPromptAuditListsRequestsIndependentlyWithTraceMetadata(t *testing.T) {
 
 func TestPromptAuditExpiredLeaseNeverExceedsAttemptCap(t *testing.T) {
 	withPromptAuditTestDB(t)
+	exhaustedWork, err := CompressPromptAuditWorkBody([]byte("secret"))
+	require.NoError(t, err)
+	recoverableWork, err := CompressPromptAuditWorkBody([]byte("prompt"))
+	require.NoError(t, err)
 	exhausted := &PromptAudit{
 		Status: PromptAuditStatusProcessing, Attempts: 4, MaxAttempts: 4,
-		LeaseOwner: "dead-worker", LeaseUntil: 10, ScanPayload: []byte("secret"),
+		LeaseOwner: "dead-worker", LeaseUntil: 10, WorkPayload: exhaustedWork,
 	}
-	exhaustedPayload := bytes.Clone(exhausted.ScanPayload)
 	recoverable := &PromptAudit{
 		Status: PromptAuditStatusProcessing, Attempts: 3, MaxAttempts: 4,
-		LeaseOwner: "dead-worker", LeaseUntil: 10, ScanPayload: []byte("prompt"),
+		LeaseOwner: "dead-worker", LeaseUntil: 10, WorkPayload: recoverableWork,
 	}
 	require.NoError(t, CreatePromptAudit(exhausted))
 	require.NoError(t, CreatePromptAudit(recoverable))
@@ -522,21 +176,26 @@ func TestPromptAuditExpiredLeaseNeverExceedsAttemptCap(t *testing.T) {
 	claimed, ok, err := ClaimPromptAudit("replacement", 11, 100)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, recoverable.ID, claimed.ID)
+	require.Equal(t, exhausted.ID, claimed.ID)
 	assert.Equal(t, 4, claimed.Attempts)
+	flaggedBody, truncated, err := CompressPromptAuditFlaggedBody("secret")
+	require.NoError(t, err)
+	require.NoError(t, FailPromptAuditWithBody(exhausted.ID, "replacement", "max_attempts_exhausted", 0, true, flaggedBody, truncated))
 
 	terminal, err := GetPromptAudit(exhausted.ID)
 	require.NoError(t, err)
 	assert.Equal(t, PromptAuditStatusFailed, terminal.Status)
 	assert.Equal(t, "max_attempts_exhausted", terminal.ErrorCode)
-	assert.Equal(t, exhaustedPayload, terminal.ScanPayload)
+	assert.Equal(t, []byte("secret"), terminal.ScanPayload)
 	assert.NotZero(t, terminal.CompletedAt)
 }
 
 func TestPromptAuditConcurrentClaimsHaveSingleWinner(t *testing.T) {
 	withPromptAuditTestDB(t)
+	workPayload, err := CompressPromptAuditWorkBody([]byte("prompt"))
+	require.NoError(t, err)
 	audit := &PromptAudit{
-		Status: PromptAuditStatusQueued, MaxAttempts: 4, ScanPayload: []byte("prompt"),
+		Status: PromptAuditStatusQueued, MaxAttempts: 4, WorkPayload: workPayload,
 	}
 	require.NoError(t, CreatePromptAudit(audit))
 
@@ -574,11 +233,14 @@ func TestPromptAuditConcurrentClaimsHaveSingleWinner(t *testing.T) {
 
 func TestPromptAuditFinishAndResponsesNeverLeakFullPromptByDefault(t *testing.T) {
 	withPromptAuditTestDB(t)
-	expectedFullPrompt := []byte("top secret prompt")
 	expectedScanPayload := []byte("top secret prompt")
+	workPayload, err := CompressPromptAuditWorkBody(expectedScanPayload)
+	require.NoError(t, err)
+	flaggedBody, truncated, err := CompressPromptAuditFlaggedBody(string(expectedScanPayload))
+	require.NoError(t, err)
 	audit := &PromptAudit{
 		Status: PromptAuditStatusQueued, PromptHash: strings.Repeat("b", 64),
-		FullPrompt: expectedFullPrompt, ScanPayload: expectedScanPayload,
+		WorkPayload:      workPayload,
 		PolicyCategories: `["pii"]`, MaxAttempts: 3,
 	}
 	require.NoError(t, CreatePromptAudit(audit))
@@ -589,6 +251,7 @@ func TestPromptAuditFinishAndResponsesNeverLeakFullPromptByDefault(t *testing.T)
 		Safety: "Controversial", Decision: "block", WouldAction: "block",
 		Categories: []string{"pii"}, UnknownCategories: []string{"unknown:1234"},
 		EndpointID: "guard-a", ChunkCount: 2, LatencyMS: 25,
+		FlaggedBody: flaggedBody, FlaggedBodyTruncated: truncated,
 	}))
 
 	finished, err := GetPromptAudit(audit.ID)
@@ -600,8 +263,7 @@ func TestPromptAuditFinishAndResponsesNeverLeakFullPromptByDefault(t *testing.T)
 	assert.Equal(t, string(expectedScanPayload), *finished.ToResponse(true).ScanPayload)
 	assert.Equal(t, []string{"pii"}, finished.ToResponse(false).Categories)
 	assert.Nil(t, finished.ToResponse(false).FullPrompt)
-	require.NotNil(t, finished.ToResponse(true).FullPrompt)
-	assert.Equal(t, string(expectedFullPrompt), *finished.ToResponse(true).FullPrompt)
+	assert.Nil(t, finished.ToResponse(true).FullPrompt)
 }
 
 func TestPromptAuditDeleteUsesPreviewHighWaterAndKeepsActiveRows(t *testing.T) {
@@ -630,8 +292,10 @@ func TestPromptAuditDeleteUsesPreviewHighWaterAndKeepsActiveRows(t *testing.T) {
 }
 
 func TestRetryPromptAuditRejectsTruncatedFullPrompt(t *testing.T) {
-	withPromptAuditTestDB(t)
-	audit := &PromptAudit{Status: PromptAuditStatusFailed, FullPrompt: []byte("partial"), FullPromptTruncated: true}
+	db := withPromptAuditTestDB(t)
+	partialBody, _, err := CompressPromptAuditFlaggedBody("partial")
+	require.NoError(t, err)
+	audit := &PromptAudit{Status: PromptAuditStatusFailed, FlaggedBody: partialBody, FlaggedBodyTruncated: true}
 	require.NoError(t, CreatePromptAudit(audit))
 	assert.ErrorIs(t, RetryPromptAudit(audit.ID, 3), ErrPromptAuditPayloadMissing)
 
@@ -639,12 +303,21 @@ func TestRetryPromptAuditRejectsTruncatedFullPrompt(t *testing.T) {
 	require.NoError(t, CreatePromptAudit(purged))
 	assert.ErrorIs(t, RetryPromptAudit(purged.ID, 3), ErrPromptAuditPayloadMissing)
 
-	exact := &PromptAudit{Status: PromptAuditStatusFailed, FullPrompt: []byte("partial"), FullPromptTruncated: true, ContentSnapshot: []byte(`{"version":1}`)}
+	exactBody, truncated, err := CompressPromptAuditFlaggedBody(`{"version":1}`)
+	require.NoError(t, err)
+	require.False(t, truncated)
+	exact := &PromptAudit{Status: PromptAuditStatusFailed, FlaggedBody: exactBody}
 	require.NoError(t, CreatePromptAudit(exact))
 	require.NoError(t, RetryPromptAudit(exact.ID, 3))
-	stored, err := GetPromptAudit(exact.ID)
+	var stored PromptAudit
+	require.NoError(t, db.First(&stored, exact.ID).Error)
+	assert.NotEmpty(t, stored.WorkPayload)
+	assert.Empty(t, stored.FlaggedBody)
+	claimed, ok, err := ClaimPromptAudit("retry-worker", common.GetTimestamp(), common.GetTimestamp()+60)
 	require.NoError(t, err)
-	assert.Equal(t, exact.ContentSnapshot, stored.ScanPayload)
+	require.True(t, ok)
+	assert.Equal(t, exact.ID, claimed.ID)
+	assert.Equal(t, `{"version":1}`, string(claimed.ScanPayload))
 }
 
 func TestReviewPromptAuditRequiresTerminalState(t *testing.T) {
@@ -660,41 +333,6 @@ func TestReviewPromptAuditRequiresTerminalState(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "confirmed_violation", stored.HumanReview)
 	assert.Equal(t, "confirmed", stored.HumanReviewReason)
-}
-
-func TestPromptAuditRetentionPurgesOnlyTerminalFullPrompt(t *testing.T) {
-	db := withPromptAuditTestDB(t)
-	terminal := &PromptAudit{
-		Status: PromptAuditStatusDone, FullPrompt: []byte("retained secret"), ContentSnapshot: []byte("structured secret"),
-		CompletedAt: 10,
-	}
-	active := &PromptAudit{
-		Status: PromptAuditStatusQueued, FullPrompt: []byte("active secret"),
-		ScanPayload: []byte("active secret"),
-	}
-	require.NoError(t, CreatePromptAudit(terminal))
-	require.NoError(t, CreatePromptAudit(active))
-
-	purged, err := CleanupPromptAuditPromptsBefore(20, 100)
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, purged)
-
-	var rows []PromptAudit
-	require.NoError(t, db.Order("id asc").Find(&rows).Error)
-	require.Len(t, rows, 2)
-	assert.True(t, rows[0].ContentEvicted)
-	assert.False(t, rows[1].ContentEvicted)
-	assert.Empty(t, rows[0].FullPrompt)
-	assert.Empty(t, rows[0].ContentSnapshot)
-	terminalView, err := GetPromptAudit(terminal.ID)
-	require.NoError(t, err)
-	assert.Nil(t, terminalView.ToResponse(true).FullPrompt)
-	assert.False(t, terminalView.ToResponse(true).FullPromptAvailable)
-	activeView, err := GetPromptAudit(active.ID)
-	require.NoError(t, err)
-	assert.Equal(t, []byte("active secret"), activeView.FullPrompt)
-	assert.Equal(t, []byte("active secret"), activeView.ScanPayload)
-	assert.True(t, activeView.ToResponse(false).FullPromptAvailable)
 }
 
 func TestPromptAuditStatsQueriesRemainIndependent(t *testing.T) {
@@ -873,15 +511,36 @@ func TestPromptAuditStorageConfiguredDatabases(t *testing.T) {
 			require.NoError(t, db.AutoMigrate(&PromptAudit{}, &PromptWordlist{}, &Option{}))
 			require.NoError(t, MigratePromptAuditStorage(db))
 			assert.True(t, db.Migrator().HasTable(&PromptAudit{}))
+			require.NoError(t, MigratePromptAuditStorage(db))
+			policyAudit := &PromptAudit{
+				RequestID: "policy-version-first", ConfigVersion: "dialect-policy-version", Status: PromptAuditStatusStored,
+				PolicySnapshot: `{"version":2,"value":"first"}`, FullPrompt: []byte("must not persist"),
+			}
+			require.NoError(t, CreatePromptAudit(policyAudit))
+			secondPolicyAudit := &PromptAudit{
+				RequestID: "policy-version-second", ConfigVersion: "dialect-policy-version", Status: PromptAuditStatusStored,
+				PolicySnapshot: `{"version":2,"value":"second"}`,
+			}
+			require.NoError(t, CreatePromptAudit(secondPolicyAudit))
+			var policyCount int64
+			require.NoError(t, db.Model(&PromptAuditPolicyVersion{}).Where("config_version = ?", "dialect-policy-version").Count(&policyCount).Error)
+			assert.EqualValues(t, 1, policyCount)
+			loadedPolicyAudit, loadErr := GetPromptAudit(policyAudit.ID)
+			require.NoError(t, loadErr)
+			assert.Equal(t, `{"version":2,"value":"first"}`, loadedPolicyAudit.PolicySnapshot)
+			assert.Empty(t, loadedPolicyAudit.FullPrompt)
+			require.NoError(t, db.Where("id IN ?", []int64{policyAudit.ID, secondPolicyAudit.ID}).Delete(&PromptAudit{}).Error)
 			// The username filter reaches into the users table for rows written
 			// before the name was snapshotted.
 			require.NoError(t, db.AutoMigrate(&User{}))
 
+			workPayload, compressErr := CompressPromptAuditWorkBody([]byte("dialect prompt"))
+			require.NoError(t, compressErr)
 			queued := &PromptAudit{
 				RequestID: "dialect-request", UserID: 7, Username: "dialect-user", GroupName: "default",
 				Protocol: "openai_responses", ModelName: "guarded-model",
 				Status: PromptAuditStatusQueued, PromptHash: strings.Repeat("d", 64),
-				FullPrompt: []byte("dialect prompt"), ScanPayload: []byte("dialect prompt"),
+				WorkPayload:      workPayload,
 				PolicyCategories: `["pii"]`, MaxAttempts: 4,
 			}
 			require.NoError(t, CreatePromptAudit(queued))
@@ -925,12 +584,14 @@ func TestPromptAuditStorageConfiguredDatabases(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, queued.ID, reclaimed.ID)
+			flaggedBody, truncated, compressErr := CompressPromptAuditFlaggedBody("dialect prompt")
+			require.NoError(t, compressErr)
 			require.NoError(t, FinishPromptAudit(reclaimed.ID, "retry-worker", PromptAuditCompletion{
 				Safety: "Controversial", Decision: "block", WouldAction: "block",
 				Categories: []string{"pii"}, EndpointID: "guard-primary", ChunkCount: 1,
 				// The probabilities are a text column, so the round trip has to
 				// hold on every engine rather than only where it was written.
-				Scores: map[string]float64{"pii": 0.91, "probe": 0.5},
+				Scores: map[string]float64{"pii": 0.91, "probe": 0.5}, FlaggedBody: flaggedBody, FlaggedBodyTruncated: truncated,
 			}))
 
 			listed, total, err := ListPromptAudits(PromptAuditFilter{
@@ -959,30 +620,25 @@ func TestPromptAuditStorageConfiguredDatabases(t *testing.T) {
 			assert.EqualValues(t, 1, stats.Categories["pii"])
 
 			stale := &PromptAudit{
-				RequestID: "stale", Status: PromptAuditStatusDone,
-				FullPrompt: []byte("expired secret"), RawRequestBody: []byte(`{"prompt":"expired secret"}`), CompletedAt: 10,
+				RequestID: "stale", Status: PromptAuditStatusDone, CreatedAt: 10,
 			}
 			require.NoError(t, CreatePromptAudit(stale))
 			purged, err := CleanupPromptAuditPromptsBefore(20, 10)
 			require.NoError(t, err)
 			assert.EqualValues(t, 1, purged)
-			evicted, err := GetPromptAudit(stale.ID)
-			require.NoError(t, err)
-			assert.False(t, evicted.ToResponse(false).RawRequestBodyAvailable, "local expiry removes the body without an external archive")
+			_, err = GetPromptAudit(stale.ID)
+			assert.ErrorIs(t, err, ErrPromptAuditNotFound)
 
 			eligible, active, maxID, err := PreviewPromptAuditDelete(PromptAuditFilter{})
 			require.NoError(t, err)
-			assert.EqualValues(t, 2, eligible)
+			assert.EqualValues(t, 1, eligible)
 			assert.Zero(t, active)
 			deleted, err := DeletePromptAudits(PromptAuditFilter{}, eligible, maxID)
 			require.NoError(t, err)
-			assert.EqualValues(t, 2, deleted)
+			assert.EqualValues(t, 1, deleted)
 
 			runPromptAuditListingFilters(t, db)
 			runPromptAuditUnsafeClientValues(t, db)
-			runPromptAuditTerminalPayloadRetention(t, db)
-			runPromptAuditStoredRecords(t, db)
-			runPromptAuditFullRetentionRecords(t, db)
 		})
 	}
 }
@@ -996,6 +652,89 @@ func TestPromptWordlistStorageAndLegacyAuditUpgradeSQLite(t *testing.T) {
 	runPromptAuditWordlistUpgrade(t, db)
 	runPromptWordlistStorage(t, db)
 	runPromptAuditAgentUpgrade(t, db)
+}
+
+func TestPromptAuditPartitionManagementAndHeapCutoverPostgres(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	tablePrefix := fmt.Sprintf("pa_cutover_%x_", time.Now().UnixNano())
+	db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{
+		NamingStrategy: schema.NamingStrategy{TablePrefix: tablePrefix},
+	})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		var schemaName string
+		_ = db.Raw("SELECT current_schema()").Scan(&schemaName).Error
+		var tableNames []string
+		_ = db.Raw("SELECT tablename FROM pg_tables WHERE schemaname = ? AND left(tablename, length(?)) = ?", schemaName, tablePrefix, tablePrefix).Scan(&tableNames).Error
+		for _, tableName := range tableNames {
+			_ = db.Exec("DROP TABLE IF EXISTS " + quotePromptAuditIdentifier(schemaName) + "." + quotePromptAuditIdentifier(tableName) + " CASCADE").Error
+		}
+		_ = sqlDB.Close()
+	})
+
+	supported, err := SupportsPromptAuditNativePartitions(db)
+	require.NoError(t, err)
+	if !supported {
+		// PostgreSQL 9.6 remains supported and uses bounded row deletion. Native
+		// declarative partitions became available in PostgreSQL 10.
+		require.NoError(t, MigratePromptAuditStorage(db))
+		require.NoError(t, MigratePromptAuditStorage(db))
+		partitioned, err := IsPromptAuditPartitioned(db)
+		require.NoError(t, err)
+		assert.False(t, partitioned)
+		assert.Error(t, MigratePromptAuditTableToPartitions(db, 3, true))
+		return
+	}
+	require.NoError(t, MigratePromptAuditStorage(db))
+	partitioned, err := IsPromptAuditPartitioned(db)
+	require.NoError(t, err)
+	require.True(t, partitioned)
+	stats, err := GetPromptAuditPartitionStats(db)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, stats.PartitionCount, int64(4))
+	require.NoError(t, MigratePromptAuditStorage(db))
+
+	// Rebuild this isolated parent as the released heap shape for cutover tests.
+	require.NoError(t, db.Migrator().DropTable(&PromptAudit{}))
+
+	// Simulate the released non-partitioned table, then cut it over with a
+	// retained rollback copy and verify every row is visible in the new parent.
+	require.NoError(t, db.AutoMigrate(&PromptAudit{}))
+	legacy := &PromptAudit{RequestID: "heap-preserved", Status: PromptAuditStatusDone, CreatedAt: time.Now().UTC().Unix()}
+	require.NoError(t, db.Create(legacy).Error)
+	require.NoError(t, MigratePromptAuditTableToPartitions(db, 3, true))
+	require.NoError(t, MigratePromptAuditStorage(db))
+	partitioned, err = IsPromptAuditPartitioned(db)
+	require.NoError(t, err)
+	require.True(t, partitioned)
+	var retainedLegacyTables int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM pg_tables WHERE schemaname = current_schema() AND left(tablename, length(?)) = ? AND tablename LIKE '%_legacy_%'", tablePrefix, tablePrefix).Scan(&retainedLegacyTables).Error)
+	assert.EqualValues(t, 1, retainedLegacyTables)
+	var migrated PromptAudit
+	require.NoError(t, db.Where("request_id = ?", legacy.RequestID).First(&migrated).Error)
+	assert.Equal(t, legacy.CreatedAt, migrated.CreatedAt)
+
+	stats, err = GetPromptAuditPartitionStats(db)
+	require.NoError(t, err)
+	assert.True(t, stats.Partitioned)
+	assert.GreaterOrEqual(t, stats.PartitionCount, int64(4))
+
+	oldDay := time.Now().UTC().AddDate(0, 0, -45).Truncate(24 * time.Hour)
+	require.NoError(t, ensurePromptAuditPartitionForDay(db, oldDay))
+	expired := &PromptAudit{RequestID: "expired-partition", Status: PromptAuditStatusDone, CreatedAt: oldDay.Add(12 * time.Hour).Unix()}
+	require.NoError(t, db.Create(expired).Error)
+	dropped, err := DropExpiredPromptAuditPartitions(db, 30)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, dropped)
+	assert.False(t, db.Migrator().HasTable(promptAuditQualifiedWithBaseName(promptAuditTableNameFor(db), promptAuditPartitionName(promptAuditTableNameFor(db), oldDay))))
+	var remaining int64
+	require.NoError(t, db.Model(&PromptAudit{}).Where("request_id = ?", "expired-partition").Count(&remaining).Error)
+	assert.Zero(t, remaining)
 }
 
 func runPromptAuditWordlistUpgrade(t *testing.T, db *gorm.DB) {

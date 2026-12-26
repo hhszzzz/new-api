@@ -35,6 +35,12 @@ export const TYPESAFE_MAX_INPUT_LIMIT = 16000
 export const DEFAULT_BLOCK_THRESHOLD = 0.7
 export const DEFAULT_REVIEW_THRESHOLD = 0.35
 export const DEFAULT_PROBE_SEMANTIC_THRESHOLD = 0.85
+export const CORPUS_DEFAULT_MEDIA_MAX_MB = 10
+export const CORPUS_DEFAULT_PACK_MAX_MB = 256
+export const CORPUS_DEFAULT_PACK_MAX_HOURS = 6
+export const CORPUS_DEFAULT_MAX_LOCAL_GB = 3
+export const CORPUS_DEFAULT_HOT_RETENTION_HOURS = 48
+export const CORPUS_DEFAULT_DIR = '/data/prompt-audit-corpus'
 
 /**
  * The four choices the audit model form offers. Purpose and protocol are two
@@ -298,15 +304,20 @@ export function validatePromptAuditConfig(
     [config.cache_ttl_seconds, 0, 86400],
     [config.worker_count, 1, 64],
     [config.max_attempts, 1, 4],
-    [
-      config.retention_days,
-      config.shared_content_enabled ? 1 : 0,
-      config.shared_content_enabled ? 7 : 3650,
-    ],
+    [config.retention_days, 0, 3650],
     [config.global_concurrency, 1, 1024],
     [config.endpoint_concurrency, 1, 256],
     [config.output_max_bytes, 1024, 64 * 1024 * 1024],
     [config.output_memory_bytes, 1024, config.output_max_bytes],
+    [config.corpus_media_max_mb ?? CORPUS_DEFAULT_MEDIA_MAX_MB, 1, 64],
+    [config.corpus_pack_max_mb ?? CORPUS_DEFAULT_PACK_MAX_MB, 1, 4096],
+    [config.corpus_pack_max_hours ?? CORPUS_DEFAULT_PACK_MAX_HOURS, 1, 168],
+    [config.corpus_max_local_gb ?? CORPUS_DEFAULT_MAX_LOCAL_GB, 1, 1024],
+    [
+      config.corpus_hot_retention_hours ?? CORPUS_DEFAULT_HOT_RETENTION_HOURS,
+      1,
+      8760,
+    ],
   ]
   if (
     numericRanges.some(
@@ -315,6 +326,15 @@ export function validatePromptAuditConfig(
     )
   ) {
     return 'Numeric settings must be whole numbers within the displayed ranges.'
+  }
+  const corpusDirectory = config.corpus_dir?.trim()
+  if (
+    corpusDirectory &&
+    (!corpusDirectory.startsWith('/') ||
+      corpusDirectory === '/' ||
+      corpusDirectory.includes('\0'))
+  ) {
+    return 'Corpus directory must be an absolute local path other than the filesystem root.'
   }
   // 0 is the explicit "keep the whole request" choice, so it is valid on its own
   // rather than part of a range. Anything between it and the floor is a typo that

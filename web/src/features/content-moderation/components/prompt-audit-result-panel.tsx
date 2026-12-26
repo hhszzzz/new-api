@@ -117,14 +117,6 @@ export function PromptAuditResultPanel(props: {
           <DetailRow label={t('Coverage')} value={t('Incomplete')} />
         )}
       </div>
-      {event.content_state === 'archived' ||
-      event.content_state === 'missing' ? (
-        <p className='text-muted-foreground text-sm'>
-          {t(
-            'Body unavailable locally. Import the corresponding day package to view it.'
-          )}
-        </p>
-      ) : null}
       {event.legacy_content && (
         <p className='text-muted-foreground text-sm'>
           {t(

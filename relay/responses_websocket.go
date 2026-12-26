@@ -370,6 +370,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 	outputAuditCollector := newPromptAuditTextCollector(outputAuditSetting.OutputMaxBytes, outputAuditSetting.OutputMemoryBytes)
 	defer outputAuditCollector.Close()
+	defer service.FinalizePromptAuditCorpus(c)
 	var responseID string
 	outputAuditRecorded, outputCoverageComplete := false, false
 	outputDeliveryStatus := "delivered_incomplete"

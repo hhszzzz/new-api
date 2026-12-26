@@ -57,44 +57,52 @@ type promptAuditEndpointUpdate struct {
 }
 
 type promptAuditConfigUpdate struct {
-	ScopePolicies          *map[dto.PromptAuditScope]prompt_audit_setting.ScopePolicy `json:"scope_policies"`
-	WordFilterEnabled      *bool                                                      `json:"word_filter_enabled"`
-	Mode                   *string                                                    `json:"mode"`
-	OutputMode             *string                                                    `json:"output_mode"`
-	ResumeMode             *string                                                    `json:"resume_mode"`
-	ResumeOutputMode       *string                                                    `json:"resume_output_mode"`
-	BlockingLatestTurnOnly *bool                                                      `json:"blocking_latest_turn_only"`
-	ProbeBlockEnabled      *bool                                                      `json:"probe_block_enabled"`
-	ProbePhrases           *[]string                                                  `json:"probe_phrases"`
-	ProbeSemanticEnabled   *bool                                                      `json:"probe_semantic_enabled"`
-	ProbeSemanticThreshold *float64                                                   `json:"probe_semantic_threshold"`
-	ProbeIncludeAdmins     *bool                                                      `json:"probe_include_admins"`
-	IncludeAdmins          *bool                                                      `json:"include_admins"`
-	RecordAll              *bool                                                      `json:"record_all"`
-	ExpandBase64           *bool                                                      `json:"expand_base64"`
-	InspectAttachments     *bool                                                      `json:"inspect_attachments"`
-	InspectImages          *bool                                                      `json:"inspect_images"`
-	ManualWordlistAction   *string                                                    `json:"manual_wordlist_action"`
-	EnabledCategories      *[]string                                                  `json:"enabled_categories"`
-	ControversialBlocks    *[]string                                                  `json:"controversial_block_categories"`
-	ReviewEnabled          *bool                                                      `json:"review_enabled"`
-	ReviewPrompt           *string                                                    `json:"review_prompt"`
-	AllGroups              *bool                                                      `json:"all_groups"`
-	Groups                 *[]string                                                  `json:"groups"`
-	Endpoints              *[]promptAuditEndpointUpdate                               `json:"endpoints"`
-	TotalTimeoutMS         *int                                                       `json:"total_timeout_ms"`
-	ChunkOverlap           *int                                                       `json:"chunk_overlap"`
-	ChunkConcurrency       *int                                                       `json:"chunk_concurrency"`
-	CacheTTLSeconds        *int                                                       `json:"cache_ttl_seconds"`
-	WorkerCount            *int                                                       `json:"worker_count"`
-	MaxAttempts            *int                                                       `json:"max_attempts"`
-	RetentionDays          *int                                                       `json:"retention_days"`
-	SharedContentEnabled   *bool                                                      `json:"shared_content_enabled"`
-	GlobalConcurrency      *int                                                       `json:"global_concurrency"`
-	EndpointConcurrency    *int                                                       `json:"endpoint_concurrency"`
-	OutputMaxBytes         *int                                                       `json:"output_max_bytes"`
-	OutputMemoryBytes      *int                                                       `json:"output_memory_bytes"`
-	FullPromptMaxRunes     *int                                                       `json:"full_prompt_max_runes"`
+	ScopePolicies           *map[dto.PromptAuditScope]prompt_audit_setting.ScopePolicy `json:"scope_policies"`
+	WordFilterEnabled       *bool                                                      `json:"word_filter_enabled"`
+	Mode                    *string                                                    `json:"mode"`
+	OutputMode              *string                                                    `json:"output_mode"`
+	ResumeMode              *string                                                    `json:"resume_mode"`
+	ResumeOutputMode        *string                                                    `json:"resume_output_mode"`
+	BlockingLatestTurnOnly  *bool                                                      `json:"blocking_latest_turn_only"`
+	ProbeBlockEnabled       *bool                                                      `json:"probe_block_enabled"`
+	ProbePhrases            *[]string                                                  `json:"probe_phrases"`
+	ProbeSemanticEnabled    *bool                                                      `json:"probe_semantic_enabled"`
+	ProbeSemanticThreshold  *float64                                                   `json:"probe_semantic_threshold"`
+	ProbeIncludeAdmins      *bool                                                      `json:"probe_include_admins"`
+	IncludeAdmins           *bool                                                      `json:"include_admins"`
+	RecordAll               *bool                                                      `json:"record_all"`
+	ExpandBase64            *bool                                                      `json:"expand_base64"`
+	InspectAttachments      *bool                                                      `json:"inspect_attachments"`
+	InspectImages           *bool                                                      `json:"inspect_images"`
+	ManualWordlistAction    *string                                                    `json:"manual_wordlist_action"`
+	EnabledCategories       *[]string                                                  `json:"enabled_categories"`
+	ControversialBlocks     *[]string                                                  `json:"controversial_block_categories"`
+	ReviewEnabled           *bool                                                      `json:"review_enabled"`
+	ReviewPrompt            *string                                                    `json:"review_prompt"`
+	AllGroups               *bool                                                      `json:"all_groups"`
+	Groups                  *[]string                                                  `json:"groups"`
+	Endpoints               *[]promptAuditEndpointUpdate                               `json:"endpoints"`
+	TotalTimeoutMS          *int                                                       `json:"total_timeout_ms"`
+	ChunkOverlap            *int                                                       `json:"chunk_overlap"`
+	ChunkConcurrency        *int                                                       `json:"chunk_concurrency"`
+	CacheTTLSeconds         *int                                                       `json:"cache_ttl_seconds"`
+	WorkerCount             *int                                                       `json:"worker_count"`
+	MaxAttempts             *int                                                       `json:"max_attempts"`
+	RetentionDays           *int                                                       `json:"retention_days"`
+	SharedContentEnabled    *bool                                                      `json:"shared_content_enabled"`
+	CorpusEnabled           *bool                                                      `json:"corpus_enabled"`
+	CorpusDir               *string                                                    `json:"corpus_dir"`
+	CorpusStoreMedia        *bool                                                      `json:"corpus_store_media"`
+	CorpusMediaMaxMB        *int                                                       `json:"corpus_media_max_mb"`
+	CorpusPackMaxMB         *int                                                       `json:"corpus_pack_max_mb"`
+	CorpusPackMaxHours      *int                                                       `json:"corpus_pack_max_hours"`
+	CorpusMaxLocalGB        *int                                                       `json:"corpus_max_local_gb"`
+	CorpusHotRetentionHours *int                                                       `json:"corpus_hot_retention_hours"`
+	GlobalConcurrency       *int                                                       `json:"global_concurrency"`
+	EndpointConcurrency     *int                                                       `json:"endpoint_concurrency"`
+	OutputMaxBytes          *int                                                       `json:"output_max_bytes"`
+	OutputMemoryBytes       *int                                                       `json:"output_memory_bytes"`
+	FullPromptMaxRunes      *int                                                       `json:"full_prompt_max_runes"`
 }
 
 func GetPromptAuditConfig(c *gin.Context) {
@@ -113,19 +121,36 @@ func UpdatePromptAuditConfig(c *gin.Context) {
 	proposed := current
 	values := map[string]string{}
 	if update.SharedContentEnabled != nil {
-		if current.SharedContentEnabled && !*update.SharedContentEnabled {
-			common.ApiError(c, errors.New("shared storage cannot be disabled after activation"))
-			return
-		}
-		if *update.SharedContentEnabled && !current.SharedContentEnabled {
-			stats, err := model.GetPromptAuditStorageStats(model.DB)
-			if err != nil || stats.Unmigrated > 0 {
-				common.ApiError(c, errors.New("complete the backed-up storage migration before activation"))
-				return
-			}
-		}
 		values["prompt_audit.shared_content_enabled"] = strconv.FormatBool(*update.SharedContentEnabled)
 		proposed.SharedContentEnabled = *update.SharedContentEnabled
+	}
+	if update.CorpusEnabled != nil {
+		proposed.CorpusEnabled = *update.CorpusEnabled
+		values["prompt_audit.corpus_enabled"] = strconv.FormatBool(*update.CorpusEnabled)
+	}
+	if update.CorpusDir != nil {
+		proposed.CorpusDir = *update.CorpusDir
+		values["prompt_audit.corpus_dir"] = *update.CorpusDir
+	}
+	if update.CorpusStoreMedia != nil {
+		proposed.CorpusStoreMedia = *update.CorpusStoreMedia
+		values["prompt_audit.corpus_store_media"] = strconv.FormatBool(*update.CorpusStoreMedia)
+	}
+	for _, field := range []struct {
+		value *int
+		key   string
+		dest  *int
+	}{
+		{update.CorpusMediaMaxMB, "prompt_audit.corpus_media_max_mb", &proposed.CorpusMediaMaxMB},
+		{update.CorpusPackMaxMB, "prompt_audit.corpus_pack_max_mb", &proposed.CorpusPackMaxMB},
+		{update.CorpusPackMaxHours, "prompt_audit.corpus_pack_max_hours", &proposed.CorpusPackMaxHours},
+		{update.CorpusMaxLocalGB, "prompt_audit.corpus_max_local_gb", &proposed.CorpusMaxLocalGB},
+		{update.CorpusHotRetentionHours, "prompt_audit.corpus_hot_retention_hours", &proposed.CorpusHotRetentionHours},
+	} {
+		if field.value != nil {
+			*field.dest = *field.value
+			values[field.key] = strconv.Itoa(*field.value)
+		}
 	}
 	if update.ScopePolicies != nil {
 		proposed.ScopePolicies = *update.ScopePolicies
@@ -286,17 +311,6 @@ func UpdatePromptAuditConfig(c *gin.Context) {
 	promptAuditSetInt(values, "prompt_audit.output_max_bytes", update.OutputMaxBytes)
 	promptAuditSetInt(values, "prompt_audit.output_memory_bytes", update.OutputMemoryBytes)
 	promptAuditSetInt(values, "prompt_audit.full_prompt_max_runes", update.FullPromptMaxRunes)
-	if proposed.SharedContentEnabled {
-		if !current.SharedContentEnabled && update.RetentionDays == nil {
-			proposed.RetentionDays = 7
-			values["prompt_audit.retention_days"] = "7"
-		}
-		if proposed.RetentionDays < 1 || proposed.RetentionDays > 7 {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "shared prompt audit retention days must be between 1 and 7"})
-			return
-		}
-		values["prompt_audit.full_prompt_max_runes"] = "0"
-	}
 	if err := validatePromptWordlistReviewBindings(proposed); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
@@ -304,6 +318,20 @@ func UpdatePromptAuditConfig(c *gin.Context) {
 	if len(values) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "no prompt audit fields were provided"})
 		return
+	}
+	if update.CorpusEnabled != nil || update.CorpusDir != nil || update.CorpusStoreMedia != nil ||
+		update.CorpusMediaMaxMB != nil || update.CorpusPackMaxMB != nil || update.CorpusPackMaxHours != nil ||
+		update.CorpusMaxLocalGB != nil || update.CorpusHotRetentionHours != nil {
+		if err := proposed.ValidateConfig(); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+			return
+		}
+		values["prompt_audit.corpus_dir"] = proposed.CorpusDir
+		values["prompt_audit.corpus_media_max_mb"] = strconv.Itoa(proposed.CorpusMediaMaxMB)
+		values["prompt_audit.corpus_pack_max_mb"] = strconv.Itoa(proposed.CorpusPackMaxMB)
+		values["prompt_audit.corpus_pack_max_hours"] = strconv.Itoa(proposed.CorpusPackMaxHours)
+		values["prompt_audit.corpus_max_local_gb"] = strconv.Itoa(proposed.CorpusMaxLocalGB)
+		values["prompt_audit.corpus_hot_retention_hours"] = strconv.Itoa(proposed.CorpusHotRetentionHours)
 	}
 	if err := model.UpdateOptionsBulk(values); err != nil {
 		respondPromptAuditInternalError(c, "prompt audit configuration update failed", err, http.StatusBadRequest)

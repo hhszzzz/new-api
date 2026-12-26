@@ -15,13 +15,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 	"github.com/klauspost/compress/zstd"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
-var ErrPromptAuditContentUnavailable = errors.New("prompt audit content is unavailable; import its archive to view it")
+var ErrPromptAuditContentUnavailable = errors.New("prompt audit content is unavailable")
 
 type PromptAuditContentStage string
 
@@ -49,14 +47,6 @@ type PromptAuditContentRef struct {
 	AuditID int64  `gorm:"primaryKey;autoIncrement:false"`
 	Hash    string `gorm:"type:varchar(64);primaryKey;index"`
 	Active  bool
-}
-
-type PromptAuditImportedContent struct {
-	Hash        string `gorm:"type:varchar(64);primaryKey"`
-	Data        []byte
-	RawBytes    int64
-	StoredBytes int64
-	ExpiresAt   int64 `gorm:"index"`
 }
 
 type promptAuditStoredSegment struct {
@@ -94,29 +84,6 @@ func encodePromptAuditContent(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return encoder.EncodeAll(data, nil), nil
-}
-
-func encodePromptAuditContentManifest(manifest promptAuditContentManifest) (string, error) {
-	data, err := common.Marshal(manifest)
-	if err != nil {
-		return "", err
-	}
-	return encodePromptAuditContentManifestData(data)
-}
-
-func encodePromptAuditContentManifestData(data []byte) (string, error) {
-	if len(data) > promptAuditManifestMaxBytes {
-		return string(data), nil
-	}
-	compressed, err := encodePromptAuditContent(data)
-	if err != nil {
-		return "", err
-	}
-	encoded := base64.RawStdEncoding.EncodeToString(compressed)
-	if len(encoded)+len(promptAuditCompressedManifestPrefix) >= len(data) {
-		return string(data), nil
-	}
-	return promptAuditCompressedManifestPrefix + encoded, nil
 }
 
 func decodePromptAuditContentManifestData(value string) ([]byte, error) {
@@ -176,47 +143,6 @@ func promptAuditContentHash(data []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func storePromptAuditPayload(payload []byte, blobs map[string][]byte) (promptAuditStoredPayload, error) {
-	stored := promptAuditStoredPayload{}
-	if len(payload) == 0 {
-		return stored, nil
-	}
-	var fields map[string]json.RawMessage
-	if common.Unmarshal(payload, &fields) != nil || fields == nil {
-		stored.OpaqueRef = promptAuditContentHash(payload)
-		blobs[stored.OpaqueRef] = payload
-		return stored, nil
-	}
-	var segments []map[string]json.RawMessage
-	if raw, ok := fields["segments"]; ok {
-		if err := common.Unmarshal(raw, &segments); err != nil {
-			return stored, err
-		}
-		delete(fields, "segments")
-	}
-	for _, segment := range segments {
-		var text string
-		if err := common.Unmarshal(segment["text"], &text); err != nil {
-			return stored, err
-		}
-		hash := promptAuditContentHash([]byte(text))
-		blobs[hash] = []byte(text)
-		delete(segment, "text")
-		stored.Segments = append(stored.Segments, promptAuditStoredSegment{Fields: segment, TextRef: hash})
-	}
-	if raw, ok := fields["output"]; ok {
-		var output string
-		if err := common.Unmarshal(raw, &output); err != nil {
-			return stored, err
-		}
-		stored.OutputRef = promptAuditContentHash([]byte(output))
-		blobs[stored.OutputRef] = []byte(output)
-		delete(fields, "output")
-	}
-	stored.Fields = fields
-	return stored, nil
-}
-
 func promptAuditPayloadText(payload []byte) (joined, output string, valid bool) {
 	var envelope struct {
 		Segments []struct {
@@ -237,169 +163,6 @@ func promptAuditPayloadText(payload []byte) (joined, output string, valid bool) 
 		texts = append(texts, envelope.Output)
 	}
 	return strings.Join(texts, "\n\n"), envelope.Output, true
-}
-
-func persistPromptAuditContents(tx *gorm.DB, audit *PromptAudit) error {
-	blobs := make(map[string][]byte)
-	manifest := promptAuditContentManifest{Version: 1}
-	rawPayload := audit.RawPayload
-	if len(rawPayload) == 0 {
-		rawPayload = audit.ContentSnapshot
-	}
-	if len(rawPayload) == 0 {
-		rawPayload = audit.ScanPayload
-	}
-	var err error
-	manifest.Raw, err = storePromptAuditPayload(rawPayload, blobs)
-	if err != nil {
-		return err
-	}
-	manifest.Scan, err = storePromptAuditPayload(audit.ScanPayload, blobs)
-	if err != nil {
-		return err
-	}
-	if len(audit.ContentSnapshot) > 0 && !bytes.Equal(audit.ContentSnapshot, audit.ScanPayload) {
-		snapshot, snapshotErr := storePromptAuditPayload(audit.ContentSnapshot, blobs)
-		if snapshotErr != nil {
-			return snapshotErr
-		}
-		manifest.Snapshot = &snapshot
-	}
-	if len(audit.RawRequestBody) > 0 {
-		manifest.RawRequestRef = promptAuditContentHash(audit.RawRequestBody)
-		blobs[manifest.RawRequestRef] = bytes.Clone(audit.RawRequestBody)
-	}
-	joined, output, valid := promptAuditPayloadText(rawPayload)
-	if audit.Direction == "output" && valid {
-		// The raw view of an output contains only the reply. Request blocks stay
-		// referenced by the work view and, independently, by the input event.
-		legacyFullText := bytes.Clone(audit.FullPrompt)
-		manifest.Raw.Segments = nil
-		if manifest.Raw.OutputRef == "" {
-			manifest.Raw.OutputRef = promptAuditContentHash([]byte(output))
-			blobs[manifest.Raw.OutputRef] = []byte(output)
-		}
-		if len(legacyFullText) > 0 && string(legacyFullText) != joined && string(legacyFullText) != output {
-			manifest.LegacyFullRef = promptAuditContentHash(legacyFullText)
-			blobs[manifest.LegacyFullRef] = legacyFullText
-		}
-		audit.FullPrompt = []byte(output)
-		audit.PromptLength = utf8.RuneCountInString(output)
-	} else if audit.Direction == "output" && !valid && len(audit.FullPrompt) > 0 {
-		manifest.LegacyFullRef = promptAuditContentHash(audit.FullPrompt)
-		blobs[manifest.LegacyFullRef] = audit.FullPrompt
-	} else if len(audit.FullPrompt) > 0 && (!valid || string(audit.FullPrompt) != joined) {
-		manifest.FullTextRef = promptAuditContentHash(audit.FullPrompt)
-		blobs[manifest.FullTextRef] = audit.FullPrompt
-	}
-	encoded, err := encodePromptAuditContentManifest(manifest)
-	if err != nil {
-		return err
-	}
-	refs := promptAuditManifestRefs(manifest)
-	content := make([]PromptAuditContent, 0, len(blobs))
-	for _, hash := range refs {
-		data, exists := blobs[hash]
-		if !exists {
-			continue
-		}
-		compressed, compressErr := encodePromptAuditContent(data)
-		if compressErr != nil {
-			return compressErr
-		}
-		content = append(content, PromptAuditContent{Hash: hash, Data: compressed, RawBytes: int64(len(data)), StoredBytes: int64(len(compressed)), CreatedAt: common.GetTimestamp()})
-	}
-	if len(content) > 0 {
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(&content, 100).Error; err != nil {
-			return err
-		}
-		hashes := make([]string, 0, len(content))
-		for _, blob := range content {
-			hashes = append(hashes, blob.Hash)
-		}
-		var existing []PromptAuditContent
-		if err := lockForUpdate(tx).Select("hash", "raw_bytes").Where("hash IN ?", hashes).Order("hash asc").Find(&existing).Error; err != nil {
-			return err
-		}
-		if len(existing) != len(content) {
-			return errors.New("prompt audit content row is missing")
-		}
-		expectedBytes := make(map[string]int64, len(content))
-		compressedData := make(map[string][]byte, len(content))
-		for _, blob := range content {
-			expectedBytes[blob.Hash] = blob.RawBytes
-			compressedData[blob.Hash] = blob.Data
-		}
-		for _, blob := range existing {
-			if blob.RawBytes != expectedBytes[blob.Hash] {
-				return errors.New("prompt audit content identity collision")
-			}
-		}
-		var evicted []string
-		if err := tx.Model(&PromptAuditContent{}).Where("hash IN ? AND data IS NULL", hashes).Pluck("hash", &evicted).Error; err != nil {
-			return err
-		}
-		for _, hash := range evicted {
-			data := compressedData[hash]
-			if err := tx.Model(&PromptAuditContent{}).Where("hash = ? AND data IS NULL", hash).Updates(map[string]any{"data": data, "stored_bytes": int64(len(data))}).Error; err != nil {
-				return err
-			}
-		}
-	}
-	audit.ContentManifest = LongText(encoded)
-	audit.ContentEvicted = false
-	audit.RawRequestBodyAvailable = manifest.RawRequestRef != ""
-	audit.FullPrompt, audit.ScanPayload, audit.ContentSnapshot = nil, nil, nil
-	audit.RawRequestBody, audit.RawPayload = nil, nil
-	return nil
-}
-
-// CompactPromptAuditContentManifests re-encodes one locked page of legacy JSON
-// manifests. It preserves the manifest bytes, archive fingerprint and reference
-// counts while reducing the repeated per-segment JSON stored in each audit row.
-func CompactPromptAuditContentManifests(db *gorm.DB, afterID int64, batchSize int) (int64, int64, error) {
-	if db == nil {
-		return 0, afterID, errors.New("prompt audit database is unavailable")
-	}
-	if afterID < 0 {
-		return 0, afterID, errors.New("invalid prompt audit manifest cursor")
-	}
-	limit := min(max(batchSize, 1), 500)
-	var compacted, nextID int64
-	nextID = afterID
-	err := db.Transaction(func(tx *gorm.DB) error {
-		var audits []PromptAudit
-		query := lockForUpdate(tx).Select("id", "content_manifest").
-			Where("id > ? AND content_manifest <> '' AND content_manifest NOT LIKE ?", afterID, promptAuditCompressedManifestPrefix+"%").
-			Order("id asc").Limit(limit)
-		if err := query.Find(&audits).Error; err != nil {
-			return err
-		}
-		for _, audit := range audits {
-			nextID = audit.ID
-			value := string(audit.ContentManifest)
-			var manifest promptAuditContentManifest
-			if err := decodePromptAuditContentManifest(value, &manifest); err != nil {
-				return fmt.Errorf("decode prompt audit content manifest %d: %w", audit.ID, err)
-			}
-			if err := validatePromptAuditManifest(manifest); err != nil {
-				return fmt.Errorf("validate prompt audit content manifest %d: %w", audit.ID, err)
-			}
-			encoded, err := encodePromptAuditContentManifestData([]byte(value))
-			if err != nil {
-				return err
-			}
-			if !strings.HasPrefix(encoded, promptAuditCompressedManifestPrefix) {
-				continue
-			}
-			if err := tx.Model(&PromptAudit{}).Where("id = ?", audit.ID).UpdateColumn("content_manifest", encoded).Error; err != nil {
-				return err
-			}
-			compacted++
-		}
-		return nil
-	})
-	return compacted, nextID, err
 }
 
 func promptAuditManifestRefs(manifest promptAuditContentManifest) []string {
@@ -606,23 +369,6 @@ func readPromptAuditContents(tx *gorm.DB, hashes []string, cache map[string][]by
 		}
 		for _, content := range local {
 			blobs[content.Hash] = promptAuditContentBlob{Data: content.Data, RawBytes: content.RawBytes}
-		}
-	}
-	if allowImported {
-		remaining := make([]string, 0, len(missing)-len(blobs))
-		for _, hash := range missing {
-			if _, exists := blobs[hash]; !exists {
-				remaining = append(remaining, hash)
-			}
-		}
-		for batch := range slices.Chunk(remaining, 500) {
-			var imported []PromptAuditImportedContent
-			if err := tx.Select("hash", "data", "raw_bytes").Where("hash IN ? AND expires_at > ?", batch, common.GetTimestamp()).Find(&imported).Error; err != nil {
-				return err
-			}
-			for _, content := range imported {
-				blobs[content.Hash] = promptAuditContentBlob{Data: content.Data, RawBytes: content.RawBytes}
-			}
 		}
 	}
 	for _, hash := range missing {
@@ -836,6 +582,15 @@ func filterLegacyPromptAuditPayloadStage(payload []byte, requestKind string, sta
 }
 
 func LoadPromptAuditContentStage(tx *gorm.DB, audit *PromptAudit, stage PromptAuditContentStage) error {
+	if len(audit.FlaggedBody) > 0 {
+		payload, err := DecompressPromptAuditFlaggedBody(audit.FlaggedBody)
+		if err != nil {
+			return err
+		}
+		audit.ScanPayload = payload
+		audit.ContentState = "hot"
+		return nil
+	}
 	if stage == PromptAuditContentStageRequest {
 		if audit.ContentManifest == "" {
 			return nil
@@ -884,6 +639,23 @@ func LoadPromptAuditContentStage(tx *gorm.DB, audit *PromptAudit, stage PromptAu
 }
 
 func LoadPromptAuditContent(tx *gorm.DB, audit *PromptAudit, work bool) error {
+	if work && len(audit.WorkPayload) > 0 {
+		payload, err := DecompressPromptAuditWorkBody(audit.WorkPayload)
+		if err != nil {
+			return err
+		}
+		audit.ScanPayload = payload
+		return nil
+	}
+	if len(audit.FlaggedBody) > 0 {
+		payload, err := DecompressPromptAuditFlaggedBody(audit.FlaggedBody)
+		if err != nil {
+			return err
+		}
+		audit.ScanPayload = payload
+		audit.ContentState = "hot"
+		return nil
+	}
 	if work && audit.ContentEvicted {
 		return ErrPromptAuditContentUnavailable
 	}
@@ -950,78 +722,6 @@ func LoadPromptAuditContent(tx *gorm.DB, audit *PromptAudit, work bool) error {
 	return nil
 }
 
-// Replace only the work view at completion. The immutable original request/reply
-// is retained independently, while a finite request-time policy may cap work.
-func retainedPromptAuditContentUpdates(tx *gorm.DB, audit *PromptAudit, payload []byte, truncated bool) (map[string]any, error) {
-	if audit.ContentManifest == "" {
-		return map[string]any{"scan_payload": payload, "content_snapshot": payload, "scan_payload_truncated": truncated}, nil
-	}
-	var manifest promptAuditContentManifest
-	if err := decodePromptAuditContentManifest(string(audit.ContentManifest), &manifest); err != nil {
-		return nil, err
-	}
-	oldManifest, oldEvicted := string(audit.ContentManifest), audit.ContentEvicted
-	copy := *audit
-	copy.FullPrompt = nil
-	copy.ScanPayload, copy.ContentSnapshot = payload, payload
-	if err := persistPromptAuditContents(tx, &copy); err != nil {
-		return nil, err
-	}
-	var updated promptAuditContentManifest
-	if err := decodePromptAuditContentManifest(string(copy.ContentManifest), &updated); err != nil {
-		return nil, err
-	}
-	manifest.Scan, manifest.Snapshot = updated.Scan, nil
-	data, err := encodePromptAuditContentManifest(manifest)
-	if err != nil {
-		return nil, err
-	}
-	audit.ContentManifest = LongText(data)
-	if err := applyPromptAuditContentRefDelta(tx, oldManifest, oldEvicted, string(data), false); err != nil {
-		return nil, err
-	}
-	return map[string]any{"content_manifest": string(data), "scan_payload": nil, "content_snapshot": nil, "scan_payload_truncated": truncated, "archived_digest": ""}, nil
-}
-
-func BackfillPromptAuditContents(db *gorm.DB, batchSize int) (int64, error) {
-	batchSize = min(max(batchSize, 1), 200)
-	var rows []PromptAudit
-	// Select identities first; each transaction reads only its own full body.
-	if err := db.Select("id").Where("(content_manifest IS NULL OR content_manifest = '') AND (full_prompt IS NOT NULL OR scan_payload IS NOT NULL OR content_snapshot IS NOT NULL)").Order("id asc").Limit(batchSize).Find(&rows).Error; err != nil {
-		return 0, err
-	}
-	var migrated int64
-	for _, row := range rows {
-		err := db.Transaction(func(tx *gorm.DB) error {
-			var current PromptAudit
-			if err := lockForUpdate(tx).Where("id = ?", row.ID).First(&current).Error; err != nil {
-				return err
-			}
-			if current.ContentManifest != "" {
-				return nil
-			}
-			if err := persistPromptAuditContents(tx, &current); err != nil {
-				return err
-			}
-			if current.Direction == "output" {
-				current.RedactedPreview = ""
-			}
-			if err := tx.Model(&PromptAudit{}).Where("id = ?", current.ID).Updates(map[string]any{"content_manifest": current.ContentManifest, "raw_request_body_available": current.RawRequestBodyAvailable, "prompt_length": current.PromptLength, "redacted_preview": current.RedactedPreview, "full_prompt": nil, "scan_payload": nil, "content_snapshot": nil, "archived_digest": ""}).Error; err != nil {
-				return err
-			}
-			if err := applyPromptAuditContentRefDelta(tx, "", false, string(current.ContentManifest), false); err != nil {
-				return err
-			}
-			migrated++
-			return nil
-		})
-		if err != nil {
-			return migrated, err
-		}
-	}
-	return migrated, nil
-}
-
 func promptAuditReplyResponse(audit *PromptAudit, response *PromptAuditResponse) {
 	if audit.Direction != "output" {
 		return
@@ -1057,10 +757,8 @@ func promptAuditReplyResponse(audit *PromptAudit, response *PromptAuditResponse)
 }
 
 func ensurePromptAuditStorageTables(db *gorm.DB) error {
-	return db.AutoMigrate(&PromptAuditContent{}, &PromptAuditImportedContent{}, &PromptAuditArchive{}, &PromptAuditArchiveImport{}, &PromptAuditImportedRecord{}, &PromptAuditStorageState{})
+	return db.AutoMigrate(&PromptAuditContent{}, &PromptAuditStorageState{}, &PromptAuditPolicyVersion{})
 }
-
-func promptAuditStorageEnabled() bool { return prompt_audit_setting.GetSetting().SharedContentEnabled }
 
 func validatePromptAuditHash(hash string) error {
 	decoded, err := hex.DecodeString(hash)

@@ -558,14 +558,29 @@ func processNextPromptAudit(ctx context.Context, workerID string) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	if len(audit.ScanPayload) == 0 && audit.CorpusPack != "" && audit.CorpusRef != "" {
+		if err := ResolvePromptAuditCorpusContent(audit, model.PromptAuditContentStageBody); err != nil {
+			logger.LogWarn(context.Background(), "prompt audit worker corpus read failed")
+		}
+	}
 	if len(audit.ScanPayload) == 0 {
 		_ = model.FailPromptAudit(audit.ID, workerID, "payload_missing", 0, true)
+		return true
+	}
+	if audit.Attempts >= audit.MaxAttempts {
+		flaggedBody, truncated, bodyErr := model.CompressPromptAuditFlaggedBody(promptAuditFlaggedText(audit.ScanPayload))
+		if bodyErr != nil {
+			logger.LogWarn(context.Background(), "prompt audit exhausted work body could not be retained")
+		}
+		if err := model.FailPromptAuditWithBody(audit.ID, workerID, "max_attempts_exhausted", 0, true, flaggedBody, truncated); err != nil {
+			logger.LogWarn(context.Background(), "prompt audit exhausted work could not be finalized")
+		}
 		return true
 	}
 
 	var policyCategories []string
 	if err := common.UnmarshalJsonStr(audit.PolicyCategories, &policyCategories); err != nil {
-		_ = model.FailPromptAudit(audit.ID, workerID, "policy_invalid", 0, true)
+		failPromptAuditPolicyInvalid(audit, workerID)
 		return true
 	}
 	setting.Mode = prompt_audit_setting.ModeAsyncAudit
@@ -573,7 +588,7 @@ func processNextPromptAudit(ctx context.Context, workerID string) bool {
 	if strings.TrimSpace(audit.PolicySnapshot) != "" {
 		var snapshot promptAuditPolicySnapshot
 		if err := common.UnmarshalJsonStr(audit.PolicySnapshot, &snapshot); err != nil {
-			_ = model.FailPromptAudit(audit.ID, workerID, "policy_invalid", 0, true)
+			failPromptAuditPolicyInvalid(audit, workerID)
 			return true
 		}
 		setting.EnabledCategories = append([]string(nil), snapshot.EnabledCategories...)
@@ -655,7 +670,16 @@ func processNextPromptAudit(ctx context.Context, workerID string) bool {
 		if !terminal {
 			retryAt = common.GetTimestamp() + int64(promptAuditRetryDelay(audit.Attempts).Seconds())
 		}
-		if err := model.FailPromptAudit(audit.ID, workerID, promptAuditErrorCode(scanErr), retryAt, terminal); err != nil {
+		var flaggedBody []byte
+		var truncated bool
+		if terminal {
+			flaggedBody, truncated, err = model.CompressPromptAuditFlaggedBody(promptAuditFlaggedText(audit.ScanPayload))
+			if err != nil {
+				logger.LogWarn(context.Background(), "prompt audit failed content encoding failed")
+				flaggedBody, truncated = nil, false
+			}
+		}
+		if err := model.FailPromptAuditWithBody(audit.ID, workerID, promptAuditErrorCode(scanErr), retryAt, terminal, flaggedBody, truncated); err != nil {
 			logger.LogWarn(context.Background(), "prompt audit worker failed to persist retry state")
 		}
 		return true
@@ -668,6 +692,15 @@ func processNextPromptAudit(ctx context.Context, workerID string) bool {
 		ReviewStatus: result.ReviewStatus, ReviewDecision: result.ReviewDecision, ReviewCodes: result.ReviewCodes,
 		ReviewReason: result.ReviewReason, ReviewerEndpointID: result.ReviewerEndpointID,
 	}
+	if promptAuditNeedsFlaggedBody(model.PromptAuditStatusDone, PromptAuditResult{
+		Decision: result.Decision, ReviewStatus: result.ReviewStatus, ReviewDecision: result.ReviewDecision, Scores: result.Scores,
+	}) {
+		completion.FlaggedBody, completion.FlaggedBodyTruncated, err = model.CompressPromptAuditFlaggedBody(promptAuditFlaggedText(audit.ScanPayload))
+		if err != nil {
+			logger.LogWarn(context.Background(), "prompt audit flagged content encoding failed")
+			completion.FlaggedBody, completion.FlaggedBodyTruncated = nil, false
+		}
+	}
 	if result.Decision == PromptAuditDecisionPass {
 		completion.Action = PromptAuditActionAllow
 	} else {
@@ -677,6 +710,17 @@ func processNextPromptAudit(ctx context.Context, workerID string) bool {
 		logger.LogWarn(context.Background(), "prompt audit worker failed to persist completion")
 	}
 	return true
+}
+
+func failPromptAuditPolicyInvalid(audit *model.PromptAudit, workerID string) {
+	var flaggedBody []byte
+	var truncated bool
+	if audit != nil && len(audit.ScanPayload) > 0 {
+		flaggedBody, truncated, _ = model.CompressPromptAuditFlaggedBody(promptAuditFlaggedText(audit.ScanPayload))
+	}
+	if audit == nil || model.FailPromptAuditWithBody(audit.ID, workerID, "policy_invalid", 0, true, flaggedBody, truncated) != nil {
+		logger.LogWarn(context.Background(), "prompt audit invalid policy could not be finalized")
+	}
 }
 
 func promptAuditRetryDelay(attempt int) time.Duration {

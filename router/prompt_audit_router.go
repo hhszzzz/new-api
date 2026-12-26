@@ -21,13 +21,6 @@ func registerPromptAuditRoutes(apiRouter *gin.RouterGroup) {
 	handlePermissionRoute(route, "GET", "/events/:id", authz.PromptAuditRead, controller.GetPromptAudit)
 	handlePermissionRoute(route, "GET", "/stats", authz.PromptAuditRead, controller.GetPromptAuditStats)
 	handlePermissionRoute(route, "GET", "/storage", authz.PromptAuditRead, controller.GetPromptAuditStorage)
-	handlePermissionRoute(route, "GET", "/archives", authz.PromptAuditRead, controller.ListPromptAuditArchives)
-	handlePermissionRoute(route, "GET", "/imports", authz.PromptAuditRead, controller.ListPromptAuditImports)
-	handlePermissionRoute(route, "GET", "/imports/:source/events", authz.PromptAuditRead, controller.ListPromptAuditImportedEvents)
-	handlePermissionRoute(route, "GET", "/imports/:source/events/:id", authz.PromptAuditRead, controller.GetPromptAuditImportedEvent)
-	handlePermissionRoute(route, "GET", "/import-jobs/:id", authz.PromptAuditManage, controller.GetPromptAuditImportJob)
-	handlePermissionRoute(route, "POST", "/imports", authz.PromptAuditManage, middleware.RequirePermission(authz.PromptAuditViewFullPrompt), controller.ImportPromptAuditArchive)
-
 	handlePermissionRoute(route, "GET", "/config", authz.PromptAuditManage, controller.GetPromptAuditConfig)
 	handlePermissionRoute(route, "PUT", "/config", authz.PromptAuditManage, controller.UpdatePromptAuditConfig)
 	handlePermissionRoute(route, "GET", "/wordlists", authz.PromptAuditManage, controller.ListPromptWordlists)

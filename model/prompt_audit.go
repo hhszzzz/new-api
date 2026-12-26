@@ -1,10 +1,8 @@
 package model
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"strings"
 	"unicode/utf8"
 
@@ -50,67 +48,75 @@ var (
 // client-supplied model name or an upstream response id would drop every row
 // carrying it.
 type PromptAudit struct {
-	InspectionType          string            `json:"inspection_type" gorm:"type:varchar(16)"`
-	WordlistID              string            `json:"wordlist_id" gorm:"type:varchar(32)"`
-	WordlistName            string            `json:"wordlist_name" gorm:"type:varchar(128)"`
-	WordlistVersion         string            `json:"wordlist_version" gorm:"type:varchar(64)"`
-	MatchedScope            string            `json:"matched_scope" gorm:"type:varchar(32)"`
-	InspectedScopes         string            `json:"-" gorm:"type:text"`
-	ID                      int64             `json:"id" gorm:"primaryKey;index:idx_prompt_audit_claim_retry,priority:3;index:idx_prompt_audit_claim_lease,priority:3;index:idx_prompt_audit_evicted_id,priority:2;index:idx_prompt_audit_created_id,priority:2;index:idx_prompt_audit_user_id,priority:2"`
-	RequestID               string            `json:"request_id" gorm:"type:varchar(64);index:idx_prompt_audit_request_id"`
-	UserID                  int               `json:"user_id" gorm:"index:idx_prompt_audit_user_id,priority:1"`
-	TokenID                 int               `json:"token_id"`
-	TokenName               string            `json:"token_name" gorm:"type:varchar(255)"`
-	Username                string            `json:"username" gorm:"type:varchar(64)"`
-	GroupName               string            `json:"group" gorm:"type:varchar(64)"`
-	Protocol                string            `json:"protocol" gorm:"type:varchar(64)"`
-	ModelName               string            `json:"model" gorm:"type:varchar(255)"`
-	Stage                   string            `json:"stage" gorm:"type:varchar(32)"`
-	Direction               string            `json:"direction" gorm:"type:varchar(16)"`
-	GenerationID            string            `json:"generation_id" gorm:"type:varchar(128)"`
-	DeliveryStatus          string            `json:"delivery_status" gorm:"type:varchar(32)"`
-	CoverageComplete        bool              `json:"coverage_complete"`
-	ConfigVersion           string            `json:"config_version" gorm:"type:varchar(64)"`
-	ExecutionMode           string            `json:"execution_mode" gorm:"type:varchar(32)"`
-	Status                  PromptAuditStatus `json:"status" gorm:"type:varchar(32);index:idx_prompt_audit_claim_retry,priority:1;index:idx_prompt_audit_claim_lease,priority:1"`
-	PromptHash              string            `json:"prompt_hash" gorm:"type:varchar(64)"`
-	GroupKey                string            `json:"group_key" gorm:"type:varchar(64);index:idx_prompt_audit_group_key"`
-	SessionKey              string            `json:"session_key" gorm:"type:varchar(64);index:idx_prompt_audit_session_key"`
-	RequestKind             string            `json:"request_kind" gorm:"type:varchar(32)"`
-	PromptLength            int               `json:"prompt_length"`
-	SegmentCount            int               `json:"segment_count"`
-	ChunkCount              int               `json:"chunk_count"`
-	FullPrompt              []byte            `json:"-"`
-	FullPromptTruncated     bool              `json:"full_prompt_truncated"`
-	RedactedPreview         string            `json:"redacted_preview" gorm:"type:varchar(512)"`
-	ScanPayload             []byte            `json:"-"`
-	ScanPayloadTruncated    bool              `json:"scan_payload_truncated"`
-	ContentSnapshot         []byte            `json:"-"`
-	ContentManifest         LongText          `json:"-"`
-	ContentEvicted          bool              `json:"-" gorm:"index:idx_prompt_audit_evicted_id,priority:1"`
-	ArchivedDigest          string            `json:"-" gorm:"type:varchar(64)"`
-	ArchivedAt              int64             `json:"-"`
-	ArchivedBundleID        string            `json:"-" gorm:"type:varchar(64);index:idx_prompt_audit_archived_bundle_id"`
-	RawRequestBodyAvailable bool              `json:"-"`
-	RawRequestBody          []byte            `json:"-" gorm:"-"`
-	CompactContent          bool              `json:"-" gorm:"-"`
-	RawPayload              []byte            `json:"-" gorm:"-"`
-	ContentState            string            `json:"-" gorm:"-"`
-	LegacyContent           bool              `json:"-" gorm:"-"`
-	PolicyCategories        string            `json:"-" gorm:"type:text"`
-	PolicySnapshot          string            `json:"-" gorm:"type:text"`
-	Safety                  string            `json:"safety" gorm:"type:varchar(32)"`
-	Refusal                 string            `json:"refusal" gorm:"type:varchar(16)"`
-	Decision                string            `json:"decision" gorm:"type:varchar(32)"`
-	Action                  string            `json:"action" gorm:"type:varchar(32)"`
-	WouldAction             string            `json:"would_action" gorm:"type:varchar(32)"`
-	Categories              string            `json:"-" gorm:"type:text"`
-	UnknownCategories       string            `json:"-" gorm:"type:text"`
-	EndpointID              string            `json:"endpoint_id" gorm:"type:varchar(128)"`
-	EndpointModel           string            `json:"endpoint_model" gorm:"type:varchar(255)"`
-	ReviewStatus            string            `json:"review_status" gorm:"type:varchar(32)"`
-	ReviewDecision          string            `json:"review_decision" gorm:"type:varchar(16)"`
-	ReviewCodes             string            `json:"-" gorm:"type:text"`
+	InspectionType       string            `json:"inspection_type" gorm:"type:varchar(16)"`
+	WordlistID           string            `json:"wordlist_id" gorm:"type:varchar(32)"`
+	WordlistName         string            `json:"wordlist_name" gorm:"type:varchar(128)"`
+	WordlistVersion      string            `json:"wordlist_version" gorm:"type:varchar(64)"`
+	MatchedScope         string            `json:"matched_scope" gorm:"type:varchar(32)"`
+	InspectedScopes      string            `json:"-" gorm:"type:text"`
+	ID                   int64             `json:"id" gorm:"primaryKey;index:idx_prompt_audit_claim_retry,priority:3;index:idx_prompt_audit_claim_lease,priority:3;index:idx_prompt_audit_evicted_id,priority:2;index:idx_prompt_audit_created_id,priority:2;index:idx_prompt_audit_user_id,priority:2"`
+	RequestID            string            `json:"request_id" gorm:"type:varchar(64);index:idx_prompt_audit_request_id"`
+	UserID               int               `json:"user_id" gorm:"index:idx_prompt_audit_user_id,priority:1"`
+	TokenID              int               `json:"token_id"`
+	TokenName            string            `json:"token_name" gorm:"type:varchar(255)"`
+	Username             string            `json:"username" gorm:"type:varchar(64)"`
+	GroupName            string            `json:"group" gorm:"type:varchar(64)"`
+	Protocol             string            `json:"protocol" gorm:"type:varchar(64)"`
+	ModelName            string            `json:"model" gorm:"type:varchar(255)"`
+	Stage                string            `json:"stage" gorm:"type:varchar(32)"`
+	Direction            string            `json:"direction" gorm:"type:varchar(16)"`
+	GenerationID         string            `json:"generation_id" gorm:"type:varchar(128)"`
+	DeliveryStatus       string            `json:"delivery_status" gorm:"type:varchar(32)"`
+	CoverageComplete     bool              `json:"coverage_complete"`
+	ConfigVersion        string            `json:"config_version" gorm:"type:varchar(64)"`
+	ExecutionMode        string            `json:"execution_mode" gorm:"type:varchar(32)"`
+	Status               PromptAuditStatus `json:"status" gorm:"type:varchar(32);index:idx_prompt_audit_claim_retry,priority:1;index:idx_prompt_audit_claim_lease,priority:1"`
+	PromptHash           string            `json:"prompt_hash" gorm:"type:varchar(64)"`
+	GroupKey             string            `json:"group_key" gorm:"type:varchar(64);index:idx_prompt_audit_group_key"`
+	SessionKey           string            `json:"session_key" gorm:"type:varchar(64);index:idx_prompt_audit_session_key"`
+	RequestKind          string            `json:"request_kind" gorm:"type:varchar(32)"`
+	PromptLength         int               `json:"prompt_length"`
+	SegmentCount         int               `json:"segment_count"`
+	ChunkCount           int               `json:"chunk_count"`
+	FullPrompt           []byte            `json:"-"`
+	FullPromptTruncated  bool              `json:"full_prompt_truncated"`
+	RedactedPreview      string            `json:"redacted_preview" gorm:"type:varchar(512)"`
+	ScanPayload          []byte            `json:"-"`
+	ScanPayloadTruncated bool              `json:"scan_payload_truncated"`
+	ContentSnapshot      []byte            `json:"-"`
+	ContentManifest      LongText          `json:"-"`
+	// WorkPayload is temporary compressed input for durable async work. It is
+	// deleted as soon as the verdict is committed. Long-term L2 content belongs
+	// in FlaggedBody, which is bounded and scrubbed before persistence.
+	WorkPayload             []byte `json:"-"`
+	FlaggedBody             []byte `json:"-"`
+	FlaggedBodyTruncated    bool   `json:"flagged_body_truncated"`
+	CorpusPack              string `json:"corpus_pack,omitempty" gorm:"type:varchar(128)"`
+	CorpusRef               string `json:"corpus_ref,omitempty" gorm:"type:varchar(128)"`
+	ContentEvicted          bool   `json:"-" gorm:"index:idx_prompt_audit_evicted_id,priority:1"`
+	ArchivedDigest          string `json:"-" gorm:"type:varchar(64)"`
+	ArchivedAt              int64  `json:"-"`
+	ArchivedBundleID        string `json:"-" gorm:"type:varchar(64);index:idx_prompt_audit_archived_bundle_id"`
+	RawRequestBodyAvailable bool   `json:"-"`
+	RawRequestBody          []byte `json:"-" gorm:"-"`
+	CompactContent          bool   `json:"-" gorm:"-"`
+	RawPayload              []byte `json:"-" gorm:"-"`
+	ContentState            string `json:"-" gorm:"-"`
+	LegacyContent           bool   `json:"-" gorm:"-"`
+	PolicyCategories        string `json:"-" gorm:"type:text"`
+	PolicySnapshot          string `json:"-" gorm:"type:text"`
+	Safety                  string `json:"safety" gorm:"type:varchar(32)"`
+	Refusal                 string `json:"refusal" gorm:"type:varchar(16)"`
+	Decision                string `json:"decision" gorm:"type:varchar(32)"`
+	Action                  string `json:"action" gorm:"type:varchar(32)"`
+	WouldAction             string `json:"would_action" gorm:"type:varchar(32)"`
+	Categories              string `json:"-" gorm:"type:text"`
+	UnknownCategories       string `json:"-" gorm:"type:text"`
+	EndpointID              string `json:"endpoint_id" gorm:"type:varchar(128)"`
+	EndpointModel           string `json:"endpoint_model" gorm:"type:varchar(255)"`
+	ReviewStatus            string `json:"review_status" gorm:"type:varchar(32)"`
+	ReviewDecision          string `json:"review_decision" gorm:"type:varchar(16)"`
+	ReviewCodes             string `json:"-" gorm:"type:text"`
 	// Scores holds the raw model probabilities a verdict was derived from, keyed
 	// by category. It is stored as JSON and is the record an operator retunes
 	// node thresholds against.
@@ -176,10 +182,14 @@ type PromptAuditResponse struct {
 	RawRequestBody          *string            `json:"raw_request_body,omitempty"`
 	RawRequestBodyAvailable bool               `json:"raw_request_body_available"`
 	ContentState            string             `json:"content_state"`
+	CorpusPack              string             `json:"corpus_pack,omitempty"`
+	CorpusRef               string             `json:"corpus_ref,omitempty"`
+	PolicySnapshot          string             `json:"policy_snapshot,omitempty"`
 	LegacyContent           bool               `json:"legacy_content"`
 	FullPromptTruncated     bool               `json:"full_prompt_truncated"`
 	ScanPayload             *string            `json:"scan_payload,omitempty"`
 	ScanPayloadTruncated    bool               `json:"scan_payload_truncated"`
+	FlaggedBodyTruncated    bool               `json:"flagged_body_truncated"`
 	RedactedPreview         string             `json:"redacted_preview"`
 	Safety                  string             `json:"safety"`
 	Refusal                 string             `json:"refusal"`
@@ -244,24 +254,26 @@ type PromptAuditStats struct {
 }
 
 type PromptAuditCompletion struct {
-	Safety             string
-	Decision           string
-	Action             string
-	WouldAction        string
-	Categories         []string
-	UnknownCategories  []string
-	EndpointID         string
-	EndpointModel      string
-	ChunkCount         int
-	LatencyMS          int64
-	ErrorCode          string
-	Refusal            string
-	ReviewStatus       string
-	ReviewDecision     string
-	ReviewCodes        []string
-	Scores             map[string]float64
-	ReviewReason       string
-	ReviewerEndpointID string
+	Safety               string
+	Decision             string
+	Action               string
+	WouldAction          string
+	Categories           []string
+	UnknownCategories    []string
+	EndpointID           string
+	EndpointModel        string
+	ChunkCount           int
+	LatencyMS            int64
+	ErrorCode            string
+	Refusal              string
+	ReviewStatus         string
+	ReviewDecision       string
+	ReviewCodes          []string
+	Scores               map[string]float64
+	ReviewReason         string
+	ReviewerEndpointID   string
+	FlaggedBody          []byte
+	FlaggedBodyTruncated bool
 }
 
 func (audit *PromptAudit) BeforeCreate(_ *gorm.DB) error {
@@ -289,12 +301,21 @@ func (audit *PromptAudit) BeforeCreate(_ *gorm.DB) error {
 	audit.RequestPath = clampPromptAuditColumn(audit.RequestPath, 255)
 	audit.Origin = clampPromptAuditColumn(audit.Origin, 255)
 	audit.Referer = clampPromptAuditColumn(audit.Referer, 255)
+	audit.CorpusPack = clampPromptAuditColumn(audit.CorpusPack, 128)
+	audit.CorpusRef = clampPromptAuditColumn(audit.CorpusRef, 128)
+	audit.RedactedPreview = promptAuditTextPrefix(strings.ToValidUTF8(audit.RedactedPreview, "\uFFFD"), 256)
 	return nil
 }
 
 func (audit *PromptAudit) ToResponse(includeFullPrompt bool) PromptAuditResponse {
 	fullPromptAvailable := len(audit.FullPrompt) > 0
 	rawRequestBodyAvailable := audit.RawRequestBodyAvailable
+	if audit.CorpusPack != "" && audit.CorpusRef != "" {
+		fullPromptAvailable = true
+	}
+	if len(audit.FlaggedBody) > 0 && audit.Status != PromptAuditStatusQueued && audit.Status != PromptAuditStatusProcessing && audit.Status != PromptAuditStatusRetry {
+		fullPromptAvailable = true
+	}
 	if audit.ContentManifest != "" {
 		var manifest promptAuditContentManifest
 		if decodePromptAuditContentManifest(string(audit.ContentManifest), &manifest) == nil {
@@ -323,9 +344,11 @@ func (audit *PromptAudit) ToResponse(includeFullPrompt bool) PromptAuditResponse
 		RequestKind: audit.RequestKind, PromptLength: audit.PromptLength,
 		SegmentCount: audit.SegmentCount, ChunkCount: audit.ChunkCount,
 		FullPromptAvailable: fullPromptAvailable,
-		ContentState:        audit.ContentState, LegacyContent: audit.LegacyContent,
+		ContentState:        audit.ContentState, CorpusPack: audit.CorpusPack, CorpusRef: audit.CorpusRef,
+		PolicySnapshot: audit.PolicySnapshot, LegacyContent: audit.LegacyContent,
 		RawRequestBodyAvailable: rawRequestBodyAvailable,
-		FullPromptTruncated:     audit.FullPromptTruncated, ScanPayloadTruncated: audit.ScanPayloadTruncated, RedactedPreview: audit.RedactedPreview,
+		FullPromptTruncated:     audit.FullPromptTruncated, ScanPayloadTruncated: audit.ScanPayloadTruncated,
+		FlaggedBodyTruncated: audit.FlaggedBodyTruncated, RedactedPreview: audit.RedactedPreview,
 		Safety: audit.Safety, Refusal: audit.Refusal, Decision: audit.Decision, Action: audit.Action, WouldAction: audit.WouldAction,
 		Categories:        decodePromptAuditStrings(audit.Categories),
 		UnknownCategories: decodePromptAuditStrings(audit.UnknownCategories),
@@ -347,7 +370,7 @@ func (audit *PromptAudit) ToResponse(includeFullPrompt bool) PromptAuditResponse
 		if audit.ContentEvicted {
 			response.ContentState = "archived"
 		}
-		if audit.ContentManifest == "" && len(audit.FullPrompt) == 0 {
+		if audit.ContentManifest == "" && len(audit.FullPrompt) == 0 && len(audit.FlaggedBody) == 0 && (audit.CorpusPack == "" || audit.CorpusRef == "") {
 			response.ContentState = "missing"
 		}
 	}
@@ -388,6 +411,13 @@ func (audit *PromptAudit) ToResponse(includeFullPrompt bool) PromptAuditResponse
 			value := string(payload)
 			response.ScanPayload = &value
 		}
+		if response.ScanPayload == nil && len(audit.FlaggedBody) > 0 && audit.Status != PromptAuditStatusQueued && audit.Status != PromptAuditStatusProcessing && audit.Status != PromptAuditStatusRetry {
+			if flagged, err := DecompressPromptAuditFlaggedBody(audit.FlaggedBody); err == nil {
+				value := string(flagged)
+				response.ScanPayload = &value
+				response.ContentState = "hot"
+			}
+		}
 		promptAuditReplyResponse(audit, &response)
 	}
 	return response
@@ -401,68 +431,20 @@ func CreatePromptAudit(audit *PromptAudit) error {
 		return errors.New("database is not initialized")
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
-		if err := persistPromptAuditContents(tx, audit); err != nil {
+		if err := StorePromptAuditPolicyVersion(tx, audit.ConfigVersion, audit.PolicySnapshot); err != nil {
 			return err
 		}
-		if err := tx.Create(audit).Error; err != nil {
-			return err
+		// New rows never use the legacy CAS columns. Keep them nullable for old
+		// records while ensuring writes cannot reintroduce the large storage path.
+		audit.PolicySnapshot = ""
+		audit.FullPrompt, audit.ScanPayload, audit.ContentSnapshot = nil, nil, nil
+		audit.ContentManifest = ""
+		audit.RawRequestBody, audit.RawPayload = nil, nil
+		if audit.RedactedPreview != "" {
+			audit.RedactedPreview = promptAuditTextPrefix(audit.RedactedPreview, 256)
 		}
-		return applyPromptAuditContentRefDelta(tx, "", false, string(audit.ContentManifest), false)
+		return tx.Create(audit).Error
 	})
-}
-
-// RetainPromptAuditPayload uses the same text-character budget as FullPrompt
-// independently for every source segment and the generated output. Zero keeps
-// the complete snapshot, including source metadata and output.
-func RetainPromptAuditPayload(payload []byte, maxRunes int) ([]byte, bool) {
-	if maxRunes <= 0 {
-		return append([]byte(nil), payload...), false
-	}
-	var envelope map[string]json.RawMessage
-	if common.Unmarshal(payload, &envelope) != nil {
-		text := strings.ToValidUTF8(string(payload), "\uFFFD")
-		prefix := promptAuditTextPrefix(text, maxRunes)
-		return []byte(prefix), len(prefix) < len(text)
-	}
-	var segments []map[string]json.RawMessage
-	if raw, exists := envelope["segments"]; exists && common.Unmarshal(raw, &segments) != nil {
-		text := strings.ToValidUTF8(string(payload), "\uFFFD")
-		prefix := promptAuditTextPrefix(text, maxRunes)
-		return []byte(prefix), len(prefix) < len(text)
-	}
-	truncated := false
-	for _, segment := range segments {
-		if segment == nil {
-			continue
-		}
-		var text string
-		if err := common.Unmarshal(segment["text"], &text); err != nil {
-			continue
-		}
-		prefix := promptAuditTextPrefix(text, maxRunes)
-		if prefix != text {
-			truncated = true
-			segment["text"], _ = common.Marshal(prefix)
-		}
-	}
-	if truncated {
-		envelope["segments"], _ = common.Marshal(segments)
-	}
-	if raw, exists := envelope["output"]; exists {
-		var output string
-		if common.Unmarshal(raw, &output) == nil {
-			prefix := promptAuditTextPrefix(output, maxRunes)
-			if prefix != output {
-				truncated = true
-				envelope["output"], _ = common.Marshal(prefix)
-			}
-		}
-	}
-	if !truncated {
-		return append([]byte(nil), payload...), false
-	}
-	data, _ := common.Marshal(envelope)
-	return data, true
 }
 
 func promptAuditTextPrefix(text string, maxRunes int) string {
@@ -494,6 +476,9 @@ func GetPromptAudit(id int64) (*PromptAudit, error) {
 		audit.ContentState = "archived"
 		audit.FullPrompt, audit.ScanPayload, audit.ContentSnapshot = nil, nil, nil
 	}
+	if err := LoadPromptAuditPolicyVersion(DB, &audit); err != nil {
+		return nil, err
+	}
 
 	return &audit, nil
 }
@@ -516,6 +501,9 @@ func GetPromptAuditStage(id int64, stage PromptAuditContentStage) (*PromptAudit,
 			}
 			audit.ContentState = "archived"
 		}
+	}
+	if err := LoadPromptAuditPolicyVersion(DB, &audit); err != nil {
+		return nil, err
 	}
 
 	return &audit, nil
@@ -612,61 +600,33 @@ func ClaimPromptAudit(owner string, now, leaseUntil int64) (*PromptAudit, bool, 
 	if strings.TrimSpace(owner) == "" {
 		return nil, false, errors.New("prompt audit lease owner is required")
 	}
-	const exhaustedCondition = "((status = ? AND next_attempt_at <= ?) OR (status = ? AND lease_until < ?)) AND attempts >= max_attempts"
-	var exhausted []PromptAudit
-	if err := DB.Select("id").
-		Where(exhaustedCondition, PromptAuditStatusRetry, now, PromptAuditStatusProcessing, now).
-		Order("id asc").Limit(32).Find(&exhausted).Error; err != nil {
-		return nil, false, err
-	}
-	for _, audit := range exhausted {
-		err := DB.Transaction(func(tx *gorm.DB) error {
-			var current PromptAudit
-			if err := lockForUpdate(tx).Where("id = ?", audit.ID).Where(exhaustedCondition, PromptAuditStatusRetry, now, PromptAuditStatusProcessing, now).First(&current).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return nil
-				}
-				return err
-			}
-			updates := map[string]any{
-				"status":          PromptAuditStatusFailed,
-				"would_action":    "unavailable",
-				"error_code":      "max_attempts_exhausted",
-				"lease_owner":     "",
-				"lease_until":     int64(0),
-				"next_attempt_at": int64(0),
-				"completed_at":    now,
-				"updated_at":      now,
-			}
-			return persistPromptAuditWorkResult(tx, &current, updates)
-		})
-		if err != nil {
-			return nil, false, err
-		}
-	}
 	var candidates []PromptAudit
 	err := DB.Where(
-		"attempts < max_attempts AND ((status = ?) OR (status = ? AND next_attempt_at <= ?) OR (status = ? AND lease_until < ?))",
+		"((attempts < max_attempts AND ((status = ?) OR (status = ? AND next_attempt_at <= ?) OR (status = ? AND lease_until < ?))) OR (attempts >= max_attempts AND ((status = ? AND next_attempt_at <= ?) OR (status = ? AND lease_until < ?))))",
 		PromptAuditStatusQueued, PromptAuditStatusRetry, now, PromptAuditStatusProcessing, now,
+		PromptAuditStatusRetry, now, PromptAuditStatusProcessing, now,
 	).Order("id asc").Limit(32).Find(&candidates).Error
 	if err != nil {
 		return nil, false, err
 	}
 	for _, candidate := range candidates {
-		result := DB.Model(&PromptAudit{}).
-			Where("id = ?", candidate.ID).
-			Where(
+		query := DB.Model(&PromptAudit{}).Where("id = ?", candidate.ID)
+		var result *gorm.DB
+		if candidate.Attempts >= candidate.MaxAttempts {
+			result = query.Where("attempts >= max_attempts AND ((status = ? AND next_attempt_at <= ?) OR (status = ? AND lease_until < ?))",
+				PromptAuditStatusRetry, now, PromptAuditStatusProcessing, now).Updates(map[string]any{
+				"status": PromptAuditStatusProcessing, "lease_owner": owner, "lease_until": leaseUntil,
+				"next_attempt_at": int64(0), "updated_at": now,
+			})
+		} else {
+			result = query.Where(
 				"attempts < max_attempts AND ((status = ?) OR (status = ? AND next_attempt_at <= ?) OR (status = ? AND lease_until < ?))",
 				PromptAuditStatusQueued, PromptAuditStatusRetry, now, PromptAuditStatusProcessing, now,
-			).
-			Updates(map[string]any{
-				"status":          PromptAuditStatusProcessing,
-				"lease_owner":     owner,
-				"lease_until":     leaseUntil,
-				"attempts":        gorm.Expr("attempts + 1"),
-				"next_attempt_at": int64(0),
-				"updated_at":      now,
+			).Updates(map[string]any{
+				"status": PromptAuditStatusProcessing, "lease_owner": owner, "lease_until": leaseUntil,
+				"attempts": gorm.Expr("attempts + 1"), "next_attempt_at": int64(0), "updated_at": now,
 			})
+		}
 		if result.Error != nil {
 			return nil, false, result.Error
 		}
@@ -675,6 +635,9 @@ func ClaimPromptAudit(owner string, now, leaseUntil int64) (*PromptAudit, bool, 
 		}
 		var claimed PromptAudit
 		if err := DB.Where("id = ?", candidate.ID).First(&claimed).Error; err != nil {
+			return nil, false, err
+		}
+		if err := LoadPromptAuditPolicyVersion(DB, &claimed); err != nil {
 			return nil, false, err
 		}
 		if err := LoadPromptAuditContent(DB, &claimed, true); err != nil {
@@ -704,29 +667,32 @@ func FinishPromptAudit(id int64, owner string, completion PromptAuditCompletion)
 	}
 	now := common.GetTimestamp()
 	updates := map[string]any{
-		"status":               PromptAuditStatusDone,
-		"safety":               completion.Safety,
-		"refusal":              completion.Refusal,
-		"decision":             completion.Decision,
-		"action":               completion.Action,
-		"would_action":         completion.WouldAction,
-		"categories":           categories,
-		"unknown_categories":   unknown,
-		"endpoint_id":          completion.EndpointID,
-		"endpoint_model":       clampPromptAuditColumn(completion.EndpointModel, 255),
-		"review_status":        completion.ReviewStatus,
-		"review_decision":      completion.ReviewDecision,
-		"review_codes":         reviewCodes,
-		"scores":               scores,
-		"review_reason":        completion.ReviewReason,
-		"reviewer_endpoint_id": completion.ReviewerEndpointID,
-		"chunk_count":          completion.ChunkCount,
-		"latency_ms":           completion.LatencyMS,
-		"error_code":           completion.ErrorCode,
-		"lease_owner":          "",
-		"lease_until":          int64(0),
-		"completed_at":         now,
-		"updated_at":           now,
+		"status":                 PromptAuditStatusDone,
+		"safety":                 completion.Safety,
+		"refusal":                completion.Refusal,
+		"decision":               completion.Decision,
+		"action":                 completion.Action,
+		"would_action":           completion.WouldAction,
+		"categories":             categories,
+		"unknown_categories":     unknown,
+		"endpoint_id":            completion.EndpointID,
+		"endpoint_model":         clampPromptAuditColumn(completion.EndpointModel, 255),
+		"review_status":          completion.ReviewStatus,
+		"review_decision":        completion.ReviewDecision,
+		"review_codes":           reviewCodes,
+		"scores":                 scores,
+		"review_reason":          completion.ReviewReason,
+		"reviewer_endpoint_id":   completion.ReviewerEndpointID,
+		"chunk_count":            completion.ChunkCount,
+		"latency_ms":             completion.LatencyMS,
+		"error_code":             completion.ErrorCode,
+		"lease_owner":            "",
+		"lease_until":            int64(0),
+		"completed_at":           now,
+		"updated_at":             now,
+		"flagged_body":           completion.FlaggedBody,
+		"flagged_body_truncated": completion.FlaggedBodyTruncated,
+		"work_payload":           nil,
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var audit PromptAudit
@@ -738,6 +704,10 @@ func FinishPromptAudit(id int64, owner string, completion PromptAuditCompletion)
 }
 
 func FailPromptAudit(id int64, owner, errorCode string, retryAt int64, terminal bool) error {
+	return FailPromptAuditWithBody(id, owner, errorCode, retryAt, terminal, nil, false)
+}
+
+func FailPromptAuditWithBody(id int64, owner, errorCode string, retryAt int64, terminal bool, flaggedBody []byte, truncated bool) error {
 	now := common.GetTimestamp()
 	updates := map[string]any{
 		"error_code":   errorCode,
@@ -749,6 +719,9 @@ func FailPromptAudit(id int64, owner, errorCode string, retryAt int64, terminal 
 	if terminal {
 		updates["status"] = PromptAuditStatusFailed
 		updates["completed_at"] = now
+		updates["flagged_body"] = flaggedBody
+		updates["flagged_body_truncated"] = truncated
+		updates["work_payload"] = nil
 	} else {
 		updates["status"] = PromptAuditStatusRetry
 		updates["next_attempt_at"] = retryAt
@@ -767,36 +740,18 @@ func FailPromptAudit(id int64, owner, errorCode string, retryAt int64, terminal 
 }
 
 func persistPromptAuditWorkResult(tx *gorm.DB, audit *PromptAudit, updates map[string]any) error {
-	if err := LoadPromptAuditContent(tx, audit, true); err != nil {
-		return err
-	}
-	payload, truncated := audit.retainedPayload()
-	contentUpdates, err := retainedPromptAuditContentUpdates(tx, audit, payload, truncated)
-	if err != nil {
-		return err
-	}
-	maps.Copy(updates, contentUpdates)
-	updates["archived_digest"] = ""
-	return tx.Model(&PromptAudit{}).Where("id = ?", audit.ID).Updates(updates).Error
-}
-
-// queued payloads are complete; legacy rows may only have a content snapshot.
-func (audit *PromptAudit) retainedPayload() ([]byte, bool) {
-	payload := audit.ScanPayload
-	if len(payload) == 0 {
-		payload = audit.ContentSnapshot
-	}
-	maxRunes := prompt_audit_setting.DefaultFullPromptMaxRunes
-	var policy struct {
-		FullPromptMaxRunes *int `json:"full_prompt_max_runes"`
-	}
-	if common.UnmarshalJsonStr(audit.PolicySnapshot, &policy) == nil && policy.FullPromptMaxRunes != nil {
-		if limit := *policy.FullPromptMaxRunes; limit >= 0 && limit <= prompt_audit_setting.MaxFullPromptMaxRunes {
-			maxRunes = limit
+	if audit.ContentManifest != "" {
+		if err := applyPromptAuditContentRefDelta(tx, string(audit.ContentManifest), false, "", false); err != nil {
+			return err
 		}
 	}
-	retained, truncated := RetainPromptAuditPayload(payload, maxRunes)
-	return retained, truncated || audit.ScanPayloadTruncated
+	updates["full_prompt"] = nil
+	updates["scan_payload"] = nil
+	updates["content_snapshot"] = nil
+	updates["content_manifest"] = ""
+	updates["work_payload"] = nil
+	updates["archived_digest"] = ""
+	return tx.Model(&PromptAudit{}).Where("id = ?", audit.ID).Updates(updates).Error
 }
 
 func RetryPromptAudit(id int64, maxAttempts int) error {
@@ -814,42 +769,43 @@ func RetryPromptAudit(id int64, maxAttempts int) error {
 		if audit.Status != PromptAuditStatusFailed {
 			return ErrPromptAuditNotRetryable
 		}
-		if err := LoadPromptAuditContent(tx, &audit, true); err != nil {
+		if audit.FlaggedBodyTruncated {
 			return ErrPromptAuditPayloadMissing
 		}
-		payload := audit.ContentSnapshot
-		if len(payload) == 0 {
-			payload = audit.FullPrompt
-		}
-		if len(payload) == 0 || audit.ScanPayloadTruncated || len(audit.ContentSnapshot) == 0 && audit.FullPromptTruncated {
+		payload, err := DecompressPromptAuditFlaggedBody(audit.FlaggedBody)
+		if err != nil {
 			return ErrPromptAuditPayloadMissing
+		}
+		workBody, err := CompressPromptAuditWorkBody(payload)
+		if err != nil {
+			return err
 		}
 		now := common.GetTimestamp()
 		updates := map[string]any{
-			"status":             PromptAuditStatusQueued,
-			"scan_payload":       append([]byte(nil), payload...),
-			"action":             "pending",
-			"safety":             "",
-			"decision":           "",
-			"would_action":       "pending",
-			"categories":         "",
-			"unknown_categories": "",
-			"endpoint_id":        "",
-			"endpoint_model":     "",
-			"latency_ms":         int64(0),
-			"chunk_count":        0,
-			"attempts":           0,
-			"max_attempts":       maxAttempts,
-			"next_attempt_at":    int64(0),
-			"lease_owner":        "",
-			"lease_until":        int64(0),
-			"error_code":         "",
-			"completed_at":       int64(0),
-			"updated_at":         now,
-			"archived_digest":    "",
-		}
-		if audit.ContentManifest != "" {
-			delete(updates, "scan_payload")
+			"status":                 PromptAuditStatusQueued,
+			"scan_payload":           nil,
+			"work_payload":           workBody,
+			"flagged_body":           nil,
+			"flagged_body_truncated": false,
+			"action":                 "pending",
+			"safety":                 "",
+			"decision":               "",
+			"would_action":           "pending",
+			"categories":             "",
+			"unknown_categories":     "",
+			"endpoint_id":            "",
+			"endpoint_model":         "",
+			"latency_ms":             int64(0),
+			"chunk_count":            0,
+			"attempts":               0,
+			"max_attempts":           maxAttempts,
+			"next_attempt_at":        int64(0),
+			"lease_owner":            "",
+			"lease_until":            int64(0),
+			"error_code":             "",
+			"completed_at":           int64(0),
+			"updated_at":             now,
+			"archived_digest":        "",
 		}
 		return tx.Model(&PromptAudit{}).Where("id = ? AND status = ?", id, PromptAuditStatusFailed).Updates(updates).Error
 	})
@@ -950,18 +906,7 @@ func CleanupPromptAuditPromptsBefore(cutoff int64, batchSize int) (int64, error)
 }
 
 func CleanupPromptAuditPromptsBeforeOn(db *gorm.DB, cutoff int64, batchSize int) (int64, error) {
-	shared := promptAuditStorageEnabled()
-	if db != DB {
-		var err error
-		shared, err = PromptAuditSharedContentEnabled(db)
-		if err != nil {
-			return 0, err
-		}
-	}
-	if shared {
-		return CleanupPromptAuditSharedContent(db, cutoff, common.GetTimestamp(), batchSize)
-	}
-	return CleanupPromptAuditLocalContent(db, cutoff, batchSize)
+	return CleanupPromptAuditRowsBefore(db, cutoff, batchSize)
 }
 
 func applyPromptAuditFilter(query *gorm.DB, filter PromptAuditFilter) *gorm.DB {

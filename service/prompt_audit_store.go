@@ -32,9 +32,8 @@ func newPromptAuditRecord(c *gin.Context, request PromptAuditRequest, setting pr
 		Stage: normalizedPromptAuditStage(request.Stage), ConfigVersion: setting.ConfigVersion,
 		Direction: result.Direction, GenerationID: strings.TrimSpace(request.GenerationID), DeliveryStatus: result.DeliveryStatus,
 		CoverageComplete: result.CoverageComplete, ExecutionMode: result.Mode, Status: status, PromptHash: result.InputSHA256,
-		Action:         result.ActualAction,
-		RawRequestBody: request.RawRequestBody,
-		PromptLength:   result.InputChars, SegmentCount: result.SegmentCount, ChunkCount: result.ChunkCount,
+		Action:       result.ActualAction,
+		PromptLength: result.InputChars, SegmentCount: result.SegmentCount, ChunkCount: result.ChunkCount,
 		PolicyCategories: string(policyCategories),
 		MaxAttempts:      setting.MaxAttempts,
 	}
@@ -42,58 +41,106 @@ func newPromptAuditRecord(c *gin.Context, request PromptAuditRequest, setting pr
 		audit.WordlistID, audit.WordlistName, audit.WordlistVersion = result.Wordlist.ID, result.Wordlist.Name, result.Wordlist.Version
 		audit.MatchedScope = string(result.Wordlist.Scope)
 	}
-	retentionLimit := setting.FullPromptRetentionLimit()
-	inspectAttachments := setting.InspectAttachments
-	inspectImages := setting.InspectImages
-	policySnapshot := promptAuditPolicySnapshot{
-		Version: 2, ConfigVersion: setting.ConfigVersion, EnabledCategories: append([]string(nil), setting.EnabledCategories...),
-		ControversialBlocks: append([]string(nil), setting.ControversialBlocks...), ReviewEnabled: setting.ReviewEnabled,
-		ReviewPrompt: setting.ReviewPrompt, TotalTimeoutMS: setting.TotalTimeoutMS, ChunkOverlap: setting.ChunkOverlap,
-		ChunkConcurrency:       setting.ChunkConcurrency,
-		BlockingLatestTurnOnly: setting.BlockingLatestTurnOnly,
-		InspectAttachments:     &inspectAttachments,
-		InspectImages:          &inspectImages,
-		CacheTTLSeconds:        setting.CacheTTLSeconds, GlobalConcurrency: setting.GlobalConcurrency,
-		EndpointConcurrency: setting.EndpointConcurrency,
-		FullPromptMaxRunes:  &retentionLimit,
-	}
-	if result.Wordlist != nil {
-		policySnapshot.Wordlist = &struct {
-			ID      string               `json:"id"`
-			Name    string               `json:"name"`
-			Version string               `json:"version"`
-			Scope   dto.PromptAuditScope `json:"scope"`
-			Action  string               `json:"action"`
-		}{ID: result.Wordlist.ID, Name: result.Wordlist.Name, Version: result.Wordlist.Version, Scope: result.Wordlist.Scope, Action: result.Wordlist.Action}
-	}
-	for _, endpoint := range setting.Endpoints {
-		if !endpoint.Enabled {
-			continue
-		}
-		endpoint.Token = ""
-		endpoint.Directions = append([]string(nil), endpoint.Directions...)
-		policySnapshot.Endpoints = append(policySnapshot.Endpoints, endpoint)
-	}
+	policySnapshot := promptAuditPolicySnapshotForSetting(setting, nil)
 	if data, marshalErr := common.Marshal(policySnapshot); marshalErr == nil {
 		audit.PolicySnapshot = string(data)
 	}
-	setPromptAuditContent(audit, fullText, retentionLimit)
+	setPromptAuditContent(audit, fullText)
 	setPromptAuditInputContext(audit, request)
-	audit.ScanPayload, audit.ScanPayloadTruncated = model.RetainPromptAuditPayload(scanPayload, retentionLimit)
-	audit.ContentSnapshot = append([]byte(nil), audit.ScanPayload...)
+	if status == model.PromptAuditStatusQueued {
+		audit.WorkPayload, err = model.CompressPromptAuditWorkBody(scanPayload)
+		if err != nil {
+			return nil, err
+		}
+	} else if promptAuditNeedsFlaggedBody(status, result) {
+		body, truncated, bodyErr := model.CompressPromptAuditFlaggedBody(promptAuditFlaggedText(scanPayload))
+		if bodyErr != nil {
+			return nil, bodyErr
+		}
+		audit.FlaggedBody, audit.FlaggedBodyTruncated = body, truncated
+	}
 	if data, err := common.Marshal(result.InspectedScopes); err == nil {
 		audit.InspectedScopes = string(data)
 	}
 	if status == model.PromptAuditStatusQueued {
-		audit.ScanPayload = append([]byte(nil), scanPayload...)
 		audit.WouldAction = "pending"
 	}
 	applyPromptAuditRequestContext(audit, c)
 	return audit, nil
 }
 
-func setPromptAuditContent(audit *model.PromptAudit, fullText string, maxRunes int) {
-	audit.FullPrompt, audit.FullPromptTruncated = promptAuditStoredFullPrompt(fullText, maxRunes)
+func promptAuditPolicySnapshotForSetting(setting prompt_audit_setting.PromptAuditSetting, wordlist *PromptWordlistMatch) promptAuditPolicySnapshot {
+	retentionLimit := setting.FullPromptRetentionLimit()
+	inspectAttachments := setting.InspectAttachments
+	inspectImages := setting.InspectImages
+	snapshot := promptAuditPolicySnapshot{
+		Version: 2, ConfigVersion: setting.ConfigVersion, EnabledCategories: append([]string(nil), setting.EnabledCategories...),
+		ControversialBlocks: append([]string(nil), setting.ControversialBlocks...), ReviewEnabled: setting.ReviewEnabled,
+		ReviewPrompt: setting.ReviewPrompt, TotalTimeoutMS: setting.TotalTimeoutMS, ChunkOverlap: setting.ChunkOverlap,
+		ChunkConcurrency: setting.ChunkConcurrency, BlockingLatestTurnOnly: setting.BlockingLatestTurnOnly,
+		InspectAttachments: &inspectAttachments, InspectImages: &inspectImages,
+		CacheTTLSeconds: setting.CacheTTLSeconds, GlobalConcurrency: setting.GlobalConcurrency,
+		EndpointConcurrency: setting.EndpointConcurrency, FullPromptMaxRunes: &retentionLimit,
+	}
+	if wordlist != nil {
+		snapshot.Wordlist = &struct {
+			ID      string               `json:"id"`
+			Name    string               `json:"name"`
+			Version string               `json:"version"`
+			Scope   dto.PromptAuditScope `json:"scope"`
+			Action  string               `json:"action"`
+		}{ID: wordlist.ID, Name: wordlist.Name, Version: wordlist.Version, Scope: wordlist.Scope, Action: wordlist.Action}
+	}
+	for _, endpoint := range setting.Endpoints {
+		if endpoint.Enabled {
+			endpoint.Token = ""
+			endpoint.Directions = append([]string(nil), endpoint.Directions...)
+			snapshot.Endpoints = append(snapshot.Endpoints, endpoint)
+		}
+	}
+	return snapshot
+}
+
+func promptAuditNeedsFlaggedBody(status model.PromptAuditStatus, result PromptAuditResult) bool {
+	if status == model.PromptAuditStatusFailed || result.Decision == PromptAuditDecisionBlock || result.Decision == "flag" || result.ReviewStatus != "" || result.ReviewDecision != "" {
+		return true
+	}
+	for _, score := range result.Scores {
+		if score >= 0.3 {
+			return true
+		}
+	}
+	return false
+}
+
+func promptAuditFlaggedText(payload []byte) string {
+	var decoded promptAuditPayload
+	if common.Unmarshal(payload, &decoded) == nil && decoded.Version != 0 {
+		parts := make([]string, 0, len(decoded.Segments)+1)
+		for _, segment := range decoded.Segments {
+			if strings.TrimSpace(segment.Text) != "" {
+				parts = append(parts, redactPromptAuditText(stripPromptAuditBase64(segment.Text)))
+			}
+		}
+		if strings.TrimSpace(decoded.Output) != "" {
+			parts = append(parts, redactPromptAuditText(stripPromptAuditBase64(decoded.Output)))
+		}
+		return strings.Join(parts, "\n\n")
+	}
+	return redactPromptAuditText(stripPromptAuditBase64(string(payload)))
+}
+
+func stripPromptAuditBase64(value string) string {
+	value = promptAuditDataURIPattern.ReplaceAllString(value, "[base64 payload removed]")
+	return promptAuditLongBase64Pattern.ReplaceAllString(value, "[base64 payload removed]")
+}
+
+var (
+	promptAuditDataURIPattern    = regexp.MustCompile(`(?i)data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,[a-z0-9+/=_-]+`)
+	promptAuditLongBase64Pattern = regexp.MustCompile(`\b[A-Za-z0-9+/]{256,}={0,2}\b`)
+)
+
+func setPromptAuditContent(audit *model.PromptAudit, fullText string) {
 	audit.RedactedPreview = promptAuditPreview(fullText)
 }
 
@@ -146,26 +193,20 @@ func persistPromptAuditDecision(c *gin.Context, request PromptAuditRequest, sett
 			audit.Scores = string(data)
 		}
 	}
+	if promptAuditNeedsFlaggedBody(status, result) && len(audit.FlaggedBody) == 0 {
+		body, truncated, bodyErr := model.CompressPromptAuditFlaggedBody(promptAuditFlaggedText(scanPayload))
+		if bodyErr != nil {
+			logger.LogWarn(c, "prompt audit flagged content encoding failed")
+			return 0
+		}
+		audit.FlaggedBody, audit.FlaggedBodyTruncated = body, truncated
+	}
+	enqueuePromptAuditCorpus(c, audit, request, scanPayload)
 	if err := model.CreatePromptAudit(audit); err != nil {
 		logger.LogWarn(c, "prompt audit event persistence failed")
 		return 0
 	}
 	return audit.ID
-}
-
-// promptAuditStoredFullPrompt keeps the beginning of the whole request for the
-// record. maxRunes is the resolved character limit; zero keeps the complete text.
-// Callers pass FullPromptRetentionLimit, which substitutes the default only for
-// an unset value. Text within the limit remains complete and is not marked truncated.
-func promptAuditStoredFullPrompt(value string, maxRunes int) ([]byte, bool) {
-	if maxRunes <= 0 {
-		return []byte(value), false
-	}
-	runes := []rune(value)
-	if len(runes) <= maxRunes {
-		return []byte(value), false
-	}
-	return []byte(string(runes[:maxRunes])), true
 }
 
 // promptAuditFallbackPreview describes a record whose kind carries no human

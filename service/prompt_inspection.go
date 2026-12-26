@@ -576,11 +576,19 @@ func InspectPrompt(c *gin.Context, request PromptAuditRequest) (PromptAuditResul
 				audit.Scores = string(data)
 			}
 		}
+		if policy, marshalErr := common.Marshal(promptAuditPolicySnapshotForSetting(configured, nil)); marshalErr == nil {
+			audit.PolicySnapshot = string(policy)
+		}
 		applyPromptAuditRequestContext(audit, c)
-		setPromptAuditContent(audit, text, configured.FullPromptRetentionLimit())
+		setPromptAuditContent(audit, text)
 		setPromptAuditInputContext(audit, request)
 		payload, _ := common.Marshal(promptAuditPayload{Version: 1, Direction: direction, CoverageComplete: true, Segments: request.Snapshot.OrderedSegments()})
-		audit.ScanPayload, audit.ScanPayloadTruncated = model.RetainPromptAuditPayload(payload, configured.FullPromptRetentionLimit())
+		flaggedBody, bodyTruncated, bodyErr := model.CompressPromptAuditFlaggedBody(promptAuditFlaggedText(payload))
+		audit.FlaggedBody, audit.FlaggedBodyTruncated = flaggedBody, bodyTruncated
+		if bodyErr != nil {
+			logger.LogWarn(c, "probe block content encoding failed")
+		}
+		enqueuePromptAuditCorpus(c, audit, request, payload)
 		if createErr := model.CreatePromptAudit(audit); createErr == nil {
 			result.AuditID = audit.ID
 		} else {
@@ -670,7 +678,10 @@ func InspectPrompt(c *gin.Context, request PromptAuditRequest) (PromptAuditResul
 		audit.WordlistID, audit.WordlistName, audit.WordlistVersion, audit.MatchedScope = match.ID, match.Name, match.Version, string(match.Scope)
 	}
 	applyPromptAuditRequestContext(audit, c)
-	setPromptAuditContent(audit, text, configured.FullPromptRetentionLimit())
+	if policy, marshalErr := common.Marshal(promptAuditPolicySnapshotForSetting(configured, nil)); marshalErr == nil {
+		audit.PolicySnapshot = string(policy)
+	}
+	setPromptAuditContent(audit, text)
 	setPromptAuditInputContext(audit, request)
 	var inspected []dto.PromptAuditSegment
 	for _, segment := range wordlistSnapshot.OrderedSegments() {
@@ -679,7 +690,11 @@ func InspectPrompt(c *gin.Context, request PromptAuditRequest) (PromptAuditResul
 		}
 	}
 	payload, _ := common.Marshal(promptAuditPayload{Version: 1, Direction: direction, CoverageComplete: true, Segments: inspected})
-	audit.ScanPayload, audit.ScanPayloadTruncated = model.RetainPromptAuditPayload(payload, configured.FullPromptRetentionLimit())
+	audit.FlaggedBody, audit.FlaggedBodyTruncated, err = model.CompressPromptAuditFlaggedBody(promptAuditFlaggedText(payload))
+	if err != nil {
+		logger.LogWarn(c, "wordlist block content encoding failed")
+	}
+	enqueuePromptAuditCorpus(c, audit, request, payload)
 	if err := model.CreatePromptAudit(audit); err != nil {
 		logger.LogWarn(c, "wordlist audit persistence failed")
 	} else {

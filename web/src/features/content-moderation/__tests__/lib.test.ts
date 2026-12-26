@@ -294,27 +294,20 @@ describe('prompt audit management helpers', () => {
     ).toMatch(/node numeric values/)
   })
 
-  test('shared storage accepts only a one to seven day local retention period', () => {
-    for (const retention_days of [1, 7]) {
-      expect(
-        validatePromptAuditConfig({
-          ...VALID_CONFIG,
-          shared_content_enabled: true,
-          retention_days,
-          full_prompt_max_runes: 0,
-        })
-      ).toBeNull()
-    }
-    for (const retention_days of [0, 8]) {
-      expect(
-        validatePromptAuditConfig({
-          ...VALID_CONFIG,
-          shared_content_enabled: true,
-          retention_days,
-          full_prompt_max_runes: 0,
-        })
-      ).toMatch(/whole numbers/)
-    }
+  test('validates PostgreSQL metadata retention bounds', () => {
+    expect(
+      validatePromptAuditConfig({
+        ...VALID_CONFIG,
+        retention_days: 1,
+        full_prompt_max_runes: 0,
+      })
+    ).toBeNull()
+    expect(
+      validatePromptAuditConfig({ ...VALID_CONFIG, retention_days: 0 })
+    ).toBeNull()
+    expect(
+      validatePromptAuditConfig({ ...VALID_CONFIG, retention_days: 3651 })
+    ).toMatch(/whole numbers/)
   })
 
   test('accepts a stored prompt limit at the floor, the default, and the ceiling', () => {

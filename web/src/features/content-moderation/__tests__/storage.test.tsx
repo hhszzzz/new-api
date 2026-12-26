@@ -22,29 +22,23 @@ import type { ReactNode } from 'react'
 import { describe, expect, test, vi } from 'vitest'
 
 import { PromptAuditStorage } from '../storage'
-import type { PromptAuditArchive, PromptAuditStorageStats } from '../types'
+import type { PromptAuditStorageStats } from '../types'
 
-const {
-  getPromptAuditStorageMock,
-  listPromptAuditArchivesMock,
-  listPromptAuditImportsMock,
-} = vi.hoisted(() => ({
+const { getPromptAuditStorageMock } = vi.hoisted(() => ({
   getPromptAuditStorageMock: vi.fn(),
-  listPromptAuditArchivesMock: vi.fn(),
-  listPromptAuditImportsMock: vi.fn(),
 }))
 
 vi.mock('../api', () => ({
   getPromptAuditStorage: getPromptAuditStorageMock,
-  listPromptAuditArchives: listPromptAuditArchivesMock,
-  listPromptAuditImports: listPromptAuditImportsMock,
-  listPromptAuditImportedEvents: vi.fn(),
-  getPromptAuditImportJob: vi.fn(),
 }))
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string) => key,
+    t: (key: string, values?: Record<string, string | number>) =>
+      Object.entries(values || {}).reduce(
+        (result, [name, value]) => result.replace(`{{${name}}}`, String(value)),
+        key
+      ),
     i18n: { resolvedLanguage: 'en', language: 'en' },
   }),
   I18nextProvider: ({ children }: { children: ReactNode }) => children,
@@ -82,39 +76,18 @@ vi.mock('../components/prompt-audit-navigation', () => ({
 }))
 
 const STATS: PromptAuditStorageStats = {
-  shared_enabled: true,
-  local_days: 7,
-  archive_required: true,
-  raw_bytes: 0,
-  stored_bytes: 0,
-  legacy_bytes: 0,
-  content_blocks: 0,
-  references: 0,
-  new_bytes_24h: 0,
-  archive_backlog: 3,
-  unmigrated: 0,
-  imported_bytes: 0,
-  cache_limit_bytes: 0,
-  cache_ttl_seconds: 0,
-  stats_updated_at: 0,
-}
-
-function archive(volumes: PromptAuditArchive['volumes']): PromptAuditArchive {
-  return {
-    archive: {
-      id: 'a'.repeat(32),
-      source_id: 's',
-      day: '2026-11-23',
-      status: volumes ? 'verified' : 'ready',
-      created_at: 0,
-      verified_at: 0,
-      record_count: 1,
-      blob_count: 1,
-      bytes: 1,
-      digest: 'd'.repeat(64),
-    },
-    volumes,
-  }
+  table_count: 1,
+  partition_count: 14,
+  retention_days: 30,
+  estimated_bytes: 12 * 1024 ** 2,
+  audit_rows: 42,
+  flagged_body_bytes: 64,
+  legacy_cas_rows: 0,
+  policy_version_count: 1,
+  corpus_buffer_bytes: 64 * 1024 ** 2,
+  corpus_hot_bytes: 256 * 1024 ** 2,
+  corpus_max_local_bytes: 3 * 1024 ** 3,
+  pending_corpus_packs: 2,
 }
 
 function renderPage() {
@@ -128,49 +101,17 @@ function renderPage() {
   )
 }
 
-describe('prompt audit storage archive volumes', () => {
-  test('explains that cleanup requires both age and a verified archive', async () => {
+describe('prompt audit storage overview', () => {
+  test('shows metadata and real corpus storage counters', async () => {
     getPromptAuditStorageMock.mockResolvedValue(STATS)
-    listPromptAuditArchivesMock.mockResolvedValue([])
-    listPromptAuditImportsMock.mockResolvedValue([])
 
     renderPage()
 
-    expect(
-      await screen.findByText(
-        'Only archive-verified bodies older than the configured retention period are removed.'
-      )
-    ).toBeVisible()
-  })
-
-  test('renders an archive awaiting verification when its volume list is empty', async () => {
-    getPromptAuditStorageMock.mockResolvedValue(STATS)
-    listPromptAuditArchivesMock.mockResolvedValue([archive([])])
-    listPromptAuditImportsMock.mockResolvedValue([])
-
-    renderPage()
-
-    expect(await screen.findByText('Awaiting verification')).toBeVisible()
-  })
-
-  test('renders the remote volumes of a verified archive', async () => {
-    getPromptAuditStorageMock.mockResolvedValue(STATS)
-    listPromptAuditArchivesMock.mockResolvedValue([
-      archive([
-        {
-          name: 'audit.tar.zst.age.part-000001',
-          bytes: 1,
-          sha256: 'f'.repeat(64),
-          remote_path: '/ccs-backup/prompt-audit/audit.tar.zst.age.part-000001',
-        },
-      ]),
-    ])
-    listPromptAuditImportsMock.mockResolvedValue([])
-
-    renderPage()
-
-    expect(
-      await screen.findByText('audit.tar.zst.age.part-000001')
-    ).toBeVisible()
+    expect(await screen.findByText('PostgreSQL audit metadata')).toBeVisible()
+    expect(screen.getByText('14')).toBeVisible()
+    expect(screen.getByText('64 MiB')).toBeVisible()
+    expect(screen.getByText('256 MiB')).toBeVisible()
+    expect(screen.getByText('3 GiB')).toBeVisible()
+    expect(screen.getByText('2')).toBeVisible()
   })
 })

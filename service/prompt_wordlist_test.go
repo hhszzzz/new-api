@@ -333,7 +333,6 @@ func TestPromptWordlistAuditRetainsFullTextForAuthorizedReview(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	fullText := "  blocked-marker from person@example.com  \n"
-	storedText := strings.TrimSpace(fullText)
 	result, apiErr := InspectPrompt(c, PromptAuditRequest{
 		Snapshot: dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
 			Scope: dto.PromptScopeUser, Role: "user", User: true, Text: fullText,
@@ -347,13 +346,14 @@ func TestPromptWordlistAuditRetainsFullTextForAuthorizedReview(t *testing.T) {
 	audit, err := model.GetPromptAudit(result.AuditID)
 	require.NoError(t, err)
 	assert.Equal(t, "wordlist", audit.InspectionType)
-	assert.Equal(t, []byte(storedText), audit.FullPrompt)
+	assert.Empty(t, audit.FullPrompt)
 	assert.False(t, audit.FullPromptTruncated)
 	assert.NotContains(t, audit.RedactedPreview, "person@example.com")
 	assert.Nil(t, audit.ToResponse(false).FullPrompt)
 	review := audit.ToResponse(true)
-	require.NotNil(t, review.FullPrompt)
-	assert.Equal(t, storedText, *review.FullPrompt)
+	require.NotNil(t, review.ScanPayload)
+	assert.Contains(t, *review.ScanPayload, "blocked-marker")
+	assert.NotContains(t, *review.ScanPayload, "person@example.com")
 }
 
 func TestPromptWordlistActionsSeparateDirectBlockFromModelConfirmation(t *testing.T) {
@@ -548,15 +548,15 @@ func TestPromptAuditModelAndAsyncPayloadContainOnlySelectedSources(t *testing.T)
 	require.NotZero(t, result.AuditID)
 	audit, err := model.GetPromptAudit(result.AuditID)
 	require.NoError(t, err)
-	require.NoError(t, model.LoadPromptAuditContent(model.DB, audit, false))
-	var originalPayload promptAuditPayload
-	require.NoError(t, common.Unmarshal(audit.RawPayload, &originalPayload))
-	assert.Len(t, originalPayload.Segments, 3, "the archival source keeps the original request independently of selected scan sources")
+	assert.Empty(t, audit.RawPayload, "the L1 event does not persist an archival copy of the request")
+	workPayload, err := model.DecompressPromptAuditWorkBody(audit.WorkPayload)
+	require.NoError(t, err)
 	var queuedPayload promptAuditPayload
-	require.NoError(t, common.Unmarshal(audit.ScanPayload, &queuedPayload))
+	require.NoError(t, common.Unmarshal(workPayload, &queuedPayload))
 	require.Len(t, queuedPayload.Segments, 1)
 	assert.Equal(t, "selected system instruction", queuedPayload.Segments[0].Text)
-	assert.Equal(t, "selected system instruction", string(audit.FullPrompt), "the human-readable full-prompt field follows the inspected source policy")
+	assert.Empty(t, audit.FullPrompt)
+	assert.Empty(t, audit.ScanPayload)
 	assert.Len(t, sent, 1)
 }
 

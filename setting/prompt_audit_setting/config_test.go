@@ -37,6 +37,37 @@ func TestPromptAuditProbeDefaultsAndScopeInheritance(t *testing.T) {
 	assert.Empty(t, configured.PolicyFor(dto.PromptScopeSkill).LibraryIDs)
 }
 
+func TestPromptAuditCorpusDefaultsAndLimits(t *testing.T) {
+	setting := validSetting()
+	setting.CorpusDir = ""
+	setting.CorpusMediaMaxMB = 0
+	setting.CorpusPackMaxMB = 0
+	setting.CorpusPackMaxHours = 0
+	setting.CorpusMaxLocalGB = 0
+	setting.CorpusHotRetentionHours = 0
+	require.NoError(t, setting.ValidateConfig())
+	assert.False(t, setting.CorpusEnabled)
+	assert.Equal(t, DefaultCorpusDir, setting.CorpusDir)
+	assert.Equal(t, DefaultCorpusMediaMaxMB, setting.CorpusMediaMaxMB)
+	assert.Equal(t, DefaultCorpusPackMaxMB, setting.CorpusPackMaxMB)
+	assert.Equal(t, DefaultCorpusPackMaxHours, setting.CorpusPackMaxHours)
+	assert.Equal(t, DefaultCorpusMaxLocalGB, setting.CorpusMaxLocalGB)
+	assert.Equal(t, DefaultCorpusHotRetentionHours, setting.CorpusHotRetentionHours)
+
+	for _, mutate := range []func(*PromptAuditSetting){
+		func(value *PromptAuditSetting) { value.CorpusDir = "relative/corpus" },
+		func(value *PromptAuditSetting) { value.CorpusMediaMaxMB = 65 },
+		func(value *PromptAuditSetting) { value.CorpusPackMaxMB = 4097 },
+		func(value *PromptAuditSetting) { value.CorpusPackMaxHours = 169 },
+		func(value *PromptAuditSetting) { value.CorpusMaxLocalGB = 1025 },
+		func(value *PromptAuditSetting) { value.CorpusHotRetentionHours = 8761 },
+	} {
+		invalid := validSetting()
+		mutate(&invalid)
+		assert.Error(t, invalid.ValidateConfig())
+	}
+}
+
 func intPtr(value int) *int {
 	return &value
 }
@@ -80,14 +111,14 @@ func TestPromptAuditSettingValidation(t *testing.T) {
 			setting.SharedContentEnabled = true
 			setting.RetentionDays = 7
 		}},
-		{name: "shared content requires at least one local day", mutate: func(setting *PromptAuditSetting) {
+		{name: "legacy shared mode permits no row retention", mutate: func(setting *PromptAuditSetting) {
 			setting.SharedContentEnabled = true
 			setting.RetentionDays = 0
-		}, wantErr: "between 1 and 7"},
-		{name: "shared content caps local days at seven", mutate: func(setting *PromptAuditSetting) {
+		}},
+		{name: "legacy shared mode does not cap row retention", mutate: func(setting *PromptAuditSetting) {
 			setting.SharedContentEnabled = true
 			setting.RetentionDays = 8
-		}, wantErr: "between 1 and 7"},
+		}},
 		{name: "token optional for private nodes", mutate: func(setting *PromptAuditSetting) { setting.Endpoints[0].Token = "" }},
 		{name: "invalid mode", mutate: func(setting *PromptAuditSetting) { setting.Mode = "audit" }, wantErr: "mode"},
 		{name: "invalid resume input mode", mutate: func(setting *PromptAuditSetting) { setting.ResumeMode = "audit" }, wantErr: "resume input"},
@@ -223,6 +254,8 @@ func TestFullPromptRetentionLimitResolvesUnsetToDefault(t *testing.T) {
 
 	setting.FullPromptMaxRunes = nil
 	assert.Equal(t, DefaultFullPromptMaxRunes, setting.FullPromptRetentionLimit())
+	setting.SharedContentEnabled = true
+	assert.Equal(t, DefaultFullPromptMaxRunes, setting.FullPromptRetentionLimit(), "shared content no longer removes the bounded default")
 
 	setting.FullPromptMaxRunes = intPtr(0)
 	assert.Equal(t, 0, setting.FullPromptRetentionLimit())
@@ -236,6 +269,9 @@ func TestFullPromptRetentionLimitResolvesUnsetToDefault(t *testing.T) {
 
 func TestOutputCaptureLimitFollowsCompleteRetentionSetting(t *testing.T) {
 	setting := validSetting()
+	assert.Equal(t, DefaultOutputMaxBytes, setting.OutputCaptureLimit())
+	setting.SharedContentEnabled = true
+	setting.FullPromptMaxRunes = nil
 	assert.Equal(t, DefaultOutputMaxBytes, setting.OutputCaptureLimit())
 
 	setting.FullPromptMaxRunes = intPtr(0)

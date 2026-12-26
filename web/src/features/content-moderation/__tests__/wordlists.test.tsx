@@ -205,9 +205,7 @@ describe('wordlist management', () => {
     expect(
       await screen.findByRole('tab', { name: 'Content moderation records' })
     ).toBeVisible()
-    expect(
-      screen.getByRole('tab', { name: 'Storage and archives' })
-    ).toBeVisible()
+    expect(screen.getByRole('tab', { name: 'Storage' })).toBeVisible()
     expect(
       screen.getByRole('tab', { name: 'Content moderation settings' })
     ).toBeVisible()
@@ -221,7 +219,7 @@ describe('wordlist management', () => {
 
   test.each([
     ['/content-moderation', 'Content moderation records'],
-    ['/content-moderation/storage', 'Storage and archives'],
+    ['/content-moderation/storage', 'Storage'],
     ['/content-moderation/settings', 'Content moderation settings'],
   ])('selects the navigation tab for %s', async (path, activeLabel) => {
     renderManagement(<PromptAuditNavigation />, path)

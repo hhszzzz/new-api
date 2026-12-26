@@ -11,6 +11,9 @@ func (setting *PromptAuditSetting) ValidateConfig() error {
 	if setting == nil {
 		return fmt.Errorf("prompt audit setting is required")
 	}
+	if err := setting.validateCorpus(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(setting.Mode) == "" {
 		setting.Mode = ModeOff
 	}
@@ -82,13 +85,6 @@ func (setting *PromptAuditSetting) ValidateConfig() error {
 	}
 	if setting.RetentionDays < 0 || setting.RetentionDays > 3650 {
 		return fmt.Errorf("prompt audit retention days must be between 0 and 3650")
-	}
-	if setting.SharedContentEnabled {
-		if setting.RetentionDays < 1 || setting.RetentionDays > 7 {
-			return fmt.Errorf("shared prompt audit retention days must be between 1 and 7")
-		}
-		value := 0
-		setting.FullPromptMaxRunes = &value
 	}
 	if setting.GlobalConcurrency < 1 || setting.GlobalConcurrency > 1024 {
 		return fmt.Errorf("prompt audit global concurrency must be between 1 and 1024")

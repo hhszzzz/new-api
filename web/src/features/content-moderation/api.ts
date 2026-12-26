@@ -40,9 +40,6 @@ import type {
   PromptWordlist,
   PromptWordlistMatch,
   PromptAuditStorageStats,
-  PromptAuditArchive,
-  PromptAuditArchiveImport,
-  PromptAuditImportJob,
 } from './types'
 
 function requirePromptAuditData<T>(response: ApiResponse<T>): T {
@@ -265,82 +262,6 @@ export async function getPromptAuditStorage() {
       )
     ).data
   )
-}
-
-export async function listPromptAuditArchives() {
-  return (
-    requireServerSuccess(
-      (
-        await api.get<ApiResponse<PromptAuditArchive[]>>(
-          '/api/prompt-audit/archives'
-        )
-      ).data
-    ).data ?? []
-  )
-}
-
-export async function listPromptAuditImports() {
-  return (
-    requireServerSuccess(
-      (
-        await api.get<ApiResponse<PromptAuditArchiveImport[]>>(
-          '/api/prompt-audit/imports'
-        )
-      ).data
-    ).data ?? []
-  )
-}
-
-export async function importPromptAuditArchives(files: File[]) {
-  const form = new FormData()
-  for (const file of files) form.append('files', file)
-  return requirePromptAuditData(
-    (
-      await api.post<ApiResponse<PromptAuditImportJob>>(
-        '/api/prompt-audit/imports',
-        form,
-        { timeout: 0 }
-      )
-    ).data
-  )
-}
-
-export async function getPromptAuditImportJob(id: string) {
-  return requirePromptAuditData(
-    (
-      await api.get<ApiResponse<PromptAuditImportJob>>(
-        `/api/prompt-audit/import-jobs/${encodeURIComponent(id)}`
-      )
-    ).data
-  )
-}
-
-export async function listPromptAuditImportedEvents(
-  source: string,
-  page: number,
-  pageSize: number
-) {
-  return requirePromptAuditData(
-    (
-      await api.get<ApiResponse<PromptAuditListData>>(
-        `/api/prompt-audit/imports/${encodeURIComponent(source)}/events`,
-        { params: { page, page_size: pageSize } }
-      )
-    ).data
-  )
-}
-
-export async function getPromptAuditImportedEvent(
-  source: string,
-  id: number,
-  stage: PromptAuditContentStage = 'body'
-) {
-  return (
-    await api.get<ApiResponse<PromptAuditEvent>>(
-      `/api/prompt-audit/imports/${encodeURIComponent(source)}/events/${id}`,
-      { params: { stage } }
-    )
-  ).data
 }
 
 export async function getPromptAuditStats(

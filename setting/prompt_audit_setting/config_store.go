@@ -21,6 +21,7 @@ func GetSetting() PromptAuditSetting {
 
 func (setting *PromptAuditSetting) PublishConfig() {
 	snapshot := cloneSetting(*setting)
+	snapshot.normalizeCorpus()
 	snapshot.Mode = strings.ToLower(strings.TrimSpace(snapshot.Mode))
 	if snapshot.Mode == "" {
 		snapshot.Mode = ModeOff
@@ -43,13 +44,6 @@ func (setting *PromptAuditSetting) PublishConfig() {
 	}
 	if snapshot.OutputMemoryBytes == 0 {
 		snapshot.OutputMemoryBytes = DefaultOutputMemoryBytes
-	}
-	if snapshot.SharedContentEnabled {
-		if snapshot.RetentionDays < 1 || snapshot.RetentionDays > 7 {
-			snapshot.RetentionDays = 7
-		}
-		value := 0
-		snapshot.FullPromptMaxRunes = &value
 	}
 	if snapshot.ControversialBlocks == nil {
 		snapshot.ControversialBlocks = []string{"jailbreak", "pii", "suicide_and_self_harm"}
@@ -158,9 +152,20 @@ func settingFingerprint(setting PromptAuditSetting) string {
 	groups := append([]string(nil), setting.Groups...)
 	sort.Strings(groups)
 	builder.WriteString(strings.Join(groups, ","))
-	for _, value := range []int{setting.TotalTimeoutMS, setting.ChunkOverlap, setting.ChunkConcurrency, setting.CacheTTLSeconds, setting.WorkerCount, setting.MaxAttempts, setting.RetentionDays, setting.GlobalConcurrency, setting.EndpointConcurrency, setting.OutputMaxBytes, setting.OutputMemoryBytes} {
+	for _, value := range []int{setting.TotalTimeoutMS, setting.ChunkOverlap, setting.ChunkConcurrency, setting.CacheTTLSeconds, setting.WorkerCount, setting.MaxAttempts, setting.RetentionDays, setting.GlobalConcurrency, setting.EndpointConcurrency, setting.OutputMaxBytes, setting.OutputMemoryBytes, setting.FullPromptRetentionLimit()} {
 		builder.WriteByte('|')
 		builder.WriteString(strconv.Itoa(value))
+	}
+	builder.WriteByte('|')
+	builder.WriteString(strconv.FormatBool(setting.SharedContentEnabled))
+	for _, value := range []string{
+		strconv.FormatBool(setting.CorpusEnabled), setting.CorpusDir,
+		strconv.FormatBool(setting.CorpusStoreMedia), strconv.Itoa(setting.CorpusMediaMaxMB),
+		strconv.Itoa(setting.CorpusPackMaxMB), strconv.Itoa(setting.CorpusPackMaxHours),
+		strconv.Itoa(setting.CorpusMaxLocalGB), strconv.Itoa(setting.CorpusHotRetentionHours),
+	} {
+		builder.WriteByte('|')
+		builder.WriteString(value)
 	}
 	for _, endpoint := range setting.Endpoints {
 		builder.WriteByte('|')

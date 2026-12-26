@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/requestmedia"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	corpuspack "github.com/QuantumNous/new-api/service/corpus"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
@@ -32,28 +34,64 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
-func TestPromptAuditHistoricalExportCannotExcludeBackupBodies(t *testing.T) {
-	previousSQLitePath, previousDatabaseType := common.SQLitePath, common.MainDatabaseType()
-	t.Cleanup(func() {
-		common.SQLitePath = previousSQLitePath
-		common.SetMainDatabaseType(previousDatabaseType)
-	})
-	directory := t.TempDir()
-	t.Setenv("SQL_DSN", "")
-	t.Setenv("SQLITE_PATH", directory+"/backup-guard.db")
-	var stdout, stderr bytes.Buffer
-	status := RunPromptAuditStorageCLI([]string{"export", "--out", directory + "/day.tar.zst", "--snapshot-state", directory + "/snapshot.json", "--release-file", directory + "/release", "--created-from", "1", "--created-before", "2"}, &stdout, &stderr)
-	assert.Equal(t, 1, status)
-	assert.Contains(t, stderr.String(), "historical creation windows cannot be used to exclude bodies from a database backup")
-	assert.Empty(t, stdout.String())
-	assert.NoFileExists(t, directory+"/snapshot.json")
-	assert.NoFileExists(t, directory+"/day.tar.zst")
+type promptAuditMemoryCorpusSink struct {
+	mu      sync.Mutex
+	nextRef int
+	records map[string]CorpusRecord
 }
 
-func TestPromptAuditStorageMigrationCLIEnablesOnFreshDatabase(t *testing.T) {
+func (sink *promptAuditMemoryCorpusSink) Enqueue(record CorpusRecord) bool {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if sink.records == nil {
+		sink.records = map[string]CorpusRecord{}
+	}
+	sink.nextRef++
+	ref := strconv.Itoa(sink.nextRef)
+	record.Record = corpuspack.CorpusRecord{
+		RequestID:      record.RequestID,
+		RawRequestBody: append([]byte(nil), record.Request.RawRequestBody...),
+		AuditPayload:   append([]byte(nil), record.ScannedPrompt...),
+		Messages:       corpusMessages(record.Request.Snapshot),
+		Response:       corpuspack.Response{Content: record.Request.Output},
+	}
+	sink.records[ref] = record
+	if model.DB != nil {
+		if err := model.DB.Model(&model.PromptAudit{}).Where("request_id = ?", record.RequestID).Updates(map[string]any{
+			"corpus_pack": "test-hot-pack", "corpus_ref": ref,
+		}).Error; err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (sink *promptAuditMemoryCorpusSink) ReadRecord(_ string, ref string) (CorpusRecord, error) {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	record, ok := sink.records[ref]
+	if !ok {
+		return CorpusRecord{}, ErrCorpusRecordCold
+	}
+	return record, nil
+}
+
+func withPromptAuditMemoryCorpusSink(t *testing.T) *promptAuditMemoryCorpusSink {
+	t.Helper()
+	previous := CurrentPromptAuditCorpusSink()
+	sink := &promptAuditMemoryCorpusSink{}
+	setPromptAuditCorpusSink(sink)
+	t.Cleanup(func() { setPromptAuditCorpusSink(previous) })
+	return sink
+}
+
+func TestPromptAuditStorageMigrationCLIReportsLiveStats(t *testing.T) {
 	previousSQLitePath, previousDatabaseType := common.SQLitePath, common.MainDatabaseType()
 	t.Cleanup(func() {
 		common.SQLitePath = previousSQLitePath
@@ -64,50 +102,22 @@ func TestPromptAuditStorageMigrationCLIEnablesOnFreshDatabase(t *testing.T) {
 	t.Setenv("SQL_DSN", "")
 	t.Setenv("SQLITE_PATH", databasePath)
 	var stdout, stderr bytes.Buffer
-	status := RunPromptAuditStorageCLI([]string{"migrate", "--batch", "10", "--enable"}, &stdout, &stderr)
+	status := RunPromptAuditStorageCLI([]string{"migrate"}, &stdout, &stderr)
 	require.Equal(t, 0, status, stderr.String())
 
 	db, err := gorm.Open(sqlite.Open(databasePath), &gorm.Config{})
 	require.NoError(t, err)
-	var options []model.Option
-	require.NoError(t, db.Where("key IN ?", []string{"prompt_audit.shared_content_enabled", "prompt_audit.retention_days", "prompt_audit.full_prompt_max_runes"}).Order("key").Find(&options).Error)
-	require.Len(t, options, 3)
-	values := make(map[string]string, len(options))
-	for _, option := range options {
-		values[option.Key] = option.Value
-	}
-	assert.Equal(t, map[string]string{
-		"prompt_audit.shared_content_enabled": "true",
-		"prompt_audit.retention_days":         "7",
-		"prompt_audit.full_prompt_max_runes":  "0",
-	}, values)
-	require.NoError(t, db.Model(&model.Option{}).Where("key = ?", "prompt_audit.retention_days").Update("value", "1").Error)
-	days, err := model.PromptAuditRetentionDays(db)
-	require.NoError(t, err)
-	assert.Equal(t, 1, days, "shared storage honors the configured local retention window")
 	stats, err := model.GetPromptAuditStorageStats(db)
 	require.NoError(t, err)
-	assert.Equal(t, 1, stats.LocalDays)
-}
-
-func TestPromptAuditManifestCompactionCLIHandlesAnEmptyStore(t *testing.T) {
-	previousSQLitePath, previousDatabaseType := common.SQLitePath, common.MainDatabaseType()
-	t.Cleanup(func() {
-		common.SQLitePath = previousSQLitePath
-		common.SetMainDatabaseType(previousDatabaseType)
-	})
-	directory := t.TempDir()
-	t.Setenv("SQL_DSN", "")
-	t.Setenv("SQLITE_PATH", directory+"/prompt-audit.db")
-	var stdout, stderr bytes.Buffer
-	status := RunPromptAuditStorageCLI([]string{"migrate", "--batch", "10"}, &stdout, &stderr)
-	require.Equal(t, 0, status, stderr.String())
+	assert.EqualValues(t, 1, stats.TableCount)
+	assert.Equal(t, 30, stats.RetentionDays)
+	assert.EqualValues(t, 0, stats.AuditRows)
+	assert.EqualValues(t, 0, stats.PolicyVersionCount)
 	stdout.Reset()
-	stderr.Reset()
-
-	status = RunPromptAuditStorageCLI([]string{"compact-manifests", "--batch", "10"}, &stdout, &stderr)
+	status = RunPromptAuditStorageCLI([]string{"stats"}, &stdout, &stderr)
 	require.Equal(t, 0, status, stderr.String())
-	assert.Contains(t, stdout.String(), `"compacted":0`)
+	assert.Contains(t, stdout.String(), `"partition_count"`)
+	assert.Contains(t, stdout.String(), `"estimated_bytes"`)
 }
 
 func TestPromptAuditProbeBlockingAndExemptions(t *testing.T) {
@@ -631,6 +641,7 @@ func TestPromptAuditAdministratorScopeSwitchCoversTheModelGate(t *testing.T) {
 
 func TestPromptAuditRecordsRequestsWithoutInspection(t *testing.T) {
 	withPromptWordlistTestDB(t)
+	withPromptAuditMemoryCorpusSink(t)
 	configured := prompt_audit_setting.GetSetting()
 	configured.Mode = prompt_audit_setting.ModeOff
 	configured.OutputMode = prompt_audit_setting.ModeOff
@@ -639,17 +650,20 @@ func TestPromptAuditRecordsRequestsWithoutInspection(t *testing.T) {
 	configured.PublishConfig()
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set(common.RequestIdKey, "audit-storage-request")
 	c.Set("role", common.RoleCommonUser)
 	request := PromptAuditRequest{
 		Snapshot: dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
 			Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "store this question",
 		}}},
 		Protocol: "openai_chat", Model: "guarded-model", Stage: "pre_distribution",
+		RawRequestBody: []byte(`{"prompt":"store this question"}`),
 	}
 	result, apiErr := InspectPrompt(c, request)
 	require.Nil(t, apiErr)
 	require.Zero(t, result.AuditID, "nothing is inspected while the audit is off")
 	RecordPromptAuditStored(c, request)
+	FinalizePromptAuditCorpus(c)
 
 	var audits []*model.PromptAudit
 	require.NoError(t, model.DB.Order("id desc").Limit(1).Find(&audits).Error)
@@ -661,8 +675,13 @@ func TestPromptAuditRecordsRequestsWithoutInspection(t *testing.T) {
 	assert.Empty(t, stored.Action)
 	loaded, err := model.GetPromptAudit(stored.ID)
 	require.NoError(t, err)
-	assert.Equal(t, "store this question", string(loaded.FullPrompt))
-	assert.Contains(t, stored.RedactedPreview, "store this question")
+	assert.Empty(t, loaded.FullPrompt)
+	assert.Empty(t, loaded.ScanPayload)
+	assert.NotEmpty(t, stored.CorpusPack)
+	assert.NotEmpty(t, stored.CorpusRef)
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageBody))
+	assert.Contains(t, string(loaded.ScanPayload), "store this question")
+	assert.NotEmpty(t, stored.RedactedPreview)
 	assert.NotZero(t, stored.CompletedAt)
 	_, claimed, err := model.ClaimPromptAudit("worker", 100, 200)
 	require.NoError(t, err)
@@ -680,17 +699,16 @@ func TestPromptAuditRecordsRequestsWithoutInspection(t *testing.T) {
 	// other finished request.
 	configured.RecordAll = true
 	configured.PublishConfig()
-	cleaned, err := model.CleanupPromptAuditPromptsBefore(stored.CompletedAt+1, 500)
+	cleaned, err := model.CleanupPromptAuditPromptsBefore(stored.CreatedAt+1, 500)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, cleaned)
-	after, err := model.GetPromptAudit(stored.ID)
-	require.NoError(t, err)
-	assert.Empty(t, after.FullPrompt)
-	assert.Empty(t, after.ScanPayload)
+	_, err = model.GetPromptAudit(stored.ID)
+	assert.ErrorIs(t, err, model.ErrPromptAuditNotFound)
 }
 
 func TestPromptAuditDeferredStorageWaitsForAdmission(t *testing.T) {
 	withPromptWordlistTestDB(t)
+	withPromptAuditMemoryCorpusSink(t)
 	configured := prompt_audit_setting.GetSetting()
 	configured.Mode = prompt_audit_setting.ModeOff
 	configured.OutputMode = prompt_audit_setting.ModeOff
@@ -698,9 +716,11 @@ func TestPromptAuditDeferredStorageWaitsForAdmission(t *testing.T) {
 	configured.RecordAll = true
 	configured.PublishConfig()
 
+	var requestSequence atomic.Uint64
 	newRequest := func() (*gin.Context, PromptAuditRequest) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set(common.RequestIdKey, fmt.Sprintf("deferred-%d", requestSequence.Add(1)))
 		c.Request.Header.Set("x-deepseek-harness-session-id", "deferred-session")
 		c.Set("role", common.RoleCommonUser)
 		return c, PromptAuditRequest{
@@ -726,6 +746,7 @@ func TestPromptAuditDeferredStorageWaitsForAdmission(t *testing.T) {
 
 	// The admitted attempt commits once, keeping the identity prepared at arrival.
 	CommitPromptAuditStored(c)
+	FinalizePromptAuditCorpus(c)
 	require.EqualValues(t, 1, countAudits())
 	CommitPromptAuditStored(c)
 	assert.EqualValues(t, 1, countAudits(), "committing twice stores the request once")
@@ -736,7 +757,9 @@ func TestPromptAuditDeferredStorageWaitsForAdmission(t *testing.T) {
 	assert.Equal(t, "stored", audit.InspectionType)
 	loaded, err := model.GetPromptAudit(audit.ID)
 	require.NoError(t, err)
-	assert.Contains(t, string(loaded.FullPrompt), "store this question")
+	assert.Empty(t, loaded.FullPrompt)
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageBody))
+	assert.Contains(t, string(loaded.ScanPayload), "store this question")
 	assert.NotEmpty(t, audit.SessionKey)
 	assert.NotEmpty(t, audit.GroupKey)
 	assert.NotZero(t, audit.CompletedAt)
@@ -754,6 +777,7 @@ func TestPromptAuditDeferredStorageWaitsForAdmission(t *testing.T) {
 
 func TestPromptAuditDeferredStorageKeepsTheProcessedPrompt(t *testing.T) {
 	withPromptWordlistTestDB(t)
+	withPromptAuditMemoryCorpusSink(t)
 	configured := prompt_audit_setting.GetSetting()
 	configured.Mode = prompt_audit_setting.ModeOff
 	configured.RecordAll = true
@@ -761,6 +785,7 @@ func TestPromptAuditDeferredStorageKeepsTheProcessedPrompt(t *testing.T) {
 	configured.PublishConfig()
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set(common.RequestIdKey, "processed-request")
 	request := PromptAuditRequest{
 		Snapshot: dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
 			Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "before processing",
@@ -774,13 +799,15 @@ func TestPromptAuditDeferredStorageKeepsTheProcessedPrompt(t *testing.T) {
 	request.Stage = "request_processing"
 	ReplaceDeferredPromptAuditStored(c, request)
 	CommitPromptAuditStored(c)
+	FinalizePromptAuditCorpus(c)
 
 	var audit model.PromptAudit
 	require.NoError(t, model.DB.Order("id desc").First(&audit).Error)
 	loaded, err := model.GetPromptAudit(audit.ID)
 	require.NoError(t, err)
-	assert.Contains(t, string(loaded.FullPrompt), "after processing")
-	assert.NotContains(t, string(loaded.FullPrompt), "before processing")
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageBody))
+	assert.Contains(t, string(loaded.ScanPayload), "after processing")
+	assert.NotContains(t, string(loaded.ScanPayload), "before processing")
 	assert.Equal(t, "request_processing", audit.Stage)
 }
 
@@ -844,6 +871,7 @@ func TestPromptAuditReinspectionBlocksChangedRequestPluginPrompt(t *testing.T) {
 	configured.PublishConfig()
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set(common.RequestIdKey, "l1-request")
 	c.Set("role", common.RoleCommonUser)
 	original := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
 		Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "safe input",
@@ -865,7 +893,230 @@ func TestPromptAuditReinspectionBlocksChangedRequestPluginPrompt(t *testing.T) {
 	require.NoError(t, model.DB.Where("stage = ?", "request_processing").First(&audit).Error)
 	loaded, err := model.GetPromptAudit(audit.ID)
 	require.NoError(t, err)
-	assert.Contains(t, string(loaded.FullPrompt), "blocked-marker")
+	assert.Empty(t, loaded.FullPrompt)
+	assert.Contains(t, string(loaded.ScanPayload), "blocked-marker")
+}
+
+func TestPromptAuditL1AndL2UseCorpusAndFlaggedBodyStorage(t *testing.T) {
+	withPromptWordlistTestDB(t)
+	sink := withPromptAuditMemoryCorpusSink(t)
+	configured := prompt_audit_setting.GetSetting()
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.OutputMode = prompt_audit_setting.ModeOff
+	configured.ProbeBlockEnabled = false
+	configured.RecordAll = true
+	configured.PublishConfig()
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set(common.RequestIdKey, "l1-request")
+	c.Set("role", common.RoleCommonUser)
+	l1Request := PromptAuditRequest{
+		Snapshot: dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
+			Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "a small stored prompt with useful preview text",
+		}}},
+		RawRequestBody: []byte(`{"prompt":"a small stored prompt with useful preview text"}`),
+		Protocol:       "openai_chat", Model: "guarded-model", Stage: "pre_distribution",
+	}
+	RecordPromptAuditStored(c, l1Request)
+	FinalizePromptAuditCorpus(c)
+
+	var l1 model.PromptAudit
+	require.NoError(t, model.DB.Where("status = ?", model.PromptAuditStatusStored).First(&l1).Error)
+	assert.Empty(t, l1.FullPrompt)
+	assert.Empty(t, l1.ScanPayload)
+	assert.Empty(t, l1.ContentSnapshot)
+	assert.Empty(t, l1.ContentManifest)
+	assert.Empty(t, l1.FlaggedBody)
+	require.NotEmpty(t, l1.CorpusPack)
+	require.NotEmpty(t, l1.CorpusRef)
+	require.NoError(t, ResolvePromptAuditCorpusContent(&l1, model.PromptAuditContentStageBody))
+	assert.Contains(t, string(l1.ScanPayload), "a small stored prompt")
+
+	l2Request := PromptAuditRequest{
+		Snapshot: dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
+			Scope: dto.PromptScopeUser, Role: "user", User: true,
+			Text: "api_key=sk-abcdefghijklmnop data:image/png;base64,AAAABASE64PAYLOAD",
+		}}},
+		RawRequestBody: []byte(`{"prompt":"secret with image"}`),
+		Protocol:       "openai_chat", Model: "guarded-model", Stage: "pre_distribution",
+	}
+	c.Set(common.RequestIdKey, "l2-request")
+	payload, err := common.Marshal(promptAuditPayload{
+		Version: 1, Direction: PromptAuditDirectionInput, CoverageComplete: true,
+		Segments: l2Request.Snapshot.OrderedSegments(),
+	})
+	require.NoError(t, err)
+	result := PromptAuditResult{
+		Direction: PromptAuditDirectionInput, Mode: prompt_audit_setting.ModeBlocking,
+		Decision: PromptAuditDecisionBlock, ActualAction: PromptAuditActionBlock,
+		InputChars: utf8.RuneCountInString(l2Request.Snapshot.Text()), SegmentCount: 1,
+		InputSHA256: strings.Repeat("c", 64), Scores: map[string]float64{"pii": 0.4},
+	}
+	id := persistPromptAuditDecision(c, l2Request, configured, result, l2Request.Snapshot.Text(), payload, model.PromptAuditStatusDone)
+	require.Positive(t, id)
+	FinalizePromptAuditCorpus(c)
+	var l2 model.PromptAudit
+	require.NoError(t, model.DB.First(&l2, id).Error)
+	assert.Empty(t, l2.FullPrompt)
+	assert.Empty(t, l2.ScanPayload)
+	assert.Empty(t, l2.ContentSnapshot)
+	assert.Empty(t, l2.ContentManifest)
+	assert.LessOrEqual(t, len(l2.FlaggedBody), model.PromptAuditFlaggedBodyMaxBytes)
+	flaggedText, err := model.DecompressPromptAuditFlaggedBody(l2.FlaggedBody)
+	require.NoError(t, err)
+	assert.NotContains(t, string(flaggedText), "abcdefghijklmnop")
+	assert.NotContains(t, string(flaggedText), "AAAABASE64PAYLOAD")
+	assert.Contains(t, string(flaggedText), "[base64 payload removed]")
+	assert.NotEmpty(t, l2.CorpusPack)
+	assert.NotEmpty(t, l2.CorpusRef)
+	cold := &model.PromptAudit{CorpusPack: "cold-corpus-2026-12-01", CorpusRef: "evicted-ref"}
+	require.NoError(t, ResolvePromptAuditCorpusContent(cold, model.PromptAuditContentStageBody))
+	assert.Equal(t, "cold_archived", cold.ContentState)
+	assert.Equal(t, "cold-corpus-2026-12-01", cold.CorpusPack)
+
+	var casRows int64
+	require.NoError(t, model.DB.Model(&model.PromptAuditContent{}).Count(&casRows).Error)
+	assert.Zero(t, casRows)
+	assert.NotEmpty(t, sink.records)
+}
+
+func TestPromptAuditCorpusAdapterPersistsOneRequestWithInputAndOutput(t *testing.T) {
+	withPromptWordlistTestDB(t)
+	setPromptAuditCorpusSink(nil)
+	configured := prompt_audit_setting.GetSetting()
+	configured.CorpusEnabled = true
+	configured.CorpusDir = t.TempDir()
+	require.NoError(t, configurePromptAuditCorpus(configured))
+	adapter, ok := CurrentPromptAuditCorpusSink().(*promptAuditCorpusAdapter)
+	require.True(t, ok)
+	t.Cleanup(func() {
+		setPromptAuditCorpusSink(nil)
+		assert.NoError(t, adapter.Close())
+	})
+
+	requestID := "corpus-input-output-request"
+	inputAudit := &model.PromptAudit{RequestID: requestID, Direction: PromptAuditDirectionInput, ModelName: "guarded-model", Protocol: "openai_chat", RawRequestBodyAvailable: true}
+	outputAudit := &model.PromptAudit{RequestID: requestID, Direction: PromptAuditDirectionOutput, ModelName: "guarded-model", Protocol: "openai_chat"}
+	require.NoError(t, model.CreatePromptAudit(inputAudit))
+	require.NoError(t, model.CreatePromptAudit(outputAudit))
+	snapshot := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
+		Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "request prompt",
+	}}}
+	input := PromptAuditRequest{Snapshot: snapshot, Direction: PromptAuditDirectionInput, RawRequestBody: []byte(`{"messages":[{"role":"user","content":"request prompt"}]}`), Protocol: "openai_chat", Model: "guarded-model"}
+	inputPayload, err := common.Marshal(promptAuditPayload{Version: 1, Direction: PromptAuditDirectionInput, Segments: snapshot.OrderedSegments()})
+	require.NoError(t, err)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	enqueuePromptAuditCorpus(c, inputAudit, input, inputPayload)
+	output := input
+	output.Direction = PromptAuditDirectionOutput
+	output.Output = "generated response"
+	output.DeliveryStatus = "delivered"
+	outputPayload, err := common.Marshal(promptAuditPayload{Version: 1, Direction: PromptAuditDirectionOutput, Segments: snapshot.OrderedSegments(), Output: output.Output})
+	require.NoError(t, err)
+	enqueuePromptAuditCorpus(c, outputAudit, output, outputPayload)
+	FinalizePromptAuditCorpus(c)
+	require.NoError(t, adapter.Close())
+
+	var storedInput, storedOutput model.PromptAudit
+	require.NoError(t, model.DB.First(&storedInput, inputAudit.ID).Error)
+	require.NoError(t, model.DB.First(&storedOutput, outputAudit.ID).Error)
+	assert.NotEmpty(t, storedInput.CorpusPack)
+	assert.Equal(t, storedInput.CorpusPack, storedOutput.CorpusPack)
+	assert.NotEmpty(t, storedInput.CorpusRef)
+	assert.Equal(t, storedInput.CorpusRef, storedOutput.CorpusRef)
+	assert.True(t, storedInput.RawRequestBodyAvailable)
+
+	packed, err := adapter.ReadRecord(storedInput.CorpusPack, storedInput.CorpusRef)
+	require.NoError(t, err)
+	assert.Equal(t, requestID, packed.Record.RequestID)
+	assert.Equal(t, "generated response", packed.Record.Response.Content)
+	require.Len(t, packed.Record.Messages, 1)
+	assert.Equal(t, "request prompt", packed.Record.Messages[0]["content"])
+	loaded, err := model.GetPromptAudit(storedInput.ID)
+	require.NoError(t, err)
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageRequest))
+	assert.Equal(t, input.RawRequestBody, loaded.RawRequestBody)
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageBody))
+	assert.Contains(t, string(loaded.ScanPayload), "generated response")
+}
+
+func TestPromptAuditCorpusAdapterBatchRefsOnSQLDialects(t *testing.T) {
+	tests := []struct {
+		name string
+		env  string
+	}{
+		{name: "mysql", env: "NEWAPI_PROMPT_AUDIT_CORPUS_TEST_MYSQL_DSN"},
+		{name: "postgres", env: "NEWAPI_PROMPT_AUDIT_CORPUS_TEST_POSTGRES_DSN"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dsn := strings.TrimSpace(os.Getenv(test.env))
+			if dsn == "" {
+				t.Skip(test.env + " must point to an isolated disposable database")
+			}
+
+			tablePrefix := fmt.Sprintf("pa_corpus_%x_", time.Now().UnixNano())
+			var dialector gorm.Dialector
+			if test.name == "mysql" {
+				dialector = mysql.Open(dsn)
+			} else {
+				dialector = postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
+			}
+			db, err := gorm.Open(dialector, &gorm.Config{
+				NamingStrategy: schema.NamingStrategy{TablePrefix: tablePrefix},
+			})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+
+			previousDB := model.DB
+			previousSink := CurrentPromptAuditCorpusSink()
+			model.DB = db
+			setPromptAuditCorpusSink(nil)
+			t.Cleanup(func() {
+				if adapter, ok := CurrentPromptAuditCorpusSink().(*promptAuditCorpusAdapter); ok {
+					assert.NoError(t, adapter.Close())
+				}
+				setPromptAuditCorpusSink(previousSink)
+				model.DB = previousDB
+				assert.NoError(t, db.Migrator().DropTable(&model.PromptAudit{}))
+				assert.NoError(t, sqlDB.Close())
+			})
+
+			require.NoError(t, db.AutoMigrate(&model.PromptAudit{}))
+			audits := []model.PromptAudit{
+				{RequestID: "corpus-sql-request-a", Status: model.PromptAuditStatusStored, CreatedAt: common.GetTimestamp()},
+				{RequestID: "corpus-sql-request-b", Status: model.PromptAuditStatusStored, CreatedAt: common.GetTimestamp()},
+			}
+			require.NoError(t, db.Create(&audits).Error)
+
+			configured := prompt_audit_setting.GetSetting()
+			configured.CorpusEnabled = true
+			configured.CorpusDir = t.TempDir()
+			require.NoError(t, configurePromptAuditCorpus(configured))
+			adapter, ok := CurrentPromptAuditCorpusSink().(*promptAuditCorpusAdapter)
+			require.True(t, ok)
+			for _, audit := range audits {
+				require.True(t, adapter.Enqueue(CorpusRecord{
+					RequestID: audit.RequestID,
+					CreatedAt: common.GetTimestamp(),
+					Request: PromptAuditRequest{Snapshot: dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
+						Scope: dto.PromptScopeUser, Role: "user", User: true, Text: audit.RequestID,
+					}}}},
+				}))
+			}
+			require.NoError(t, adapter.Close())
+
+			var stored []model.PromptAudit
+			require.NoError(t, db.Order("request_id").Find(&stored).Error)
+			require.Len(t, stored, 2)
+			assert.Equal(t, stored[0].CorpusPack, stored[1].CorpusPack)
+			assert.NotEmpty(t, stored[0].CorpusRef)
+			assert.NotEmpty(t, stored[1].CorpusRef)
+			assert.NotEqual(t, stored[0].CorpusRef, stored[1].CorpusRef)
+		})
+	}
 }
 
 func TestReinspectOutboundTaskPromptFailsClosedWhenEnforcedBodyCannotBeParsed(t *testing.T) {
@@ -1116,166 +1367,6 @@ func TestPromptAuditReadableBlockUnwrapsClientWrappers(t *testing.T) {
 			assert.Equal(t, test.want, promptAuditReadableBlock(test.text))
 		})
 	}
-}
-
-func TestPromptAuditFullRetentionPreservesLargeRecords(t *testing.T) {
-	withPromptWordlistTestDB(t)
-	db := model.DB
-	configured := prompt_audit_setting.GetSetting()
-	configured.SharedContentEnabled = false
-	configured.Mode = prompt_audit_setting.ModeOff
-	configured.OutputMode = prompt_audit_setting.ModeOff
-	configured.RecordAll = true
-	unlimited := 0
-	configured.FullPromptMaxRunes = &unlimited
-	input := strings.Repeat("中文🙂\n\"", 20000) + "request ends here"
-	output := strings.Repeat("回复🙂\n", 20000) + "reply ends here"
-
-	for _, kind := range []string{"stored", "synchronous", "asynchronous"} {
-		t.Run(kind, func(t *testing.T) {
-			configured.PublishConfig()
-			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-			request := preparePromptAuditRequest(c, PromptAuditRequest{
-				Snapshot: dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
-					Scope: dto.PromptScopeUser, Role: "user", User: true, Text: input,
-				}}},
-				Direction: PromptAuditDirectionOutput, Output: output, CoverageComplete: true,
-				Protocol: "openai_responses", Model: "stored-model", Stage: "http",
-			})
-			fullText := promptAuditJoinedText(request.Snapshot, request.Output)
-			payload, err := common.Marshal(promptAuditPayload{
-				Version: 1, Direction: request.Direction, CoverageComplete: true,
-				Segments: request.Snapshot.OrderedSegments(), Output: output,
-			})
-			require.NoError(t, err)
-			result := PromptAuditResult{Direction: request.Direction, CoverageComplete: true, Decision: PromptAuditDecisionPass}
-			if kind == "stored" {
-				RecordPromptAuditStored(c, request)
-			} else {
-				status := model.PromptAuditStatusDone
-				if kind == "asynchronous" {
-					status = model.PromptAuditStatusQueued
-				}
-				audit, err := newPromptAuditRecord(c, request, configured, result, fullText, payload, status)
-				require.NoError(t, err)
-				require.NoError(t, model.CreatePromptAudit(audit))
-			}
-			var saved model.PromptAudit
-			require.NoError(t, db.Order("id desc").First(&saved).Error)
-			assert.Empty(t, saved.FullPrompt, "full content is stored in shared content blocks")
-			assert.Empty(t, saved.ScanPayload)
-			assert.False(t, saved.FullPromptTruncated)
-			assert.False(t, saved.ScanPayloadTruncated)
-			loaded, err := model.GetPromptAudit(saved.ID)
-			require.NoError(t, err)
-			assert.True(t, output == string(loaded.FullPrompt), "output records retain the complete reply alone")
-			var loadedPayload promptAuditPayload
-			require.NoError(t, common.Unmarshal(loaded.ScanPayload, &loadedPayload))
-			assert.Equal(t, output, loadedPayload.Output, "the output record retains the complete original reply")
-			assert.Empty(t, loadedPayload.Segments, "request context is read from the separate input record")
-			response := loaded.ToResponse(true)
-			require.NotNil(t, response.ScanPayload)
-			var visible promptAuditPayload
-			require.NoError(t, common.UnmarshalJsonStr(*response.ScanPayload, &visible))
-			assert.True(t, output == visible.Output, "details retain the complete reply")
-			assert.Empty(t, visible.Segments, "request context is reachable through the related request")
-			assert.False(t, response.ScanPayloadTruncated)
-			assert.Nil(t, saved.ToResponse(false).ScanPayload)
-			if kind != "asynchronous" {
-				return
-			}
-			// A later settings change must not shrink a request already queued
-			// while the operator was retaining complete content.
-			changed := configured
-			limit := 2048
-			changed.FullPromptMaxRunes = &limit
-			changed.PublishConfig()
-			claimed, ok, err := model.ClaimPromptAudit("full-retention-worker", common.GetTimestamp(), common.GetTimestamp()+60)
-			require.NoError(t, err)
-			require.True(t, ok)
-			require.Equal(t, saved.ID, claimed.ID)
-			require.NoError(t, model.FinishPromptAudit(saved.ID, "full-retention-worker", model.PromptAuditCompletion{Decision: PromptAuditDecisionPass}))
-			completed, err := model.GetPromptAudit(saved.ID)
-			require.NoError(t, err)
-			require.NoError(t, model.LoadPromptAuditContent(db, completed, true))
-			var completedPayload, completedSnapshot promptAuditPayload
-			require.NoError(t, common.Unmarshal(completed.ScanPayload, &completedPayload))
-			require.NoError(t, common.Unmarshal(completed.ContentSnapshot, &completedSnapshot))
-			assert.Equal(t, output, completedPayload.Output, "completion must preserve the complete captured reply")
-			assert.Equal(t, output, completedSnapshot.Output, "completion must preserve the complete reply snapshot")
-			assert.False(t, completed.ScanPayloadTruncated)
-			response = completed.ToResponse(true)
-			require.NotNil(t, response.ScanPayload)
-			require.NoError(t, common.UnmarshalJsonStr(*response.ScanPayload, &visible))
-			assert.True(t, output == visible.Output, "completed replies remain fully readable")
-			assert.Empty(t, visible.Segments)
-		})
-	}
-	t.Run("shared_original_and_inspected_views", func(t *testing.T) {
-		require.NoError(t, model.MigratePromptAuditStorage(db))
-		shared := configured
-		shared.SharedContentEnabled = true
-		shared.PublishConfig()
-		for _, direction := range []string{PromptAuditDirectionInput, PromptAuditDirectionOutput} {
-			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-			request := preparePromptAuditRequest(c, PromptAuditRequest{Direction: direction, Output: output, CoverageComplete: true, Snapshot: dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{Role: "system", Scope: dto.PromptScopeSystem, Text: "original system rules"}, {Role: "user", Scope: dto.PromptScopeUser, User: true, Text: input}}}})
-			if direction == PromptAuditDirectionInput {
-				request.OriginalOutput, request.Output = "", ""
-			}
-			request.Snapshot.Segments = []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: "normalized request"}}
-			if direction == PromptAuditDirectionOutput {
-				request.Output = "normalized reply"
-			} else {
-				require.NotNil(t, request.OriginalSnapshot)
-				assert.Equal(t, "original system rules", request.OriginalSnapshot.Segments[0].Text)
-				assert.True(t, prompt_audit_setting.GetSetting().SharedContentEnabled)
-			}
-			RecordPromptAuditStored(c, request)
-			var saved model.PromptAudit
-			require.NoError(t, db.Order("id desc").First(&saved).Error)
-			assert.Empty(t, saved.FullPrompt)
-			loaded, err := model.GetPromptAudit(saved.ID)
-			require.NoError(t, err)
-			if direction == PromptAuditDirectionInput {
-				assert.Equal(t, "original system rules\n\n"+input, string(loaded.FullPrompt))
-				assert.Contains(t, string(loaded.ScanPayload), "normalized request")
-			} else {
-				assert.Equal(t, output, *loaded.ToResponse(true).FullPrompt)
-				assert.NotContains(t, *loaded.ToResponse(true).ScanPayload, "normalized request")
-				require.NoError(t, model.LoadPromptAuditContent(db, &saved, true))
-				assert.Contains(t, string(saved.ScanPayload), "normalized request")
-				assert.Contains(t, string(saved.ScanPayload), "normalized reply")
-			}
-		}
-	})
-	t.Run("configured_limit", func(t *testing.T) {
-		limit := 2048
-		configured.SharedContentEnabled = false
-		configured.FullPromptMaxRunes = &limit
-		configured.PublishConfig()
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-		RecordPromptAuditStored(c, PromptAuditRequest{
-			Snapshot: dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
-				Scope: dto.PromptScopeUser, Role: "user", User: true, Text: input,
-			}}},
-			Direction: PromptAuditDirectionOutput, Output: output, CoverageComplete: true,
-		})
-		var saved model.PromptAudit
-		require.NoError(t, db.Order("id desc").First(&saved).Error)
-		loaded, err := model.GetPromptAudit(saved.ID)
-		require.NoError(t, err)
-		assert.Equal(t, output, string(loaded.FullPrompt), "complete output is retained in the archive body")
-		assert.True(t, loaded.FullPromptTruncated)
-		assert.True(t, loaded.ScanPayloadTruncated)
-		var payload promptAuditPayload
-		require.NoError(t, common.Unmarshal(loaded.ScanPayload, &payload))
-		require.Empty(t, payload.Segments, "output work view does not include request context")
-		assert.LessOrEqual(t, utf8.RuneCountInString(payload.Output), limit)
-		assert.True(t, strings.HasPrefix(output, payload.Output))
-	})
 }
 
 func TestPromptAuditLeavesClientAutomationOutOfTheModelAudit(t *testing.T) {
@@ -1866,52 +1957,6 @@ func TestEvaluatePromptAuditScansABatchConcurrently(t *testing.T) {
 	assert.EqualValues(t, batchSize, maxInFlight.Load())
 }
 
-func TestPromptAuditStoredFullPromptUsesUnicodeCapWithoutTruncatingScanInput(t *testing.T) {
-	value := strings.Repeat("甲", 66)
-	stored, truncated := promptAuditStoredFullPrompt(value, 64)
-	assert.True(t, truncated)
-	assert.Equal(t, 64, utf8.RuneCount(stored))
-	assert.Equal(t, 66, utf8.RuneCountInString(value))
-}
-
-// A limit past the length of the text keeps everything and reports no
-// truncation, because the record does hold the whole request.
-func TestPromptAuditStoredFullPromptKeepsEverythingWhenLimitExceedsText(t *testing.T) {
-	value := strings.Repeat("甲", 4096)
-	stored, truncated := promptAuditStoredFullPrompt(value, prompt_audit_setting.MaxFullPromptMaxRunes)
-	assert.False(t, truncated)
-	assert.Equal(t, value, string(stored))
-}
-
-// Zero is the settings screen's "keep the whole request", so it must never be
-// read as a cap of zero characters.
-func TestPromptAuditStoredFullPromptKeepsEverythingWhenLimitIsZero(t *testing.T) {
-	value := strings.Repeat("甲", 4096)
-	stored, truncated := promptAuditStoredFullPrompt(value, 0)
-	assert.False(t, truncated)
-	assert.Equal(t, value, string(stored))
-}
-
-func TestPromptAuditStoredFullPromptKeepsWholeValueWithinLimit(t *testing.T) {
-	value := strings.Repeat("甲", 64)
-	stored, truncated := promptAuditStoredFullPrompt(value, 64)
-	assert.False(t, truncated)
-	assert.Equal(t, value, string(stored))
-}
-
-func TestPromptAuditStoredFullPromptPreservesNullCharacters(t *testing.T) {
-	stored, truncated := promptAuditStoredFullPrompt("before\x00after", 64)
-	assert.False(t, truncated)
-	assert.Equal(t, []byte("before\x00after"), stored)
-}
-
-func TestPromptAuditStoredFullPromptPreservesOuterWhitespace(t *testing.T) {
-	value := "  leading and trailing  \n"
-	stored, truncated := promptAuditStoredFullPrompt(value, 64)
-	assert.False(t, truncated)
-	assert.Equal(t, value, string(stored))
-}
-
 func TestPromptAuditEndpointFailoverPolicy(t *testing.T) {
 	validBody := `{"choices":[{"message":{"content":"Safety: Safe\nCategories: None"}}]}`
 	var secondCalls atomic.Int32
@@ -2108,11 +2153,12 @@ func TestProcessNextPromptAuditCompletesWithoutRequeue(t *testing.T) {
 	active := prompt_audit_setting.GetSetting()
 	policy, err := common.Marshal(active.EnabledCategories)
 	require.NoError(t, err)
+	workPayload, err := model.CompressPromptAuditWorkBody([]byte(`{"version":1,"direction":"input","coverage_complete":true,"segments":[{"role":"user","scope":"user","user":true,"text":"queued prompt"}]}`))
+	require.NoError(t, err)
 	audit := &model.PromptAudit{
 		Status:           model.PromptAuditStatusQueued,
 		PromptHash:       strings.Repeat("e", 64),
-		FullPrompt:       []byte("queued prompt"),
-		ScanPayload:      []byte("queued prompt"),
+		WorkPayload:      workPayload,
 		PolicyCategories: string(policy),
 		MaxAttempts:      active.MaxAttempts,
 		ExecutionMode:    prompt_audit_setting.ModeAsyncAudit,
@@ -2127,18 +2173,20 @@ func TestProcessNextPromptAuditCompletesWithoutRequeue(t *testing.T) {
 	assert.Equal(t, PromptAuditActionAllow, stored.WouldAction)
 	loaded, err := model.GetPromptAudit(stored.ID)
 	require.NoError(t, err)
-	assert.Equal(t, "queued prompt", string(loaded.ScanPayload))
+	assert.Empty(t, loaded.FullPrompt)
+	assert.Empty(t, loaded.ScanPayload, "an allowed L1 event retains only its preview after async work")
 	assert.Equal(t, 1, stored.Attempts)
 	var count int64
 	require.NoError(t, db.Model(&model.PromptAudit{}).Count(&count).Error)
 	assert.EqualValues(t, 1, count)
 
 	invalidOutput.Store(true)
+	failedWorkPayload, err := model.CompressPromptAuditWorkBody([]byte(`{"version":1,"direction":"input","coverage_complete":true,"segments":[{"role":"user","scope":"user","user":true,"text":"invalid output prompt"}]}`))
+	require.NoError(t, err)
 	failedAudit := &model.PromptAudit{
 		Status:           model.PromptAuditStatusQueued,
 		PromptHash:       strings.Repeat("f", 64),
-		FullPrompt:       []byte("invalid output prompt"),
-		ScanPayload:      []byte("invalid output prompt"),
+		WorkPayload:      failedWorkPayload,
 		PolicyCategories: string(policy),
 		MaxAttempts:      active.MaxAttempts,
 		ExecutionMode:    prompt_audit_setting.ModeAsyncAudit,
@@ -2154,7 +2202,9 @@ func TestProcessNextPromptAuditCompletesWithoutRequeue(t *testing.T) {
 	assert.Zero(t, stored.NextAttemptAt)
 	loaded, err = model.GetPromptAudit(stored.ID)
 	require.NoError(t, err)
-	assert.Equal(t, "invalid output prompt", string(loaded.ScanPayload))
+	failedBody, err := model.DecompressPromptAuditFlaggedBody(loaded.FlaggedBody)
+	require.NoError(t, err)
+	assert.Contains(t, string(failedBody), "invalid output prompt")
 	require.NoError(t, db.Model(&model.PromptAudit{}).Count(&count).Error)
 	assert.EqualValues(t, 2, count)
 }
@@ -2241,14 +2291,18 @@ func TestCheckPromptAuditAsyncNeverBlocksMainRequest(t *testing.T) {
 	assert.Equal(t, "https://console.example.com/chat", queuedResponse.Referer)
 	loaded, err := model.GetPromptAudit(queued.ID)
 	require.NoError(t, err)
+	queuedPayloadBytes, err := model.DecompressPromptAuditWorkBody(loaded.WorkPayload)
+	require.NoError(t, err)
 	var queuedPayload promptAuditPayload
-	require.NoError(t, common.Unmarshal(loaded.ScanPayload, &queuedPayload))
+	require.NoError(t, common.Unmarshal(queuedPayloadBytes, &queuedPayload))
 	require.Len(t, queuedPayload.Segments, 1)
 	assert.Equal(t, "dangerous prompt", queuedPayload.Segments[0].Text)
 	assert.Equal(t, PromptAuditDirectionInput, queuedPayload.Direction)
-	assert.Equal(t, loaded.ScanPayload, loaded.ContentSnapshot)
+	assert.Empty(t, queued.FullPrompt)
+	assert.Empty(t, queued.ScanPayload)
+	assert.Empty(t, queued.ContentSnapshot)
 	var policySnapshot promptAuditPolicySnapshot
-	require.NoError(t, common.UnmarshalJsonStr(queued.PolicySnapshot, &policySnapshot))
+	require.NoError(t, common.UnmarshalJsonStr(loaded.PolicySnapshot, &policySnapshot))
 	assert.Equal(t, 2, policySnapshot.Version)
 	assert.Equal(t, active.ConfigVersion, policySnapshot.ConfigVersion)
 	require.Len(t, policySnapshot.Endpoints, 1)
@@ -2272,8 +2326,8 @@ func TestCheckPromptAuditAsyncNeverBlocksMainRequest(t *testing.T) {
 	completed, err := model.GetPromptAudit(queued.ID)
 	require.NoError(t, err)
 	require.NoError(t, model.LoadPromptAuditContent(db, completed, true))
-	assert.Equal(t, completed.ContentSnapshot, completed.ScanPayload)
-	assert.NotEmpty(t, completed.ContentSnapshot)
+	assert.Contains(t, string(completed.ScanPayload), "dangerous prompt")
+	assert.Empty(t, completed.ContentSnapshot)
 
 	require.NoError(t, db.Migrator().DropTable(&model.PromptAudit{}))
 	result, apiErr = CheckPromptAudit(c, PromptAuditRequest{
@@ -2417,12 +2471,12 @@ func TestPromptAuditQueuedCredentialsStayBoundToAuthorizedEndpoint(t *testing.T)
 				require.NoError(t, db.First(&queued, result.AuditID).Error)
 				assert.NotContains(t, queued.PolicySnapshot, "old-test-token")
 				if version == 1 {
-					var snapshot promptAuditPolicySnapshot
-					require.NoError(t, common.UnmarshalJsonStr(queued.PolicySnapshot, &snapshot))
-					snapshot.Version = 1
-					data, err := common.Marshal(snapshot)
-					require.NoError(t, err)
-					require.NoError(t, db.Model(&queued).Update("policy_snapshot", string(data)).Error)
+					legacySnapshot := promptAuditPolicySnapshotV1(prompt_audit_setting.GetSetting())
+					result := db.Model(&model.PromptAuditPolicyVersion{}).
+						Where("config_version = ?", queued.ConfigVersion).
+						Update("snapshot", legacySnapshot)
+					require.NoError(t, result.Error)
+					assert.EqualValues(t, 1, result.RowsAffected)
 				}
 				changed := prompt_audit_setting.GetSetting()
 				changed.Endpoints[0].Token = "rotated-test-token"
@@ -2449,8 +2503,16 @@ func TestPromptAuditQueuedCredentialsStayBoundToAuthorizedEndpoint(t *testing.T)
 					assert.Equal(t, "configuration_invalid", queued.ErrorCode)
 					assert.Empty(t, requests, "revoked destinations must receive neither queued content nor current credentials")
 				}
-				assert.Equal(t, queued.ContentSnapshot, queued.ScanPayload)
-				assert.NotContains(t, queued.PolicySnapshot, "rotated-test-token")
+				assert.Empty(t, queued.PolicySnapshot, "policy snapshots live in the policy-version table")
+				assert.Empty(t, queued.ContentSnapshot)
+				if queued.Status == model.PromptAuditStatusFailed {
+					body, err := model.DecompressPromptAuditFlaggedBody(queued.FlaggedBody)
+					require.NoError(t, err)
+					assert.Contains(t, string(body), "queued content")
+				} else {
+					assert.Empty(t, queued.WorkPayload)
+					assert.Empty(t, queued.FlaggedBody)
+				}
 			})
 		}
 	}
@@ -2592,10 +2654,12 @@ func TestPromptAuditLegacyPolicySnapshotStillRunsOnCurrentNode(t *testing.T) {
 
 	payload, err := common.Marshal(promptAuditPayload{Version: 1, Direction: PromptAuditDirectionInput, CoverageComplete: true, Segments: []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: "legacy queued request"}}})
 	require.NoError(t, err)
+	workPayload, err := model.CompressPromptAuditWorkBody(payload)
+	require.NoError(t, err)
 	categories, err := common.Marshal(configured.EnabledCategories)
 	require.NoError(t, err)
 	audit := &model.PromptAudit{
-		RequestID: "legacy-snapshot", PromptHash: strings.Repeat("d", 64), ScanPayload: payload,
+		RequestID: "legacy-snapshot", PromptHash: strings.Repeat("d", 64), WorkPayload: workPayload,
 		PolicyCategories: string(categories), PolicySnapshot: promptAuditPolicySnapshotV1(prompt_audit_setting.GetSetting()),
 		Status: model.PromptAuditStatusQueued, MaxAttempts: 3, NextAttemptAt: common.GetTimestamp(),
 	}

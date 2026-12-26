@@ -12,7 +12,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -338,21 +337,13 @@ func preparePromptAuditRequest(c *gin.Context, request PromptAuditRequest) Promp
 
 func setPromptAuditInputContext(audit *model.PromptAudit, request PromptAuditRequest) {
 	audit.GroupKey, audit.SessionKey, audit.RequestKind = request.GroupKey, request.SessionKey, request.RequestKind
-	audit.RawRequestBody = request.RawRequestBody
 	snapshot, output := request.Snapshot, request.Output
 	if request.OriginalSnapshot != nil {
 		snapshot, output = *request.OriginalSnapshot, request.OriginalOutput
 	}
 	audit.RawPayload, _ = common.Marshal(promptAuditPayload{Version: 1, Direction: audit.Direction, CoverageComplete: audit.CoverageComplete, Segments: snapshot.OrderedSegments(), Output: output})
-	if prompt_audit_setting.GetSetting().SharedContentEnabled {
-		if audit.Direction != PromptAuditDirectionOutput {
-			originalText := promptAuditJoinedText(dto.PromptAuditSnapshot{Segments: snapshot.OrderedSegments()}, output)
-			setPromptAuditContent(audit, originalText, 0)
-			audit.PromptLength = utf8.RuneCountInString(originalText)
-		}
-	}
 	if audit.Direction == PromptAuditDirectionOutput {
-		setPromptAuditContent(audit, output, prompt_audit_setting.GetSetting().FullPromptRetentionLimit())
+		setPromptAuditContent(audit, output)
 		audit.PromptLength = utf8.RuneCountInString(output)
 		return
 	}

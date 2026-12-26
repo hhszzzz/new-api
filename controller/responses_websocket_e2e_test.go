@@ -467,6 +467,11 @@ func TestResponsesWebSocketRecordingPreservesDeliveryAndInterruptedOutput(t *tes
 			token := &model.Token{UserId: user.Id, Key: "recordingclientkey", Name: "recording-token", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1000, Group: "default"}
 			require.NoError(t, db.Create(token).Error)
 			engine := gin.New()
+			handlerDone := make(chan struct{})
+			engine.Use(func(c *gin.Context) {
+				c.Next()
+				close(handlerDone)
+			})
 			engine.Use(func(c *gin.Context) {
 				common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
 				common.SetContextKey(c, constant.ContextKeyUserName, user.Username)
@@ -509,7 +514,8 @@ func TestResponsesWebSocketRecordingPreservesDeliveryAndInterruptedOutput(t *tes
 			assert.Empty(t, rows[0].Decision)
 			loaded, err := model.GetPromptAudit(rows[0].ID)
 			require.NoError(t, err)
-			assert.Contains(t, string(loaded.ScanPayload), "recorded answer")
+			assert.Empty(t, loaded.FullPrompt)
+			assert.Empty(t, loaded.ScanPayload, "an L1 stored output retains metadata and preview only")
 			assert.Equal(t, "resp_recorded", rows[0].GenerationID)
 			assert.Equal(t, !test.admin && !test.interrupted && !test.limited, rows[0].CoverageComplete)
 			delivery := "delivered"
@@ -517,6 +523,10 @@ func TestResponsesWebSocketRecordingPreservesDeliveryAndInterruptedOutput(t *tes
 				delivery = "delivered_incomplete"
 			}
 			assert.Equal(t, delivery, rows[0].DeliveryStatus)
+			// Wait until the WebSocket handler has joined its request workers before
+			// restoring process-wide test settings in Cleanup.
+			require.NoError(t, client.Close())
+			<-handlerDone
 		})
 	}
 }

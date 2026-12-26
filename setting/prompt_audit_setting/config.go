@@ -212,10 +212,20 @@ type PromptAuditSetting struct {
 	// Activation is explicit so existing installations can back up and migrate
 	// before switching their writes and cleanup policy.
 	SharedContentEnabled bool `json:"shared_content_enabled"`
-	GlobalConcurrency    int  `json:"global_concurrency"`
-	EndpointConcurrency  int  `json:"endpoint_concurrency"`
-	OutputMaxBytes       int  `json:"output_max_bytes"`
-	OutputMemoryBytes    int  `json:"output_memory_bytes"`
+	// CorpusEnabled opts into local, self-contained training packs. It does not
+	// change audit enforcement or enable collection on existing installations.
+	CorpusEnabled           bool   `json:"corpus_enabled"`
+	CorpusDir               string `json:"corpus_dir"`
+	CorpusStoreMedia        bool   `json:"corpus_store_media"`
+	CorpusMediaMaxMB        int    `json:"corpus_media_max_mb"`
+	CorpusPackMaxMB         int    `json:"corpus_pack_max_mb"`
+	CorpusPackMaxHours      int    `json:"corpus_pack_max_hours"`
+	CorpusMaxLocalGB        int    `json:"corpus_max_local_gb"`
+	CorpusHotRetentionHours int    `json:"corpus_hot_retention_hours"`
+	GlobalConcurrency       int    `json:"global_concurrency"`
+	EndpointConcurrency     int    `json:"endpoint_concurrency"`
+	OutputMaxBytes          int    `json:"output_max_bytes"`
+	OutputMemoryBytes       int    `json:"output_memory_bytes"`
 	// FullPromptMaxRunes keeps exactly what the operator persisted: a pointer so
 	// an absent key stays distinguishable from an explicit 0, which means "keep
 	// the whole request and content snapshot". Without that distinction upgrading to
@@ -249,17 +259,23 @@ var promptAuditSetting = PromptAuditSetting{
 	// inspected; sub2api's own parallelism is engine-vs-engine and has no
 	// equivalent here, because new-api runs its wordlist locally before any
 	// guard call and never pays for a model call it does not need.
-	ChunkConcurrency:    DefaultChunkConcurrency,
-	CacheTTLSeconds:     DefaultCacheTTLSeconds,
-	WorkerCount:         DefaultWorkerCount,
-	MaxAttempts:         DefaultMaxAttempts,
-	RetentionDays:       DefaultRetentionDays,
-	GlobalConcurrency:   DefaultGlobalConcurrency,
-	EndpointConcurrency: DefaultEndpointConcurrency,
-	OutputMaxBytes:      DefaultOutputMaxBytes,
-	OutputMemoryBytes:   DefaultOutputMemoryBytes,
-	IncludeAdmins:       true,
-	RecordAll:           true,
+	ChunkConcurrency:        DefaultChunkConcurrency,
+	CacheTTLSeconds:         DefaultCacheTTLSeconds,
+	WorkerCount:             DefaultWorkerCount,
+	MaxAttempts:             DefaultMaxAttempts,
+	RetentionDays:           DefaultRetentionDays,
+	GlobalConcurrency:       DefaultGlobalConcurrency,
+	EndpointConcurrency:     DefaultEndpointConcurrency,
+	OutputMaxBytes:          DefaultOutputMaxBytes,
+	OutputMemoryBytes:       DefaultOutputMemoryBytes,
+	IncludeAdmins:           true,
+	RecordAll:               true,
+	CorpusDir:               DefaultCorpusDir,
+	CorpusMediaMaxMB:        DefaultCorpusMediaMaxMB,
+	CorpusPackMaxMB:         DefaultCorpusPackMaxMB,
+	CorpusPackMaxHours:      DefaultCorpusPackMaxHours,
+	CorpusMaxLocalGB:        DefaultCorpusMaxLocalGB,
+	CorpusHotRetentionHours: DefaultCorpusHotRetentionHours,
 }
 
 var promptAuditSettingSnapshot atomic.Pointer[PromptAuditSetting]
@@ -283,9 +299,6 @@ func (setting PromptAuditSetting) AppliesToGroup(group string) bool {
 // bound. The stored field is never rewritten, so what the operator set is what
 // the settings screen shows.
 func (setting PromptAuditSetting) FullPromptRetentionLimit() int {
-	if setting.SharedContentEnabled {
-		return 0
-	}
 	if setting.FullPromptMaxRunes == nil {
 		return DefaultFullPromptMaxRunes
 	}

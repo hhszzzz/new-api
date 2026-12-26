@@ -26,6 +26,9 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import { Field, FieldDescription, FieldLabel } from '@/components/ui/field'
+import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import {
   SettingsFormGrid,
   SettingsFormGridItem,
@@ -41,9 +44,11 @@ import { StoredPromptLimitField } from './stored-prompt-limit-field'
 // it out. That is what keeps the grid's inputs free of a value they cannot show
 // and sends controls for optional fields to the group's footer instead.
 type NumericConfigKey = {
-  [
-    K in keyof PromptAuditConfigUpdate
-  ]-?: PromptAuditConfigUpdate[K] extends number ? K : never
+  [K in keyof PromptAuditConfigUpdate]-?: NonNullable<
+    PromptAuditConfigUpdate[K]
+  > extends number
+    ? K
+    : never
 }[keyof PromptAuditConfigUpdate]
 
 type AdvancedNumericFieldSpec = {
@@ -119,7 +124,7 @@ export function AdvancedLimitsSection({
           id: 'prompt-audit-chunk-concurrency',
           key: 'chunk_concurrency',
           label: t('Chunk concurrency'),
-          min: 1,
+          min: 0,
           max: 16,
           description: t(
             'Maximum parallel checks per prompt, within the global and node limits. A blocking result stops later batches.'
@@ -165,30 +170,112 @@ export function AdvancedLimitsSection({
         {
           id: 'prompt-audit-retention',
           key: 'retention_days',
-          label: t('Retention (days)'),
-          min: config.shared_content_enabled ? 1 : 0,
-          max: config.shared_content_enabled ? 7 : 3650,
-          description: config.shared_content_enabled
-            ? t(
-                'Choose a local retention period from 1 to 7 days. Bodies are removed only after archive verification.'
-              )
-            : t('Use 0 to retain full prompt text permanently.'),
+          label: t('Audit metadata retention (days)'),
+          min: 0,
+          max: 3650,
+          description: t(
+            'Number of days to retain PostgreSQL audit metadata partitions.'
+          ),
           full: true,
         },
       ],
-      footer: config.shared_content_enabled ? (
-        <p className='text-muted-foreground text-sm'>
-          {t(
-            'Shared storage keeps complete request and reply bodies without truncation.'
-          )}
-        </p>
-      ) : (
+      footer: (
         <StoredPromptLimitField
           value={config.full_prompt_max_runes}
           onChange={(full_prompt_max_runes) =>
             onChange({ full_prompt_max_runes })
           }
         />
+      ),
+    },
+    {
+      title: t('Training corpus collection'),
+      fields: [
+        {
+          id: 'prompt-audit-corpus-media-limit',
+          key: 'corpus_media_max_mb',
+          label: t('Media limit per item (MB)'),
+          min: 1,
+          max: 64,
+          description: t('Maximum size of one media item kept in the corpus.'),
+        },
+        {
+          id: 'prompt-audit-corpus-pack-limit',
+          key: 'corpus_pack_max_mb',
+          label: t('Pack size limit (MB)'),
+          min: 1,
+          max: 4096,
+          description: t('Maximum size of one encrypted training pack.'),
+        },
+        {
+          id: 'prompt-audit-corpus-pack-age',
+          key: 'corpus_pack_max_hours',
+          label: t('Pack age limit (hours)'),
+          min: 1,
+          max: 168,
+          description: t(
+            'Maximum time before an open training pack is sealed.'
+          ),
+        },
+        {
+          id: 'prompt-audit-corpus-local-limit',
+          key: 'corpus_max_local_gb',
+          label: t('Local storage hard limit (GB)'),
+          min: 1,
+          max: 1024,
+          description: t(
+            'Hard limit for the local corpus buffer and hot packs.'
+          ),
+        },
+        {
+          id: 'prompt-audit-corpus-hot-retention',
+          key: 'corpus_hot_retention_hours',
+          label: t('Hot pack retention (hours)'),
+          min: 1,
+          max: 8760,
+          description: t('How long uploaded packs remain available locally.'),
+        },
+      ],
+      footer: (
+        <div className='flex flex-col gap-4'>
+          <Field>
+            <FieldLabel htmlFor='prompt-audit-corpus-directory'>
+              {t('Corpus directory')}
+            </FieldLabel>
+            <Input
+              id='prompt-audit-corpus-directory'
+              value={config.corpus_dir ?? ''}
+              onChange={(event) => onChange({ corpus_dir: event.target.value })}
+            />
+            <FieldDescription>
+              {t(
+                'Absolute local path used for the corpus buffer and hot packs.'
+              )}
+            </FieldDescription>
+          </Field>
+          <div className='flex flex-wrap gap-x-6 gap-y-3'>
+            <label className='flex items-center gap-2.5 text-sm'>
+              <Switch
+                aria-label={t('Enable training corpus collection')}
+                checked={config.corpus_enabled ?? false}
+                onCheckedChange={(corpus_enabled) =>
+                  onChange({ corpus_enabled })
+                }
+              />
+              {t('Enable training corpus collection')}
+            </label>
+            <label className='flex items-center gap-2.5 text-sm'>
+              <Switch
+                aria-label={t('Keep multimodal media')}
+                checked={config.corpus_store_media ?? false}
+                onCheckedChange={(corpus_store_media) =>
+                  onChange({ corpus_store_media })
+                }
+              />
+              {t('Keep multimodal media')}
+            </label>
+          </div>
+        </div>
       ),
     },
     {
@@ -247,6 +334,8 @@ export function AdvancedLimitsSection({
           <SettingsFormGrid>
             {group.fields.map((spec) => {
               const stored = config[spec.key]
+              const numericValue =
+                typeof stored === 'number' ? stored : (spec.min ?? 0)
               return (
                 <SettingsFormGridItem
                   key={spec.id}
@@ -255,7 +344,9 @@ export function AdvancedLimitsSection({
                   <NumberField
                     id={spec.id}
                     label={spec.label}
-                    value={spec.display ? spec.display(stored) : stored}
+                    value={
+                      spec.display ? spec.display(numericValue) : numericValue
+                    }
                     min={spec.min}
                     max={
                       typeof spec.max === 'number' ? spec.max : spec.max(config)

@@ -153,7 +153,14 @@ export interface PromptAuditConfig {
   worker_count: number
   max_attempts: number
   retention_days: number
-  shared_content_enabled?: boolean
+  corpus_enabled?: boolean
+  corpus_dir?: string
+  corpus_store_media?: boolean
+  corpus_media_max_mb?: number
+  corpus_pack_max_mb?: number
+  corpus_pack_max_hours?: number
+  corpus_max_local_gb?: number
+  corpus_hot_retention_hours?: number
   global_concurrency: number
   endpoint_concurrency: number
   output_max_bytes: number
@@ -218,7 +225,15 @@ export interface PromptAuditEvent {
   full_prompt_available: boolean
   raw_request_body?: string
   raw_request_body_available?: boolean
-  content_state?: 'hot' | 'archived' | 'imported' | 'missing'
+  content_state?:
+    | 'hot'
+    | 'l2_exception'
+    | 'hot_pack'
+    | 'cold_archived'
+    | 'archived'
+    | 'imported'
+    | 'missing'
+  corpus_pack?: string
   legacy_content?: boolean
   full_prompt_truncated: boolean
   redacted_preview: string
@@ -315,56 +330,16 @@ export interface PromptAuditDeletePreview {
 }
 
 export interface PromptAuditStorageStats {
-  shared_enabled: boolean
-  local_days: number
-  archive_required: boolean
-  raw_bytes: number
-  stored_bytes: number
-  legacy_bytes: number
-  content_blocks: number
-  references: number
-  new_bytes_24h: number
-  archive_backlog: number
-  unmigrated: number
-  imported_bytes: number
-  cache_limit_bytes: number
-  cache_ttl_seconds: number
-  stats_updated_at: number
-  stale?: boolean
-}
-
-export interface PromptAuditArchive {
-  archive: {
-    id: string
-    source_id: string
-    day: string
-    status: string
-    created_at: number
-    verified_at: number
-    record_count: number
-    blob_count: number
-    bytes: number
-    digest: string
-  }
-  volumes: Array<{
-    name: string
-    bytes: number
-    sha256: string
-    remote_path: string
-  }> | null
-}
-
-export interface PromptAuditArchiveImport {
-  id: string
-  source_id: string
-  day: string
-  record_count: number
-  imported_at: number
-  expires_at: number
-}
-
-export interface PromptAuditImportJob {
-  id?: string
-  status: 'queued' | 'running' | 'done' | 'failed'
-  message?: string
+  table_count: number
+  partition_count: number
+  estimated_bytes: number
+  retention_days: number
+  audit_rows: number
+  flagged_body_bytes: number
+  legacy_cas_rows: number
+  policy_version_count: number
+  corpus_buffer_bytes: number
+  corpus_hot_bytes: number
+  corpus_max_local_bytes: number
+  pending_corpus_packs: number
 }

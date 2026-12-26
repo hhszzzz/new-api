@@ -282,7 +282,8 @@ func TestPromptAuditSensitiveWordsRunBeforeGuardAndChannelSelection(t *testing.T
 	assert.Nil(t, audit.FullPrompt, "full prompt bytes are stored in the shared content table")
 	stored, err := model.GetPromptAudit(audit.ID)
 	require.NoError(t, err)
-	assert.Equal(t, []byte("blocked_word"), stored.FullPrompt, "the normal read path reconstructs the full prompt")
+	assert.Empty(t, stored.FullPrompt)
+	assert.Contains(t, string(stored.ScanPayload), "blocked_word", "L2 stores its review body in the bounded flagged-body field")
 	assert.Nil(t, audit.ToResponse(false).FullPrompt)
 	assert.Equal(t, "wordlist-owner", audit.Username)
 	assert.Equal(t, "192.0.2.1", audit.Ip)
@@ -563,8 +564,9 @@ func TestPromptAuditRecordsRequestsNoGateInspected(t *testing.T) {
 	assert.Empty(t, audits[0].Decision)
 	stored, err := model.GetPromptAudit(audits[0].ID)
 	require.NoError(t, err)
-	assert.Contains(t, string(stored.FullPrompt), "keep this question")
-	assert.Equal(t, `{"model":"guard-model","messages":[{"role":"user","content":"keep this question"}]}`, string(stored.RawRequestBody))
+	assert.Empty(t, stored.FullPrompt)
+	assert.Empty(t, stored.ScanPayload)
+	assert.False(t, stored.RawRequestBodyAvailable)
 	service.CommitPromptAuditStored(c)
 	var committed int64
 	require.NoError(t, db.Model(&model.PromptAudit{}).Count(&committed).Error)
@@ -675,8 +677,8 @@ func TestPromptAuditInspectsAttachmentsAndImagesWithoutPersistingBase64(t *testi
 	fullImageAudit, err := model.GetPromptAudit(imgAudit.ID)
 	require.NoError(t, err)
 	assert.NotContains(t, string(fullImageAudit.ScanPayload), secretImgB64, "inspection text does not duplicate inline image data")
-	assert.Contains(t, string(fullImageAudit.RawRequestBody), secretImgB64, "the original request keeps inline base64 for external archive")
-	assert.Equal(t, imgBody, string(fullImageAudit.RawRequestBody))
+	assert.Nil(t, fullImageAudit.RawRequestBody, "raw request bytes are not persisted in PostgreSQL")
+	assert.False(t, fullImageAudit.RawRequestBodyAvailable)
 }
 
 func TestPromptAuditFailsClosedWhenMediaCoverageIsIncomplete(t *testing.T) {

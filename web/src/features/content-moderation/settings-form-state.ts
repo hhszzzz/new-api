@@ -29,6 +29,12 @@ import {
   updatePromptAuditConfig,
 } from './api'
 import {
+  CORPUS_DEFAULT_HOT_RETENTION_HOURS,
+  CORPUS_DEFAULT_MAX_LOCAL_GB,
+  CORPUS_DEFAULT_MEDIA_MAX_MB,
+  CORPUS_DEFAULT_DIR,
+  CORPUS_DEFAULT_PACK_MAX_HOURS,
+  CORPUS_DEFAULT_PACK_MAX_MB,
   FULL_PROMPT_DEFAULT_RUNES,
   QWEN3GUARD_DEFAULT_MODEL,
   promptAuditEndpointDrafts,
@@ -85,7 +91,18 @@ function promptAuditConfigDraft(
     worker_count: config.worker_count,
     max_attempts: config.max_attempts,
     retention_days: config.retention_days,
-    shared_content_enabled: config.shared_content_enabled ?? false,
+    corpus_enabled: config.corpus_enabled ?? false,
+    corpus_dir: config.corpus_dir ?? CORPUS_DEFAULT_DIR,
+    corpus_store_media: config.corpus_store_media ?? false,
+    corpus_media_max_mb:
+      config.corpus_media_max_mb ?? CORPUS_DEFAULT_MEDIA_MAX_MB,
+    corpus_pack_max_mb: config.corpus_pack_max_mb ?? CORPUS_DEFAULT_PACK_MAX_MB,
+    corpus_pack_max_hours:
+      config.corpus_pack_max_hours ?? CORPUS_DEFAULT_PACK_MAX_HOURS,
+    corpus_max_local_gb:
+      config.corpus_max_local_gb ?? CORPUS_DEFAULT_MAX_LOCAL_GB,
+    corpus_hot_retention_hours:
+      config.corpus_hot_retention_hours ?? CORPUS_DEFAULT_HOT_RETENTION_HOURS,
     global_concurrency: config.global_concurrency,
     endpoint_concurrency: config.endpoint_concurrency,
     output_max_bytes: config.output_max_bytes ?? 8 * 1024 * 1024,

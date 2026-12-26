@@ -207,6 +207,9 @@ func main() {
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
 	service.StartPromptAuditRunnerWithContext(backgroundRunnerCtx)
+	service.StartPromptAuditMaintenanceWithContext(backgroundRunnerCtx)
+	stopPromptAuditCorpus := service.StartPromptAuditCorpusManager()
+	defer stopPromptAuditCorpus()
 
 	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
 		common.BatchUpdateEnabled = true

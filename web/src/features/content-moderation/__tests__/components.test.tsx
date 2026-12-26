@@ -192,6 +192,32 @@ describe('prompt audit management components', () => {
     expect(screen.queryByText('redacted-preview')).not.toBeInTheDocument()
   })
 
+  test('shows the cold storage pack and skips local content reads', async () => {
+    getPromptAuditMock.mockResolvedValue({
+      success: true,
+      data: {
+        ...EVENT,
+        content_state: 'cold_archived',
+        corpus_pack: 'corpus-2026-11-23.tar',
+      },
+    })
+
+    renderWithQueryClient(
+      <PromptAuditDetailSheet
+        eventID={991}
+        canViewFullPrompt
+        canManage={false}
+        canDelete={false}
+        onOpenChange={() => {}}
+        onDelete={() => {}}
+      />
+    )
+
+    expect(await screen.findByText('Cold storage')).toBeVisible()
+    expect(screen.getByText(/corpus-2026-11-23\.tar/)).toBeVisible()
+    await waitFor(() => expect(getPromptAuditMock).toHaveBeenCalledTimes(1))
+  })
+
   test('tells an administrator viewing the full prompt what the copy holds', async () => {
     renderWithQueryClient(
       <PromptAuditDetailSheet

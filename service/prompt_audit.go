@@ -610,14 +610,16 @@ func RecordPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
 		GenerationID: request.GenerationID, DeliveryStatus: request.DeliveryStatus,
 		ConfigVersion: setting.ConfigVersion, ExecutionMode: prompt_audit_setting.ModeOff, Status: model.PromptAuditStatusStored,
 		PromptHash: hex.EncodeToString(digest[:]), PromptLength: utf8.RuneCountInString(fullText),
-		RawRequestBody: request.RawRequestBody,
-		SegmentCount:   len(request.Snapshot.Segments), CompletedAt: common.GetTimestamp(),
+		SegmentCount: len(request.Snapshot.Segments), CompletedAt: common.GetTimestamp(),
+	}
+	if snapshot, marshalErr := common.Marshal(promptAuditPolicySnapshotForSetting(setting, nil)); marshalErr == nil {
+		audit.PolicySnapshot = string(snapshot)
 	}
 	applyPromptAuditRequestContext(audit, c)
-	setPromptAuditContent(audit, fullText, setting.FullPromptRetentionLimit())
+	setPromptAuditContent(audit, fullText)
 	setPromptAuditInputContext(audit, request)
 	payload, _ := common.Marshal(promptAuditPayload{Version: 1, Direction: direction, CoverageComplete: coverageComplete, Segments: request.Snapshot.OrderedSegments(), Output: request.Output})
-	audit.ScanPayload, audit.ScanPayloadTruncated = model.RetainPromptAuditPayload(payload, setting.FullPromptRetentionLimit())
+	enqueuePromptAuditCorpus(c, audit, request, payload)
 	if err := model.CreatePromptAudit(audit); err != nil {
 		logger.LogWarn(c, "prompt audit storage failed: %s", err.Error())
 	}

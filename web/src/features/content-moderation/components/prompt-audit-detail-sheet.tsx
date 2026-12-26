@@ -29,12 +29,7 @@ import { Sheet, SheetContent, SheetFooter } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 
-import {
-  getPromptAudit,
-  getPromptAuditImportedEvent,
-  retryPromptAudit,
-  reviewPromptAudit,
-} from '../api'
+import { getPromptAudit, retryPromptAudit, reviewPromptAudit } from '../api'
 import { promptAuditOutcome, promptAuditBodyText } from '../lib'
 import type { PromptAuditEvent } from '../types'
 import { PromptAuditDetailHeader } from './prompt-audit-detail-header'
@@ -49,7 +44,6 @@ type PromptAuditDetailSheetProps = {
   canDelete: boolean
   onOpenChange: (open: boolean) => void
   onDelete: (event: PromptAuditEvent) => void
-  sourceID?: string
 }
 
 const sectionClassName = 'flex min-w-0 flex-col gap-3'
@@ -61,7 +55,6 @@ export function PromptAuditDetailSheet({
   canDelete,
   onOpenChange,
   onDelete,
-  sourceID,
 }: PromptAuditDetailSheetProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -102,18 +95,11 @@ export function PromptAuditDetailSheet({
     })
   }
   const detailQuery = useQuery({
-    queryKey: [
-      'prompt-audit',
-      sourceID ? 'imported-event' : 'event',
-      sourceID,
-      eventID,
-    ],
+    queryKey: ['prompt-audit', 'event', eventID],
     enabled: eventID !== null,
     gcTime: 0,
     queryFn: async () => {
-      const result = sourceID
-        ? await getPromptAuditImportedEvent(sourceID, eventID ?? 0, 'metadata')
-        : await getPromptAudit(eventID ?? 0, 'metadata')
+      const result = await getPromptAudit(eventID ?? 0, 'metadata')
       if (!result.success || !result.data) {
         throw new Error(result.message || t('Failed to load audit details'))
       }
@@ -121,6 +107,7 @@ export function PromptAuditDetailSheet({
     },
   })
   const event = detailQuery.data
+  const coldArchived = event?.content_state === 'cold_archived'
   let userStage: 'user' | 'context' | 'output' = 'user'
   if (event?.direction === 'output') {
     userStage = 'output'
@@ -132,19 +119,15 @@ export function PromptAuditDetailSheet({
     userStage = 'context'
   }
   const contentQuery = useQuery({
-    queryKey: [
-      'prompt-audit',
-      sourceID ? 'imported-event' : 'event',
-      sourceID,
-      eventID,
-      userStage,
-    ],
-    enabled: eventID !== null && !!event && canViewFullPrompt,
+    queryKey: ['prompt-audit', 'event', eventID, userStage],
+    enabled:
+      eventID !== null &&
+      !!event &&
+      canViewFullPrompt &&
+      event.content_state !== 'cold_archived',
     gcTime: 0,
     queryFn: async () => {
-      const result = sourceID
-        ? await getPromptAuditImportedEvent(sourceID, eventID ?? 0, userStage)
-        : await getPromptAudit(eventID ?? 0, userStage)
+      const result = await getPromptAudit(eventID ?? 0, userStage)
       if (!result.success || !result.data) {
         throw new Error(result.message || t('Failed to load audit details'))
       }
@@ -152,24 +135,17 @@ export function PromptAuditDetailSheet({
     },
   })
   const contextQuery = useQuery({
-    queryKey: [
-      'prompt-audit',
-      sourceID ? 'imported-event' : 'event',
-      sourceID,
-      eventID,
-      'context',
-    ],
+    queryKey: ['prompt-audit', 'event', eventID, 'context'],
     enabled:
       eventID !== null &&
       !!event &&
       canViewFullPrompt &&
       contextOpen &&
-      event.direction !== 'output',
+      event.direction !== 'output' &&
+      event.content_state !== 'cold_archived',
     gcTime: 0,
     queryFn: async () => {
-      const result = sourceID
-        ? await getPromptAuditImportedEvent(sourceID, eventID ?? 0, 'context')
-        : await getPromptAudit(eventID ?? 0, 'context')
+      const result = await getPromptAudit(eventID ?? 0, 'context')
       if (!result.success || !result.data) {
         throw new Error(result.message || t('Failed to load audit details'))
       }
@@ -177,19 +153,16 @@ export function PromptAuditDetailSheet({
     },
   })
   const bodyQuery = useQuery({
-    queryKey: [
-      'prompt-audit',
-      sourceID ? 'imported-event' : 'event',
-      sourceID,
-      eventID,
-      'body',
-    ],
-    enabled: eventID !== null && !!event && canViewFullPrompt && bodyOpen,
+    queryKey: ['prompt-audit', 'event', eventID, 'body'],
+    enabled:
+      eventID !== null &&
+      !!event &&
+      canViewFullPrompt &&
+      bodyOpen &&
+      event.content_state !== 'cold_archived',
     gcTime: 0,
     queryFn: async () => {
-      const result = sourceID
-        ? await getPromptAuditImportedEvent(sourceID, eventID ?? 0, 'body')
-        : await getPromptAudit(eventID ?? 0, 'body')
+      const result = await getPromptAudit(eventID ?? 0, 'body')
       if (!result.success || !result.data) {
         throw new Error(result.message || t('Failed to load audit details'))
       }
@@ -197,23 +170,16 @@ export function PromptAuditDetailSheet({
     },
   })
   const requestQuery = useQuery({
-    queryKey: [
-      'prompt-audit',
-      sourceID ? 'imported-event' : 'event',
-      sourceID,
-      eventID,
-      'request',
-    ],
+    queryKey: ['prompt-audit', 'event', eventID, 'request'],
     enabled:
       eventID !== null &&
       !!event?.raw_request_body_available &&
       canViewFullPrompt &&
-      requestOpen,
+      requestOpen &&
+      event.content_state !== 'cold_archived',
     gcTime: 0,
     queryFn: async () => {
-      const result = sourceID
-        ? await getPromptAuditImportedEvent(sourceID, eventID ?? 0, 'request')
-        : await getPromptAudit(eventID ?? 0, 'request')
+      const result = await getPromptAudit(eventID ?? 0, 'request')
       if (!result.success || !result.data) {
         throw new Error(result.message || t('Failed to load audit details'))
       }
@@ -298,25 +264,44 @@ export function PromptAuditDetailSheet({
               {/* What the audit concluded and why; the rest is evidence. */}
               <PromptAuditResultPanel event={event} stored={stored} />
 
-              <PromptAuditStageViewer
-                eventID={eventID ?? 0}
-                event={event}
-                canViewFullPrompt={canViewFullPrompt}
-                stored={stored}
-                userStage={userStage}
-                contentQuery={contentQuery}
-                contextQuery={contextQuery}
-                bodyQuery={bodyQuery}
-                requestQuery={requestQuery}
-                contextOpen={contextOpen}
-                bodyOpen={bodyOpen}
-                requestOpen={requestOpen}
-                setContextOpen={setContextOpen}
-                setBodyOpen={setBodyOpen}
-                setRequestOpen={setRequestOpen}
-                bodyDescription={bodyDescription}
-                prompt={prompt}
-              />
+              {coldArchived ? (
+                <section
+                  aria-label={t('Cold storage')}
+                  className='border-border/60 bg-muted/20 rounded-xl border p-4'
+                >
+                  <h3 className='text-sm font-medium'>{t('Cold storage')}</h3>
+                  <p className='text-muted-foreground mt-2 text-sm'>
+                    {t(
+                      'This content is in cold storage. Decrypt the corresponding training pack from Baidu Netdisk to view it.'
+                    )}
+                  </p>
+                  {event.corpus_pack && (
+                    <p className='mt-2 font-mono text-xs [overflow-wrap:anywhere]'>
+                      {t('Training pack')}: {event.corpus_pack}
+                    </p>
+                  )}
+                </section>
+              ) : (
+                <PromptAuditStageViewer
+                  eventID={eventID ?? 0}
+                  event={event}
+                  canViewFullPrompt={canViewFullPrompt}
+                  stored={stored}
+                  userStage={userStage}
+                  contentQuery={contentQuery}
+                  contextQuery={contextQuery}
+                  bodyQuery={bodyQuery}
+                  requestQuery={requestQuery}
+                  contextOpen={contextOpen}
+                  bodyOpen={bodyOpen}
+                  requestOpen={requestOpen}
+                  setContextOpen={setContextOpen}
+                  setBodyOpen={setBodyOpen}
+                  setRequestOpen={setRequestOpen}
+                  bodyDescription={bodyDescription}
+                  prompt={prompt}
+                />
+              )}
 
               <PromptAuditIdentityPanel event={event} stored={stored} />
 
@@ -401,9 +386,8 @@ export function PromptAuditDetailSheet({
                 variant='outline'
                 disabled={
                   retryMutation.isPending ||
-                  Boolean(
-                    event.content_state && event.content_state !== 'hot'
-                  ) ||
+                  event.content_state === 'cold_archived' ||
+                  event.content_state === 'missing' ||
                   event.scan_payload_truncated ||
                   (!event.scan_payload &&
                     (event.full_prompt_truncated ||

@@ -64,9 +64,7 @@ export function PromptAuditNavigation() {
               <TabsTrigger value='records'>
                 {t('Content moderation records')}
               </TabsTrigger>
-              <TabsTrigger value='storage'>
-                {t('Storage and archives')}
-              </TabsTrigger>
+              <TabsTrigger value='storage'>{t('Storage')}</TabsTrigger>
               <TabsTrigger value='settings'>
                 {t('Content moderation settings')}
               </TabsTrigger>

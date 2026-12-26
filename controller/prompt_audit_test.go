@@ -1,9 +1,9 @@
 package controller
 
 import (
-	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -35,6 +35,9 @@ func TestPromptAuditEndpointTokensAreWriteOnlyAndSurviveIDRename(t *testing.T) {
 	response := promptAuditConfigResponse(prompt_audit_setting.PromptAuditSetting{
 		Endpoints: merged, ResumeMode: prompt_audit_setting.ModeBlocking,
 		ResumeOutputMode: prompt_audit_setting.ModeAsyncAudit,
+		CorpusEnabled:    true, CorpusDir: "/data/test-corpus", CorpusStoreMedia: true,
+		CorpusMediaMaxMB: 13, CorpusPackMaxMB: 700, CorpusPackMaxHours: 8,
+		CorpusMaxLocalGB: 5, CorpusHotRetentionHours: 72,
 	})
 	encoded, err := common.Marshal(response)
 	require.NoError(t, err)
@@ -44,12 +47,67 @@ func TestPromptAuditEndpointTokensAreWriteOnlyAndSurviveIDRename(t *testing.T) {
 	assert.Contains(t, string(encoded), `"groups":[]`)
 	assert.Contains(t, string(encoded), `"resume_mode":"blocking"`)
 	assert.Contains(t, string(encoded), `"resume_output_mode":"async_audit"`)
+	assert.Contains(t, string(encoded), `"corpus_enabled":true`)
+	assert.Contains(t, string(encoded), `"corpus_dir":"/data/test-corpus"`)
+	assert.Contains(t, string(encoded), `"corpus_pack_max_hours":8`)
 
 	clear := ""
 	updates[0].Token = &clear
 	cleared := mergePromptAuditEndpointUpdates(current, updates)
 	require.Len(t, cleared, 1)
 	assert.Empty(t, cleared[0].Token)
+}
+
+func TestPromptAuditCorpusConfigUpdatePersistsEveryField(t *testing.T) {
+	previousDB := model.DB
+	previousOptions := common.OptionMap
+	previousSetting := prompt_audit_setting.GetSetting()
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+		previousSetting.PublishConfig()
+	})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "prompt-audit-options.db")), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.PromptWordlist{}))
+	model.DB = db
+	common.OptionMapRWMutex.Lock()
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+
+	body := `{"corpus_enabled":true,"corpus_dir":"/data/test-corpus","corpus_store_media":true,"corpus_media_max_mb":13,"corpus_pack_max_mb":700,"corpus_pack_max_hours":8,"corpus_max_local_gb":5,"corpus_hot_retention_hours":72}`
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPut, "/api/prompt-audit/config", strings.NewReader(body))
+	UpdatePromptAuditConfig(context)
+	assert.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+	stored := prompt_audit_setting.GetSetting()
+	assert.True(t, stored.CorpusEnabled)
+	assert.Equal(t, "/data/test-corpus", stored.CorpusDir)
+	assert.True(t, stored.CorpusStoreMedia)
+	assert.Equal(t, 13, stored.CorpusMediaMaxMB)
+	assert.Equal(t, 700, stored.CorpusPackMaxMB)
+	assert.Equal(t, 8, stored.CorpusPackMaxHours)
+	assert.Equal(t, 5, stored.CorpusMaxLocalGB)
+	assert.Equal(t, 72, stored.CorpusHotRetentionHours)
+
+	options, err := model.AllOption()
+	require.NoError(t, err)
+	values := make(map[string]string, len(options))
+	for _, option := range options {
+		values[option.Key] = option.Value
+	}
+	assert.Equal(t, "true", values["prompt_audit.corpus_enabled"])
+	assert.Equal(t, "/data/test-corpus", values["prompt_audit.corpus_dir"])
+	assert.Equal(t, "true", values["prompt_audit.corpus_store_media"])
+	assert.Equal(t, "13", values["prompt_audit.corpus_media_max_mb"])
+	assert.Equal(t, "700", values["prompt_audit.corpus_pack_max_mb"])
+	assert.Equal(t, "8", values["prompt_audit.corpus_pack_max_hours"])
+	assert.Equal(t, "5", values["prompt_audit.corpus_max_local_gb"])
+	assert.Equal(t, "72", values["prompt_audit.corpus_hot_retention_hours"])
 }
 
 func TestPromptAuditResumeModesSurviveDisableAndReload(t *testing.T) {
@@ -334,18 +392,6 @@ func TestGetPromptAuditRedactsDatabaseErrorsAndPreservesNotFound(t *testing.T) {
 	assert.Contains(t, notFound.Body.String(), model.ErrPromptAuditNotFound.Error())
 }
 
-func TestPromptAuditStorageErrorResponseRedactsInternalCause(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	recorder := httptest.NewRecorder()
-	context, _ := gin.CreateTestContext(recorder)
-	respondPromptAuditStorageError(context, errors.New(`SQLSTATE 42P01: relation "private_audit_table" does not exist`))
-
-	assert.Equal(t, http.StatusOK, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), "An unexpected error occurred")
-	assert.NotContains(t, recorder.Body.String(), "SQLSTATE")
-	assert.NotContains(t, recorder.Body.String(), "private_audit_table")
-}
-
 func TestListPromptAuditsReturnsEachRequestIndependently(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	previousDB := model.DB
@@ -390,54 +436,4 @@ func TestListPromptAuditsReturnsEachRequestIndependently(t *testing.T) {
 		assert.Nil(t, event.ScanPayload)
 		assert.NotEmpty(t, event.SessionKey, "trace metadata remains on each event")
 	}
-}
-
-// TestListPromptAuditArchivesKeepsEmptyVolumesIterable covers the storage
-// screen: an archive that is exported but not yet verified has an empty
-// volumes column, and the list must report it as [] rather than null so
-// clients can iterate it without a nil check.
-func TestListPromptAuditArchivesKeepsEmptyVolumesIterable(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	previousDB := model.DB
-	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := database.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(&model.PromptAuditArchive{}))
-	model.DB = database
-	t.Cleanup(func() {
-		model.DB = previousDB
-		_ = sqlDB.Close()
-	})
-
-	require.NoError(t, database.Create(&model.PromptAuditArchive{
-		ID: strings.Repeat("a", 32), SourceID: strings.Repeat("b", 32), Day: "2026-11-23",
-		Sequence: 1, Status: "ready", CreatedAt: 1796647340,
-	}).Error)
-	require.NoError(t, database.Create(&model.PromptAuditArchive{
-		ID: strings.Repeat("c", 32), SourceID: strings.Repeat("b", 32), Day: "2026-11-24",
-		Sequence: 2, Status: "ready", Volumes: "null", CreatedAt: 1796733740,
-	}).Error)
-
-	recorder := httptest.NewRecorder()
-	context, _ := gin.CreateTestContext(recorder)
-	context.Request = httptest.NewRequest(http.MethodGet, "/api/prompt-audit/archives", nil)
-	ListPromptAuditArchives(context)
-	require.Equal(t, http.StatusOK, recorder.Code)
-	var response struct {
-		Success bool `json:"success"`
-		Data    []struct {
-			Volumes []model.PromptAuditArchiveVolume `json:"volumes"`
-		} `json:"data"`
-	}
-	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
-	require.True(t, response.Success)
-	require.Len(t, response.Data, 2)
-	for _, item := range response.Data {
-		require.NotNil(t, item.Volumes)
-		require.Empty(t, item.Volumes)
-	}
-	require.NotContains(t, recorder.Body.String(), `"volumes":null`)
-	require.Contains(t, recorder.Body.String(), `"volumes":[]`)
 }
