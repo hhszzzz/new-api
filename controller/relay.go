@@ -187,6 +187,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	} else if channelSetting, ok := common.GetContextKeyType[taskdto.ChannelSettings](c, constant.ContextKeyChannelSetting); ok {
 		channelPlugins = channelSetting.RequestPlugins
 	}
+	service.SetDistributionRiskRequest(c, relayInfo.UsingGroup, relayInfo.OriginModelName, string(relayInfo.RelayFormat))
 	riskDecision, riskErr, riskHandled := requestplugin.NativeRelay(c.Request.Context(), c, pluginruntime.NativeRelayContext{
 		Host: c, UserID: relayInfo.UserId, TokenID: relayInfo.TokenId, IP: c.ClientIP(),
 		UserAgent: c.Request.UserAgent(), SessionID: sessionID,
