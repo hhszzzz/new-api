@@ -409,6 +409,8 @@ func migrateDB() error {
 		&PromptAuditStorageState{},
 		&DistributionRiskEvent{},
 		&DistributionRiskHold{},
+		&DistributionRiskExemption{},
+		&DistributionRiskDailyStat{},
 		&PromptWordlist{},
 		&ModelRadarSnapshot{},
 		&ModelLabCase{},

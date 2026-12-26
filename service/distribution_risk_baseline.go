@@ -1,112 +1,127 @@
 package service
 
 import (
-	"context"
-	"errors"
+	"fmt"
 	"math"
-	"sort"
-	"strconv"
+	"slices"
+	"strings"
 	"time"
 
-	"github.com/QuantumNous/new-api/common"
-	"github.com/go-redis/redis/v8"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/distribution_risk_setting"
 )
 
 type distributionRiskSample struct {
-	IPs            int `json:"ips"`
-	UserAgents     int `json:"user_agents"`
-	Sessions       int `json:"sessions"`
-	PeakRate       int `json:"peak_rate"`
-	PeakConcurrent int `json:"peak_concurrent"`
-	Requests       int `json:"requests"`
+	IPPrefixes, ConcurrentIPPrefixes, ClientFamilies, Models int
+	ActiveHours, PeakRate, PeakConcurrent, Requests          int
 }
 
 type distributionRiskBaseline struct {
-	Days          int `json:"days"`
-	Requests      int `json:"requests"`
-	P95IPs        int `json:"p95_ips"`
-	P99IPs        int `json:"p99_ips"`
-	P95UserAgents int `json:"p95_user_agents"`
-	P99UserAgents int `json:"p99_user_agents"`
-	P95Sessions   int `json:"p95_sessions"`
-	P99Sessions   int `json:"p99_sessions"`
-	P95PeakRate   int `json:"p95_peak_rate"`
-	P99PeakRate   int `json:"p99_peak_rate"`
-	P95Concurrent int `json:"p95_peak_concurrent"`
-	P99Concurrent int `json:"p99_peak_concurrent"`
+	Days, Requests                                                    int
+	IPPrefixes, ClientFamilies, ActiveHours, PeakRate, PeakConcurrent int
 }
 
-func loadDistributionRiskBaseline(ctx context.Context, scopeKey string, now time.Time) (distributionRiskBaseline, error) {
-	cacheKey := scopeKey + ":baseline"
-	if cached, err := common.RDB.Get(ctx, cacheKey).Bytes(); err == nil {
-		var baseline distributionRiskBaseline
-		if common.Unmarshal(cached, &baseline) == nil {
-			return baseline, nil
-		}
-	} else if !errors.Is(err, redis.Nil) {
-		return distributionRiskBaseline{}, err
-	}
-	type sampleCommands struct {
-		ips, agents, sessions              *redis.IntCmd
-		requests, peakRate, peakConcurrent *redis.StringCmd
-		flagged                            *redis.IntCmd
-	}
-	pipe := common.RDB.Pipeline()
-	commands := make([]sampleCommands, 0, 30)
-	for daysAgo := 1; daysAgo <= 30; daysAgo++ {
-		day := now.AddDate(0, 0, -daysAgo).Format("20060102")
-		dayKey := scopeKey + ":day:" + day
-		commands = append(commands, sampleCommands{
-			ips: pipe.SCard(ctx, dayKey+":ips"), agents: pipe.SCard(ctx, dayKey+":agents"), sessions: pipe.SCard(ctx, dayKey+":sessions"),
-			requests: pipe.HGet(ctx, dayKey+":stats", "requests"), peakRate: pipe.HGet(ctx, dayKey+":stats", "peak_rate"),
-			peakConcurrent: pipe.HGet(ctx, dayKey+":stats", "peak_concurrent"), flagged: pipe.Exists(ctx, distributionRiskFlaggedDayKey(scopeKey, day)),
-		})
-	}
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-		return distributionRiskBaseline{}, err
-	}
-	samples := make([]distributionRiskSample, 0, 30)
-	for _, item := range commands {
-		flagged, err := item.flagged.Result()
-		if err == nil && flagged > 0 {
-			continue
-		}
-		sample := distributionRiskSample{
-			IPs: int(item.ips.Val()), UserAgents: int(item.agents.Val()), Sessions: int(item.sessions.Val()),
-		}
-		sample.Requests, _ = strconv.Atoi(item.requests.Val())
-		sample.PeakRate, _ = strconv.Atoi(item.peakRate.Val())
-		sample.PeakConcurrent, _ = strconv.Atoi(item.peakConcurrent.Val())
-		if sample.Requests > 0 {
-			samples = append(samples, sample)
-		}
-	}
-	baseline := distributionRiskBaseline{Days: len(samples)}
-	for _, sample := range samples {
-		baseline.Requests += sample.Requests
-	}
-	if len(samples) > 0 {
-		baseline.P95IPs, baseline.P99IPs = distributionRiskPercentiles(samples, func(s distributionRiskSample) int { return s.IPs })
-		baseline.P95UserAgents, baseline.P99UserAgents = distributionRiskPercentiles(samples, func(s distributionRiskSample) int { return s.UserAgents })
-		baseline.P95Sessions, baseline.P99Sessions = distributionRiskPercentiles(samples, func(s distributionRiskSample) int { return s.Sessions })
-		baseline.P95PeakRate, baseline.P99PeakRate = distributionRiskPercentiles(samples, func(s distributionRiskSample) int { return s.PeakRate })
-		baseline.P95Concurrent, baseline.P99Concurrent = distributionRiskPercentiles(samples, func(s distributionRiskSample) int { return s.PeakConcurrent })
-	}
-	encoded, err := common.Marshal(baseline)
+type distributionRiskScopeResult struct {
+	ScopeKey, ScopeKind             string
+	ScopeID, UserID, TriggerTokenID int
+	Current                         distributionRiskSample
+	Score                           int
+	Level, Summary                  string
+	CategoryScores                  map[string]int
+	RuleHits                        []model.DistributionRiskRuleHit
+	TokenIDs                        []int
+}
+
+func loadDistributionRiskBaseline(kind string, id int, now time.Time) (distributionRiskBaseline, error) {
+	stats, err := model.ListDistributionRiskBaselineDays(kind, id, now)
 	if err != nil {
 		return distributionRiskBaseline{}, err
 	}
-	if err := common.RDB.Set(ctx, cacheKey, encoded, 10*time.Minute).Err(); err != nil {
-		return distributionRiskBaseline{}, err
+	baseline := distributionRiskBaseline{Days: len(stats)}
+	values := make([][]int, 5)
+	for _, stat := range stats {
+		baseline.Requests += stat.Requests
+		for i, value := range []int{stat.UniqueIPPrefixes, stat.UniqueClientFamilies, stat.ActiveHours, stat.PeakRPM, stat.PeakConcurrent} {
+			values[i] = append(values[i], value)
+		}
+	}
+	targets := []*int{&baseline.IPPrefixes, &baseline.ClientFamilies, &baseline.ActiveHours, &baseline.PeakRate, &baseline.PeakConcurrent}
+	for i, target := range targets {
+		if len(values[i]) == 0 {
+			continue
+		}
+		slices.Sort(values[i])
+		*target = values[i][max(0, int(math.Ceil(float64(len(values[i]))*.9))-1)]
 	}
 	return baseline, nil
 }
 
-func distributionRiskPercentiles(samples []distributionRiskSample, value func(distributionRiskSample) int) (int, int) {
-	values := make([]int, 0, len(samples))
-	for _, sample := range samples {
-		values = append(values, value(sample))
+func evaluateDistributionRisk(result *distributionRiskScopeResult, baseline distributionRiskBaseline, s distribution_risk_setting.DistributionRiskSetting) {
+	current := result.Current
+	result.RuleHits = make([]model.DistributionRiskRuleHit, 0)
+	result.CategoryScores = map[string]int{"realtime": 0, "profile": 0}
+	// Separate signals are deliberately bounded. Sessions never contribute points.
+	rules := []struct {
+		rule, category, label   string
+		value, threshold, score int
+	}{
+		{"ip_prefixes", "realtime", "Distinct network prefixes", current.IPPrefixes, s.IPPrefixThreshold, 20},
+		{"concurrent_ip_prefixes", "realtime", "Network prefixes active within 60 seconds", current.ConcurrentIPPrefixes, s.ConcurrentIPPrefixThreshold, 25},
+		{"client_families", "realtime", "Concurrent client families", current.ClientFamilies, s.ClientFamilyThreshold, 20},
+		{"model_diversity", "realtime", "Concurrent models and protocols", current.Models, s.ModelDiversityThreshold, 15},
+		{"rpm", "realtime", "Peak requests per minute", current.PeakRate, s.RPMThreshold, 10},
+		{"concurrency", "realtime", "Peak concurrent requests", current.PeakConcurrent, s.ConcurrencyThreshold, 10},
+		{"active_hours", "profile", "Active hours in 24 hours", current.ActiveHours, s.ActiveHoursThreshold, 60},
 	}
-	sort.Ints(values)
-	return values[max(0, int(math.Ceil(float64(len(values))*0.95))-1)], values[max(0, int(math.Ceil(float64(len(values))*0.99))-1)]
+	for _, rule := range rules {
+		if rule.value < rule.threshold {
+			continue
+		}
+		result.RuleHits = append(result.RuleHits, model.DistributionRiskRuleHit{Rule: rule.rule, Category: rule.category, Label: rule.label, Value: rule.value, Threshold: rule.threshold, Score: rule.score, Detail: "Absolute threshold reached"})
+		result.CategoryScores[rule.category] += rule.score
+	}
+	ready := baseline.Days >= s.BaselineMinDays && baseline.Requests >= s.BaselineMinRequests
+	for _, rule := range []struct {
+		rule, label              string
+		value, floor, historical int
+	}{
+		{"baseline_ip_prefixes", "Network prefix baseline deviation", current.IPPrefixes, s.IPPrefixThreshold, baseline.IPPrefixes},
+		{"baseline_client_families", "Client family baseline deviation", current.ClientFamilies, s.ClientFamilyThreshold, baseline.ClientFamilies},
+		{"baseline_rpm", "Request rate baseline deviation", current.PeakRate, s.RPMThreshold, baseline.PeakRate},
+		{"baseline_concurrency", "Concurrency baseline deviation", current.PeakConcurrent, s.ConcurrencyThreshold, baseline.PeakConcurrent},
+	} {
+		if !ready || rule.historical <= 0 || rule.value < rule.floor || int64(rule.value) < int64(rule.historical)*int64(s.BaselineMultiplier) {
+			continue
+		}
+		result.RuleHits = append(result.RuleHits, model.DistributionRiskRuleHit{Rule: rule.rule, Category: "profile", Label: rule.label, Value: rule.value, Threshold: rule.historical * s.BaselineMultiplier, Score: 10, Detail: fmt.Sprintf("At least %d and %dx clean-day P90", rule.floor, s.BaselineMultiplier)})
+		result.CategoryScores["profile"] += 10
+	}
+	result.Score = min(100, result.CategoryScores["realtime"]+result.CategoryScores["profile"])
+	result.Level = "low"
+	if result.Score >= s.HoldScore {
+		result.Level = "high"
+	} else if result.Score >= s.AlertScore {
+		result.Level = "medium"
+	}
+	labels := make([]string, 0, len(result.RuleHits))
+	for _, hit := range result.RuleHits {
+		labels = append(labels, hit.Label)
+	}
+	result.Summary = trimDistributionRiskValue(strings.Join(labels, ", "), 512)
+}
+
+func distributionRiskAction(mode string, score int, s distribution_risk_setting.DistributionRiskSetting) string {
+	if mode != distribution_risk_setting.ModeEnforce {
+		return "observe"
+	}
+	if score >= s.HoldScore {
+		return "hold"
+	}
+	if score >= s.RateLimitScore {
+		return "rate_limit"
+	}
+	if score >= s.AlertScore {
+		return "alert"
+	}
+	return "observe"
 }

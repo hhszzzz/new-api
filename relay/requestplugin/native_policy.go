@@ -136,6 +136,11 @@ func NativeCandidate(c *gin.Context, channel *model.Channel, format, modelName, 
 // NativeRelay runs post-selection native policy hooks using the same instance
 // list and scope rules as the other request-processing stages.
 func NativeRelay(ctx context.Context, c *gin.Context, input jsplugin.NativeRelayContext, modelName, group string, channel *jsplugin.TransformChannel, bound []string) (*service.DistributionRiskDecision, error, bool) {
+	protocol := ""
+	if c.Request != nil && c.Request.URL != nil {
+		protocol = c.Request.URL.Path
+	}
+	service.SetDistributionRiskRequest(c, group, modelName, protocol)
 	p := planFor(c)
 	if p == nil {
 		return nil, nil, false

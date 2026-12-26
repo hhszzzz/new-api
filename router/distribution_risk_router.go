@@ -15,4 +15,7 @@ func registerDistributionRiskRoutes(apiRouter *gin.RouterGroup) {
 	handlePermissionRoute(route, "GET", "/events", authz.DistributionRiskRead, controller.ListDistributionRiskEvents)
 	handlePermissionRoute(route, "GET", "/events/:id", authz.DistributionRiskRead, controller.GetDistributionRiskEvent)
 	handlePermissionRoute(route, "PATCH", "/events/:id/review", authz.DistributionRiskManage, controller.ReviewDistributionRiskEvent)
+	handlePermissionRoute(route, "GET", "/exemptions", authz.DistributionRiskManage, controller.ListDistributionRiskExemptions)
+	handlePermissionRoute(route, "POST", "/exemptions", authz.DistributionRiskManage, controller.CreateDistributionRiskExemption)
+	handlePermissionRoute(route, "DELETE", "/exemptions/:id", authz.DistributionRiskManage, controller.DeleteDistributionRiskExemption)
 }
