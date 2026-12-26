@@ -182,7 +182,7 @@ def meta_size(output: bytes) -> int | None:
                         return int(decoded[key])
         except (ValueError, TypeError):
             pass
-    matches = re.findall(r"(?i)(?:size|bytes?)\s*[:=]\s*([0-9]+)", text)
+    matches = re.findall(r"(?i)(?:size|bytes?|文件大小)\s*[:=：]?\s*([0-9]+)", text)
     return int(matches[-1]) if matches else None
 
 

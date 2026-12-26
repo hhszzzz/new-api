@@ -195,6 +195,9 @@ class CorpusUploaderTests(unittest.TestCase):
             self.assertEqual(value["hot"]["count"], 1)
             self.assertEqual(value["last_error"], "old")
 
+    def test_meta_size_parses_baidu_chinese_file_size(self):
+        self.assertEqual(uploader.meta_size("文件大小          267700216, 255.30MB".encode()), 267700216)
+
 
 if __name__ == "__main__":
     unittest.main()
