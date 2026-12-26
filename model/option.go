@@ -389,6 +389,18 @@ func migrateLegacyRequestPluginInstances(options []*Option) ([]*Option, error) {
 				return fmt.Errorf("decode request plugin instances before native plugin migration: %w", err)
 			}
 		}
+		for index := range instances {
+			switch {
+			case instances[index].ID == "native_prompt_audit" && instances[index].Name == "Prompt audit":
+				instances[index].Name = "Content moderation"
+			case instances[index].ID == "native_prompt_wordlists" && instances[index].Name == "Prompt wordlists":
+				instances[index].Name = "Sensitive words"
+			case instances[index].Plugin == "request-filter" && instances[index].Name == "敏感词":
+				instances[index].Name = "请求过滤"
+			case instances[index].Plugin == "request-filter" && instances[index].Name == "Sensitive words":
+				instances[index].Name = "Request filter"
+			}
+		}
 		seen := make(map[string]struct{}, len(instances))
 		for _, instance := range instances {
 			seen[instance.Plugin] = struct{}{}

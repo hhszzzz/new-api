@@ -107,18 +107,18 @@ func TestLoadOptionsMigratesNativeRequestPluginInstancesIdempotently(t *testing.
 	require.NoError(t, db.Model(&Option{}).Where("key = ?", request_plugin_setting.InstancesOption).Count(&count).Error)
 	assert.Equal(t, int64(1), count)
 	instances := request_plugin_setting.GetInstances()
-	require.Len(t, instances, 8)
+	require.Len(t, instances, 7)
 	pluginKeys := make([]string, 0, len(instances))
 	for _, instance := range instances {
 		pluginKeys = append(pluginKeys, instance.Plugin)
 	}
-	assert.ElementsMatch(t, []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk", "auto-reasoning", "content-moderation", "param-override"}, pluginKeys)
+	assert.ElementsMatch(t, []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk", "auto-reasoning", "param-override"}, pluginKeys)
 	var marker Option
 	require.NoError(t, db.Where(&Option{Key: request_plugin_setting.LegacyMigrationOption}).First(&marker).Error)
 	assert.JSONEq(t, `["client-policy","distribution-risk","prompt-audit","prompt-wordlists","protocol-policy"]`, marker.Value)
 	var defaultMarker Option
 	require.NoError(t, db.Where(&Option{Key: request_plugin_setting.DefaultMigrationOption}).First(&defaultMarker).Error)
-	assert.JSONEq(t, `["auto-reasoning","content-moderation","param-override"]`, defaultMarker.Value)
+	assert.JSONEq(t, `["auto-reasoning","param-override"]`, defaultMarker.Value)
 	assert.Equal(t, int64(1), count)
 	require.NoError(t, LoadOptionsFromDatabase())
 	assert.ElementsMatch(t, []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk"}, request_plugin_setting.GetMigratedPluginKeys())
@@ -190,12 +190,12 @@ func TestNativeRequestPluginInstanceMigrationAcrossSQLDialects(t *testing.T) {
 			require.NoError(t, db.Where(&Option{Key: request_plugin_setting.InstancesOption}).First(&saved).Error)
 			var instances request_plugin_setting.Instances
 			require.NoError(t, common.UnmarshalJsonStr(saved.Value, &instances))
-			require.Len(t, instances, 8)
+			require.Len(t, instances, 7)
 			pluginKeys := make([]string, 0, len(instances))
 			for _, instance := range instances {
 				pluginKeys = append(pluginKeys, instance.Plugin)
 			}
-			assert.ElementsMatch(t, []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk", "auto-reasoning", "content-moderation", "param-override"}, pluginKeys)
+			assert.ElementsMatch(t, []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk", "auto-reasoning", "param-override"}, pluginKeys)
 			for _, instance := range instances[5:] {
 				assert.False(t, instance.Enabled)
 				assert.True(t, instance.Global)
@@ -210,7 +210,7 @@ func TestNativeRequestPluginInstanceMigrationAcrossSQLDialects(t *testing.T) {
 			require.NoError(t, db.Where(&Option{Key: request_plugin_setting.DefaultMigrationOption}).First(&defaultMarker).Error)
 			var defaultMigratedKeys []string
 			require.NoError(t, common.UnmarshalJsonStr(defaultMarker.Value, &defaultMigratedKeys))
-			assert.ElementsMatch(t, []string{"auto-reasoning", "content-moderation", "param-override"}, defaultMigratedKeys)
+			assert.ElementsMatch(t, []string{"auto-reasoning", "param-override"}, defaultMigratedKeys)
 
 			// A database with no saved settings still installs the default request
 			// plugin instances on first initialization.
@@ -219,7 +219,7 @@ func TestNativeRequestPluginInstanceMigrationAcrossSQLDialects(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, db.Where(&Option{Key: request_plugin_setting.InstancesOption}).First(&saved).Error)
 			require.NoError(t, common.UnmarshalJsonStr(saved.Value, &instances))
-			assert.Len(t, instances, 8)
+			assert.Len(t, instances, 7)
 
 			// A deleted built-in stays deleted once the migration marker exists.
 			require.NoError(t, db.Model(&Option{}).Where(&Option{Key: request_plugin_setting.InstancesOption}).Update("value", "[]").Error)

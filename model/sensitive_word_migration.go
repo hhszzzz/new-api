@@ -90,9 +90,9 @@ func sensitiveWordLines(value string) string {
 
 func sensitiveWordInstanceName() string {
 	if language := strings.ToLower(strings.TrimSpace(common.DefaultLanguage)); language != "" && !strings.HasPrefix(language, "zh") {
-		return "Sensitive words"
+		return "Request filter"
 	}
-	return "敏感词"
+	return "请求过滤"
 }
 
 // addSensitiveWordInstance appends the instance to the saved instance list.

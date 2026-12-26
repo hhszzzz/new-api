@@ -220,8 +220,8 @@ func LegacyBuiltInInstances() []Instance {
 	return []Instance{
 		{ID: "native_protocol_policy", Name: "Protocol policy", Plugin: "protocol-policy", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
 		{ID: "native_client_policy", Name: "Client policy", Plugin: "client-policy", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
-		{ID: "native_prompt_audit", Name: "Prompt audit", Plugin: "prompt-audit", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
-		{ID: "native_prompt_wordlists", Name: "Prompt wordlists", Plugin: "prompt-wordlists", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
+		{ID: "native_prompt_audit", Name: "Content moderation", Plugin: "prompt-audit", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
+		{ID: "native_prompt_wordlists", Name: "Sensitive words", Plugin: "prompt-wordlists", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
 		{ID: "native_distribution_risk", Name: "Distribution risk", Plugin: "distribution-risk", Enabled: true, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
 	}
 }
@@ -233,7 +233,6 @@ func LegacyBuiltInInstances() []Instance {
 func DefaultRequestPluginInstances() []Instance {
 	return []Instance{
 		{ID: "default_auto_reasoning", Name: "Automatic reasoning", Plugin: "auto-reasoning", Enabled: false, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
-		{ID: "default_content_moderation", Name: "Content moderation", Plugin: "content-moderation", Enabled: false, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
 		{ID: "default_param_override", Name: "Global parameter override", Plugin: "param-override", Enabled: false, Global: true, Groups: []string{}, Models: []string{}, Config: json.RawMessage("{}")},
 	}
 }
