@@ -2899,6 +2899,7 @@
     "Soft rate-limit duration (minutes)": "软限流时长（分钟）",
     "Soft rate-limit RPM": "软限流 RPM",
     "Soft rate-limit score": "软限流分数阈值",
+    "Score thresholds must satisfy alert < rate limit < hold, with values from 1 to 100.": "分数阈值须满足 告警 < 软限流 < 冻结，且均在 1 到 100 之间。",
     "Strict": "严格",
     "Temporary whitelist": "临时白名单",
     "Whitelist entry added": "白名单条目已添加",

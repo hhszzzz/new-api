@@ -7,7 +7,11 @@ published by the Free Software Foundation, either version 3 of the
 License, or (at your option) any later version.
 */
 export type DistributionRiskMode = 'disabled' | 'shadow' | 'enforce'
-export type DistributionRiskPreset = 'relaxed' | 'standard' | 'strict' | 'custom'
+export type DistributionRiskPreset =
+  | 'relaxed'
+  | 'standard'
+  | 'strict'
+  | 'custom'
 export type DistributionRiskAction = 'observe' | 'alert' | 'rate_limit' | 'hold'
 export type DistributionRiskFalsePositiveAction =
   | 'release_only'
@@ -70,7 +74,7 @@ export interface DistributionRiskEvidence {
   user_agents?: string[] | null
   client_families?: string[] | null
   models?: string[] | null
-  active_hours?: number[] | null
+  active_hours?: (string | number)[] | null
   session_hashes?: string[] | null
   truncated?: boolean
   sample_limit?: number

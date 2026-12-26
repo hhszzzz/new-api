@@ -2899,6 +2899,7 @@
     "Soft rate-limit duration (minutes)": "Soft rate-limit duration (minutes)",
     "Soft rate-limit RPM": "Soft rate-limit RPM",
     "Soft rate-limit score": "Soft rate-limit score",
+    "Score thresholds must satisfy alert < rate limit < hold, with values from 1 to 100.": "Score thresholds must satisfy alert < rate limit < hold, with values from 1 to 100.",
     "Strict": "Strict",
     "Temporary whitelist": "Temporary whitelist",
     "Whitelist entry added": "Whitelist entry added",
