@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the new-api corpus uploader every ten minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+Persistent=true
+Unit=ccs-corpus-uploader.service
+
+[Install]
+WantedBy=timers.target

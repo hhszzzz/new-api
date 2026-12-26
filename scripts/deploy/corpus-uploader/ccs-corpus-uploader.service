@@ -1,0 +1,19 @@
+[Unit]
+Description=new-api corpus uploader
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/ccs-corpus-uploader.conf
+
+[Service]
+Type=oneshot
+# 默认使用 root 的百度网盘或 rclone 登录配置，更换用户时须同步迁移登录配置和目录权限
+User=root
+# 按实际部署路径同时调整 WorkingDirectory 和 ExecStart 中的 /opt/new-api
+WorkingDirectory=/opt/new-api
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+# 配置由上传器自行读取 /etc/ccs-corpus-uploader.conf
+ExecStart=/usr/bin/python3 /opt/new-api/scripts/corpus-uploader.py run
+# 大包上传可能超过 systemd 默认启动超时
+TimeoutStartSec=0

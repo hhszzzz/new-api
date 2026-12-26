@@ -1,0 +1,29 @@
+# 安装为 /etc/ccs-corpus-uploader.conf，建议权限 0600
+# 每行一个 KEY=VALUE，不支持变量展开或行尾注释；同名环境变量优先
+
+# 语料根目录，须与 new-api 的 corpus_dir 对应同一实际目录
+CORPUS_ROOT=/data/prompt-audit-corpus
+
+# 加密必填，建议只填写离线生成的 age1... 公钥
+# 也支持 age 私钥文件路径，上传时会提取公钥；私钥必须另行离线备份
+AGE_KEY=
+
+# 百度网盘客户端绝对路径，须以 service 的运行用户提前完成登录
+BAIDU_CLI=/usr/local/bin/BaiduPCS-Go
+
+# 百度网盘目标根目录，上传器会在其下按 YYYY-MM 建立子目录
+REMOTE_ROOT=/ccs-backup/corpus
+
+# 上传并通过远端大小核对后，明文包在 hot 中保留的最长小时数；0 表示立即删除
+HOT_RETENTION_HOURS=48
+
+# hot 明文包和元数据的总字节上限，超出时优先删除最旧包；0 表示不保留
+# 此上限只约束 hot，不约束尚未上传的 ready；容量达到上限会早于保留时间删除
+MAX_HOT_BYTES=2147483648
+
+# 可选告警脚本，接收 level 和 message 两个参数；留空禁用告警
+NOTIFY=/usr/local/bin/ccs-backup-notify.sh
+
+# 可选 rclone 目标，如 baidu:/ccs-backup/corpus；留空使用上述百度客户端
+# 非空时优先使用 rclone，忽略 BAIDU_CLI 和 REMOTE_ROOT，并按 YYYY-MM 建立子目录
+RCLONE_REMOTE=
