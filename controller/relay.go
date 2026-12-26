@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -186,12 +187,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	} else if channelSetting, ok := common.GetContextKeyType[taskdto.ChannelSettings](c, constant.ContextKeyChannelSetting); ok {
 		channelPlugins = channelSetting.RequestPlugins
 	}
+	service.SetDistributionRiskRequest(c, relayInfo.UsingGroup, relayInfo.OriginModelName, string(relayInfo.RelayFormat))
 	riskDecision, riskErr, riskHandled := requestplugin.NativeRelay(c.Request.Context(), c, pluginruntime.NativeRelayContext{
 		Host: c, UserID: relayInfo.UserId, TokenID: relayInfo.TokenId, IP: c.ClientIP(),
 		UserAgent: c.Request.UserAgent(), SessionID: sessionID,
 	}, relayInfo.OriginModelName, relayInfo.UsingGroup, nativeChannel, channelPlugins)
 	if !riskHandled {
-		riskDecision, riskErr = service.CheckDistributionRisk(c, relayInfo.UserId, relayInfo.TokenId, c.ClientIP(), c.Request.UserAgent(), sessionID)
+		riskDecision, riskErr = service.CheckDistributionRisk(c, relayInfo.UserId, relayInfo.TokenId, c.ClientIP(), c.Request.UserAgent(), sessionID, service.DistributionRiskRequest{Group: relayInfo.UsingGroup, Model: relayInfo.OriginModelName, Protocol: string(relayInfo.RelayFormat)})
 		switch {
 		case riskErr != nil:
 			requestplugin.TraceCorePolicy(c, requestplugin.StageDistributionRisk, "failed", "distribution_risk", true)
@@ -204,10 +206,26 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	if riskErr != nil {
 		common.SysLog(common.LogText("distribution risk check failed: %s", riskErr.Error()))
 	}
+	if nativeDecision := service.DistributionRiskDecisionFromContext(c); nativeDecision != nil && riskDecision != nil {
+		nativeDecision.Blocked = riskDecision.Blocked
+		if riskDecision.Release != nil {
+			nativeDecision.Release = riskDecision.Release
+		}
+		riskDecision = nativeDecision
+	}
 	if riskDecision != nil && riskDecision.Release != nil {
 		defer riskDecision.Release()
 	}
 	if riskDecision != nil && riskDecision.Blocked {
+		if riskDecision.Action == "hold" {
+			newAPIError = hosttypes.NewErrorWithStatusCode(errors.New("Request blocked by distribution risk review"), hosttypes.ErrorCodeAccessDenied, http.StatusForbidden, hosttypes.ErrOptionWithSkipRetry())
+			return
+		}
+		if riskDecision.Action == "rate_limit" {
+			if riskDecision.RetryAfterSeconds > 0 {
+				c.Header("Retry-After", strconv.Itoa(riskDecision.RetryAfterSeconds))
+			}
+		}
 		newAPIError = hosttypes.NewErrorWithStatusCode(
 			errors.New(i18n.T(c, i18n.MsgRateLimitRPMExceeded)),
 			hosttypes.ErrorCodeRateLimitExceeded,

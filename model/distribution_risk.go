@@ -1,12 +1,14 @@
 package model
 
 import (
+	"context"
 	"database/sql/driver"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -22,12 +24,23 @@ const (
 )
 
 var (
-	ErrDistributionRiskNotFound   = errors.New("distribution risk event not found")
-	ErrDistributionRiskNotPending = errors.New("distribution risk event is no longer pending")
-	ErrDistributionRiskDecision   = errors.New("invalid distribution risk decision")
+	ErrDistributionRiskNotFound          = errors.New("distribution risk event not found")
+	ErrDistributionRiskNotPending        = errors.New("distribution risk event is no longer pending")
+	ErrDistributionRiskDecision          = errors.New("invalid distribution risk decision")
+	ErrDistributionRiskExemptionNotFound = errors.New("distribution risk exemption not found")
 )
 
 type DistributionRiskJSON string
+
+type DistributionRiskRuleHit struct {
+	Rule      string `json:"rule"`
+	Category  string `json:"category"`
+	Label     string `json:"label"`
+	Value     int    `json:"value"`
+	Threshold int    `json:"threshold"`
+	Score     int    `json:"score"`
+	Detail    string `json:"detail"`
+}
 
 func (DistributionRiskJSON) GormDataType() string {
 	return "text"
@@ -62,20 +75,25 @@ func (value *DistributionRiskJSON) Scan(source any) error {
 // Evidence contains the distinct IPs, user agents and hashed client sessions
 // observed during the evidence window and is cleared after 30 days.
 type DistributionRiskEvent struct {
-	ID             int64                `json:"id" gorm:"primaryKey"`
-	UserID         int                  `json:"user_id" gorm:"index"`
-	ScopeKind      string               `json:"scope_kind" gorm:"type:varchar(16);index"`
-	ScopeID        int                  `json:"scope_id" gorm:"index"`
-	TokenIDs       DistributionRiskJSON `json:"token_ids"`
-	Score          int                  `json:"score"`
-	Level          string               `json:"level" gorm:"type:varchar(16);index"`
-	CategoryScores DistributionRiskJSON `json:"category_scores"`
-	Evidence       DistributionRiskJSON `json:"evidence"`
-	Status         string               `json:"status" gorm:"type:varchar(24);index"`
-	CreatedAt      int64                `json:"created_at" gorm:"index"`
-	ReviewedAt     int64                `json:"reviewed_at"`
-	ReviewerID     int                  `json:"reviewer_id"`
-	ReviewReason   string               `json:"review_reason" gorm:"type:varchar(512)"`
+	ID                   int64                `json:"id" gorm:"primaryKey"`
+	UserID               int                  `json:"user_id" gorm:"index"`
+	ScopeKind            string               `json:"scope_kind" gorm:"type:varchar(16);index"`
+	ScopeID              int                  `json:"scope_id" gorm:"index"`
+	TokenIDs             DistributionRiskJSON `json:"token_ids"`
+	Score                int                  `json:"score"`
+	Level                string               `json:"level" gorm:"type:varchar(16);index"`
+	CategoryScores       DistributionRiskJSON `json:"category_scores"`
+	Evidence             DistributionRiskJSON `json:"evidence"`
+	Status               string               `json:"status" gorm:"type:varchar(24);index"`
+	CreatedAt            int64                `json:"created_at" gorm:"index"`
+	ReviewedAt           int64                `json:"reviewed_at"`
+	ReviewerID           int                  `json:"reviewer_id"`
+	ReviewReason         string               `json:"review_reason" gorm:"type:varchar(512)"`
+	ActionTaken          string               `json:"action_taken" gorm:"type:varchar(24);index"`
+	WindowSeconds        int                  `json:"window_seconds"`
+	Summary              string               `json:"summary" gorm:"type:varchar(512)"`
+	RuleHits             DistributionRiskJSON `json:"rule_hits"`
+	RestrictionExpiresAt int64                `json:"-" gorm:"-"`
 }
 
 type DistributionRiskEventFilters struct {
@@ -96,10 +114,12 @@ type DistributionRiskEventDisplayNames struct {
 // DistributionRiskHold keeps a high-risk token blocked until an administrator
 // reviews the incident. The Redis mirror is only a hot-path cache.
 type DistributionRiskHold struct {
-	TokenID   int   `json:"token_id" gorm:"primaryKey;autoIncrement:false"`
-	EventID   int64 `json:"event_id" gorm:"primaryKey;autoIncrement:false"`
-	UserID    int   `json:"user_id" gorm:"index"`
-	CreatedAt int64 `json:"created_at" gorm:"index"`
+	TokenID   int    `json:"token_id" gorm:"primaryKey;autoIncrement:false"`
+	EventID   int64  `json:"event_id" gorm:"primaryKey;autoIncrement:false"`
+	UserID    int    `json:"user_id" gorm:"index"`
+	CreatedAt int64  `json:"created_at" gorm:"index"`
+	Action    string `json:"action" gorm:"type:varchar(24)"`
+	ExpiresAt int64  `json:"expires_at" gorm:"index"`
 }
 
 func CreateDistributionRiskEvent(event *DistributionRiskEvent, hold bool, tokenIDs []int) error {
@@ -131,13 +151,14 @@ func CreateDistributionRiskEvent(event *DistributionRiskEvent, hold bool, tokenI
 		if err := tx.Create(event).Error; err != nil {
 			return err
 		}
-		if !hold {
+		if !hold && event.ActionTaken != "rate_limit" {
 			return nil
 		}
 		holds := make([]DistributionRiskHold, 0, len(uniqueIDs))
 		for _, tokenID := range uniqueIDs {
 			holds = append(holds, DistributionRiskHold{
 				TokenID: tokenID, UserID: event.UserID, EventID: event.ID, CreatedAt: event.CreatedAt,
+				Action: event.ActionTaken, ExpiresAt: event.RestrictionExpiresAt,
 			})
 		}
 		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "token_id"}, {Name: "event_id"}}, DoNothing: true}).CreateInBatches(&holds, distributionRiskHoldBatchSize).Error
@@ -262,6 +283,10 @@ func CountPendingDistributionRiskEvents() (int64, error) {
 }
 
 func IsDistributionRiskTokenHeld(tokenID int) (bool, error) {
+	return IsDistributionRiskTokenHeldContext(context.Background(), tokenID)
+}
+
+func IsDistributionRiskTokenHeldContext(ctx context.Context, tokenID int) (bool, error) {
 	if tokenID <= 0 {
 		return false, nil
 	}
@@ -269,7 +294,7 @@ func IsDistributionRiskTokenHeld(tokenID int) (bool, error) {
 		return false, errors.New("main database is not initialized")
 	}
 	var count int64
-	err := DB.Model(&DistributionRiskHold{}).Where("token_id = ?", tokenID).Count(&count).Error
+	err := DB.WithContext(ctx).Model(&DistributionRiskHold{}).Where("token_id = ? AND (action IS NULL OR action <> ?)", tokenID, "rate_limit").Count(&count).Error
 	return count > 0, err
 }
 
@@ -281,7 +306,7 @@ func DistributionRiskTokenHoldEventIDs(tokenID int) ([]int64, error) {
 		return nil, errors.New("main database is not initialized")
 	}
 	var eventIDs []int64
-	err := DB.Model(&DistributionRiskHold{}).Where("token_id = ?", tokenID).Order("event_id asc").Pluck("event_id", &eventIDs).Error
+	err := DB.Model(&DistributionRiskHold{}).Where("token_id = ? AND (action IS NULL OR action <> ?)", tokenID, "rate_limit").Order("event_id asc").Pluck("event_id", &eventIDs).Error
 	return eventIDs, err
 }
 
@@ -296,7 +321,7 @@ func DistributionRiskEventTokenIDs(event *DistributionRiskEvent) ([]int, error) 
 	return ids, nil
 }
 
-func ReviewDistributionRiskEvent(id int64, decision string, reviewerID int, reason string) ([]int, error) {
+func ReviewDistributionRiskEvent(id int64, decision string, reviewerID int, reason string, exemptions ...*DistributionRiskExemption) ([]int, error) {
 	if decision != DistributionRiskConfirmed && decision != DistributionRiskFalsePositive {
 		return nil, ErrDistributionRiskDecision
 	}
@@ -311,6 +336,33 @@ func ReviewDistributionRiskEvent(id int64, decision string, reviewerID int, reas
 		}
 		if event.Status != DistributionRiskPending {
 			return ErrDistributionRiskNotPending
+		}
+		if decision == DistributionRiskFalsePositive {
+			for _, exemption := range exemptions {
+				if exemption == nil {
+					continue
+				}
+				if event.ScopeKind == "user" {
+					exemption.ScopeKind, exemption.ScopeID = "user", event.UserID
+				} else {
+					exemption.ScopeKind, exemption.ScopeID = "token", event.ScopeID
+					if exemption.ScopeID <= 0 {
+						ids, err := DistributionRiskEventTokenIDs(&event)
+						if err != nil {
+							return err
+						}
+						if len(ids) > 0 {
+							exemption.ScopeID = ids[0]
+						}
+					}
+				}
+				if err := exemption.Validate(); err != nil {
+					return err
+				}
+				if err := tx.Create(exemption).Error; err != nil {
+					return err
+				}
+			}
 		}
 		var err error
 		tokenIDs, err = DistributionRiskEventTokenIDs(&event)
@@ -360,6 +412,132 @@ func PruneDistributionRiskData(now time.Time) error {
 		return err
 	}
 	metadataBefore := now.Add(-180 * 24 * time.Hour).Unix()
+	if err := DB.Where("day < ?", now.AddDate(0, 0, -32).UTC().Format("20060102")).Delete(&DistributionRiskDailyStat{}).Error; err != nil {
+		return err
+	}
+	if err := DB.Where("action = ? AND expires_at <= ?", "rate_limit", now.Unix()).Delete(&DistributionRiskHold{}).Error; err != nil {
+		return err
+	}
 	return DB.Where("created_at < ? AND status <> ?", metadataBefore, DistributionRiskPending).
 		Delete(&DistributionRiskEvent{}).Error
+}
+
+type DistributionRiskExemption struct {
+	ID        int64  `json:"id" gorm:"primaryKey"`
+	ScopeKind string `json:"scope_kind" gorm:"type:varchar(16);index"`
+	ScopeID   int    `json:"scope_id" gorm:"index"`
+	ScopeKey  string `json:"scope_key" gorm:"type:varchar(128);index"`
+	Reason    string `json:"reason" gorm:"type:varchar(512)"`
+	ExpiresAt int64  `json:"expires_at" gorm:"index"`
+	CreatedBy int    `json:"created_by"`
+	CreatedAt int64  `json:"created_at" gorm:"index"`
+}
+
+func (e *DistributionRiskExemption) Validate() error {
+	e.ScopeKind, e.ScopeKey, e.Reason = strings.TrimSpace(e.ScopeKind), strings.TrimSpace(e.ScopeKey), strings.TrimSpace(e.Reason)
+	if e.Reason == "" || utf8.RuneCountInString(e.Reason) > 512 || utf8.RuneCountInString(e.ScopeKey) > 128 || e.ExpiresAt < 0 {
+		return errors.New("invalid distribution risk exemption")
+	}
+	switch e.ScopeKind {
+	case "user", "token":
+		if e.ScopeID <= 0 || e.ScopeKey != "" {
+			return errors.New("invalid distribution risk exemption scope")
+		}
+	case "group":
+		if e.ScopeKey == "" || e.ScopeID != 0 {
+			return errors.New("invalid distribution risk exemption scope")
+		}
+	default:
+		return errors.New("invalid distribution risk exemption scope")
+	}
+	if e.CreatedAt == 0 {
+		e.CreatedAt = time.Now().Unix()
+	}
+	return nil
+}
+
+func ListDistributionRiskExemptions() ([]DistributionRiskExemption, error) {
+	items := make([]DistributionRiskExemption, 0)
+	err := DB.Order("id DESC").Find(&items).Error
+	return items, err
+}
+
+func ListActiveDistributionRiskExemptions() ([]DistributionRiskExemption, error) {
+	items := make([]DistributionRiskExemption, 0)
+	err := DB.Where("expires_at = 0 OR expires_at > ?", time.Now().Unix()).Find(&items).Error
+	return items, err
+}
+
+func CreateDistributionRiskExemption(e *DistributionRiskExemption) error {
+	if e == nil {
+		return errors.New("invalid distribution risk exemption")
+	}
+	if err := e.Validate(); err != nil {
+		return err
+	}
+	return DB.Create(e).Error
+}
+
+func DeleteDistributionRiskExemption(id int64) error {
+	result := DB.Delete(&DistributionRiskExemption{}, id)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrDistributionRiskExemptionNotFound
+	}
+	return nil
+}
+
+type DistributionRiskDailyStat struct {
+	ID                   int64  `json:"id" gorm:"primaryKey"`
+	ScopeKind            string `json:"scope_kind" gorm:"type:varchar(16);uniqueIndex:idx_distribution_risk_daily_scope,priority:1"`
+	ScopeID              int    `json:"scope_id" gorm:"uniqueIndex:idx_distribution_risk_daily_scope,priority:2"`
+	Day                  string `json:"day" gorm:"type:varchar(8);uniqueIndex:idx_distribution_risk_daily_scope,priority:3"`
+	Requests             int    `json:"requests"`
+	UniqueIPPrefixes     int    `json:"unique_ip_prefixes"`
+	UniqueClientFamilies int    `json:"unique_client_families"`
+	ActiveHours          int    `json:"active_hours"`
+	PeakRPM              int    `json:"peak_rpm"`
+	PeakConcurrent       int    `json:"peak_concurrent"`
+	Flagged              bool   `json:"flagged"`
+	UpdatedAt            int64  `json:"updated_at"`
+}
+
+// Requests is a batch delta. Other measurements are daily high-water marks.
+func AddDistributionRiskDailyStat(stat DistributionRiskDailyStat) error {
+	updates := map[string]any{"requests": gorm.Expr("? + ?", clause.Column{Table: clause.CurrentTable, Name: "requests"}, stat.Requests), "updated_at": stat.UpdatedAt}
+	for column, value := range map[string]int{
+		"unique_ip_prefixes": stat.UniqueIPPrefixes, "unique_client_families": stat.UniqueClientFamilies,
+		"active_hours": stat.ActiveHours, "peak_rpm": stat.PeakRPM, "peak_concurrent": stat.PeakConcurrent,
+	} {
+		current := clause.Column{Table: clause.CurrentTable, Name: column}
+		updates[column] = gorm.Expr("CASE WHEN ? < ? THEN ? ELSE ? END", current, value, value, current)
+	}
+	if stat.Flagged {
+		updates["flagged"] = true
+	}
+	return DB.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "scope_kind"}, {Name: "scope_id"}, {Name: "day"}}, DoUpdates: clause.Assignments(updates)}).Create(&stat).Error
+}
+
+func ListDistributionRiskBaselineDays(kind string, id int, now time.Time) ([]DistributionRiskDailyStat, error) {
+	var stats []DistributionRiskDailyStat
+	err := DB.Where("scope_kind = ? AND scope_id = ? AND day >= ? AND day < ? AND flagged = ?", kind, id, now.AddDate(0, 0, -30).Format("20060102"), now.Format("20060102"), false).Order("day").Find(&stats).Error
+	return stats, err
+}
+
+func DistributionRiskTokenRateLimitExpiry(tokenID int) (int64, error) {
+	return DistributionRiskTokenRateLimitExpiryContext(context.Background(), tokenID)
+}
+
+func DistributionRiskTokenRateLimitExpiryContext(ctx context.Context, tokenID int) (int64, error) {
+	var rows []DistributionRiskHold
+	if DB == nil {
+		return 0, errors.New("main database is not initialized")
+	}
+	err := DB.WithContext(ctx).Where("token_id = ? AND action = ? AND expires_at > ?", tokenID, "rate_limit", time.Now().Unix()).Order("expires_at DESC").Limit(1).Find(&rows).Error
+	if err != nil || len(rows) == 0 {
+		return 0, err
+	}
+	return rows[0].ExpiresAt, nil
 }
