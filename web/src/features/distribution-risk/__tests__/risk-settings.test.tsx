@@ -29,6 +29,9 @@ import type { DistributionRiskConfig } from '../types'
 vi.mock('../api', () => ({
   getDistributionRiskConfig: vi.fn(),
   updateDistributionRiskConfig: vi.fn(),
+  listDistributionRiskExemptions: vi.fn().mockResolvedValue([]),
+  createDistributionRiskExemption: vi.fn(),
+  deleteDistributionRiskExemption: vi.fn(),
 }))
 
 vi.mock('../components/distribution-risk-navigation', () => ({
@@ -38,15 +41,25 @@ vi.mock('../components/distribution-risk-navigation', () => ({
 const config: DistributionRiskConfig = {
   enabled: false,
   mode: 'disabled',
-  started_at: 0,
-  shadow_days: 7,
-  ip_floor: 3,
-  user_agent_floor: 3,
-  session_floor: 5,
-  requests_per_minute_floor: 60,
-  concurrency_floor: 20,
-  min_requests: 100,
-  min_active_days: 3,
+  preset: 'standard',
+  short_window_minutes: 10,
+  ip_prefix_threshold: 6,
+  concurrent_ip_prefix_threshold: 4,
+  client_family_threshold: 5,
+  model_diversity_threshold: 12,
+  rpm_threshold: 300,
+  concurrency_threshold: 40,
+  active_hours_threshold: 18,
+  baseline_min_days: 5,
+  baseline_min_requests: 100,
+  baseline_multiplier: 5,
+  alert_score: 50,
+  rate_limit_score: 70,
+  hold_score: 90,
+  rate_limit_rpm: 120,
+  rate_limit_concurrency: 20,
+  rate_limit_ttl_minutes: 30,
+  cascade_user_tokens: false,
 }
 
 const clients: QueryClient[] = []
@@ -88,14 +101,11 @@ test('shows a retryable error when risk settings fail to load', async () => {
   expect(await screen.findByText('Temporary failure')).toBeVisible()
   await user.click(screen.getByRole('button', { name: 'Retry' }))
 
-  expect(
-    await screen.findByRole('switch', {
-      name: 'Enable distribution risk detection',
-    })
-  ).not.toBeChecked()
+  expect(await screen.findByRole('combobox', { name: 'Running mode' })).toHaveTextContent('Disabled')
 })
 
-test('risk thresholds must be whole numbers inside the accepted range before saving', () => {
+test('risk mode and preset thresholds save the v2 config contract', async () => {
+  const user = userEvent.setup()
   const onSave = vi.fn()
   render(
     <DistributionRiskSettings
@@ -105,40 +115,30 @@ test('risk thresholds must be whole numbers inside the accepted range before sav
     />
   )
 
-  const input = screen.getByRole('spinbutton', { name: 'IP diversity floor' })
-  const enabled = screen.getByRole('switch', {
-    name: 'Enable distribution risk detection',
-  })
   const saveButton = screen.getByRole('button', { name: 'Save settings' })
+  await user.click(screen.getByRole('button', { name: 'Advanced parameters and graduated actions' }))
+  const input = screen.getByRole('spinbutton', { name: 'Short window (minutes)' })
+  await user.click(screen.getByRole('combobox', { name: 'Preset' }))
+  await user.click(screen.getByRole('option', { name: 'Relaxed' }))
+  expect(screen.getByRole('spinbutton', { name: 'Distinct IP prefixes' })).toHaveValue(12)
 
-  expect(enabled).not.toBeChecked()
-  fireEvent.change(input, { target: { value: '1' } })
+  fireEvent.change(input, { target: { value: '0' } })
   expect(input).toHaveAttribute('aria-invalid', 'true')
-  expect(screen.getByRole('alert')).toHaveTextContent(
-    'Enter a whole number between 2 and 1000.'
-  )
-  expect(
-    screen.getByText('Enter a whole number between 2 and 1000.')
-  ).toBeVisible()
   expect(saveButton).toBeDisabled()
   expect(onSave).not.toHaveBeenCalled()
 
-  fireEvent.change(input, { target: { value: '2.5' } })
-  expect(input).toHaveAttribute('aria-invalid', 'true')
-  expect(saveButton).toBeDisabled()
-
-  fireEvent.change(input, { target: { value: '2' } })
+  fireEvent.change(input, { target: { value: '5' } })
   expect(input).toHaveAttribute('aria-invalid', 'false')
   expect(saveButton).toBeEnabled()
-  fireEvent.click(saveButton)
-  expect(onSave).toHaveBeenCalledWith({
-    enabled: false,
-    ip_floor: 2,
-    user_agent_floor: 3,
-    session_floor: 5,
-    requests_per_minute_floor: 60,
-    concurrency_floor: 20,
-    min_requests: 100,
-    min_active_days: 3,
-  })
+  await user.click(screen.getByRole('combobox', { name: 'Running mode' }))
+  await user.click(screen.getByRole('option', { name: 'Enforce' }))
+  await user.click(screen.getByRole('button', { name: 'Save settings' }))
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+    enabled: true,
+    mode: 'enforce',
+    preset: 'custom',
+    short_window_minutes: 5,
+    ip_prefix_threshold: 12,
+    cascade_user_tokens: false,
+  }))
 })

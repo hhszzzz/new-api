@@ -105,6 +105,14 @@ export function useDistributionRiskEventColumns(
                 </Badge>
               </div>
               <Badge variant={status.variant}>{status.label}</Badge>
+              {row.original.action_taken && (
+                <Badge variant='outline'>{t(actionLabel(row.original.action_taken))}</Badge>
+              )}
+              {row.original.summary && (
+                <TruncatedCell className='max-w-44 text-muted-foreground'>
+                  {row.original.summary}
+                </TruncatedCell>
+              )}
             </div>
           )
         },
@@ -132,4 +140,11 @@ export function useDistributionRiskEventColumns(
     ],
     [onDetails, t]
   )
+}
+
+function actionLabel(action: NonNullable<DistributionRiskEvent['action_taken']>) {
+  if (action === 'rate_limit') return 'Soft rate limit'
+  if (action === 'hold') return 'Hold'
+  if (action === 'alert') return 'Alert'
+  return 'Observe'
 }

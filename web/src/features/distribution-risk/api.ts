@@ -26,6 +26,9 @@ import type {
   DistributionRiskEvent,
   DistributionRiskEventList,
   DistributionRiskEventQuery,
+  DistributionRiskExemption,
+  DistributionRiskExemptionCreate,
+  DistributionRiskReviewRequest,
 } from './types'
 
 function requireData<T>(response: ApiResponse<T>): T {
@@ -44,7 +47,7 @@ export async function getDistributionRiskConfig(): Promise<DistributionRiskConfi
 }
 
 export async function updateDistributionRiskConfig(
-  update: Partial<DistributionRiskConfigUpdate>
+  update: DistributionRiskConfigUpdate
 ): Promise<DistributionRiskConfig> {
   const response = await api.put<ApiResponse<DistributionRiskConfig>>(
     '/api/distribution-risk/config',
@@ -77,12 +80,35 @@ export async function getDistributionRiskEvent(
 
 export async function reviewDistributionRiskEvent(
   id: number,
-  decision: 'confirmed' | 'false_positive',
-  reason: string
+  request: DistributionRiskReviewRequest
 ): Promise<void> {
   const response = await api.patch<ApiResponse<never>>(
     `/api/distribution-risk/events/${id}/review`,
-    { decision, reason }
+    request
+  )
+  requireServerSuccess(response.data)
+}
+
+export async function listDistributionRiskExemptions(): Promise<DistributionRiskExemption[]> {
+  const response = await api.get<
+    ApiResponse<{ items: DistributionRiskExemption[] }>
+  >('/api/distribution-risk/exemptions')
+  return requireData(response.data).items ?? []
+}
+
+export async function createDistributionRiskExemption(
+  exemption: DistributionRiskExemptionCreate
+): Promise<void> {
+  const response = await api.post<ApiResponse<unknown>>(
+    '/api/distribution-risk/exemptions',
+    exemption
+  )
+  requireServerSuccess(response.data)
+}
+
+export async function deleteDistributionRiskExemption(id: number): Promise<void> {
+  const response = await api.delete<ApiResponse<never>>(
+    `/api/distribution-risk/exemptions/${id}`
   )
   requireServerSuccess(response.data)
 }

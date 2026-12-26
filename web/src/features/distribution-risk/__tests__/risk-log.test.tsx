@@ -31,7 +31,7 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { DistributionRiskPage } from '..'
-import { getDistributionRiskEvent, listDistributionRiskEvents } from '../api'
+import { getDistributionRiskEvent, listDistributionRiskEvents, reviewDistributionRiskEvent } from '../api'
 import { DistributionRiskEventDialog } from '../components/distribution-risk-event-dialog'
 import type { DistributionRiskEvent } from '../types'
 
@@ -91,7 +91,7 @@ describe('risk log listing', () => {
 
   it('searching with unchanged filters refreshes the results', async () => {
     vi.mocked(listDistributionRiskEvents).mockResolvedValue({
-      items: [event(42)],
+      items: [{ ...event(42), action_taken: 'rate_limit', summary: 'Unusual client spread' }],
       total: 1,
       pending_count: 0,
       page: 1,
@@ -115,6 +115,8 @@ describe('risk log listing', () => {
     ).toBeNull()
     expect(page.getByText('alice')).toBeVisible()
     expect(page.getByText('production')).toBeVisible()
+    expect(page.getByText('Soft rate limit')).toBeVisible()
+    expect(page.getByText('Unusual client spread')).toBeVisible()
     expect(page.queryByText('#17')).not.toBeInTheDocument()
     expect(
       page.getByRole('button', { name: /\d{4}-\d{2}-\d{2} 00:00:00 ~/ })
@@ -198,12 +200,20 @@ describe('risk event details', () => {
       ...event(42),
       evidence: {
         ips: ['198.51.100.25'],
+        ip_prefixes: ['198.51.100.0/24'],
         user_agents: ['synthetic-browser'],
+        client_families: ['Synthetic Client'],
+        models: ['model-a'],
+        active_hours: [2, 11, 20],
         session_hashes: ['session-hash-value'],
         truncated: true,
         sample_limit: 100,
         token_ids_truncated: true,
       },
+      action_taken: 'hold',
+      window_seconds: 600,
+      summary: 'Several network indicators matched',
+      rule_hits: [{ rule: 'ip_prefix_diversity', category: 'network', label: 'IP prefix diversity', value: 7, threshold: 4, score: 22, detail: 'Multiple distinct prefixes' }],
     })
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -230,6 +240,11 @@ describe('risk event details', () => {
         'Additional contributing tokens were omitted after the storage limit was reached.'
       )
     ).toBeVisible()
+    expect(screen.getByText('IP prefix diversity')).toBeVisible()
+    expect(screen.getByText('198.51.100.0/24')).toBeVisible()
+    expect(screen.getByText('Synthetic Client')).toBeVisible()
+    expect(screen.getByText('model-a')).toBeVisible()
+    expect(screen.getByText('20')).toBeVisible()
   })
 
   it('shows review attribution and handles an event whose detailed evidence expired', async () => {
@@ -358,5 +373,38 @@ describe('risk event details', () => {
     expect(
       await screen.findByRole('textbox', { name: 'Review reason' })
     ).toHaveValue('')
+  })
+
+  it('submits the selected temporary exemption action and duration for a false positive', async () => {
+    vi.mocked(getDistributionRiskEvent).mockResolvedValueOnce({
+      ...event(42),
+      status: 'pending',
+      reviewed_at: 0,
+      reviewer_id: 0,
+      review_reason: '',
+    })
+    vi.mocked(reviewDistributionRiskEvent).mockResolvedValueOnce()
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const user = userEvent.setup()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DistributionRiskEventDialog eventID={42} canManage onOpenChange={vi.fn()} onReviewed={vi.fn()} />
+      </QueryClientProvider>
+    )
+
+    await user.type(await screen.findByRole('textbox', { name: 'Review reason' }), 'Known shared office')
+    await user.click(screen.getByRole('button', { name: 'Temporary whitelist' }))
+    const days = screen.getByRole('spinbutton', { name: 'Exemption duration (days)' })
+    await user.clear(days)
+    await user.type(days, '14')
+    await user.click(screen.getByRole('button', { name: 'False positive' }))
+    await user.click(await screen.findByRole('button', { name: 'Release and exempt temporarily' }))
+
+    await waitFor(() => expect(reviewDistributionRiskEvent).toHaveBeenCalledWith(42, {
+      decision: 'false_positive',
+      reason: 'Known shared office',
+      false_positive_action: 'exempt_temp',
+      exempt_days: 14,
+    }))
   })
 })
