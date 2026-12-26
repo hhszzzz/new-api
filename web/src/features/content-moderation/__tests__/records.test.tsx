@@ -243,10 +243,10 @@ describe('prompt audit records', () => {
     renderRecords()
 
     expect(
-      await screen.findByRole('heading', { name: 'Prompt logs' })
+      await screen.findByRole('heading', { name: 'Content moderation logs' })
     ).toBeVisible()
     expect(
-      screen.getByRole('navigation', { name: 'Prompt logs' })
+      screen.getByRole('navigation', { name: 'Content moderation logs' })
     ).toBeVisible()
   })
 
@@ -279,7 +279,9 @@ describe('prompt audit records', () => {
     )
 
     expect(
-      await screen.findByRole('heading', { name: 'Prompt log details' })
+      await screen.findByRole('heading', {
+        name: 'Content moderation log details',
+      })
     ).toBeVisible()
     expect(
       apiMock.get.mock.calls.some(
@@ -343,7 +345,9 @@ describe('prompt audit records', () => {
         max_id: 17,
       },
     })
-    expect(await screen.findByText('No prompt log records found')).toBeVisible()
+    expect(
+      await screen.findByText('No content moderation records found')
+    ).toBeVisible()
   })
 
   test('advances through record pages', async () => {
@@ -441,7 +445,7 @@ describe('prompt audit records', () => {
     server.decisions = { block: 23 }
     renderRecords()
     expect(
-      await screen.findByText('Failed to load prompt log statistics')
+      await screen.findByText('Failed to load content moderation statistics')
     ).toBeVisible()
 
     server.failStats = false

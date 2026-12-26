@@ -61,7 +61,7 @@ const plugins: TaskPluginOption[] = [
 ]
 const nativeAuditInstance: RequestPluginInstance = {
   id: 'rp_native001',
-  name: 'Prompt audit',
+  name: 'Content moderation',
   plugin: 'prompt-audit',
   enabled: true,
   global: true,
@@ -71,7 +71,7 @@ const nativeAuditInstance: RequestPluginInstance = {
 }
 const nativeAuditPlugin: TaskPluginOption = {
   key: 'prompt-audit',
-  name: 'Prompt audit',
+  name: 'Content moderation',
   models: [],
   task: false,
   provider: false,

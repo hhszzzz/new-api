@@ -22,6 +22,9 @@ func init() {
 			continue
 		}
 		key := entry.Name()
+		if key == "content-moderation" {
+			continue
+		}
 		source, sourceErr := Source(key)
 		if sourceErr != nil {
 			panic(fmt.Sprintf("read embedded task plugin %s: %v", key, sourceErr))

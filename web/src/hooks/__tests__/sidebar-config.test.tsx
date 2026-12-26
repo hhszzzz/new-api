@@ -261,7 +261,10 @@ describe('request processing sidebar entry', () => {
     })
     expect(item && 'items' in item).toBe(false)
     expect(admin?.items.map((navItem) => navItem.title)).toContain(
-      'Prompt audit'
+      'Content moderation'
+    )
+    expect(admin?.items.map((navItem) => navItem.title)).toContain(
+      'Sensitive words'
     )
     expect(admin?.items.map((navItem) => navItem.title)).toContain(
       'Distribution risk'
@@ -280,7 +283,7 @@ describe('request processing sidebar entry', () => {
       ?.items.map((item) => item.title)
 
     expect(titles).not.toContain('Request plugins')
-    expect(titles).toContain('Prompt audit')
+    expect(titles).toContain('Content moderation')
     expect(titles).toContain('Distribution risk')
   })
 
@@ -297,10 +300,10 @@ describe('request processing sidebar entry', () => {
     })
     const item = result.current
       .find((group) => group.id === 'admin')
-      ?.items.find((navItem) => navItem.title === 'Prompt audit')
+      ?.items.find((navItem) => navItem.title === 'Content moderation')
     expect(item).toMatchObject({
-      title: 'Prompt audit',
-      url: '/prompt-audit/settings',
+      title: 'Content moderation',
+      url: '/content-moderation/settings',
     })
   })
 
@@ -356,16 +359,14 @@ describe('request processing sidebar entry', () => {
   })
 
   it('places request plugins, prompt audit, and distribution risk in one workspace', () => {
-    for (const path of [
-      '/request-processing',
-    ]) {
+    for (const path of ['/request-processing']) {
       expect(resolveSidebarView(path)).toBeNull()
     }
 
     for (const path of [
-      '/prompt-audit',
-      '/prompt-audit/storage',
-      '/prompt-audit/settings',
+      '/content-moderation',
+      '/content-moderation/storage',
+      '/content-moderation/settings',
       '/distribution-risk',
       '/distribution-risk/settings',
     ]) {
@@ -400,8 +401,8 @@ describe('request processing sidebar entry', () => {
     }
 
     for (const [route, target] of [
-      [RequestProcessingPromptAuditRoute, '/prompt-audit/settings'],
-      [RequestProcessingWordlistsRoute, '/prompt-audit/wordlists'],
+      [RequestProcessingPromptAuditRoute, '/content-moderation/settings'],
+      [RequestProcessingWordlistsRoute, '/sensitive-words'],
     ] as const) {
       expect(() => route.options.beforeLoad?.({} as never)).toThrow(
         expect.objectContaining({
@@ -410,12 +411,15 @@ describe('request processing sidebar entry', () => {
       )
     }
 
-    for (const route of [
-      PromptAuditSettingsAliasRoute,
-      PromptAuditWordlistsAliasRoute,
-    ]) {
-      expect(route.options.beforeLoad).toBeUndefined()
-      expect(route.options.component).toBeTypeOf('function')
+    for (const [route, target] of [
+      [PromptAuditSettingsAliasRoute, '/content-moderation/settings'],
+      [PromptAuditWordlistsAliasRoute, '/sensitive-words'],
+    ] as const) {
+      expect(() => route.options.beforeLoad?.({} as never)).toThrow(
+        expect.objectContaining({
+          options: expect.objectContaining({ to: target }),
+        })
+      )
     }
   })
 
@@ -436,7 +440,9 @@ describe('request processing sidebar entry', () => {
       RequestProcessingRoute.options.beforeLoad?.({} as never)
     ).toThrow(
       expect.objectContaining({
-        options: expect.objectContaining({ to: '/prompt-audit/settings' }),
+        options: expect.objectContaining({
+          to: '/content-moderation/settings',
+        }),
       })
     )
 
@@ -562,6 +568,16 @@ describe('legacy resource sidebar settings', () => {
       enabled: true,
       accountPool: false,
     })
+  })
+
+  it('migrates the legacy prompt audit switch to both new policy modules', () => {
+    const config = parseSidebarModulesAdmin(
+      JSON.stringify({ admin: { enabled: true, promptAudit: false } })
+    )
+
+    expect(config.admin.contentModeration).toBe(false)
+    expect(config.admin.sensitiveWords).toBe(false)
+    expect(config.admin).not.toHaveProperty('promptAudit')
   })
 })
 
@@ -762,7 +778,7 @@ describe('model pricing badge', () => {
     ).toEqual(
       expect.arrayContaining([
         'Request plugins',
-        'Prompt audit',
+        'Content moderation',
         'Distribution risk',
       ])
     )
@@ -778,7 +794,9 @@ describe('model pricing badge', () => {
     )
 
     const entries = screen.getByRole('list', { name: 'Sidebar entries' })
-    expect(within(entries).queryByText('Prompt audit')).not.toBeInTheDocument()
+    expect(
+      within(entries).queryByText('Content moderation')
+    ).not.toBeInTheDocument()
     expect(within(entries).getByText('Request plugins')).toBeInTheDocument()
   })
 
@@ -812,7 +830,7 @@ describe('model pricing badge', () => {
     expect(
       within(entries).queryByText('Request plugins')
     ).not.toBeInTheDocument()
-    expect(within(entries).getByText('Prompt audit')).toBeInTheDocument()
+    expect(within(entries).getByText('Content moderation')).toBeInTheDocument()
     expect(within(entries).getByText('Distribution risk')).toBeInTheDocument()
   })
 

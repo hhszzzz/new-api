@@ -185,9 +185,17 @@ export function SidebarModulesSection({
           'Manage request processing plugins and transformations.'
         ),
       },
-      promptAudit: {
-        title: t('Prompt audit'),
-        description: t('Review prompt risks and configure audit enforcement.'),
+      contentModeration: {
+        title: t('Content moderation'),
+        description: t(
+          'Review content risks and configure moderation enforcement.'
+        ),
+      },
+      sensitiveWords: {
+        title: t('Sensitive words'),
+        description: t(
+          'Manage sensitive words and imported sensitive-word sources.'
+        ),
       },
       distributionRisk: {
         title: t('Distribution risk'),

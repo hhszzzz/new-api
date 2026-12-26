@@ -36,7 +36,7 @@ export const REQUEST_PLUGIN_STAGE_LABELS: Record<string, string> = {
   relay: 'After channel selection',
   prompt_input: 'Prompt input inspection',
   prompt_output: 'Prompt output inspection',
-  prompt_record: 'Prompt audit record',
+  prompt_record: 'Content moderation record',
 }
 
 const REQUEST_PLUGIN_DRY_RUN_HOOKS = new Set([

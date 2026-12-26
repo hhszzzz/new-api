@@ -49,14 +49,14 @@ export function ScopePoliciesSection(props: ScopePoliciesSectionProps) {
     { value: MODEL_AUDIT_OPTION, label: t('Model audit') },
     ...props.libraries.map((library) => ({
       value: library.id,
-      label: `${library.id === 'manual' ? t('Custom wordlist') : library.name}${library.enabled ? '' : ` (${t('Disabled')})`}`,
+      label: `${library.id === 'manual' ? t('Custom sensitive words') : library.name}${library.enabled ? '' : ` (${t('Disabled')})`}`,
     })),
   ]
   return (
     <SettingsSection title={t('Inspection rules by source')}>
       <p className='text-muted-foreground text-xs leading-relaxed'>
         {t(
-          'Choose what inspects each part of a request: model review, wordlists, or both. Disabled wordlists keep their assignments.'
+          'Choose what inspects each part of a request: model review, sensitive words, or both. Disabled sensitive-word sources keep their assignments.'
         )}
       </p>
 
@@ -65,7 +65,7 @@ export function ScopePoliciesSection(props: ScopePoliciesSectionProps) {
           <Alert>
             <AlertDescription>
               {t(
-                'Wordlist filtering is currently disabled in Wordlists. Saved assignments below are preserved.'
+                'Sensitive-word filtering is currently disabled. Saved sensitive-word assignments are preserved.'
               )}
             </AlertDescription>
           </Alert>
@@ -75,9 +75,9 @@ export function ScopePoliciesSection(props: ScopePoliciesSectionProps) {
           controlId='word-filter-enabled'
           checked={props.wordFilterEnabled}
           onCheckedChange={props.onWordFilterChange}
-          label={t('Enable wordlist filtering')}
+          label={t('Enable sensitive-word filtering')}
           description={t(
-            'Sensitive words are now managed with prompt inspection rules and wordlists.'
+            'Sensitive words are managed with content moderation rules and sensitive-word sources.'
           )}
         />
       )}
@@ -129,7 +129,7 @@ export function ScopePoliciesSection(props: ScopePoliciesSectionProps) {
       </div>
       <p className='text-muted-foreground text-xs leading-relaxed'>
         {t(
-          'While the latest-turn switch is on, wordlists inspect only the latest turn and the newest tool round in every mode, and model audit does so only in blocking mode; async model audit reads the whole request. Other enabled sources (system, developer, task) are always inspected.'
+          'While the latest-turn switch is on, sensitive-word sources inspect only the latest turn and the newest tool round in every mode, and content moderation does so only in blocking mode; async moderation reads the whole request. Other enabled sources (system, developer, task) are always inspected.'
         )}
       </p>
       <p className='text-muted-foreground text-xs leading-relaxed'>

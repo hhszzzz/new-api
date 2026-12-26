@@ -18,12 +18,13 @@ var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "
 // The built-in request processing plugins and the stage hooks each exports.
 var requestPluginHooks = map[string][]string{
 	"auto-reasoning": {"request"},
-	"content-moderation": {"ingress", "reply"},
 	"image-compress": {"outbound"},
 	"param-override": {"outbound"},
 	"request-filter": {"ingress", "egress", "reply"},
 	"request-redact": {"ingress", "egress", "reply"},
 }
+
+var skippedEmbeddedRequestPlugins = []string{"content-moderation"}
 
 func TestBuiltInVendorPluginsDeclareNativeRoutesAndLegacyChannelTypes(t *testing.T) {
 	generation := jsplugin.DefaultRegistry.Generation()
@@ -163,9 +164,16 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 	}
 	// Every other directory holds a request processing plugin, which has no
 	// task part.
-	allKeys := slices.Concat(expectedKeys, slices.Collect(maps.Keys(requestPluginHooks)))
+	allKeys := slices.Concat(expectedKeys, slices.Collect(maps.Keys(requestPluginHooks)), skippedEmbeddedRequestPlugins)
 	slices.Sort(allKeys)
 	assert.Equal(t, allKeys, actualKeys)
+	for _, key := range skippedEmbeddedRequestPlugins {
+		_, found := generation.Get(key)
+		assert.False(t, found, "duplicate embedded request plugin must stay unregistered")
+		source, sourceErr := Source(key)
+		require.NoError(t, sourceErr)
+		assert.NotEmpty(t, source)
+	}
 
 	for _, key := range expectedKeys {
 		t.Run(key, func(t *testing.T) {
@@ -238,12 +246,21 @@ func TestBuiltInRequestPluginsExportTheirStageHooks(t *testing.T) {
 }
 
 func TestBuiltInNativeRequestPolicyPluginsAreRegistered(t *testing.T) {
+	expectedNames := map[string]string{
+		"prompt-audit":     "Content moderation",
+		"prompt-wordlists": "Sensitive words",
+	}
 	for _, key := range []string{"protocol-policy", "client-policy", "prompt-audit", "prompt-wordlists", "distribution-risk"} {
 		plugin, found := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(key)
 		require.True(t, found, key)
 		require.True(t, plugin.IsNative(), key)
 		require.True(t, plugin.Meta.HasTransformPart(), key)
 		assert.Empty(t, plugin.Meta.Relay, key)
+	}
+	for key, name := range expectedNames {
+		plugin, found := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(key)
+		require.True(t, found, key)
+		assert.Equal(t, name, plugin.Meta.Name, key)
 	}
 }
 

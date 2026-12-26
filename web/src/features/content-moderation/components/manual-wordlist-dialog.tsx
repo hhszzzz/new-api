@@ -52,7 +52,7 @@ export function ManualWordlistDialog(props: {
     <Dialog
       open={props.open}
       onOpenChange={props.onOpenChange}
-      title={t('Custom wordlist')}
+      title={t('Custom sensitive words')}
       description={t('Enter one keyword per line')}
       footer={
         <Button

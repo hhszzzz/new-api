@@ -708,7 +708,7 @@ export function ChannelAdmissionRatelimitSection(
                 <FormLabel>{props.t('Skip prompt inspection')}</FormLabel>
                 <FormDescription>
                   {props.t(
-                    'Requests from this channel skip prompt inspection. When prompt logging is enabled, they are still recorded as uninspected.'
+                    'Requests from this channel skip content moderation. When content moderation logging is enabled, they are still recorded as uninspected.'
                   )}
                 </FormDescription>
               </div>

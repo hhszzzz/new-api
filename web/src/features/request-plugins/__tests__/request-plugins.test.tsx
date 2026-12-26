@@ -151,7 +151,7 @@ const nativeRequestPlugins: TaskPluginOption[] = [
   },
   {
     key: 'prompt-audit',
-    name: 'Prompt audit',
+    name: 'Content moderation',
     description: { en: 'Inspects prompts and model replies before delivery' },
     models: [],
     task: false,
@@ -160,12 +160,12 @@ const nativeRequestPlugins: TaskPluginOption[] = [
     native_hooks: ['prompt_input', 'prompt_output', 'prompt_record'],
     native_settings: {
       target: 'prompt-audit',
-      description: { en: 'Prompt audit settings are shared' },
+      description: { en: 'Content moderation settings are shared' },
     },
   },
   {
     key: 'prompt-wordlists',
-    name: 'Prompt wordlists',
+    name: 'Sensitive words',
     description: { en: 'Matches configured prompt wordlists' },
     models: [],
     task: false,
@@ -351,24 +351,28 @@ test('native request plugins are discoverable and show their hooks and settings 
   for (const name of [
     'Protocol policy',
     'Client policy',
-    'Prompt audit',
-    'Prompt wordlists',
+    'Content moderation',
+    'Sensitive words',
     'Distribution risk',
   ]) {
     expect(
       within(picker).getByRole('button', { name: new RegExp(name) })
     ).toBeVisible()
   }
-  const option = within(picker).getByRole('button', { name: /Prompt audit/ })
+  const option = within(picker).getByRole('button', {
+    name: /Content moderation/,
+  })
   expect(within(option).getByText('Prompt input inspection')).toBeVisible()
   expect(within(option).getByText('Prompt output inspection')).toBeVisible()
-  expect(within(option).getByText('Prompt audit record')).toBeVisible()
+  expect(within(option).getByText('Content moderation record')).toBeVisible()
   await user.click(option)
 
   expect(
     await screen.findByRole('link', { name: 'Configure' })
-  ).toHaveAttribute('href', '/prompt-audit/settings')
-  expect(screen.getByText('Prompt audit settings are shared')).toBeVisible()
+  ).toHaveAttribute('href', '/content-moderation/settings')
+  expect(
+    screen.getByText('Content moderation settings are shared')
+  ).toBeVisible()
   expect(screen.queryByRole('complementary', { name: 'Try it' })).toBeNull()
 })
 
@@ -376,7 +380,7 @@ test('disables dry run when only host-managed policies are enabled', async () =>
   instances = [
     {
       id: 'rp_native001',
-      name: 'Prompt audit',
+      name: 'Content moderation',
       plugin: 'prompt-audit',
       enabled: true,
       global: true,
@@ -388,7 +392,7 @@ test('disables dry run when only host-managed policies are enabled', async () =>
   pluginOptions = nativeRequestPlugins
   renderInstances()
 
-  await screen.findByRole('row', { name: /Prompt audit/ })
+  await screen.findByRole('row', { name: /Content moderation/ })
 
   expect(screen.getByRole('button', { name: 'Dry run' })).toBeDisabled()
   expect(screen.getByRole('note')).toHaveTextContent(
@@ -400,7 +404,7 @@ test('marks native request policy instances as host-managed in the list', async 
   instances = [
     {
       id: 'rp_native001',
-      name: 'Prompt audit',
+      name: 'Content moderation',
       plugin: 'prompt-audit',
       enabled: true,
       global: true,
@@ -412,7 +416,7 @@ test('marks native request policy instances as host-managed in the list', async 
   pluginOptions = nativeRequestPlugins
   renderInstances()
 
-  const row = await screen.findByRole('row', { name: /Prompt audit/ })
+  const row = await screen.findByRole('row', { name: /Content moderation/ })
   expect(within(row).getByText('Host-managed policy')).toBeVisible()
   expect(within(row).getByText('Prompt input inspection')).toBeVisible()
 })
@@ -421,7 +425,7 @@ test('does not describe skipped hooks when every policy instance is disabled', a
   instances = [
     {
       id: 'rp_native001',
-      name: 'Prompt audit',
+      name: 'Content moderation',
       plugin: 'prompt-audit',
       enabled: false,
       global: true,
@@ -433,7 +437,7 @@ test('does not describe skipped hooks when every policy instance is disabled', a
   pluginOptions = nativeRequestPlugins
   renderInstances()
 
-  await screen.findByRole('row', { name: /Prompt audit/ })
+  await screen.findByRole('row', { name: /Content moderation/ })
 
   expect(screen.getByRole('button', { name: 'Dry run' })).toBeDisabled()
   expect(screen.queryByRole('note')).toBeNull()

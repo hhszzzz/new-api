@@ -98,15 +98,15 @@ export function PromptAuditTechnicalDetails(props: {
       {event.inspection_type === 'wordlist' && (
         <>
           <DetailRow
-            label={t('Wordlist')}
+            label={t('Sensitive word source')}
             value={
               event.wordlist_id === 'manual'
-                ? t('Custom wordlist')
+                ? t('Custom sensitive words')
                 : event.wordlist_name || '—'
             }
           />
           <DetailRow
-            label={t('Wordlist version')}
+            label={t('Sensitive word source version')}
             value={event.wordlist_version?.slice(0, 12) || '—'}
             mono
           />

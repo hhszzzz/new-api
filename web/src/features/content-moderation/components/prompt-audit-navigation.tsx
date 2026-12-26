@@ -38,40 +38,37 @@ export function PromptAuditNavigation() {
     ADMIN_PERMISSION_ACTIONS.READ
   )
   let active = 'records'
-  if (location.pathname === '/prompt-audit/wordlists') {
-    active = 'wordlists'
-  } else if (location.pathname === '/prompt-audit/storage') {
+  if (location.pathname === '/content-moderation/storage') {
     active = 'storage'
-  } else if (location.pathname === '/prompt-audit/settings') {
+  } else if (location.pathname === '/content-moderation/settings') {
     active = 'settings'
   }
 
   return (
-    <nav aria-label={t('Prompt logs')}>
+    <nav aria-label={t('Content moderation logs')}>
       <Tabs
         value={active}
         onValueChange={(value) => {
           if (value === 'records') {
-            void navigate({ to: '/prompt-audit' })
-          } else if (value === 'wordlists') {
-            void navigate({ to: '/prompt-audit/wordlists' })
+            void navigate({ to: '/content-moderation' })
           } else if (value === 'storage') {
-            void navigate({ to: '/prompt-audit/storage' })
+            void navigate({ to: '/content-moderation/storage' })
           } else if (value === 'settings') {
-            void navigate({ to: '/prompt-audit/settings' })
+            void navigate({ to: '/content-moderation/settings' })
           }
         }}
       >
         <TabsList className='max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto'>
           {canRead && (
             <>
-              <TabsTrigger value='records'>{t('Audit records')}</TabsTrigger>
-              <TabsTrigger value='wordlists'>{t('Wordlists')}</TabsTrigger>
+              <TabsTrigger value='records'>
+                {t('Content moderation records')}
+              </TabsTrigger>
               <TabsTrigger value='storage'>
                 {t('Storage and archives')}
               </TabsTrigger>
               <TabsTrigger value='settings'>
-                {t('Prompt audit settings')}
+                {t('Content moderation settings')}
               </TabsTrigger>
             </>
           )}

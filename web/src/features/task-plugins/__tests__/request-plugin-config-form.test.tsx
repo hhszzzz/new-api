@@ -213,7 +213,7 @@ const nativePolicyPlugins: TaskPluginOption[] = [
   },
   {
     key: 'prompt-audit',
-    name: 'Prompt audit',
+    name: 'Content moderation',
     models: [],
     task: false,
     provider: false,
@@ -221,12 +221,12 @@ const nativePolicyPlugins: TaskPluginOption[] = [
     native_hooks: ['prompt_input', 'prompt_output', 'prompt_record'],
     native_settings: {
       target: 'prompt-audit',
-      description: { en: 'Prompt audit settings are shared' },
+      description: { en: 'Content moderation settings are shared' },
     },
   },
   {
     key: 'prompt-wordlists',
-    name: 'Prompt wordlists',
+    name: 'Sensitive words',
     models: [],
     task: false,
     provider: false,
@@ -303,8 +303,8 @@ async function openEditor(
 test.each([
   ['Protocol policy', '/system-settings/models/protocols'],
   ['Client policy', '/system-settings/security/client-policy'],
-  ['Prompt audit', '/prompt-audit/settings'],
-  ['Prompt wordlists', '/prompt-audit/wordlists'],
+  ['Content moderation', '/content-moderation/settings'],
+  ['Sensitive words', '/sensitive-words'],
   ['Distribution risk', '/distribution-risk/settings'],
 ])(
   'native policy plugin %s links to its detailed settings',

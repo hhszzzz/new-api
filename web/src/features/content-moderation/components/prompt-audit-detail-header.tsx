@@ -38,7 +38,7 @@ export function PromptAuditDetailHeader(props: {
 
   return (
     <SheetHeader className='shrink-0 gap-2 border-b p-4 pr-12 sm:px-6 sm:pr-14'>
-      <SheetTitle>{t('Prompt log details')}</SheetTitle>
+      <SheetTitle>{t('Content moderation log details')}</SheetTitle>
       <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1'>
         {event && (
           <>

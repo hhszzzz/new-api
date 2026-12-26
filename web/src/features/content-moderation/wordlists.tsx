@@ -55,7 +55,6 @@ import {
   updatePromptWordlist,
 } from './api'
 import { ManualWordlistDialog } from './components/manual-wordlist-dialog'
-import { PromptAuditNavigation } from './components/prompt-audit-navigation'
 import { WordlistImportDialog } from './components/wordlist-import-dialog'
 import { WordlistTestCard } from './components/wordlist-test-card'
 import {
@@ -143,11 +142,11 @@ function PromptWordlistsView(props: {
   const columns: StaticDataTableColumn<PromptWordlist>[] = [
     {
       id: 'name',
-      header: t('Wordlist'),
+      header: t('Sensitive word source'),
       cell: (row) => (
         <div className='max-w-sm space-y-1 py-2'>
           <p className='font-medium'>
-            {row.id === 'manual' ? t('Custom wordlist') : row.name}
+            {row.id === 'manual' ? t('Custom sensitive words') : row.name}
           </p>
           {row.source_url && (
             <a
@@ -255,7 +254,7 @@ function PromptWordlistsView(props: {
       cell: (row) => (
         <Switch
           aria-label={`${t('Enabled')}: ${
-            row.id === 'manual' ? t('Custom wordlist') : row.name
+            row.id === 'manual' ? t('Custom sensitive words') : row.name
           }`}
           checked={row.enabled}
           disabled={update.isPending}
@@ -322,9 +321,9 @@ function PromptWordlistsView(props: {
         onOpenChange={(open) => {
           if (!open) setDeleting(null)
         }}
-        title={t('Delete wordlist')}
+        title={t('Delete sensitive words')}
         desc={t(
-          'The wordlist and its rule assignments will be removed. Audit records are kept.'
+          'The sensitive-word source and its rule assignments will be removed. Content moderation records are kept.'
         )}
         confirmText={t('Delete')}
         destructive
@@ -344,9 +343,9 @@ function PromptWordlistsView(props: {
         <SettingsControlGroup>
           <SettingsSwitchField
             controlId='wordlists-word-filter-enabled'
-            label={t('Enable wordlist filtering')}
+            label={t('Enable sensitive-word filtering')}
             description={t(
-              'Sensitive words are now managed with prompt inspection rules and wordlists.'
+              'Sensitive words are managed with content moderation rules and sensitive-word sources.'
             )}
             checked={wordFilterEnabled}
             disabled={toggleWordFilter.isPending}
@@ -360,14 +359,14 @@ function PromptWordlistsView(props: {
           <Alert>
             <AlertDescription>
               {t(
-                'Wordlist filtering is currently disabled. Saved wordlists and scope assignments are preserved.'
+                'Sensitive-word filtering is currently disabled. Saved sensitive-word sources and scope assignments are preserved.'
               )}
             </AlertDescription>
           </Alert>
         )}
       <p className='text-muted-foreground text-sm'>
         {t(
-          'Manage sources without loading their entries. Disable a wordlist to stop all of its assignments; automatic updates pause while disabled.'
+          'Manage sensitive-word sources without loading their entries. Disable a source to stop all of its assignments; automatic updates pause while disabled.'
         )}
       </p>
       {query.isPending && <LoadingState />}
@@ -394,7 +393,7 @@ function PromptWordlistsView(props: {
           <div className='flex items-center justify-end gap-2'>
             <label className='flex items-center gap-2.5 text-sm'>
               <Switch
-                aria-label={t('Enable wordlist filtering')}
+                aria-label={t('Enable sensitive-word filtering')}
                 checked={wordFilterEnabled}
                 disabled={toggleWordFilter.isPending}
                 onCheckedChange={(checked) => toggleWordFilter.mutate(checked)}
@@ -407,7 +406,7 @@ function PromptWordlistsView(props: {
             <SettingsPageFooterStartPortal>
               <label className='flex items-center gap-2.5 text-sm'>
                 <Switch
-                  aria-label={t('Enable wordlist filtering')}
+                  aria-label={t('Enable sensitive-word filtering')}
                   checked={wordFilterEnabled}
                   disabled={toggleWordFilter.isPending}
                   onCheckedChange={(checked) =>
@@ -427,7 +426,7 @@ function PromptWordlistsView(props: {
           <div className='flex flex-wrap items-center justify-between gap-3'>
             <TabsList>
               <TabsTrigger value='sources' className='px-3'>
-                <span>{t('Wordlists')}</span>
+                <span>{t('Sensitive words')}</span>
                 {query.data && query.data.length > 0 && (
                   <Badge variant='secondary' className='h-4 px-1.5 text-[11px]'>
                     {query.data.length}
@@ -441,7 +440,7 @@ function PromptWordlistsView(props: {
             {activeTab === 'sources' && (
               <Button size='sm' onClick={() => setImportOpen(true)}>
                 <Plus aria-hidden='true' />
-                {t('Import wordlist')}
+                {t('Import sensitive words')}
               </Button>
             )}
           </div>
@@ -457,15 +456,14 @@ function PromptWordlistsView(props: {
 
   return (
     <SectionPageLayout>
-      <SectionPageLayout.Title>{t('Wordlists')}</SectionPageLayout.Title>
+      <SectionPageLayout.Title>{t('Sensitive words')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         <Button onClick={() => setImportOpen(true)}>
-          {t('Import wordlist')}
+          {t('Import sensitive words')}
         </Button>
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <div className='w-full space-y-4'>
-          <PromptAuditNavigation />
           {sourcesContent}
           <WordlistTestCard />
         </div>

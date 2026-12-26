@@ -149,7 +149,7 @@ function renderSettings() {
   const router = createRouter({
     routeTree: root,
     history: createMemoryHistory({
-      initialEntries: ['/prompt-audit/settings'],
+      initialEntries: ['/content-moderation/settings'],
     }),
   })
   const view = render(<RouterProvider router={router} />)
@@ -217,7 +217,7 @@ describe('prompt audit settings page', () => {
     await screen.findByText('Inspection rules by source')
 
     expect(
-      screen.getByRole('switch', { name: 'Enable wordlist filtering' })
+      screen.getByRole('switch', { name: 'Enable sensitive-word filtering' })
     ).toBeInTheDocument()
     expect(screen.getByLabelText('User messages')).toBeInTheDocument()
   })

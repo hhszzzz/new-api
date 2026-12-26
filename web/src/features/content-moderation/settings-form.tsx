@@ -83,7 +83,9 @@ export function PromptAuditSettingsForm(props: PromptAuditSettingsFormProps) {
         {layout === 'embedded' ? (
           <label className='flex items-center gap-2.5 text-sm'>
             <Switch
-              aria-label={t('Enable {{name}}', { name: t('Prompt audit') })}
+              aria-label={t('Enable {{name}}', {
+                name: t('Content moderation'),
+              })}
               checked={modelAuditEnabled}
               disabled={saveMutation.isPending}
               onCheckedChange={handleToggleModelAudit}
@@ -94,7 +96,9 @@ export function PromptAuditSettingsForm(props: PromptAuditSettingsFormProps) {
           <SettingsPageFooterStartPortal>
             <label className='flex items-center gap-2.5 text-sm'>
               <Switch
-                aria-label={t('Enable {{name}}', { name: t('Prompt audit') })}
+                aria-label={t('Enable {{name}}', {
+                  name: t('Content moderation'),
+                })}
                 checked={modelAuditEnabled}
                 disabled={saveMutation.isPending}
                 onCheckedChange={handleToggleModelAudit}
@@ -191,7 +195,7 @@ export function PromptAuditSettingsForm(props: PromptAuditSettingsFormProps) {
   return (
     <SectionPageLayout>
       <SectionPageLayout.Title>
-        {t('Prompt audit settings')}
+        {t('Content moderation settings')}
       </SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         <Button

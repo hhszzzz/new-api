@@ -27,7 +27,7 @@ import type {
   PaginationState,
   RowSelectionState,
 } from '@tanstack/react-table'
-import { BookText, Settings2, Trash2 } from 'lucide-react'
+import { Settings2, Trash2 } from 'lucide-react'
 import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -121,7 +121,9 @@ export function PromptAuditRecords() {
         page_size: pagination.pageSize,
       })
       if (!result.success || !result.data) {
-        throw new Error(result.message || t('Failed to load prompt logs'))
+        throw new Error(
+          result.message || t('Failed to load content moderation logs')
+        )
       }
       return result.data
     },
@@ -133,7 +135,7 @@ export function PromptAuditRecords() {
       const result = await getPromptAuditStats(statsParams)
       if (!result.success || !result.data) {
         throw new Error(
-          result.message || t('Failed to load prompt log statistics')
+          result.message || t('Failed to load content moderation statistics')
         )
       }
       return result.data
@@ -248,7 +250,9 @@ export function PromptAuditRecords() {
   return (
     <>
       <SectionPageLayout fixedContent>
-        <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
+        <SectionPageLayout.Title>
+          {t('Content moderation logs')}
+        </SectionPageLayout.Title>
         <SectionPageLayout.Actions>
           {canDelete && selectedIDs.length > 0 && (
             <Button variant='destructive' onClick={() => openDelete()}>
@@ -257,24 +261,14 @@ export function PromptAuditRecords() {
             </Button>
           )}
           {canManage && (
-            <>
-              <Button
-                size='sm'
-                variant='outline'
-                render={<Link to='/prompt-audit/wordlists' />}
-              >
-                <BookText data-icon='inline-start' />
-                {t('Wordlists')}
-              </Button>
-              <Button
-                size='sm'
-                variant='outline'
-                render={<Link to='/prompt-audit/settings' />}
-              >
-                <Settings2 data-icon='inline-start' />
-                {t('Prompt audit settings')}
-              </Button>
-            </>
+            <Button
+              size='sm'
+              variant='outline'
+              render={<Link to='/content-moderation/settings' />}
+            >
+              <Settings2 data-icon='inline-start' />
+              {t('Content moderation settings')}
+            </Button>
           )}
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
@@ -287,9 +281,9 @@ export function PromptAuditRecords() {
                 isLoading={listQuery.isLoading}
                 isFetching={listQuery.isFetching}
                 compactPagination={isMobile}
-                emptyTitle={t('No prompt log records found')}
+                emptyTitle={t('No content moderation records found')}
                 emptyDescription={t(
-                  'Prompt log records appear after requests are inspected.'
+                  'Content moderation log records appear after requests are inspected.'
                 )}
                 skeletonKeyPrefix='prompt-audit-skeleton'
                 applyHeaderSize

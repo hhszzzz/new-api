@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { PaginationState } from '@tanstack/react-table'
-import { BookText, Settings2 } from 'lucide-react'
+import { Settings2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -172,7 +172,7 @@ export function PromptAuditStorage() {
     },
     {
       id: 'records',
-      header: t('Audit records'),
+      header: t('Content moderation records'),
       cell: (row) => formatNumber(row.archive.record_count, locale),
     },
     {
@@ -238,27 +238,19 @@ export function PromptAuditStorage() {
   ]
   return (
     <SectionPageLayout>
-      <SectionPageLayout.Title>{t('Prompt logs')}</SectionPageLayout.Title>
+      <SectionPageLayout.Title>
+        {t('Content moderation logs')}
+      </SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         {canManage && (
-          <>
-            <Button
-              size='sm'
-              variant='outline'
-              render={<Link to='/prompt-audit/wordlists' />}
-            >
-              <BookText data-icon='inline-start' />
-              {t('Wordlists')}
-            </Button>
-            <Button
-              size='sm'
-              variant='outline'
-              render={<Link to='/prompt-audit/settings' />}
-            >
-              <Settings2 data-icon='inline-start' />
-              {t('Prompt audit settings')}
-            </Button>
-          </>
+          <Button
+            size='sm'
+            variant='outline'
+            render={<Link to='/content-moderation/settings' />}
+          >
+            <Settings2 data-icon='inline-start' />
+            {t('Content moderation settings')}
+          </Button>
         )}
         {canImport && (
           <Button size='sm' onClick={() => setImportOpen(true)}>

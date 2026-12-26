@@ -150,7 +150,7 @@ export function usePromptAuditSettingsFormState(
       const result = await updatePromptAuditConfig(payload)
       if (!result.success || !result.data) {
         throw new Error(
-          result.message || t('Failed to save prompt log settings')
+          result.message || t('Failed to save content moderation settings')
         )
       }
       return result
@@ -162,7 +162,7 @@ export function usePromptAuditSettingsFormState(
         setConfig(promptAuditConfigDraft(result.data))
         setEndpoints(promptAuditEndpointDrafts(result.data.endpoints))
       }
-      toast.success(t('Prompt log settings saved'))
+      toast.success(t('Content moderation log settings saved'))
       if (layout === 'dialog') {
         onSaveSuccess?.()
       }

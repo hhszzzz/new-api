@@ -37,7 +37,7 @@ function usePromptAuditSettingsData() {
       const result = await getPromptAuditConfig()
       if (!result.success || !result.data) {
         throw new Error(
-          result.message || t('Failed to load prompt log settings')
+          result.message || t('Failed to load content moderation settings')
         )
       }
       return result
@@ -88,7 +88,9 @@ export function PromptAuditSettingsDialogContent() {
   if (error || !configQuery.data?.data) {
     return (
       <ErrorState
-        description={error?.message || t('Prompt log settings are unavailable')}
+        description={
+          error?.message || t('Content moderation settings are unavailable')
+        }
         onRetry={() =>
           void queryClient.invalidateQueries({ queryKey: ['prompt-audit'] })
         }
@@ -122,7 +124,9 @@ export function PromptAuditSettingsInlineContent() {
   if (error || !configQuery.data?.data) {
     return (
       <ErrorState
-        description={error?.message || t('Prompt log settings are unavailable')}
+        description={
+          error?.message || t('Content moderation settings are unavailable')
+        }
         onRetry={() =>
           void queryClient.invalidateQueries({ queryKey: ['prompt-audit'] })
         }
@@ -153,7 +157,7 @@ export function PromptAuditSettings() {
     return (
       <SectionPageLayout>
         <SectionPageLayout.Title>
-          {t('Prompt audit settings')}
+          {t('Content moderation settings')}
         </SectionPageLayout.Title>
         <SectionPageLayout.Content>
           <div className='flex w-full flex-col gap-6'>
@@ -170,14 +174,15 @@ export function PromptAuditSettings() {
     return (
       <SectionPageLayout>
         <SectionPageLayout.Title>
-          {t('Prompt audit settings')}
+          {t('Content moderation settings')}
         </SectionPageLayout.Title>
         <SectionPageLayout.Content>
           <div className='flex w-full flex-col gap-6'>
             <PromptAuditNavigation />
             <ErrorState
               description={
-                error?.message || t('Prompt log settings are unavailable')
+                error?.message ||
+                t('Content moderation settings are unavailable')
               }
               onRetry={() =>
                 void queryClient.invalidateQueries({

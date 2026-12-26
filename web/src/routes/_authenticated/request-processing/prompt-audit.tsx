@@ -22,6 +22,6 @@ export const Route = createFileRoute(
   '/_authenticated/request-processing/prompt-audit'
 )({
   beforeLoad: () => {
-    throw redirect({ to: '/prompt-audit/settings', replace: true })
+    throw redirect({ to: '/content-moderation/settings', replace: true })
   },
 })

@@ -55,7 +55,7 @@ vi.mock('@/lib/api', () => ({ api: apiMock }))
 const libraries: PromptWordlist[] = [
   {
     id: 'manual',
-    name: 'Custom wordlist',
+    name: 'Custom sensitive words',
     source_url: '',
     enabled: true,
     action: 'block',
@@ -203,15 +203,14 @@ describe('wordlist management', () => {
     renderManagement(<PromptAuditNavigation />)
 
     expect(
-      await screen.findByRole('tab', { name: 'Audit records' })
+      await screen.findByRole('tab', { name: 'Content moderation records' })
     ).toBeVisible()
     expect(
       screen.getByRole('tab', { name: 'Storage and archives' })
     ).toBeVisible()
     expect(
-      screen.getByRole('tab', { name: 'Prompt audit settings' })
+      screen.getByRole('tab', { name: 'Content moderation settings' })
     ).toBeVisible()
-    expect(screen.getByRole('tab', { name: 'Wordlists' })).toBeVisible()
     expect(
       screen.queryByRole('tab', { name: 'Inspection rules' })
     ).not.toBeInTheDocument()
@@ -221,10 +220,9 @@ describe('wordlist management', () => {
   })
 
   test.each([
-    ['/prompt-audit', 'Audit records'],
-    ['/prompt-audit/wordlists', 'Wordlists'],
-    ['/prompt-audit/storage', 'Storage and archives'],
-    ['/prompt-audit/settings', 'Prompt audit settings'],
+    ['/content-moderation', 'Content moderation records'],
+    ['/content-moderation/storage', 'Storage and archives'],
+    ['/content-moderation/settings', 'Content moderation settings'],
   ])('selects the navigation tab for %s', async (path, activeLabel) => {
     renderManagement(<PromptAuditNavigation />, path)
 
@@ -349,7 +347,9 @@ describe('wordlist management', () => {
       screen.getByRole('textbox', { name: 'Source URL' }),
       'https://example.com/words.txt'
     )
-    await user.click(screen.getByRole('button', { name: 'Import wordlist' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Import sensitive words' })
+    )
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
     expect(apiMock.post).toHaveBeenCalledWith('/api/prompt-audit/wordlists', {
       name: 'Imported terms',
@@ -380,7 +380,9 @@ describe('wordlist management', () => {
       screen.getByRole('textbox', { name: 'Source URL' }),
       'https://example.com/words.txt'
     )
-    await user.click(screen.getByRole('button', { name: 'Import wordlist' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Import sensitive words' })
+    )
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'wordlist already exists'
     )
@@ -455,16 +457,16 @@ describe('wordlist management', () => {
   test('wordlist limit failures explain the exact exceeded limit', () => {
     const translate = ((key: string) => key) as TFunction
     expect(promptWordlistError('file_too_large', translate)).toBe(
-      'Each wordlist file must not exceed 10 MiB.'
+      'Each sensitive-word source file must not exceed 10 MiB.'
     )
     expect(promptWordlistError('source_too_large', translate)).toBe(
       'All data downloaded from one source must not exceed 30 MiB.'
     )
     expect(promptWordlistError('too_many_words', translate)).toBe(
-      'A wordlist can contain at most 500,000 unique entries.'
+      'A sensitive-word source can contain at most 500,000 unique entries.'
     )
     expect(promptWordlistError('too_many_files', translate)).toBe(
-      'A GitHub source can contain at most 100 supported wordlist files.'
+      'A GitHub source can contain at most 100 supported sensitive-word files.'
     )
     expect(promptWordlistError('github_tree_too_large', translate)).toBe(
       'The GitHub directory is too large to scan. Select a smaller directory or a single file.'
@@ -494,22 +496,22 @@ describe('wordlist management', () => {
     await user.type(text, 'marker')
     await user.click(screen.getByRole('button', { name: 'Test rules' }))
     expect(
-      await screen.findByText('Matched wordlist: Library One')
+      await screen.findByText('Matched sensitive-word source: Library One')
     ).toBeVisible()
     await user.type(text, ' changed')
     expect(
-      screen.queryByText('Matched wordlist: Library One')
+      screen.queryByText('Matched sensitive-word source: Library One')
     ).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Test rules' }))
     expect(
-      await screen.findByText('Matched wordlist: Library One')
+      await screen.findByText('Matched sensitive-word source: Library One')
     ).toBeVisible()
     await user.selectOptions(
       screen.getByRole('combobox', { name: 'Text source' }),
       'system'
     )
     expect(
-      screen.queryByText('Matched wordlist: Library One')
+      screen.queryByText('Matched sensitive-word source: Library One')
     ).not.toBeInTheDocument()
   })
 
@@ -517,7 +519,7 @@ describe('wordlist management', () => {
     const user = userEvent.setup()
     renderManagement(<PromptWordlists />)
     await user.click(
-      await screen.findByRole('button', { name: 'Import wordlist' })
+      await screen.findByRole('button', { name: 'Import sensitive words' })
     )
     expect(
       await screen.findByRole('textbox', { name: 'Source URL' })
@@ -553,7 +555,7 @@ describe('wordlist management', () => {
     await user.click(save)
     await waitFor(() => expect(apiMock.put).toHaveBeenCalled())
     expect(
-      screen.queryByText('Prompt log settings are unavailable')
+      screen.queryByText('Content moderation log settings are unavailable')
     ).not.toBeInTheDocument()
     expect(
       await screen.findByRole('button', { name: 'Save settings' })

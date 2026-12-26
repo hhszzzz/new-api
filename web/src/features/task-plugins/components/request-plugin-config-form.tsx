@@ -26,9 +26,9 @@ import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import type { NativeRequestPluginSettings } from '@/features/channels/api'
 import { ParamOverrideEditorDialog } from '@/features/channels/components/dialogs/param-override-editor-dialog'
+import { PromptAuditSettingsInlineContent } from '@/features/content-moderation/settings'
+import { PromptWordlistsInlineContent } from '@/features/content-moderation/wordlists'
 import { DistributionRiskSettingsInlineContent } from '@/features/distribution-risk/settings-section'
-import { PromptAuditSettingsInlineContent } from '@/features/prompt-audit/settings'
-import { PromptWordlistsInlineContent } from '@/features/prompt-audit/wordlists'
 import { useSystemOptions } from '@/features/system-settings/hooks/use-system-options'
 import { ProtocolSettingsCard } from '@/features/system-settings/models/protocol-settings-card'
 import { ClientPolicySettingsSection } from '@/features/system-settings/operations/client-policy-settings-section'
@@ -89,13 +89,13 @@ function NativeRequestSettingsLink(props: {
       )
     case 'prompt-audit':
       return (
-        <Link to='/prompt-audit/settings' className={props.className}>
+        <Link to='/content-moderation/settings' className={props.className}>
           {props.label}
         </Link>
       )
     case 'prompt-wordlists':
       return (
-        <Link to='/prompt-audit/wordlists' className={props.className}>
+        <Link to='/sensitive-words' className={props.className}>
           {props.label}
         </Link>
       )

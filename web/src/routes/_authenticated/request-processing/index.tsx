@@ -45,7 +45,9 @@ export const Route = createFileRoute('/_authenticated/request-processing/')({
     )
     if (canReadPromptAudit || canManagePromptAudit) {
       throw redirect({
-        to: canReadPromptAudit ? '/prompt-audit' : '/prompt-audit/settings',
+        to: canReadPromptAudit
+          ? '/content-moderation'
+          : '/content-moderation/settings',
         replace: true,
       })
     }

@@ -158,13 +158,13 @@ export function WordlistTestCard(props: { embedded?: boolean } = {}) {
         <div role='status' className='space-y-1 text-sm'>
           <p>
             {test.data.wordlist
-              ? t('Matched wordlist: {{name}}', {
+              ? t('Matched sensitive-word source: {{name}}', {
                   name:
                     test.data.wordlist.id === 'manual'
-                      ? t('Custom wordlist')
+                      ? t('Custom sensitive words')
                       : test.data.wordlist.name,
                 })
-              : t('No wordlist matched')}
+              : t('No sensitive words matched')}
           </p>
           <p className='text-muted-foreground'>
             {t('Decision')}: {t(test.data.decision || 'pass')} ·{' '}

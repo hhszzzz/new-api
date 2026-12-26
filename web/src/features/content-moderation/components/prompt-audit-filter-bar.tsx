@@ -83,7 +83,7 @@ function PromptAuditStatsBar(props: {
     return (
       <div className='flex flex-wrap items-center gap-2'>
         <span role='status' className='text-destructive text-xs'>
-          {t('Failed to load prompt log statistics')}
+          {t('Failed to load content moderation statistics')}
         </span>
         <Button
           variant='ghost'
@@ -261,7 +261,7 @@ export function PromptAuditFilterBar<TData>(props: {
       value={props.filters.detector || 'all'}
       options={[
         { value: 'all', label: t('All detectors') },
-        { value: 'wordlist', label: t('Wordlist') },
+        { value: 'wordlist', label: t('Sensitive word source') },
         { value: 'model', label: t('Model audit') },
         { value: 'probe', label: t('Probe requests') },
       ]}

@@ -65,13 +65,15 @@ export function PromptAuditDeleteDialog({
       const result = await deletePromptAudits(filter, previewQuery.data)
       if (!result.success) {
         throw new Error(
-          result.message || t('Failed to delete prompt log records')
+          result.message || t('Failed to delete content moderation records')
         )
       }
       return result.data?.deleted_count ?? 0
     },
     onSuccess: (count) => {
-      toast.success(t('Deleted {{count}} prompt log records', { count }))
+      toast.success(
+        t('Deleted {{count}} content moderation records', { count })
+      )
       onOpenChange(false)
       onDeleted()
     },
@@ -105,7 +107,9 @@ export function PromptAuditDeleteDialog({
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>{t('Delete prompt log records?')}</AlertDialogTitle>
+          <AlertDialogTitle>
+            {t('Delete content moderation records?')}
+          </AlertDialogTitle>
           <AlertDialogDescription>{previewDescription}</AlertDialogDescription>
           {blockedByActive && (
             <p className='text-destructive text-sm'>
@@ -116,7 +120,7 @@ export function PromptAuditDeleteDialog({
           )}
           {!blockedByActive && preview?.eligible_count === 0 && (
             <p className='text-muted-foreground text-sm'>
-              {t('No terminal prompt log records match this scope.')}
+              {t('No terminal content moderation records match this scope.')}
             </p>
           )}
         </AlertDialogHeader>

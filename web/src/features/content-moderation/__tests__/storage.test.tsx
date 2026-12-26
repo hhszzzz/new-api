@@ -52,7 +52,7 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: ReactNode }) => children,
-  useLocation: () => ({ pathname: '/prompt-audit/storage' }),
+  useLocation: () => ({ pathname: '/content-moderation/storage' }),
   useNavigate: () => vi.fn(),
 }))
 

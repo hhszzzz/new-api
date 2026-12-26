@@ -83,7 +83,7 @@ export function EnforcementSection({
     <SettingsSection title={t('Enforcement policy')}>
       <p className='text-muted-foreground text-xs leading-relaxed'>
         {t(
-          'Probe blocking and wordlist filtering run before model audit, billing, and upstream dispatch.'
+          'Probe blocking and sensitive-word filtering run before content moderation, billing, and upstream dispatch.'
         )}
       </p>
 
@@ -274,7 +274,7 @@ export function EnforcementSection({
           onCheckedChange={(expand_base64) => onChange({ expand_base64 })}
           label={t('Decode base64 before auditing')}
           description={t(
-            'Decode inline base64 runs before the wordlist and audit model read the text, so a request that encodes its real content is judged on the content. The stored full request still shows what the client sent.'
+            'Decode inline base64 runs before sensitive-word sources and moderation models read the text, so a request that encodes its real content is judged on the content. The stored full request still shows what the client sent.'
           )}
         />
         <SettingsSwitchField
@@ -285,7 +285,7 @@ export function EnforcementSection({
           }
           label={t('Inspect document attachments (PDF / DOCX / text)')}
           description={t(
-            'Extract text from attached PDF, DOCX, and plain-text/code files so wordlists and audit models inspect them too.'
+            'Extract text from attached PDF, DOCX, and plain-text/code files so sensitive-word sources and moderation models inspect them too.'
           )}
         />
         <SettingsSwitchField
@@ -305,7 +305,7 @@ export function EnforcementSection({
           }
           label={t('Scan only the latest turn')}
           description={t(
-            'Inspect the latest user turn, the preceding assistant turn, and the newest tool round. Wordlists follow this switch in every mode; model audit follows it only in blocking mode, and async model audit always reads the whole request. Other enabled sources (system, developer, task) are always inspected. Turn this off to include older conversation turns.'
+            'Inspect the latest user turn, the preceding assistant turn, and the newest tool round. Sensitive words follow this switch in every mode; model audit follows it only in blocking mode, and async model audit always reads the whole request. Other enabled sources (system, developer, task) are always inspected. Turn this off to include older conversation turns.'
           )}
         />
         <SettingsSwitchField

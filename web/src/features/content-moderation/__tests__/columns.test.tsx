@@ -245,7 +245,11 @@ test('names the detector and generated-output direction', () => {
     direction: 'output',
   })
 
-  expect(resultBadges(cell)).toEqual(['pass', 'Wordlist', 'Generated output'])
+  expect(resultBadges(cell)).toEqual([
+    'pass',
+    'Sensitive word source',
+    'Generated output',
+  ])
 })
 
 test('opens the detail sheet for the event ID in the row', async () => {

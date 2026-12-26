@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   Activity,
   Box,
+  BookText,
   ClipboardList,
   CreditCard,
   FileText,
@@ -93,11 +94,18 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
     ADMIN_PERMISSION_ACTIONS.MANAGE
   )
   const canManageRequestPlugins = user?.role === ROLE.SUPER_ADMIN
-  const promptAuditUrls = [
+  const contentModerationUrls = [
+    '/content-moderation',
+    '/content-moderation/settings',
+    '/content-moderation/storage',
     '/prompt-audit',
     '/prompt-audit/settings',
-    '/prompt-audit/wordlists',
     '/prompt-audit/storage',
+  ]
+  const sensitiveWordsUrls = [
+    '/sensitive-words',
+    '/prompt-audit/wordlists',
+    '/request-processing/wordlists',
   ]
 
   return {
@@ -245,14 +253,25 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
           ...(canReadPromptAudit || canManagePromptAudit
             ? [
                 {
-                  title: t('Prompt audit'),
+                  title: t('Content moderation'),
                   url: canReadPromptAudit
-                    ? '/prompt-audit'
-                    : '/prompt-audit/settings',
-                  activeUrls: promptAuditUrls,
-                  configUrls: promptAuditUrls,
+                    ? '/content-moderation'
+                    : '/content-moderation/settings',
+                  activeUrls: contentModerationUrls,
+                  configUrls: contentModerationUrls,
                   icon: ScanSearch,
                 },
+                ...(canManagePromptAudit
+                  ? [
+                      {
+                        title: t('Sensitive words'),
+                        url: '/sensitive-words',
+                        activeUrls: sensitiveWordsUrls,
+                        configUrls: sensitiveWordsUrls,
+                        icon: BookText,
+                      },
+                    ]
+                  : []),
               ]
             : []),
           ...(canReadDistributionRisk || canManageDistributionRisk

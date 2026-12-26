@@ -43,6 +43,9 @@ import { Route as AuthenticatedAccountPoolIndexRouteImport } from './routes/_aut
 import { Route as AuthenticatedChannelsIndexRouteImport } from './routes/_authenticated/channels/index'
 import { Route as AuthenticatedChannelsAdmissionRouteImport } from './routes/_authenticated/channels/admission'
 import { Route as AuthenticatedChatChatIdRouteImport } from './routes/_authenticated/chat/$chatId'
+import { Route as AuthenticatedContentModerationIndexRouteImport } from './routes/_authenticated/content-moderation/index'
+import { Route as AuthenticatedContentModerationSettingsRouteImport } from './routes/_authenticated/content-moderation/settings'
+import { Route as AuthenticatedContentModerationStorageRouteImport } from './routes/_authenticated/content-moderation/storage'
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
 import { Route as AuthenticatedDegradationTestIndexRouteImport } from './routes/_authenticated/degradation-test/index'
@@ -67,6 +70,7 @@ import { Route as AuthenticatedRequestProcessingProtocolsRouteImport } from './r
 import { Route as AuthenticatedRequestProcessingRiskDetectionRouteImport } from './routes/_authenticated/request-processing/risk-detection'
 import { Route as AuthenticatedRequestProcessingWordlistsRouteImport } from './routes/_authenticated/request-processing/wordlists'
 import { Route as AuthenticatedSecurityIndexRouteImport } from './routes/_authenticated/security/index'
+import { Route as AuthenticatedSensitiveWordsIndexRouteImport } from './routes/_authenticated/sensitive-words/index'
 import { Route as AuthenticatedSubscriptionsIndexRouteImport } from './routes/_authenticated/subscriptions/index'
 import { Route as AuthenticatedSystemInfoIndexRouteImport } from './routes/_authenticated/system-info/index'
 import { Route as AuthenticatedSystemSettingsIndexRouteImport } from './routes/_authenticated/system-settings/index'
@@ -268,6 +272,24 @@ const AuthenticatedChatChatIdRoute = AuthenticatedChatChatIdRouteImport.update({
   path: '/chat/$chatId',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedContentModerationIndexRoute =
+  AuthenticatedContentModerationIndexRouteImport.update({
+    id: '/content-moderation/',
+    path: '/content-moderation/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedContentModerationSettingsRoute =
+  AuthenticatedContentModerationSettingsRouteImport.update({
+    id: '/content-moderation/settings',
+    path: '/content-moderation/settings',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedContentModerationStorageRoute =
+  AuthenticatedContentModerationStorageRouteImport.update({
+    id: '/content-moderation/storage',
+    path: '/content-moderation/storage',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedDashboardIndexRoute =
   AuthenticatedDashboardIndexRouteImport.update({
     id: '/dashboard/',
@@ -409,6 +431,12 @@ const AuthenticatedSecurityIndexRoute =
   AuthenticatedSecurityIndexRouteImport.update({
     id: '/security/',
     path: '/security/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSensitiveWordsIndexRoute =
+  AuthenticatedSensitiveWordsIndexRouteImport.update({
+    id: '/sensitive-words/',
+    path: '/sensitive-words/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedSubscriptionsIndexRoute =
@@ -603,6 +631,8 @@ export interface FileRoutesByFullPath {
   '/user/reset': typeof authUserResetRoute
   '/channels/admission': typeof AuthenticatedChannelsAdmissionRoute
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
+  '/content-moderation/settings': typeof AuthenticatedContentModerationSettingsRoute
+  '/content-moderation/storage': typeof AuthenticatedContentModerationStorageRoute
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/distribution-risk/settings': typeof AuthenticatedDistributionRiskSettingsRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
@@ -619,6 +649,7 @@ export interface FileRoutesByFullPath {
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/account-pool/': typeof AuthenticatedAccountPoolIndexRoute
   '/channels/': typeof AuthenticatedChannelsIndexRoute
+  '/content-moderation/': typeof AuthenticatedContentModerationIndexRoute
   '/dashboard/': typeof AuthenticatedDashboardIndexRoute
   '/degradation-test/': typeof AuthenticatedDegradationTestIndexRoute
   '/fingerprint-test/': typeof AuthenticatedFingerprintTestIndexRoute
@@ -631,6 +662,7 @@ export interface FileRoutesByFullPath {
   '/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
   '/request-processing/': typeof AuthenticatedRequestProcessingIndexRoute
   '/security/': typeof AuthenticatedSecurityIndexRoute
+  '/sensitive-words/': typeof AuthenticatedSensitiveWordsIndexRoute
   '/subscriptions/': typeof AuthenticatedSubscriptionsIndexRoute
   '/system-info/': typeof AuthenticatedSystemInfoIndexRoute
   '/system-settings/': typeof AuthenticatedSystemSettingsIndexRoute
@@ -687,6 +719,8 @@ export interface FileRoutesByTo {
   '/user/reset': typeof authUserResetRoute
   '/channels/admission': typeof AuthenticatedChannelsAdmissionRoute
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
+  '/content-moderation/settings': typeof AuthenticatedContentModerationSettingsRoute
+  '/content-moderation/storage': typeof AuthenticatedContentModerationStorageRoute
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/distribution-risk/settings': typeof AuthenticatedDistributionRiskSettingsRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
@@ -703,6 +737,7 @@ export interface FileRoutesByTo {
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/account-pool': typeof AuthenticatedAccountPoolIndexRoute
   '/channels': typeof AuthenticatedChannelsIndexRoute
+  '/content-moderation': typeof AuthenticatedContentModerationIndexRoute
   '/dashboard': typeof AuthenticatedDashboardIndexRoute
   '/degradation-test': typeof AuthenticatedDegradationTestIndexRoute
   '/fingerprint-test': typeof AuthenticatedFingerprintTestIndexRoute
@@ -715,6 +750,7 @@ export interface FileRoutesByTo {
   '/redemption-codes': typeof AuthenticatedRedemptionCodesIndexRoute
   '/request-processing': typeof AuthenticatedRequestProcessingIndexRoute
   '/security': typeof AuthenticatedSecurityIndexRoute
+  '/sensitive-words': typeof AuthenticatedSensitiveWordsIndexRoute
   '/subscriptions': typeof AuthenticatedSubscriptionsIndexRoute
   '/system-info': typeof AuthenticatedSystemInfoIndexRoute
   '/system-settings': typeof AuthenticatedSystemSettingsIndexRoute
@@ -775,6 +811,8 @@ export interface FileRoutesById {
   '/(auth)/user/reset': typeof authUserResetRoute
   '/_authenticated/channels/admission': typeof AuthenticatedChannelsAdmissionRoute
   '/_authenticated/chat/$chatId': typeof AuthenticatedChatChatIdRoute
+  '/_authenticated/content-moderation/settings': typeof AuthenticatedContentModerationSettingsRoute
+  '/_authenticated/content-moderation/storage': typeof AuthenticatedContentModerationStorageRoute
   '/_authenticated/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/_authenticated/distribution-risk_/settings': typeof AuthenticatedDistributionRiskSettingsRoute
   '/_authenticated/errors/$error': typeof AuthenticatedErrorsErrorRoute
@@ -791,6 +829,7 @@ export interface FileRoutesById {
   '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/_authenticated/account-pool/': typeof AuthenticatedAccountPoolIndexRoute
   '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
+  '/_authenticated/content-moderation/': typeof AuthenticatedContentModerationIndexRoute
   '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
   '/_authenticated/degradation-test/': typeof AuthenticatedDegradationTestIndexRoute
   '/_authenticated/fingerprint-test/': typeof AuthenticatedFingerprintTestIndexRoute
@@ -803,6 +842,7 @@ export interface FileRoutesById {
   '/_authenticated/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
   '/_authenticated/request-processing/': typeof AuthenticatedRequestProcessingIndexRoute
   '/_authenticated/security/': typeof AuthenticatedSecurityIndexRoute
+  '/_authenticated/sensitive-words/': typeof AuthenticatedSensitiveWordsIndexRoute
   '/_authenticated/subscriptions/': typeof AuthenticatedSubscriptionsIndexRoute
   '/_authenticated/system-info/': typeof AuthenticatedSystemInfoIndexRoute
   '/_authenticated/system-settings/': typeof AuthenticatedSystemSettingsIndexRoute
@@ -862,6 +902,8 @@ export interface FileRouteTypes {
     | '/user/reset'
     | '/channels/admission'
     | '/chat/$chatId'
+    | '/content-moderation/settings'
+    | '/content-moderation/storage'
     | '/dashboard/$section'
     | '/distribution-risk/settings'
     | '/errors/$error'
@@ -878,6 +920,7 @@ export interface FileRouteTypes {
     | '/usage-logs/audit'
     | '/account-pool/'
     | '/channels/'
+    | '/content-moderation/'
     | '/dashboard/'
     | '/degradation-test/'
     | '/fingerprint-test/'
@@ -890,6 +933,7 @@ export interface FileRouteTypes {
     | '/redemption-codes/'
     | '/request-processing/'
     | '/security/'
+    | '/sensitive-words/'
     | '/subscriptions/'
     | '/system-info/'
     | '/system-settings/'
@@ -946,6 +990,8 @@ export interface FileRouteTypes {
     | '/user/reset'
     | '/channels/admission'
     | '/chat/$chatId'
+    | '/content-moderation/settings'
+    | '/content-moderation/storage'
     | '/dashboard/$section'
     | '/distribution-risk/settings'
     | '/errors/$error'
@@ -962,6 +1008,7 @@ export interface FileRouteTypes {
     | '/usage-logs/audit'
     | '/account-pool'
     | '/channels'
+    | '/content-moderation'
     | '/dashboard'
     | '/degradation-test'
     | '/fingerprint-test'
@@ -974,6 +1021,7 @@ export interface FileRouteTypes {
     | '/redemption-codes'
     | '/request-processing'
     | '/security'
+    | '/sensitive-words'
     | '/subscriptions'
     | '/system-info'
     | '/system-settings'
@@ -1033,6 +1081,8 @@ export interface FileRouteTypes {
     | '/(auth)/user/reset'
     | '/_authenticated/channels/admission'
     | '/_authenticated/chat/$chatId'
+    | '/_authenticated/content-moderation/settings'
+    | '/_authenticated/content-moderation/storage'
     | '/_authenticated/dashboard/$section'
     | '/_authenticated/distribution-risk_/settings'
     | '/_authenticated/errors/$error'
@@ -1049,6 +1099,7 @@ export interface FileRouteTypes {
     | '/_authenticated/usage-logs/audit'
     | '/_authenticated/account-pool/'
     | '/_authenticated/channels/'
+    | '/_authenticated/content-moderation/'
     | '/_authenticated/dashboard/'
     | '/_authenticated/degradation-test/'
     | '/_authenticated/fingerprint-test/'
@@ -1061,6 +1112,7 @@ export interface FileRouteTypes {
     | '/_authenticated/redemption-codes/'
     | '/_authenticated/request-processing/'
     | '/_authenticated/security/'
+    | '/_authenticated/sensitive-words/'
     | '/_authenticated/subscriptions/'
     | '/_authenticated/system-info/'
     | '/_authenticated/system-settings/'
@@ -1351,6 +1403,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedChatChatIdRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/content-moderation/': {
+      id: '/_authenticated/content-moderation/'
+      path: '/content-moderation'
+      fullPath: '/content-moderation/'
+      preLoaderRoute: typeof AuthenticatedContentModerationIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/content-moderation/settings': {
+      id: '/_authenticated/content-moderation/settings'
+      path: '/content-moderation/settings'
+      fullPath: '/content-moderation/settings'
+      preLoaderRoute: typeof AuthenticatedContentModerationSettingsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/content-moderation/storage': {
+      id: '/_authenticated/content-moderation/storage'
+      path: '/content-moderation/storage'
+      fullPath: '/content-moderation/storage'
+      preLoaderRoute: typeof AuthenticatedContentModerationStorageRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/dashboard/': {
       id: '/_authenticated/dashboard/'
       path: '/dashboard'
@@ -1517,6 +1590,13 @@ declare module '@tanstack/react-router' {
       path: '/security'
       fullPath: '/security/'
       preLoaderRoute: typeof AuthenticatedSecurityIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/sensitive-words/': {
+      id: '/_authenticated/sensitive-words/'
+      path: '/sensitive-words'
+      fullPath: '/sensitive-words/'
+      preLoaderRoute: typeof AuthenticatedSensitiveWordsIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/subscriptions/': {
@@ -1806,6 +1886,8 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedDistributionRiskRoute: typeof AuthenticatedDistributionRiskRoute
   AuthenticatedChannelsAdmissionRoute: typeof AuthenticatedChannelsAdmissionRoute
   AuthenticatedChatChatIdRoute: typeof AuthenticatedChatChatIdRoute
+  AuthenticatedContentModerationSettingsRoute: typeof AuthenticatedContentModerationSettingsRoute
+  AuthenticatedContentModerationStorageRoute: typeof AuthenticatedContentModerationStorageRoute
   AuthenticatedDashboardSectionRoute: typeof AuthenticatedDashboardSectionRoute
   AuthenticatedDistributionRiskSettingsRoute: typeof AuthenticatedDistributionRiskSettingsRoute
   AuthenticatedErrorsErrorRoute: typeof AuthenticatedErrorsErrorRoute
@@ -1822,6 +1904,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
   AuthenticatedAccountPoolIndexRoute: typeof AuthenticatedAccountPoolIndexRoute
   AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
+  AuthenticatedContentModerationIndexRoute: typeof AuthenticatedContentModerationIndexRoute
   AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
   AuthenticatedDegradationTestIndexRoute: typeof AuthenticatedDegradationTestIndexRoute
   AuthenticatedFingerprintTestIndexRoute: typeof AuthenticatedFingerprintTestIndexRoute
@@ -1834,6 +1917,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedRedemptionCodesIndexRoute: typeof AuthenticatedRedemptionCodesIndexRoute
   AuthenticatedRequestProcessingIndexRoute: typeof AuthenticatedRequestProcessingIndexRoute
   AuthenticatedSecurityIndexRoute: typeof AuthenticatedSecurityIndexRoute
+  AuthenticatedSensitiveWordsIndexRoute: typeof AuthenticatedSensitiveWordsIndexRoute
   AuthenticatedSubscriptionsIndexRoute: typeof AuthenticatedSubscriptionsIndexRoute
   AuthenticatedSystemInfoIndexRoute: typeof AuthenticatedSystemInfoIndexRoute
   AuthenticatedTaskPluginsIndexRoute: typeof AuthenticatedTaskPluginsIndexRoute
@@ -1850,6 +1934,10 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedDistributionRiskRoute: AuthenticatedDistributionRiskRoute,
   AuthenticatedChannelsAdmissionRoute: AuthenticatedChannelsAdmissionRoute,
   AuthenticatedChatChatIdRoute: AuthenticatedChatChatIdRoute,
+  AuthenticatedContentModerationSettingsRoute:
+    AuthenticatedContentModerationSettingsRoute,
+  AuthenticatedContentModerationStorageRoute:
+    AuthenticatedContentModerationStorageRoute,
   AuthenticatedDashboardSectionRoute: AuthenticatedDashboardSectionRoute,
   AuthenticatedDistributionRiskSettingsRoute:
     AuthenticatedDistributionRiskSettingsRoute,
@@ -1873,6 +1961,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
   AuthenticatedAccountPoolIndexRoute: AuthenticatedAccountPoolIndexRoute,
   AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,
+  AuthenticatedContentModerationIndexRoute:
+    AuthenticatedContentModerationIndexRoute,
   AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
   AuthenticatedDegradationTestIndexRoute:
     AuthenticatedDegradationTestIndexRoute,
@@ -1889,6 +1979,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedRequestProcessingIndexRoute:
     AuthenticatedRequestProcessingIndexRoute,
   AuthenticatedSecurityIndexRoute: AuthenticatedSecurityIndexRoute,
+  AuthenticatedSensitiveWordsIndexRoute: AuthenticatedSensitiveWordsIndexRoute,
   AuthenticatedSubscriptionsIndexRoute: AuthenticatedSubscriptionsIndexRoute,
   AuthenticatedSystemInfoIndexRoute: AuthenticatedSystemInfoIndexRoute,
   AuthenticatedTaskPluginsIndexRoute: AuthenticatedTaskPluginsIndexRoute,

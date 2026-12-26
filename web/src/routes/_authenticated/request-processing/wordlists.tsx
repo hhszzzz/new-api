@@ -22,6 +22,6 @@ export const Route = createFileRoute(
   '/_authenticated/request-processing/wordlists'
 )({
   beforeLoad: () => {
-    throw redirect({ to: '/prompt-audit/wordlists', replace: true })
+    throw redirect({ to: '/sensitive-words', replace: true })
   },
 })

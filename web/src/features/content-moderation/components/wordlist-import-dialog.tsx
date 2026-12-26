@@ -63,7 +63,11 @@ export function WordlistImportDialog(props: {
   const form = useForm<WordlistImportValues>({
     resolver: zodResolver(
       z.object({
-        name: z.string().trim().min(1, t('Enter a wordlist name')).max(128),
+        name: z
+          .string()
+          .trim()
+          .min(1, t('Enter a sensitive-word source name'))
+          .max(128),
         source_url: z
           .string()
           .trim()
@@ -98,7 +102,7 @@ export function WordlistImportDialog(props: {
     onError: (error) => form.setError('root', { message: error.message }),
   })
   const editing = props.wordlist !== undefined
-  let submitLabel = editing ? t('Save') : t('Import wordlist')
+  let submitLabel = editing ? t('Save') : t('Import sensitive words')
   if (saveMutation.isPending) {
     submitLabel = editing ? t('Saving...') : t('Importing...')
   }
@@ -106,14 +110,18 @@ export function WordlistImportDialog(props: {
     <Dialog
       open={props.open}
       onOpenChange={props.onOpenChange}
-      title={props.wordlist ? t('Edit wordlist') : t('Import wordlist')}
+      title={
+        props.wordlist
+          ? t('Edit sensitive-word source')
+          : t('Import sensitive words')
+      }
       description={
         props.wordlist
           ? t(
               'Change the source or assignments. The previous successful version remains active until the updated source imports successfully.'
             )
           : t(
-              'Paste a GitHub repository, directory, file, or HTTPS wordlist URL. Import runs on the server; entries are not shown here.'
+              'Paste a GitHub repository, directory, file, or HTTPS sensitive-word source URL. Import runs on the server; entries are not shown here.'
             )
       }
       footer={

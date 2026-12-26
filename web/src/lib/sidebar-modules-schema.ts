@@ -68,7 +68,8 @@ export const SIDEBAR_MODULES_DEFAULT: SidebarModulesAdminConfig = {
     setting: true,
     subscription: true,
     requestProcessing: true,
-    promptAudit: true,
+    contentModeration: true,
+    sensitiveWords: true,
     distributionRisk: true,
   },
 }
@@ -108,13 +109,13 @@ function buildUrlToConfigMap(): Record<
       section: 'admin',
       module: 'setting',
     },
-    '/prompt-audit/settings': {
+    '/content-moderation/settings': {
       section: 'admin',
-      module: 'promptAudit',
+      module: 'contentModeration',
     },
-    '/prompt-audit/wordlists': {
+    '/sensitive-words': {
       section: 'admin',
-      module: 'promptAudit',
+      module: 'sensitiveWords',
     },
     '/distribution-risk': { section: 'admin', module: 'distributionRisk' },
     '/distribution-risk/settings': {
@@ -137,8 +138,34 @@ function buildUrlToConfigMap(): Record<
       section: 'admin',
       module: 'setting',
     },
-    '/prompt-audit': { section: 'admin', module: 'promptAudit' },
-    '/prompt-audit/storage': { section: 'admin', module: 'promptAudit' },
+    '/content-moderation': { section: 'admin', module: 'contentModeration' },
+    '/content-moderation/storage': {
+      section: 'admin',
+      module: 'contentModeration',
+    },
+    // Legacy bookmarks resolve through redirect routes, but keep their module
+    // mapping so saved sidebar visibility remains stable during navigation.
+    '/prompt-audit': { section: 'admin', module: 'contentModeration' },
+    '/prompt-audit/settings': {
+      section: 'admin',
+      module: 'contentModeration',
+    },
+    '/prompt-audit/storage': {
+      section: 'admin',
+      module: 'contentModeration',
+    },
+    '/prompt-audit/wordlists': {
+      section: 'admin',
+      module: 'sensitiveWords',
+    },
+    '/request-processing/prompt-audit': {
+      section: 'admin',
+      module: 'contentModeration',
+    },
+    '/request-processing/wordlists': {
+      section: 'admin',
+      module: 'sensitiveWords',
+    },
     '/system-settings': { section: 'admin', module: 'setting' },
     '/system-settings/site': { section: 'admin', module: 'setting' },
   }
@@ -154,6 +181,24 @@ function buildUrlToConfigMap(): Record<
 }
 
 export const SIDEBAR_URL_TO_CONFIG_MAP = buildUrlToConfigMap()
+
+function applyLegacyPromptAuditModuleAlias(
+  parsed: Record<string, unknown>,
+  result: SidebarModulesAdminConfig
+): void {
+  const legacy = parsed.admin
+  if (!legacy || typeof legacy !== 'object') return
+  const legacyConfig = legacy as Record<string, unknown>
+  if (!('promptAudit' in legacyConfig)) return
+  const enabled = toBoolean(legacyConfig.promptAudit, true)
+  if (result.admin && !('contentModeration' in result.admin)) {
+    result.admin.contentModeration = enabled
+  }
+  if (result.admin && !('sensitiveWords' in result.admin)) {
+    result.admin.sensitiveWords = enabled
+  }
+  if (result.admin) delete result.admin.promptAudit
+}
 
 const toBoolean = (value: unknown, fallback: boolean): boolean => {
   if (typeof value === 'boolean') return value
@@ -266,6 +311,7 @@ export function parseSidebarModulesAdmin(
     })
 
     applyLegacyResourceAliases(parsed, result)
+    applyLegacyPromptAuditModuleAlias(parsed, result)
 
     Object.entries(defaults).forEach(([sectionKey, config]) => {
       if (!result[sectionKey]) {
@@ -341,6 +387,21 @@ export function parseSidebarModulesUser(
           enabled: result.resources?.enabled ?? true,
           [mod.id]: legacyValues.some(Boolean),
         }
+      }
+    }
+    const legacyAdmin = parsed.admin
+    if (
+      legacyAdmin &&
+      typeof legacyAdmin === 'object' &&
+      'promptAudit' in legacyAdmin
+    ) {
+      const legacyConfig = legacyAdmin as Record<string, unknown>
+      const enabled = toBoolean(legacyConfig.promptAudit, true)
+      if (result.admin && !('contentModeration' in result.admin)) {
+        result.admin.contentModeration = enabled
+      }
+      if (result.admin && !('sensitiveWords' in result.admin)) {
+        result.admin.sensitiveWords = enabled
       }
     }
     return result

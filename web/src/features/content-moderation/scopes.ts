@@ -101,21 +101,23 @@ export function promptWordlistError(code: string, t: TFunction): string {
       return t('Source rate limit reached. Try again later.')
     case 'empty_wordlist':
     case 'no_wordlist_files':
-      return t('No supported wordlist entries were found.')
+      return t('No supported sensitive-word entries were found.')
     case 'invalid_encoding':
-      return t('The wordlist must use UTF-8 encoding.')
+      return t('The sensitive-word source must use UTF-8 encoding.')
     case 'unsupported_format':
     case 'invalid_word':
-      return t('Unsupported wordlist format or invalid entry.')
+      return t('Unsupported sensitive-word source format or invalid entry.')
     case 'file_too_large':
-      return t('Each wordlist file must not exceed 10 MiB.')
+      return t('Each sensitive-word source file must not exceed 10 MiB.')
     case 'source_too_large':
       return t('All data downloaded from one source must not exceed 30 MiB.')
     case 'too_many_words':
-      return t('A wordlist can contain at most 500,000 unique entries.')
+      return t(
+        'A sensitive-word source can contain at most 500,000 unique entries.'
+      )
     case 'too_many_files':
       return t(
-        'A GitHub source can contain at most 100 supported wordlist files.'
+        'A GitHub source can contain at most 100 supported sensitive-word files.'
       )
     case 'github_tree_too_large':
       return t(
