@@ -20,6 +20,7 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 	outDir := flags.String("out-dir", "", "legacy corpus output directory")
 	packMB := flags.Int("pack-mb", 256, "legacy corpus package size in MiB")
 	resumeAfter := flags.Int64("resume-after", 0, "resume legacy corpus export after this prompt audit id")
+	maxPackages := flags.Int("max-packages", 0, "maximum legacy corpus packages per export (zero is unlimited)")
 	confirm := flags.Bool("confirm", false, "confirm destructive legacy storage removal")
 	if err := flags.Parse(args[1:]); err != nil {
 		return 2
@@ -63,7 +64,7 @@ func RunPromptAuditStorageCLI(args []string, stdout, stderr io.Writer) int {
 		}
 		result = map[string]any{"deleted": deleted}
 	case "export-legacy-corpus":
-		result, err = exportLegacyPromptAuditCorpus(db, legacyCorpusExportOptions{OutDir: *outDir, PackMB: *packMB, Batch: *batch, ResumeAfter: *resumeAfter})
+		result, err = exportLegacyPromptAuditCorpus(db, legacyCorpusExportOptions{OutDir: *outDir, PackMB: *packMB, Batch: *batch, ResumeAfter: *resumeAfter, MaxPackages: *maxPackages})
 	case "drop-legacy-storage":
 		result, err = dropLegacyPromptAuditStorage(db)
 	default:

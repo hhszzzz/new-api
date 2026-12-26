@@ -23,6 +23,8 @@ import (
 
 const legacyCorpusFormat = "prompt-audit-corpus-v1"
 
+var errLegacyPromptAuditContentEvicted = errors.New("legacy prompt audit content was evicted")
+
 type legacyPromptAuditRow struct {
 	ID              int64  `gorm:"column:id"`
 	RequestID       string `gorm:"column:request_id"`
@@ -80,19 +82,25 @@ func decodeLegacyPromptAuditManifest(value string, manifest *legacyPromptAuditMa
 func readLegacyPromptAuditContent(db *gorm.DB, hash string) ([]byte, error) {
 	var object legacyPromptAuditContentObject
 	if err := db.Table("prompt_audit_contents").Select("data, raw_bytes").Where("hash = ?", hash).Take(&object).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errLegacyPromptAuditContentEvicted
+		}
 		return nil, fmt.Errorf("load legacy prompt audit content %s: %w", hash, err)
+	}
+	if len(object.Data) == 0 && object.RawBytes > 0 {
+		return nil, errLegacyPromptAuditContentEvicted
 	}
 	if object.RawBytes < 0 || object.RawBytes > 1<<30 {
 		return nil, errors.New("legacy prompt audit content size is invalid")
 	}
 	decoder, err := zstd.NewReader(bytes.NewReader(object.Data), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(128<<20))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("legacy prompt audit content checksum mismatch: %w", err)
 	}
 	defer decoder.Close()
 	data, err := io.ReadAll(io.LimitReader(decoder, object.RawBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("legacy prompt audit content checksum mismatch: %w", err)
 	}
 	digest := sha256.Sum256(data)
 	if int64(len(data)) != object.RawBytes || fmt.Sprintf("%x", digest[:]) != hash {
@@ -106,6 +114,7 @@ type legacyCorpusExportOptions struct {
 	PackMB      int
 	Batch       int
 	ResumeAfter int64
+	MaxPackages int
 }
 
 type legacyCorpusMedia struct {
@@ -114,11 +123,12 @@ type legacyCorpusMedia struct {
 }
 
 type legacyCorpusConversation struct {
-	RequestID string
-	Input     string
-	Output    string
-	FirstID   int64
-	LastID    int64
+	RequestID      string
+	Input          string
+	Output         string
+	FirstID        int64
+	LastID         int64
+	SkippedEvicted int64
 }
 
 type legacyCorpusPack struct {
@@ -146,19 +156,26 @@ func exportLegacyPromptAuditCorpus(db *gorm.DB, options legacyCorpusExportOption
 	if options.Batch <= 0 {
 		return nil, errors.New("--batch must be greater than zero")
 	}
+	if options.MaxPackages < 0 {
+		return nil, errors.New("--max-packages must not be negative")
+	}
 	if options.PackMB > int(^uint64(0)>>20) {
 		return nil, errors.New("--pack-mb is too large")
 	}
 	if err := os.MkdirAll(options.OutDir, 0700); err != nil {
 		return nil, err
 	}
-	day := time.Now().Format("2006-01-02")
+	// Uploaded batches may have been removed locally. Include the cursor so a
+	// later batch cannot reuse their remote package names.
+	day := fmt.Sprintf("%s-after-%d", time.Now().Format("2006-01-02"), options.ResumeAfter)
 	pack, err := newLegacyCorpusPack(options.OutDir, day, int64(options.PackMB)*1024*1024)
 	if err != nil {
 		return nil, err
 	}
 	after := options.ResumeAfter
-	var records, packages int64
+	var records, skippedEvicted int64
+	hasMore := false
+exportLoop:
 	for {
 		var audits []legacyPromptAuditRow
 		query := db.Table("prompt_audits").Select("id, request_id, direction, created_at, full_prompt, scan_payload, content_snapshot, content_manifest, content_evicted").Where("id > ?", after).Order("id asc").Limit(options.Batch)
@@ -168,42 +185,50 @@ func exportLegacyPromptAuditCorpus(db *gorm.DB, options legacyCorpusExportOption
 		if len(audits) == 0 {
 			break
 		}
-		groups := make(map[string]*legacyCorpusConversation, len(audits))
 		for i := range audits {
 			audit := &audits[i]
 			conversation, first, err := legacyPromptAuditConversation(db, audit)
-			if err != nil {
+			if err != nil && !errors.Is(err, errLegacyPromptAuditContentEvicted) {
 				return nil, fmt.Errorf("load prompt audit %d: %w", audit.ID, err)
 			}
-			if first {
-				groups[conversation.RequestID] = conversation
+			if !first {
+				after = audit.ID
+				continue
 			}
-		}
-		ordered := make([]*legacyCorpusConversation, 0, len(groups))
-		for _, conversation := range groups {
-			ordered = append(ordered, conversation)
-		}
-		sort.Slice(ordered, func(i, j int) bool { return ordered[i].FirstID < ordered[j].FirstID })
-		for _, conversation := range ordered {
+			if errors.Is(err, errLegacyPromptAuditContentEvicted) {
+				skippedEvicted += conversation.SkippedEvicted
+				after = audit.ID
+				continue
+			}
 			line, media, err := legacyCorpusJSONL(*conversation)
 			if err != nil {
 				return nil, err
 			}
-			if err := pack.add(line, media, conversation.FirstID, conversation.LastID); err != nil {
+			added, err := pack.add(line, media, conversation.FirstID, conversation.LastID, options.MaxPackages)
+			if err != nil {
 				return nil, err
 			}
+			if !added {
+				hasMore = true
+				break exportLoop
+			}
 			records++
+			skippedEvicted += conversation.SkippedEvicted
+			// Related rows can be interleaved with other conversations. Advancing
+			// to LastID here would skip conversations that have not been exported.
+			after = audit.ID
 		}
-		after = audits[len(audits)-1].ID
 	}
 	if err := pack.finish(); err != nil {
 		return nil, err
 	}
-	packages = int64(pack.index - pack.startIndex)
-	return map[string]any{"records": records, "packages": packages, "resume_after": after, "out_dir": options.OutDir}, nil
+	return map[string]any{"records": records, "packages": int64(pack.index - pack.startIndex), "skipped_evicted": skippedEvicted, "resume_after": after, "has_more": hasMore, "out_dir": options.OutDir}, nil
 }
 
 func legacyPromptAuditText(db *gorm.DB, audit *legacyPromptAuditRow) (string, error) {
+	if audit.ContentEvicted {
+		return "", errLegacyPromptAuditContentEvicted
+	}
 	if audit.ContentManifest != "" && db.Migrator().HasTable("prompt_audit_contents") {
 		var manifest legacyPromptAuditManifest
 		if err := decodeLegacyPromptAuditManifest(audit.ContentManifest, &manifest); err != nil {
@@ -281,17 +306,26 @@ func legacyPromptAuditConversation(db *gorm.DB, audit *legacyPromptAuditRow) (*l
 	}
 	conversation := &legacyCorpusConversation{RequestID: requestID, FirstID: rows[0].ID, LastID: rows[0].ID}
 	for i := range rows {
+		conversation.LastID = rows[i].ID
 		text, err := legacyPromptAuditText(db, &rows[i])
+		if errors.Is(err, errLegacyPromptAuditContentEvicted) {
+			conversation.SkippedEvicted++
+			continue
+		}
 		if err != nil {
 			return nil, false, err
 		}
-		conversation.LastID = rows[i].ID
 		if rows[i].Direction == "output" {
 			conversation.Output = text
 		} else if conversation.Input == "" || rows[i].Direction != "output" {
 			conversation.Input = text
 		}
 	}
+	if conversation.SkippedEvicted == int64(len(rows)) {
+		return conversation, true, errLegacyPromptAuditContentEvicted
+	}
+	// Preserve an available side when its counterpart was evicted. The absent
+	// side remains an empty message in the exported conversation.
 	return conversation, true, nil
 }
 
@@ -373,7 +407,7 @@ func newLegacyCorpusPack(directory, day string, limit int64) (*legacyCorpusPack,
 	return &legacyCorpusPack{directory: directory, day: day, limit: limit, index: index, startIndex: index, media: make(map[string]legacyCorpusMedia)}, nil
 }
 
-func (pack *legacyCorpusPack) add(line []byte, media map[string]legacyCorpusMedia, firstID, lastID int64) error {
+func (pack *legacyCorpusPack) add(line []byte, media map[string]legacyCorpusMedia, firstID, lastID int64, maxPackages int) (bool, error) {
 	mediaBytes := int64(0)
 	for name, item := range media {
 		if _, exists := pack.media[name]; !exists {
@@ -383,11 +417,19 @@ func (pack *legacyCorpusPack) add(line []byte, media map[string]legacyCorpusMedi
 	lineBytes := legacyTarEntryBytes(int64(len(line)))
 	if len(pack.records) != 0 && pack.bytes+lineBytes+mediaBytes+1024 > pack.limit {
 		if err := pack.finish(); err != nil {
-			return err
+			return false, err
+		}
+		if maxPackages > 0 && pack.index-pack.startIndex >= maxPackages {
+			return false, nil
+		}
+		// Deduplication starts afresh in the next package.
+		mediaBytes = 0
+		for _, item := range media {
+			mediaBytes += legacyTarEntryBytes(int64(len(item.Data)))
 		}
 	}
 	if len(pack.records) == 0 && lineBytes+mediaBytes+1024 > pack.limit {
-		return fmt.Errorf("single legacy corpus record exceeds --pack-mb (%d bytes)", pack.limit)
+		return false, fmt.Errorf("single legacy corpus record exceeds --pack-mb (%d bytes)", pack.limit)
 	}
 	pack.records = append(pack.records, line)
 	for name, item := range media {
@@ -400,7 +442,7 @@ func (pack *legacyCorpusPack) add(line []byte, media map[string]legacyCorpusMedi
 	if lastID > pack.lastID {
 		pack.lastID = lastID
 	}
-	return nil
+	return true, nil
 }
 
 func legacyTarEntryBytes(size int64) int64 {
