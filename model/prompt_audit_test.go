@@ -413,22 +413,23 @@ func runPromptAuditListingFilters(t *testing.T, db *gorm.DB) {
 
 	require.NoError(t, db.Create(&User{Id: 4242, Username: "legacy-owner", Password: strings.Repeat("p", 16), AffCode: "legacy-owner-aff"}).Error)
 	for _, seed := range []struct {
-		requestID, username, inspectionType string
-		userID                              int
+		requestID, username, inspectionType, requestKind, userAgent string
+		userID                                                      int
 	}{
-		{"filters-legacy-model", "", "", 4242},
-		{"filters-named-wordlist", "legacy-owner", "wordlist", 4242},
-		{"filters-named-mixed", "legacy-owner", "wordlist_model", 4242},
-		{"filters-other-probe", "someone-else", "probe_fast_pass", 4343},
-		{"filters-phrase-probe", "someone-else", "probe_phrase", 4343},
-		{"filters-semantic-probe", "someone-else", "probe_semantic", 4343},
+		{"filters-legacy-model", "", "", "prompt", "Codex Desktop/0.180", 4242},
+		{"filters-named-wordlist", "legacy-owner", "wordlist", "step", "claude-cli/2.1", 4242},
+		{"filters-named-mixed", "legacy-owner", "wordlist_model", "prompt", "T3 Code/0.180", 4242},
+		{"filters-other-probe", "someone-else", "probe_fast_pass", "subagent", "python-httpx/0.28", 4343},
+		{"filters-phrase-probe", "someone-else", "probe_phrase", "continuation", "deepseek-harness/0.3", 4343},
+		{"filters-semantic-probe", "someone-else", "probe_semantic", "subagent", "taibu-agent/1.4", 4343},
 	} {
 		require.NoError(t, CreatePromptAudit(&PromptAudit{
 			RequestID: seed.requestID, UserID: seed.userID, Username: seed.username,
-			InspectionType: seed.inspectionType, Status: PromptAuditStatusDone, ModelName: "filters-model",
+			InspectionType: seed.inspectionType, RequestKind: seed.requestKind,
+			UserAgent: seed.userAgent,
+			Status:    PromptAuditStatusDone, ModelName: "filters-model",
 		}))
 	}
-
 	requestIDs := func(filter PromptAuditFilter) []string {
 		t.Helper()
 		filter.Model = "filters-model"
@@ -449,6 +450,24 @@ func runPromptAuditListingFilters(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, []string{"filters-other-probe", "filters-phrase-probe", "filters-semantic-probe"}, requestIDs(PromptAuditFilter{Detector: "probe"}))
 	assert.Equal(t, []string{"filters-phrase-probe"}, requestIDs(PromptAuditFilter{Detector: "probe_phrase"}))
 	assert.Equal(t, []string{"filters-other-probe"}, requestIDs(PromptAuditFilter{Detector: "probe_fast_pass"}))
+	assert.Equal(t, []string{"filters-legacy-model", "filters-named-mixed"}, requestIDs(PromptAuditFilter{RequestKind: "prompt"}))
+	assert.Equal(t, []string{"filters-named-wordlist"}, requestIDs(PromptAuditFilter{RequestKind: "step"}))
+	assert.Equal(t, []string{"filters-phrase-probe"}, requestIDs(PromptAuditFilter{RequestKind: "continuation"}))
+	assert.Equal(t, []string{"filters-other-probe", "filters-semantic-probe"}, requestIDs(PromptAuditFilter{RequestKind: "subagent"}))
+	assert.Empty(t, requestIDs(PromptAuditFilter{RequestKind: "no-such-kind"}))
+	assert.Equal(t, []string{"filters-legacy-model"}, requestIDs(PromptAuditFilter{Client: "codex desktop"}))
+	assert.Equal(t, []string{"filters-named-wordlist"}, requestIDs(PromptAuditFilter{Client: "CLAUDE-CLI"}))
+	assert.Equal(t, []string{"filters-named-mixed"}, requestIDs(PromptAuditFilter{Client: "t3 code"}))
+	assert.Empty(t, requestIDs(PromptAuditFilter{Client: "unknown-agent"}))
+
+	for _, requestID := range []string{"filters-legacy-empty-kind", "filters-legacy-null-kind"} {
+		require.NoError(t, CreatePromptAudit(&PromptAudit{
+			RequestID: requestID, UserID: 4343, Username: "someone-else",
+			Status: PromptAuditStatusStored, ModelName: "filters-model",
+		}))
+	}
+	require.NoError(t, db.Model(&PromptAudit{}).Where("request_id = ?", "filters-legacy-null-kind").UpdateColumn("request_kind", nil).Error)
+	assert.Equal(t, []string{"filters-legacy-empty-kind", "filters-legacy-model", "filters-legacy-null-kind", "filters-named-mixed"}, requestIDs(PromptAuditFilter{RequestKind: "prompt"}))
 
 	// The same predicates scope a deletion.
 	eligible, _, _, err := PreviewPromptAuditDelete(PromptAuditFilter{Username: "legacy-owner", Model: "filters-model"})

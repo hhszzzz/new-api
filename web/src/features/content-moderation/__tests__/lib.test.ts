@@ -103,6 +103,7 @@ describe('prompt audit management helpers', () => {
   test.each([
     ['continuation', 'Summary continuation'],
     ['continuation:unresolved', 'Continuation linkage unresolved'],
+    ['side:web_fetch', 'Background: web fetch'],
   ])(
     'uses the same explicit %s label for requests and content',
     async (kind, label) => {
@@ -129,13 +130,17 @@ describe('prompt audit management helpers', () => {
       ...EMPTY_PROMPT_AUDIT_FILTERS,
       status: 'failed',
       username: ' uidemo ',
+      client: ' Codex Desktop ',
       request_id: ' req-123 ',
+      request_kind: 'prompt',
       start_time: '2026-08-06T10:30',
     })
 
     expect(params.status).toBe('failed')
     expect(params.username).toBe('uidemo')
+    expect(params.client).toBe('Codex Desktop')
     expect(params.request_id).toBe('req-123')
+    expect(params.request_kind).toBe('prompt')
     expect(params.start_time).toBe(
       Math.floor(new Date('2026-08-06T10:30').getTime() / 1000)
     )

@@ -229,20 +229,22 @@ type PromptAuditResponse struct {
 
 // PromptAuditFilter mirrors the fields an operator can narrow a listing by.
 type PromptAuditFilter struct {
-	IDs       []int64
-	Status    string
-	Decision  string
-	Category  string
-	Username  string
-	Group     string
-	Protocol  string
-	Model     string
-	RequestID string
-	Direction string
-	Detector  string
-	StartTime int64
-	EndTime   int64
-	MaxID     int64
+	IDs         []int64
+	Status      string
+	Decision    string
+	Category    string
+	Username    string
+	Group       string
+	Protocol    string
+	Model       string
+	Client      string
+	RequestID   string
+	RequestKind string
+	Direction   string
+	Detector    string
+	StartTime   int64
+	EndTime     int64
+	MaxID       int64
 }
 
 type PromptAuditStats struct {
@@ -941,8 +943,19 @@ func applyPromptAuditFilter(query *gorm.DB, filter PromptAuditFilter) *gorm.DB {
 	if filter.Model != "" {
 		query = query.Where("model_name = ?", filter.Model)
 	}
+	if filter.Client != "" {
+		client := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(strings.ToLower(filter.Client))
+		query = query.Where("LOWER(user_agent) LIKE ? ESCAPE '!'", "%"+client+"%")
+	}
 	if filter.RequestID != "" {
 		query = query.Where("request_id = ?", filter.RequestID)
+	}
+	if filter.RequestKind != "" {
+		if filter.RequestKind == "prompt" {
+			query = query.Where("(request_kind = ? OR request_kind = '' OR request_kind IS NULL)", filter.RequestKind)
+		} else {
+			query = query.Where("request_kind = ?", filter.RequestKind)
+		}
 	}
 	if filter.Direction != "" {
 		query = query.Where("direction = ?", filter.Direction)

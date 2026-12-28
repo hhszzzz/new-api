@@ -34,7 +34,11 @@ import dayjs from '@/lib/dayjs'
 import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-import { getPromptAuditProtocolName, PROMPT_AUDIT_PROTOCOLS } from '../lib'
+import {
+  getPromptAuditProtocolName,
+  PROMPT_AUDIT_PROTOCOLS,
+  promptAuditContentKindLabel,
+} from '../lib'
 import type {
   PromptAuditCategory,
   PromptAuditFilters,
@@ -255,6 +259,37 @@ export function PromptAuditFilterBar<TData>(props: {
       }
     />
   )
+  const requestKindFilter = (
+    <PromptAuditFilterSelect
+      label={t('Request type')}
+      value={props.filters.request_kind || 'all'}
+      options={[
+        { value: 'all', label: t('All request types') },
+        ...[
+          'prompt',
+          'step',
+          'subagent',
+          'continuation',
+          'continuation:unresolved',
+          'side:safety',
+          'side:web_search',
+          'side:web_fetch',
+          'side:web_summary',
+          'side:status',
+          'side:memory',
+          'side:summary',
+          'side:recap',
+          'side:title',
+        ].map((value) => ({
+          value,
+          label: promptAuditContentKindLabel(value, t),
+        })),
+      ]}
+      onChange={(value) =>
+        props.onChange('request_kind', value === 'all' ? '' : value)
+      }
+    />
+  )
   const detectorFilter = (
     <PromptAuditFilterSelect
       label={t('Detector')}
@@ -292,10 +327,12 @@ export function PromptAuditFilterBar<TData>(props: {
     <>
       {statusFilter}
       {directionFilter}
+      {requestKindFilter}
       {detectorFilter}
       {protocolFilter}
       {[
         ['model', t('Model')],
+        ['client', t('Client / agent')],
         ['group', t('Group')],
         ['request_id', t('Request ID')],
       ].map(([key, label]) => (
@@ -319,9 +356,11 @@ export function PromptAuditFilterBar<TData>(props: {
   const advancedCount = [
     props.filters.status,
     props.filters.model,
+    props.filters.client,
     props.filters.group,
     props.filters.protocol,
     props.filters.request_id,
+    props.filters.request_kind,
     props.filters.direction,
     props.filters.detector,
   ].filter(Boolean).length

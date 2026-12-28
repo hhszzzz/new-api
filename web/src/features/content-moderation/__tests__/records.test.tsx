@@ -400,6 +400,50 @@ describe('prompt audit records', () => {
     })
   })
 
+  test('filters conversation questions separately from agent steps', async () => {
+    const user = userEvent.setup()
+    renderRecords()
+    await screen.findByText('redacted-preview')
+
+    await user.click(screen.getByRole('button', { name: 'Expand' }))
+    await user.click(screen.getByRole('combobox', { name: 'Request type' }))
+    await user.click(
+      await screen.findByRole('option', { name: 'User question' })
+    )
+    await user.click(screen.getByRole('button', { name: 'Search' }))
+
+    await waitFor(() =>
+      expect(
+        listingRequests((params) => params.request_kind === 'prompt')
+      ).toHaveLength(1)
+    )
+    expect(statsRequests().at(-1)?.[1]).toEqual({
+      params: expect.objectContaining({ request_kind: 'prompt' }),
+    })
+  })
+
+  test('filters all users by the calling client or agent', async () => {
+    const user = userEvent.setup()
+    renderRecords()
+    await screen.findByText('redacted-preview')
+
+    await user.click(screen.getByRole('button', { name: 'Expand' }))
+    await user.type(
+      screen.getByRole('textbox', { name: 'Client / agent' }),
+      'Codex Desktop'
+    )
+    await user.click(screen.getByRole('button', { name: 'Search' }))
+
+    await waitFor(() =>
+      expect(
+        listingRequests((params) => params.client === 'Codex Desktop')
+      ).toHaveLength(1)
+    )
+    expect(statsRequests().at(-1)?.[1]).toEqual({
+      params: expect.objectContaining({ client: 'Codex Desktop' }),
+    })
+  })
+
   test('filters stored-without-inspection records by their status', async () => {
     const user = userEvent.setup()
     renderRecords()

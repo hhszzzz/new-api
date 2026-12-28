@@ -125,6 +125,8 @@ export function promptAuditRequestKindLabel(
       return t('Background: safety check')
     case 'side:web_search':
       return t('Background: web search')
+    case 'side:web_fetch':
+      return t('Background: web fetch')
     case 'side:web_summary':
       return t('Background: web summary')
     case 'side:status':
@@ -160,6 +162,7 @@ export function promptAuditContentKindLabel(
       [
         'side:safety',
         'side:web_search',
+        'side:web_fetch',
         'side:web_summary',
         'side:status',
         'side:recap',

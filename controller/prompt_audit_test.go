@@ -281,13 +281,17 @@ func TestPromptAuditRetiredFiltersAreRefused(t *testing.T) {
 
 	// Ordinary filters continue to parse from the query and request body.
 	context, _ := gin.CreateTestContext(httptest.NewRecorder())
-	context.Request = httptest.NewRequest(http.MethodGet, "/api/prompt-audit/events?model=guarded-model&detector=wordlist", nil)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/prompt-audit/events?model=guarded-model&detector=wordlist&request_kind=step&client=Codex%20Desktop", nil)
 	filter, retired, err := promptAuditFilterFromQuery(context)
 	assert.Empty(t, retired)
 	assert.NoError(t, err)
-	assert.Equal(t, model.PromptAuditFilter{Model: "guarded-model", Detector: "wordlist"}, filter)
+	assert.Equal(t, model.PromptAuditFilter{Model: "guarded-model", Detector: "wordlist", RequestKind: "step", Client: "Codex Desktop"}, filter)
 	assert.Equal(t, model.PromptAuditFilter{Detector: "model", Username: "alice"},
 		promptAuditFilterRequest{Detector: " model ", Username: "alice"}.toModel())
+	assert.Equal(t, model.PromptAuditFilter{RequestKind: "subagent"},
+		promptAuditFilterRequest{RequestKind: " subagent "}.toModel())
+	assert.Equal(t, model.PromptAuditFilter{Client: "Claude CLI"},
+		promptAuditFilterRequest{Client: " Claude CLI "}.toModel())
 }
 
 func TestPromptAuditListingRejectsInvalidPaginationAndTimeFilters(t *testing.T) {

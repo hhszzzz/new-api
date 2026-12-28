@@ -67,11 +67,15 @@ export function PromptAuditDetailSheet({
   }>({ eventID: null, context: false, body: false, request: false })
   const contextOpen =
     expandedStages.eventID === eventID && expandedStages.context
-  const bodyOpen = expandedStages.eventID === eventID && expandedStages.body
   const setContextOpen = (open: boolean) => {
     setExpandedStages((current) => {
       if (current.eventID !== eventID) {
-        return { eventID, context: open, body: false, request: false }
+        return {
+          eventID,
+          context: open,
+          body: event?.direction === 'output',
+          request: false,
+        }
       }
       return { ...current, context: open }
     })
@@ -89,7 +93,12 @@ export function PromptAuditDetailSheet({
   const setRequestOpen = (open: boolean) => {
     setExpandedStages((current) => {
       if (current.eventID !== eventID) {
-        return { eventID, context: false, body: false, request: open }
+        return {
+          eventID,
+          context: false,
+          body: event?.direction === 'output',
+          request: open,
+        }
       }
       return { ...current, request: open }
     })
@@ -161,6 +170,10 @@ export function PromptAuditDetailSheet({
     ? (contentQuery.data ?? metadataEvent)
     : metadataEvent
   const coldArchived = event?.content_state === 'cold_archived'
+  const bodyOpen =
+    expandedStages.eventID === eventID
+      ? expandedStages.body
+      : event?.direction === 'output'
   const contextQuery = useQuery({
     queryKey: ['prompt-audit', 'event', eventID, 'context'],
     enabled:

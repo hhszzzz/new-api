@@ -716,7 +716,7 @@ describe('prompt audit management components', () => {
     )
   })
 
-  test('shows only the model reply and loads the original request body separately', async () => {
+  test('opens the model reply by default and loads the original request body separately', async () => {
     getPromptAuditMock.mockImplementation(async (_id, stage = 'body') => ({
       success: true,
       data: {
@@ -741,7 +741,7 @@ describe('prompt audit management components', () => {
       />
     )
 
-    expect(await screen.findByText('The generated reply')).toBeVisible()
+    expect(await screen.findAllByText('The generated reply')).toHaveLength(2)
     expect(screen.queryByText('User question')).not.toBeInTheDocument()
     expect(
       screen.getByRole('tab', { name: 'Generated output' })
@@ -755,8 +755,17 @@ describe('prompt audit management components', () => {
     expect(
       screen.queryByText('Extracted user question')
     ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Model reply' })).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    )
+    expect(getPromptAuditMock).toHaveBeenCalledWith(EVENT.id, 'body')
     await userEvent.click(
       screen.getByRole('button', { name: 'Original request body' })
+    )
+    expect(screen.getByRole('button', { name: 'Model reply' })).toHaveAttribute(
+      'aria-expanded',
+      'true'
     )
     expect(
       await screen.findByText('{"model":"vision-model","inline":"aGVsbG8="}')

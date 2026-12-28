@@ -285,7 +285,9 @@ export interface PromptAuditFilters {
   group: string
   protocol: string
   model: string
+  client: string
   request_id: string
+  request_kind: string
   direction: string
   detector: string
   start_time: string
@@ -316,7 +318,9 @@ export interface PromptAuditDeleteFilter {
   group?: string
   protocol?: string
   model?: string
+  client?: string
   request_id?: string
+  request_kind?: string
   direction?: string
   detector?: string
   start_time?: number

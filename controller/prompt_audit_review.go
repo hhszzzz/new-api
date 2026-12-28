@@ -15,20 +15,22 @@ import (
 )
 
 type promptAuditFilterRequest struct {
-	IDs       []int64 `json:"ids"`
-	Status    string  `json:"status"`
-	Decision  string  `json:"decision"`
-	Category  string  `json:"category"`
-	Username  string  `json:"username"`
-	Group     string  `json:"group"`
-	Protocol  string  `json:"protocol"`
-	Model     string  `json:"model"`
-	RequestID string  `json:"request_id"`
-	Direction string  `json:"direction"`
-	Detector  string  `json:"detector"`
-	StartTime int64   `json:"start_time"`
-	EndTime   int64   `json:"end_time"`
-	MaxID     int64   `json:"max_id"`
+	IDs         []int64 `json:"ids"`
+	Status      string  `json:"status"`
+	Decision    string  `json:"decision"`
+	Category    string  `json:"category"`
+	Username    string  `json:"username"`
+	Group       string  `json:"group"`
+	Protocol    string  `json:"protocol"`
+	Model       string  `json:"model"`
+	Client      string  `json:"client"`
+	RequestID   string  `json:"request_id"`
+	RequestKind string  `json:"request_kind"`
+	Direction   string  `json:"direction"`
+	Detector    string  `json:"detector"`
+	StartTime   int64   `json:"start_time"`
+	EndTime     int64   `json:"end_time"`
+	MaxID       int64   `json:"max_id"`
 
 	// Filters the records screen no longer offers are decoded only to be
 	// refused: dropping one silently would widen what a preview or a deletion
@@ -213,8 +215,10 @@ func (request promptAuditFilterRequest) toModel() model.PromptAuditFilter {
 		Status: strings.TrimSpace(request.Status), Decision: strings.TrimSpace(request.Decision),
 		Category: strings.TrimSpace(request.Category), Username: strings.TrimSpace(request.Username),
 		Group: strings.TrimSpace(request.Group), Protocol: strings.TrimSpace(request.Protocol),
-		Model: strings.TrimSpace(request.Model), RequestID: strings.TrimSpace(request.RequestID),
-		Direction: strings.TrimSpace(request.Direction), Detector: strings.TrimSpace(request.Detector),
+		Model: strings.TrimSpace(request.Model), Client: strings.TrimSpace(request.Client),
+		RequestID:   strings.TrimSpace(request.RequestID),
+		RequestKind: strings.TrimSpace(request.RequestKind),
+		Direction:   strings.TrimSpace(request.Direction), Detector: strings.TrimSpace(request.Detector),
 		StartTime: request.StartTime, EndTime: request.EndTime, MaxID: request.MaxID,
 	}
 }
@@ -256,8 +260,10 @@ func promptAuditFilterFromQuery(c *gin.Context) (model.PromptAuditFilter, string
 		Status: strings.TrimSpace(c.Query("status")), Decision: strings.TrimSpace(c.Query("decision")),
 		Category: strings.TrimSpace(c.Query("category")), Username: strings.TrimSpace(c.Query("username")),
 		Group: strings.TrimSpace(c.Query("group")), Protocol: strings.TrimSpace(c.Query("protocol")),
-		Model: strings.TrimSpace(c.Query("model")), RequestID: strings.TrimSpace(c.Query("request_id")),
-		Direction: strings.TrimSpace(c.Query("direction")), Detector: strings.TrimSpace(c.Query("detector")),
+		Model: strings.TrimSpace(c.Query("model")), Client: strings.TrimSpace(c.Query("client")),
+		RequestID:   strings.TrimSpace(c.Query("request_id")),
+		RequestKind: strings.TrimSpace(c.Query("request_kind")),
+		Direction:   strings.TrimSpace(c.Query("direction")), Detector: strings.TrimSpace(c.Query("detector")),
 		StartTime: startTime, EndTime: endTime,
 	}, retired, nil
 }
