@@ -47,6 +47,7 @@ export function PromptAuditStageViewer(props: {
   setRequestOpen: (open: boolean) => void
   bodyDescription: string
   prompt: string
+  onRefresh: () => void
 }) {
   const { t } = useTranslation()
   const {
@@ -67,6 +68,7 @@ export function PromptAuditStageViewer(props: {
     setRequestOpen,
     bodyDescription,
     prompt,
+    onRefresh,
   } = props
 
   if (!canViewFullPrompt) {
@@ -134,6 +136,13 @@ export function PromptAuditStageViewer(props: {
               payload={contentQuery.data.scan_payload}
               truncated={event.scan_payload_truncated}
               stored={stored}
+              pending={Boolean(
+                (contentQuery.data.status === 'stored' ||
+                  contentQuery.data.status === 'done') &&
+                contentQuery.data.content_state === 'missing' &&
+                contentQuery.data.raw_request_body_available
+              )}
+              onRefresh={onRefresh}
               background={Boolean(
                 event.request_kind &&
                 event.request_kind !== 'prompt' &&

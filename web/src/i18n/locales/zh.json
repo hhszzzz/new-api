@@ -2195,6 +2195,7 @@
     "Content not modified!": "内容未修改！",
     "Content rewritten": "内容已改写",
     "Content snapshot": "内容快照",
+    "Content is temporarily unavailable. Refresh details to try again.": "内容暂时不可用，请刷新详情重试。",
     "Content snapshot was truncated to the retention limit.": "内容快照已按保留上限截断。",
     "Content versions": "内容版本",
     "Content width": "内容宽度",

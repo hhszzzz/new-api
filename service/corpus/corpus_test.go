@@ -93,6 +93,36 @@ func TestPackSortsSessionsDeduplicatesMediaAndReadsOneFrame(t *testing.T) {
 	assert.Equal(t, int64(512), result.index.DataOffset)
 }
 
+func TestPendingRecordCanBeReadBeforeSQLPublicationAndAfterSealing(t *testing.T) {
+	cfg := testConfig(t)
+	publishing, release := make(chan struct{}), make(chan struct{})
+	cfg.OnPackReady = func(PackMeta, *PackIndex) {
+		close(publishing)
+		<-release
+	}
+	spooler, err := New(cfg)
+	require.NoError(t, err)
+	// Close seals the accepted record and pauses before a host can attach refs.
+	record := &CorpusRecord{RequestID: "waiting-for-pack-ref", RawRequestBody: []byte(`{"model":"example","messages":[]}`), AuditPayload: []byte(`{"version":1,"segments":[{"role":"user","text":"Check the formula"}]}`)}
+	require.NoError(t, spooler.Enqueue(record))
+	finished := make(chan error, 1)
+	go func() { finished <- spooler.FlushAndClose() }()
+	<-publishing
+	staged, readErr := spooler.ReadPendingRecord(record.RequestID)
+	// Always release the worker before a fatal assertion or test cleanup.
+	close(release)
+	require.NoError(t, <-finished)
+	require.NoError(t, readErr)
+	assert.Equal(t, record.RawRequestBody, staged.RawRequestBody)
+	assert.Equal(t, record.AuditPayload, staged.AuditPayload)
+	sealed, err := spooler.ReadPendingRecord(record.RequestID)
+	require.NoError(t, err)
+	assert.Equal(t, record.RawRequestBody, sealed.RawRequestBody)
+	assert.Equal(t, record.AuditPayload, sealed.AuditPayload)
+	_, err = spooler.ReadPendingRecord("unknown-request")
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestMediaOmissionAndDiskBudgetFuse(t *testing.T) {
 	t.Run("store disabled strips payload", func(t *testing.T) {
 		cfg := testConfig(t)
@@ -192,15 +222,27 @@ func TestIncompleteJournalTailIsDiscardedDuringRecovery(t *testing.T) {
 		meta  PackMeta
 		index *PackIndex
 	}
+	var spooler *Spooler
+	var recoveredPending *CorpusRecord
+	var pendingErr error
+	published := make(chan struct{})
+	startRecoveryRead := make(chan struct{})
 	cfg.OnPackReady = func(meta PackMeta, index *PackIndex) {
+		<-startRecoveryRead
+		recoveredPending, pendingErr = spooler.ReadPendingRecord("durable")
 		recovered = struct {
 			meta  PackMeta
 			index *PackIndex
 		}{meta, index}
+		close(published)
 	}
-	spooler, err := New(cfg)
+	spooler, err = New(cfg)
 	require.NoError(t, err)
+	close(startRecoveryRead)
 	require.NoError(t, spooler.FlushAndClose())
+	<-published
+	require.NoError(t, pendingErr)
+	assert.Equal(t, "saved", recoveredPending.Messages[0]["content"])
 	require.Equal(t, 1, recovered.meta.RecordCount)
 	assert.Equal(t, 0, recovered.meta.MediaCount)
 	record, err := spooler.Reader.ReadRecord(recovered.meta.PackName, recovered.index.Records["durable"])

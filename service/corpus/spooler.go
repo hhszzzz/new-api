@@ -39,6 +39,9 @@ type Spooler struct {
 	done        chan struct{}
 	firstErr    error // worker-owned, read only after done closes
 	current     *stagingPack
+	pendingMu   sync.RWMutex
+	pending     map[string]pendingRecordLocation
+	lastSealed  string
 	accepted    atomic.Uint64
 	stored      atomic.Uint64
 	dropped     atomic.Uint64
@@ -66,7 +69,7 @@ func New(cfg Config) (*Spooler, error) {
 		lock.Close()
 		return nil, fmt.Errorf("corpus directory already has a writer: %w", err)
 	}
-	s := &Spooler{Reader: &Reader{dir: cfg.Dir}, cfg: cfg, disk: diskBudget{dir: cfg.Dir, max: cfg.MaxLocalBytes}, lock: lock, queue: make(chan []byte, cfg.QueueCapacity), done: make(chan struct{})}
+	s := &Spooler{Reader: &Reader{dir: cfg.Dir}, cfg: cfg, disk: diskBudget{dir: cfg.Dir, max: cfg.MaxLocalBytes}, lock: lock, queue: make(chan []byte, cfg.QueueCapacity), done: make(chan struct{}), pending: make(map[string]pendingRecordLocation)}
 	for _, name := range []string{"spool", "ready", "hot"} {
 		if err := ensureDirectory(filepath.Join(cfg.Dir, name)); err != nil {
 			unlockStorage(lock)
@@ -342,6 +345,9 @@ func (s *Spooler) store(data []byte) error {
 	closeErr := file.Close()
 	pack.records = append(pack.records, stagedRecord{requestID: record.RequestID, sessionKey: record.SessionKey, ts: record.TS, offset: pack.journalBytes, length: len(line)})
 	pack.ids[record.RequestID] = struct{}{}
+	s.pendingMu.Lock()
+	s.pending[record.RequestID] = pendingRecordLocation{pack: pack.name, offset: pack.journalBytes, length: len(line)}
+	s.pendingMu.Unlock()
 	pack.journalBytes += int64(len(line))
 	pack.rawBytes += int64(len(line))
 	for _, hash := range extractor.created {

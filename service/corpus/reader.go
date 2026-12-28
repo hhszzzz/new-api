@@ -19,6 +19,61 @@ import (
 
 type Reader struct{ dir string }
 
+type pendingRecordLocation struct {
+	pack   string
+	ref    string
+	offset int64
+	length int
+}
+
+// ReadPendingRecord uses an in-memory offset index to read one complete journal
+// line. After sealing it follows the pack reference instead, so a detail query
+// that loaded its SQL metadata just before publication can still finish.
+func (s *Spooler) ReadPendingRecord(requestID string) (*CorpusRecord, error) {
+	s.pendingMu.RLock()
+	location, exists := s.pending[requestID]
+	if !exists {
+		s.pendingMu.RUnlock()
+		return nil, os.ErrNotExist
+	}
+	if location.ref != "" {
+		s.pendingMu.RUnlock()
+		return s.ReadRecord(location.pack, location.ref)
+	}
+	if location.length < 1 || location.length > maxRecordBytes {
+		s.pendingMu.RUnlock()
+		return nil, ErrRecordTooLarge
+	}
+	journal := filepath.Join(s.cfg.Dir, "spool", strings.TrimSuffix(location.pack, ".tar"), "records.jsonl")
+	file, err := os.Open(journal)
+	s.pendingMu.RUnlock()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.pendingMu.RLock()
+			sealed, found := s.pending[requestID]
+			s.pendingMu.RUnlock()
+			if found && sealed.ref != "" {
+				return s.ReadRecord(sealed.pack, sealed.ref)
+			}
+		}
+		return nil, err
+	}
+	data := make([]byte, location.length)
+	_, err = file.ReadAt(data, location.offset)
+	err = errors.Join(err, file.Close())
+	if err != nil {
+		return nil, err
+	}
+	var record CorpusRecord
+	if err := common.DecodeJsonUseNumber(bytes.NewReader(data), &record); err != nil {
+		return nil, fmt.Errorf("decode staged corpus record: %w", err)
+	}
+	if record.RequestID != requestID {
+		return nil, fmt.Errorf("staged corpus record identity mismatch")
+	}
+	return &record, nil
+}
+
 func NewReader(dir string) (*Reader, error) {
 	if !filepath.IsAbs(dir) {
 		return nil, fmt.Errorf("corpus reader directory must be absolute")

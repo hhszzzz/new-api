@@ -2195,6 +2195,7 @@
     "Content not modified!": "コンテンツが変更されていません！",
     "Content rewritten": "内容を書き換え済み",
     "Content snapshot": "コンテンツスナップショット",
+    "Content is temporarily unavailable. Refresh details to try again.": "コンテンツを一時的に利用できません。詳細を更新して再試行してください。",
     "Content snapshot was truncated to the retention limit.": "内容のスナップショットは保存上限で切り詰められました。",
     "Content versions": "内容のバージョン",
     "Content width": "コンテンツ幅",

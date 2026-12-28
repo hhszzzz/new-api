@@ -217,7 +217,7 @@ func promptAuditFallbackPreview(snapshot dto.PromptAuditSnapshot) string {
 		if segment.SourceScope() != dto.PromptScopeUser || segment.ToolPart != "" {
 			continue
 		}
-		if text := strings.TrimSpace(segment.Text); text != "" {
+		if text := dto.PromptAuditHumanText(segment.Text); text != "" {
 			return promptAuditPreview(promptAuditReadableBlock(text))
 		}
 	}

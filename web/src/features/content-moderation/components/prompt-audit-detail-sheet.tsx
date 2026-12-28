@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, RefreshCw, Trash2 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -106,15 +106,15 @@ export function PromptAuditDetailSheet({
       return result.data
     },
   })
-  const event = detailQuery.data
-  const coldArchived = event?.content_state === 'cold_archived'
+  const metadataEvent = detailQuery.data
+  const refetchDetail = detailQuery.refetch
   let userStage: 'user' | 'context' | 'output' = 'user'
-  if (event?.direction === 'output') {
+  if (metadataEvent?.direction === 'output') {
     userStage = 'output'
   } else if (
-    event?.request_kind &&
-    event.request_kind !== 'prompt' &&
-    event.request_kind !== 'step'
+    metadataEvent?.request_kind &&
+    metadataEvent.request_kind !== 'prompt' &&
+    metadataEvent.request_kind !== 'step'
   ) {
     userStage = 'context'
   }
@@ -122,10 +122,18 @@ export function PromptAuditDetailSheet({
     queryKey: ['prompt-audit', 'event', eventID, userStage],
     enabled:
       eventID !== null &&
-      !!event &&
+      !!metadataEvent &&
       canViewFullPrompt &&
-      event.content_state !== 'cold_archived',
+      metadataEvent.content_state !== 'cold_archived',
     gcTime: 0,
+    refetchInterval: (query) => {
+      const content = query.state.data
+      const contentPending =
+        (content?.status === 'stored' || content?.status === 'done') &&
+        content.content_state === 'missing' &&
+        content.raw_request_body_available
+      return contentPending && query.state.dataUpdateCount < 30 ? 2000 : false
+    },
     queryFn: async () => {
       const result = await getPromptAudit(eventID ?? 0, userStage)
       if (!result.success || !result.data) {
@@ -134,6 +142,25 @@ export function PromptAuditDetailSheet({
       return result.data
     },
   })
+  useEffect(() => {
+    if (
+      metadataEvent?.content_state === 'missing' &&
+      contentQuery.data?.content_state &&
+      contentQuery.data.content_state !== 'missing'
+    ) {
+      void refetchDetail()
+    }
+  }, [
+    contentQuery.data?.content_state,
+    metadataEvent?.content_state,
+    refetchDetail,
+  ])
+  // Content reads resolve staging and cold packs, while metadata-only reads
+  // cannot. Keep the resolved state and preview authoritative in the sheet.
+  const event = canViewFullPrompt
+    ? (contentQuery.data ?? metadataEvent)
+    : metadataEvent
+  const coldArchived = event?.content_state === 'cold_archived'
   const contextQuery = useQuery({
     queryKey: ['prompt-audit', 'event', eventID, 'context'],
     enabled:
@@ -300,6 +327,10 @@ export function PromptAuditDetailSheet({
                   setRequestOpen={setRequestOpen}
                   bodyDescription={bodyDescription}
                   prompt={prompt}
+                  onRefresh={() => {
+                    void detailQuery.refetch()
+                    void contentQuery.refetch()
+                  }}
                 />
               )}
 

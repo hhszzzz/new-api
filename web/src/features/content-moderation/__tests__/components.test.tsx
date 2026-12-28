@@ -24,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { PromptAuditDeleteDialog } from '../components/prompt-audit-delete-dialog'
 import { PromptAuditDetailSheet } from '../components/prompt-audit-detail-sheet'
+import { PromptAuditPayloadView } from '../components/prompt-audit-payload-view'
 import type { PromptAuditEvent } from '../types'
 
 const {
@@ -622,6 +623,97 @@ describe('prompt audit management components', () => {
     expect(within(result).queryByText('Actual action')).not.toBeInTheDocument()
     expect(within(result).queryByText('Text source')).not.toBeInTheDocument()
     expect(within(result).queryByText('Latency')).not.toBeInTheDocument()
+  })
+
+  test('opens stored conversation context on the user request and keeps other sources accessible', async () => {
+    render(
+      <PromptAuditPayloadView
+        stored
+        payload={JSON.stringify({
+          version: 1,
+          segments: [
+            { scope: 'system', text: 'Client instructions' },
+            { scope: 'tool_result', text: 'Screenshot tool output' },
+            { scope: 'user', text: 'Fix the equation and footnote' },
+          ],
+        })}
+      />
+    )
+    expect(screen.getByText('Fix the equation and footnote')).toBeVisible()
+    expect(screen.queryByText('Client instructions')).not.toBeInTheDocument()
+    await userEvent.click(
+      screen.getByRole('tab', { name: 'System instructions' })
+    )
+    expect(screen.getByText('Client instructions')).toBeVisible()
+  })
+
+  test('shows an in-progress message and refresh control when a stored snapshot is not ready', async () => {
+    const onRefresh = vi.fn()
+    render(<PromptAuditPayloadView stored pending onRefresh={onRefresh} />)
+    expect(
+      screen.getByText(
+        'Content is temporarily unavailable. Refresh details to try again.'
+      )
+    ).toBeVisible()
+    expect(
+      screen.queryByText('No content snapshot retained')
+    ).not.toBeInTheDocument()
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Refresh details' })
+    )
+    expect(onRefresh).toHaveBeenCalledOnce()
+  })
+
+  test('uses resolved content state for pending display and refreshes stale metadata', async () => {
+    getPromptAuditMock.mockImplementation(async (_id, stage = 'metadata') => {
+      if (stage === 'metadata') {
+        return {
+          success: true,
+          data: {
+            ...EVENT,
+            status: 'done',
+            raw_request_body_available: true,
+            content_state: 'missing',
+          },
+        }
+      }
+      return {
+        success: true,
+        data: {
+          ...EVENT,
+          status: 'done',
+          raw_request_body_available: true,
+          content_state: 'hot',
+          scan_payload: JSON.stringify({
+            version: 1,
+            segments: [{ scope: 'user', text: 'Resolved user question' }],
+          }),
+        },
+      }
+    })
+    renderWithQueryClient(
+      <PromptAuditDetailSheet
+        eventID={EVENT.id}
+        canViewFullPrompt
+        canManage={false}
+        canDelete={false}
+        onOpenChange={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    )
+    expect(await screen.findByText('Resolved user question')).toBeVisible()
+    expect(
+      screen.queryByText(
+        'Content is temporarily unavailable. Refresh details to try again.'
+      )
+    ).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(
+        getPromptAuditMock.mock.calls.filter(
+          ([, stage]) => (stage ?? 'metadata') === 'metadata'
+        )
+      ).toHaveLength(2)
+    )
   })
 
   test('shows only the model reply and loads the original request body separately', async () => {

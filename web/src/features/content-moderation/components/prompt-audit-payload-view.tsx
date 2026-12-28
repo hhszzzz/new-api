@@ -20,6 +20,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
+import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 
@@ -34,6 +35,8 @@ export function PromptAuditPayloadView(props: {
   truncated?: boolean
   background?: boolean
   stored?: boolean
+  pending?: boolean
+  onRefresh?: () => void
   preferOutput?: boolean
   displayHeight?: number
 }) {
@@ -43,21 +46,37 @@ export function PromptAuditPayloadView(props: {
     ? allSources.filter((source) => source.output)
     : allSources
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
-  const defaultSource = props.preferOutput
-    ? (sources.find((source) => source.output) ?? sources[0])
-    : sources[0]
+  let defaultSource = sources[0]
+  if (props.preferOutput) {
+    defaultSource = sources.find((source) => source.output) ?? defaultSource
+  } else if (props.stored) {
+    defaultSource =
+      sources.find((source) => source.scope === 'user') ??
+      sources.find((source) => source.scope === 'task') ??
+      defaultSource
+  }
   const activeSource =
     sources.find((source) => source.key === selectedKey) ?? defaultSource
+  let emptyMessage = t('No inspected content retained')
+  if (props.stored) emptyMessage = t('No content snapshot retained')
+  if (props.pending) {
+    emptyMessage = t(
+      'Content is temporarily unavailable. Refresh details to try again.'
+    )
+  }
   const displayHeight =
     props.displayHeight ?? PROMPT_AUDIT_PAYLOAD_DISPLAY_HEIGHT_PX
   return (
     <>
       {!activeSource ? (
-        <p className='text-muted-foreground p-3 text-xs'>
-          {props.stored
-            ? t('No content snapshot retained')
-            : t('No inspected content retained')}
-        </p>
+        <div className='flex flex-wrap items-center justify-between gap-3 p-3'>
+          <p className='text-muted-foreground text-xs'>{emptyMessage}</p>
+          {props.pending && props.onRefresh && (
+            <Button variant='outline' size='sm' onClick={props.onRefresh}>
+              {t('Refresh details')}
+            </Button>
+          )}
+        </div>
       ) : (
         <Tabs
           value={activeSource.key}

@@ -2195,6 +2195,7 @@
     "Content not modified!": "Contenu non modifié !",
     "Content rewritten": "Contenu réécrit",
     "Content snapshot": "Instantané de contenu",
+    "Content is temporarily unavailable. Refresh details to try again.": "Le contenu est temporairement indisponible. Actualisez les détails pour réessayer.",
     "Content snapshot was truncated to the retention limit.": "L’instantané du contenu a été tronqué à la limite de conservation.",
     "Content versions": "Versions du contenu",
     "Content width": "Largeur du contenu",

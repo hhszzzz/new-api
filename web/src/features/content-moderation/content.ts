@@ -115,7 +115,9 @@ function promptAuditPayloadBlocks(
     if (typeof envelope.output === 'string' && envelope.output !== '') {
       blocks.push({ output: true, text: envelope.output })
     }
-    if (blocks.length === 0) return [{ text: payload }]
+    if (blocks.length === 0 && envelope.version !== 1) {
+      return [{ text: payload }]
+    }
     return blocks
   } catch {
     return [{ text: payload }]

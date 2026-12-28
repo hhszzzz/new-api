@@ -2195,6 +2195,7 @@
     "Content not modified!": "Контент не изменён!",
     "Content rewritten": "Содержимое изменено",
     "Content snapshot": "Снимок содержимого",
+    "Content is temporarily unavailable. Refresh details to try again.": "Содержимое временно недоступно. Обновите сведения и повторите попытку.",
     "Content snapshot was truncated to the retention limit.": "Снимок содержимого обрезан до лимита хранения.",
     "Content versions": "Версии содержимого",
     "Content width": "Ширина контента",

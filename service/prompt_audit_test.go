@@ -1017,6 +1017,8 @@ func TestPromptAuditCorpusAdapterPersistsOneRequestWithInputAndOutput(t *testing
 	enqueuePromptAuditCorpus(c, outputAudit, output, outputPayload)
 	FinalizePromptAuditCorpus(c)
 	require.NoError(t, adapter.Close())
+	assert.Empty(t, adapter.recent)
+	assert.Zero(t, adapter.recentBytes)
 
 	var storedInput, storedOutput model.PromptAudit
 	require.NoError(t, model.DB.First(&storedInput, inputAudit.ID).Error)
@@ -1038,7 +1040,130 @@ func TestPromptAuditCorpusAdapterPersistsOneRequestWithInputAndOutput(t *testing
 	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageRequest))
 	assert.Equal(t, input.RawRequestBody, loaded.RawRequestBody)
 	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageBody))
-	assert.Contains(t, string(loaded.ScanPayload), "generated response")
+	assert.Contains(t, string(loaded.ScanPayload), "request prompt")
+	assert.NotContains(t, string(loaded.ScanPayload), "generated response")
+	assert.Equal(t, "request prompt", string(loaded.FullPrompt))
+}
+
+func TestPromptAuditCorpusAdapterShowsActiveRequestBeforePackIsSealed(t *testing.T) {
+	withPromptWordlistTestDB(t)
+	setPromptAuditCorpusSink(nil)
+	configured := prompt_audit_setting.GetSetting()
+	configured.CorpusEnabled = true
+	configured.CorpusDir = t.TempDir()
+	require.NoError(t, configurePromptAuditCorpus(configured))
+	adapter, ok := CurrentPromptAuditCorpusSink().(*promptAuditCorpusAdapter)
+	require.True(t, ok)
+	t.Cleanup(func() {
+		setPromptAuditCorpusSink(nil)
+		assert.NoError(t, adapter.Close())
+	})
+
+	requestID := "active-corpus-request"
+	text := "The request must be visible before its upstream response finishes."
+	snapshot := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
+		Role: "user", Scope: dto.PromptScopeUser, User: true, Text: text,
+	}}}
+	rawBody := []byte(`{"messages":[{"role":"user","content":"The request must be visible before its upstream response finishes."}]}`)
+	payload, err := common.Marshal(promptAuditPayload{Version: 1, Direction: PromptAuditDirectionInput, Segments: snapshot.OrderedSegments()})
+	require.NoError(t, err)
+	audit := &model.PromptAudit{
+		RequestID: requestID, Direction: PromptAuditDirectionInput, Status: model.PromptAuditStatusStored,
+		RequestKind: "prompt", RawRequestBodyAvailable: true,
+	}
+	request := PromptAuditRequest{Snapshot: snapshot, RawRequestBody: rawBody, Protocol: "openai_chat", Model: "guarded-model"}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	enqueuePromptAuditCorpus(c, audit, request, payload)
+
+	loaded := &model.PromptAudit{RequestID: requestID, Direction: PromptAuditDirectionInput, Status: model.PromptAuditStatusStored, RequestKind: "prompt"}
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageUser))
+	assert.Equal(t, text, loaded.RedactedPreview)
+	assert.Contains(t, string(loaded.ScanPayload), text)
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageRequest))
+	assert.Equal(t, rawBody, loaded.RawRequestBody)
+	assert.Empty(t, loaded.CorpusPack, "the record is visible before the pack receives a durable reference")
+
+	FinalizePromptAuditCorpus(c)
+	require.NoError(t, adapter.Close())
+	// Memory is disposable: a lookup with stale metadata must still work after
+	// the record has moved to disk and the cache no longer contains its body.
+	adapter.recentMu.Lock()
+	clear(adapter.recent)
+	adapter.recentOrder, adapter.recentBytes = nil, 0
+	adapter.recentMu.Unlock()
+	loaded.ScanPayload, loaded.RawRequestBody = nil, nil
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageUser))
+	assert.Contains(t, string(loaded.ScanPayload), text)
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageRequest))
+	assert.Equal(t, rawBody, loaded.RawRequestBody)
+}
+
+func TestPromptAuditCorpusDisplaySeparatesQuestionContextAndReply(t *testing.T) {
+	sink := withPromptAuditMemoryCorpusSink(t)
+	question := "# Files mentioned by the user:\n\n## page.png: /tmp/page.png\n\n## My request:\nFix the equation and footnote"
+	tool := "[From the result of exec (tool call call_screenshot):]"
+	agent := "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/reviewer\nPayload:\nCheck the table"
+	snapshot := (&dto.GeneralOpenAIRequest{Messages: []dto.Message{
+		{Role: "system", Content: "client system prompt"},
+		{Role: "user", Content: question},
+		{Role: "assistant", Content: "Opening the page"},
+		{Role: "user", Content: tool},
+		{Role: "user", Content: agent},
+	}}).GetPromptAuditSnapshot()
+	payload, err := common.Marshal(promptAuditPayload{Version: 1, Direction: PromptAuditDirectionOutput, Segments: snapshot.OrderedSegments(), Output: "Fixed the layout"})
+	require.NoError(t, err)
+	sink.records = map[string]CorpusRecord{"shared": {Record: corpuspack.CorpusRecord{
+		AuditPayload: payload, RawRequestBody: []byte(`{"messages":[],"model":"example"}`), Response: corpuspack.Response{Content: "Fixed the layout"},
+	}}}
+	for _, stage := range []model.PromptAuditContentStage{model.PromptAuditContentStageUser, model.PromptAuditContentStageContext, model.PromptAuditContentStageBody, model.PromptAuditContentStageOutput, model.PromptAuditContentStageRequest} {
+		t.Run(string(stage), func(t *testing.T) {
+			audit := &model.PromptAudit{Direction: "input", Status: model.PromptAuditStatusStored, CorpusPack: "test-hot-pack", CorpusRef: "shared", RedactedPreview: tool}
+			if stage == model.PromptAuditContentStageOutput {
+				audit.Direction = "output"
+			}
+			require.NoError(t, ResolvePromptAuditCorpusContent(audit, stage))
+			if stage == model.PromptAuditContentStageRequest {
+				assert.JSONEq(t, `{"messages":[],"model":"example"}`, string(audit.RawRequestBody))
+				return
+			}
+			var display promptAuditPayload
+			require.NoError(t, common.Unmarshal(audit.ScanPayload, &display))
+			switch stage {
+			case model.PromptAuditContentStageUser:
+				require.Len(t, display.Segments, 1)
+				assert.Equal(t, "Fix the equation and footnote", display.Segments[0].Text)
+				assert.Equal(t, "Fix the equation and footnote", audit.RedactedPreview)
+				assert.Empty(t, display.Output)
+			case model.PromptAuditContentStageContext, model.PromptAuditContentStageBody:
+				assert.Contains(t, string(audit.ScanPayload), tool)
+				assert.Contains(t, string(audit.ScanPayload), "Check the table")
+				assert.Contains(t, string(audit.ScanPayload), "client system prompt")
+				assert.Empty(t, display.Output)
+				if stage == model.PromptAuditContentStageBody {
+					assert.Contains(t, string(audit.FullPrompt), question)
+					assert.NotContains(t, string(audit.FullPrompt), "Fixed the layout")
+				}
+			case model.PromptAuditContentStageOutput:
+				assert.Empty(t, display.Segments)
+				assert.Equal(t, "Fixed the layout", display.Output)
+				assert.Equal(t, "Fixed the layout", string(audit.FullPrompt))
+			}
+		})
+	}
+	// Rows retained in the old SQL format also get a readable question without
+	// rewriting the row or needing an archived corpus pack.
+	legacy := &model.PromptAudit{Direction: "input", Status: model.PromptAuditStatusStored, ScanPayload: payload}
+	require.NoError(t, ResolvePromptAuditCorpusContent(legacy, model.PromptAuditContentStageUser))
+	assert.Contains(t, string(legacy.ScanPayload), "Fix the equation and footnote")
+	assert.NotContains(t, string(legacy.ScanPayload), "Message Type:")
+	legacyOutput := &model.PromptAudit{Direction: "output", Status: model.PromptAuditStatusStored, CorpusPack: "test-hot-pack", CorpusRef: "legacy-output"}
+	sink.records["legacy-output"] = CorpusRecord{Record: corpuspack.CorpusRecord{
+		Messages:     []map[string]any{{"role": "user", "content": "legacy request"}},
+		Response:     corpuspack.Response{Content: "legacy generated reply"},
+		AuditPayload: nil,
+	}}
+	require.NoError(t, ResolvePromptAuditCorpusContent(legacyOutput, model.PromptAuditContentStageOutput))
+	assert.Equal(t, "legacy generated reply", string(legacyOutput.FullPrompt))
 }
 
 func TestPromptAuditCorpusAdapterBatchRefsOnSQLDialects(t *testing.T) {

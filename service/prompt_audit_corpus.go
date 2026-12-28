@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
@@ -17,6 +19,7 @@ import (
 type CorpusRecord struct {
 	RequestID     string
 	CreatedAt     int64
+	CacheRevision uint64
 	Request       PromptAuditRequest
 	ScannedPrompt []byte
 	UserID        int
@@ -107,6 +110,10 @@ func enqueuePromptAuditCorpus(c *gin.Context, audit *model.PromptAudit, request 
 		record.ScannedPrompt = append([]byte(nil), scanned...)
 	}
 	c.Set(promptAuditPendingCorpusKey, record)
+	if sink, ok := CurrentPromptAuditCorpusSink().(interface{ Stage(CorpusRecord) uint64 }); ok {
+		record.CacheRevision = sink.Stage(record)
+		c.Set(promptAuditPendingCorpusKey, record)
+	}
 }
 
 func clonePromptAuditRequestForCorpus(request PromptAuditRequest) PromptAuditRequest {
@@ -178,10 +185,36 @@ func FinalizePromptAuditCorpus(c *gin.Context) {
 }
 
 func ResolvePromptAuditCorpusContent(audit *model.PromptAudit, stage model.PromptAuditContentStage) error {
-	if audit == nil || stage == model.PromptAuditContentStageMetadata || audit.CorpusPack == "" || audit.CorpusRef == "" {
+	if audit == nil || stage == model.PromptAuditContentStageMetadata {
 		return nil
 	}
 	if len(audit.FlaggedBody) > 0 && stage != model.PromptAuditContentStageRequest {
+		return nil
+	}
+	if audit.CorpusPack == "" || audit.CorpusRef == "" {
+		if sink, ok := CurrentPromptAuditCorpusSink().(interface {
+			ReadPending(string) (CorpusRecord, error)
+		}); ok && audit.RequestID != "" {
+			record, err := sink.ReadPending(audit.RequestID)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if err == nil {
+				if stage == model.PromptAuditContentStageRequest {
+					audit.RawRequestBody = append([]byte(nil), record.Record.RawRequestBody...)
+					audit.RawRequestBodyAvailable = len(audit.RawRequestBody) > 0
+				} else if err := projectPromptAuditCorpusContent(audit, record.Record.AuditPayload, stage); err != nil {
+					return err
+				}
+				audit.ContentState = "hot"
+				return nil
+			}
+		}
+		// Older SQL snapshots have already been selected by the model layer. Only
+		// the stored, non-inspected user view needs its presentation normalized.
+		if audit.Status == model.PromptAuditStatusStored && stage == model.PromptAuditContentStageUser {
+			return projectPromptAuditCorpusContent(audit, audit.ScanPayload, stage)
+		}
 		return nil
 	}
 	sink := CurrentPromptAuditCorpusSink()
@@ -203,12 +236,97 @@ func ResolvePromptAuditCorpusContent(audit *model.PromptAudit, stage model.Promp
 	} else if len(audit.FlaggedBody) == 0 {
 		payload := record.Record.AuditPayload
 		if len(payload) == 0 {
-			payload, _ = common.Marshal(record.Record.Messages)
+			// Early corpus packs retained role/content messages without an audit
+			// envelope. Read them through the same DTO as live chat requests.
+			body, err := common.Marshal(map[string]any{"messages": record.Record.Messages})
+			if err != nil {
+				return err
+			}
+			var request dto.GeneralOpenAIRequest
+			if err := common.Unmarshal(body, &request); err != nil {
+				return err
+			}
+			var output string
+			if content, ok := record.Record.Response.Content.(string); ok {
+				output = content
+			} else if record.Record.Response.Content != nil {
+				encoded, err := common.Marshal(record.Record.Response.Content)
+				if err != nil {
+					return err
+				}
+				output = string(encoded)
+			}
+			payload, err = common.Marshal(promptAuditPayload{
+				Version: 1, Segments: request.GetPromptAuditSnapshot().OrderedSegments(), Output: output,
+			})
+			if err != nil {
+				return err
+			}
 		}
-		audit.ScanPayload = append([]byte(nil), payload...)
+		if err := projectPromptAuditCorpusContent(audit, payload, stage); err != nil {
+			return err
+		}
 	}
 	audit.ContentState = "hot"
 	return nil
+}
+
+// A corpus sample pairs input and output, and both audit rows reference it.
+// Select the requested view here instead of returning that mixed sample as
+// every stage. This only projects retained content; it never edits audit policy
+// sources or the archived request.
+func projectPromptAuditCorpusContent(audit *model.PromptAudit, payload []byte, stage model.PromptAuditContentStage) error {
+	if len(payload) == 0 {
+		return nil
+	}
+	var display promptAuditPayload
+	if err := common.Unmarshal(payload, &display); err != nil {
+		return err
+	}
+	snapshot := dto.PromptAuditSnapshot{Segments: display.Segments}
+	if audit.Direction == PromptAuditDirectionOutput || stage == model.PromptAuditContentStageOutput {
+		display.Segments = nil
+		display.Direction = PromptAuditDirectionOutput
+		audit.FullPrompt = []byte(display.Output)
+	} else {
+		display.Direction, display.Output = PromptAuditDirectionInput, ""
+		if stage == model.PromptAuditContentStageBody {
+			audit.FullPrompt = []byte(snapshot.Text())
+		}
+		if stage == model.PromptAuditContentStageUser {
+			display.Segments = nil
+			if audit.Status == model.PromptAuditStatusStored {
+				question := dto.HumanPrompt(snapshot)
+				if question != "" {
+					display.Segments = []dto.PromptAuditSegment{{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: question}}
+					// Correct old previews in the opened detail response without a
+					// database rewrite or a pack read for every row in the list.
+					audit.RedactedPreview = promptAuditQuestionPreview(question)
+				}
+			} else {
+				for _, segment := range snapshot.Segments {
+					if segment.SourceScope() == dto.PromptScopeUser || (segment.SourceScope() == dto.PromptScopeTask && segment.User) {
+						display.Segments = append(display.Segments, segment)
+					}
+				}
+			}
+		}
+	}
+	encoded, err := common.Marshal(display)
+	if err != nil {
+		return err
+	}
+	audit.ScanPayload = encoded
+	return nil
+}
+
+func promptAuditQuestionPreview(question string) string {
+	value := strings.TrimSpace(redactPromptAuditText(promptAuditReadableBlock(question)))
+	runes := []rune(value)
+	if len(runes) > promptAuditPreviewSourceRunes {
+		return string(runes[:promptAuditPreviewSourceRunes]) + "…"
+	}
+	return value
 }
 
 func GetPromptAuditStorageCorpusStats(ctx context.Context) (CorpusSinkStats, error) {

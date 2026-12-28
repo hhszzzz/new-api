@@ -440,6 +440,14 @@ describe('prompt audit management helpers', () => {
     ])
   })
 
+  test('an empty retained source shows no content instead of the JSON envelope', () => {
+    expect(
+      promptAuditPayloadSources(
+        JSON.stringify({ version: 1, direction: 'input', segments: null })
+      )
+    ).toEqual([])
+  })
+
   test('rejects an inverted time range', () => {
     expect(
       validatePromptAuditFilters({

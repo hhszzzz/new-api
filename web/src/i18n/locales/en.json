@@ -2195,6 +2195,7 @@
     "Content not modified!": "Content not modified!",
     "Content rewritten": "Content rewritten",
     "Content snapshot": "Content snapshot",
+    "Content is temporarily unavailable. Refresh details to try again.": "Content is temporarily unavailable. Refresh details to try again.",
     "Content snapshot was truncated to the retention limit.": "Content snapshot was truncated to the retention limit.",
     "Content versions": "Content versions",
     "Content width": "Content width",

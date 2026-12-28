@@ -348,12 +348,7 @@ func setPromptAuditInputContext(audit *model.PromptAudit, request PromptAuditReq
 		return
 	}
 	if request.HumanPrompt != "" {
-		value := redactPromptAuditText(promptAuditReadableBlock(request.HumanPrompt))
-		runes := []rune(strings.TrimSpace(value))
-		if len(runes) > promptAuditPreviewSourceRunes {
-			value = string(runes[:promptAuditPreviewSourceRunes]) + "…"
-		}
-		audit.RedactedPreview = value
+		audit.RedactedPreview = promptAuditQuestionPreview(request.HumanPrompt)
 	} else {
 		// Kinds without a human question (subagent, continuation, side channels)
 		// would otherwise preview the head of the joined request: the client's own

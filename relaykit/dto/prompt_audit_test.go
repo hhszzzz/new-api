@@ -128,6 +128,31 @@ func TestPromptAuditAgentRequestKindsAndLatestHumanTurn(t *testing.T) {
 	assert.Equal(t, "step", afterCommand.RequestKind)
 }
 
+func TestPromptAuditHumanPreviewIgnoresHarnessEnvelopesWithoutChangingInspection(t *testing.T) {
+	for _, test := range []struct{ name, text, want string }{
+		{"tool screenshot", "[From the result of exec (tool call call_screenshot):]", "Fix equation parsing"},
+		{"agent result", "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/reviewer\nPayload:\nReview finished", "Fix equation parsing"},
+		{"agent message", "Message Type: MESSAGE\nTask name: /root\nSender: /root/reviewer\nPayload:\nCheck the caption", "Fix equation parsing"},
+		{"instructions", "# AGENTS.md instructions\n\n<INSTRUCTIONS>Use tests</INSTRUCTIONS>", "Fix equation parsing"},
+		{"instructions CRLF", "# AGENTS.md instructions\r\n\r\n<INSTRUCTIONS>Use tests</INSTRUCTIONS>", "Fix equation parsing"},
+		{"attachments", "# Files mentioned by the user:\n\n## screenshot.png: C:/Temp/screenshot.png\nImage attachment: true\n\n## My request:\nFix the table caption", "Fix the table caption"},
+		{"pasted files", "# Files pasted by the user:\n\n## report.txt: /tmp/report.txt\n\n## My request:\nCheck inline formulas\n\n# Files mentioned by the user:\n## page.png: /tmp/page.png\n\n## My request:\nKeep footnotes below the rule", "Keep footnotes below the rule"},
+		{"ordinary mention", "Explain Message Type: FINAL_ANSWER and [From the result of exec]", "Explain Message Type: FINAL_ANSWER and [From the result of exec]"},
+		{"incomplete envelope", "Message Type: FINAL_ANSWER\nWhat does this mean?", "Message Type: FINAL_ANSWER\nWhat does this mean?"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot := (&GeneralOpenAIRequest{Messages: []Message{
+				{Role: "user", Content: "Fix equation parsing"},
+				{Role: "assistant", Content: "Inspecting the PDF"},
+				{Role: "user", Content: test.text},
+			}}).GetPromptAuditSnapshot()
+			assert.Equal(t, test.want, snapshot.HumanPrompt)
+			assert.Contains(t, snapshot.Text(), test.text, "presentation must retain the original inspectable text")
+			assert.Contains(t, snapshot.BlockingSnapshot().Text(), test.text, "presentation must not exempt automation payloads from moderation")
+		})
+	}
+}
+
 func TestPromptAuditClientAutomationPreambleStaysContext(t *testing.T) {
 	runtimeContext := "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\nCurrent working directory: \"/project\"."
 	for name, text := range map[string]string{

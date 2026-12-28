@@ -187,6 +187,9 @@ func (s *Spooler) recoverStaging() ([]*stagingPack, error) {
 		if len(pack.media) != len(wantedMedia) {
 			return nil, fmt.Errorf("staged corpus record references missing media")
 		}
+		for _, record := range pack.records {
+			s.pending[record.requestID] = pendingRecordLocation{pack: pack.name, offset: record.offset, length: record.length}
+		}
 		pending = append(pending, pack)
 	}
 	return pending, nil
@@ -400,6 +403,20 @@ func (s *Spooler) seal(pack *stagingPack) error {
 			return err
 		}
 	}
+	// Retain the latest sealed pack's offsets until the next publication. This
+	// bridges metadata reads racing with OnPackReady without retaining bodies or
+	// accumulating an index of all archived history.
+	s.pendingMu.Lock()
+	for requestID, location := range s.pending {
+		if location.pack == s.lastSealed && location.pack != pack.name {
+			delete(s.pending, requestID)
+		}
+	}
+	for requestID, ref := range index.Records {
+		s.pending[requestID] = pendingRecordLocation{pack: pack.name, ref: ref}
+	}
+	s.lastSealed = pack.name
+	s.pendingMu.Unlock()
 	if err := os.RemoveAll(pack.dir); err != nil {
 		return err
 	}

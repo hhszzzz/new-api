@@ -123,6 +123,31 @@ func HumanPrompt(snapshot PromptAuditSnapshot) string {
 	return snapshot.HumanPrompt
 }
 
+// PromptAuditHumanText is a presentation-only reading of a user-role block.
+// Harnesses also send screenshots, teammate notifications and file lists under
+// that role. Keep their original text and source unchanged for inspection.
+func PromptAuditHumanText(text string) string {
+	text = strings.TrimSpace(text)
+	firstLine, _, _ := strings.Cut(text, "\n")
+	if strings.HasPrefix(text, "[From the result of ") && strings.Contains(firstLine, " (tool call ") {
+		return ""
+	}
+	if strings.HasPrefix(text, "Message Type: ") && strings.Contains(text, "\nTask name: ") && strings.Contains(text, "\nSender: ") && strings.Contains(text, "\nPayload:") {
+		return ""
+	}
+	if strings.TrimRight(firstLine, "\r") == "# AGENTS.md instructions" {
+		return ""
+	}
+	if strings.HasPrefix(text, "# Files mentioned by the user:") || strings.HasPrefix(text, "# Files pasted by the user:") {
+		if index := strings.LastIndex(text, "\n## My request:"); index >= 0 {
+			return strings.TrimSpace(text[index+len("\n## My request:"):])
+		}
+		// A file-only turn has no human question to replace the previous one.
+		return ""
+	}
+	return text
+}
+
 func promptAuditSyntheticKind(text string) string {
 	if strings.HasPrefix(text, "This session is being continued from a previous conversation that ran out of context.") {
 		return "continuation"
@@ -170,7 +195,7 @@ func completePromptAuditGrouping(snapshot *PromptAuditSnapshot) {
 			texts = []string{segment.Text}
 		}
 		for _, text := range texts {
-			text = strings.TrimSpace(text)
+			text = PromptAuditHumanText(text)
 			if text == "" {
 				continue
 			}
