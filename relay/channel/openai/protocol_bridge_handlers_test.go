@@ -245,13 +245,13 @@ func TestChatUpstreamReturnsMessagesJSONWithPublicModel(t *testing.T) {
 	assert.Equal(t, 2, response.Usage.CacheReadInputTokens)
 }
 
-func TestChatUpstreamReturnsMessagesSSEWithPublicModel(t *testing.T) {
+func TestAdvancedCustomChatUpstreamReturnsMessagesSSEWithCacheHit(t *testing.T) {
 	withOpenAIProtocolStreamTestMode(t)
 	body := strings.Join([]string{
 		`data: {"id":"chatcmpl_upstream","object":"chat.completion.chunk","created":1710000000,"model":"provider-chat-model","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`,
 		`data: {"id":"chatcmpl_upstream","object":"chat.completion.chunk","created":1710000000,"model":"provider-chat-model","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`,
 		`data: {"id":"chatcmpl_upstream","object":"chat.completion.chunk","created":1710000000,"model":"provider-chat-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
-		`data: {"id":"chatcmpl_upstream","object":"chat.completion.chunk","created":1710000000,"model":"provider-chat-model","choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11,"prompt_tokens_details":{"cached_tokens":2}}}`,
+		`data: {"id":"chatcmpl_upstream","object":"chat.completion.chunk","created":1710000000,"model":"provider-chat-model","choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11,"prompt_cache_hit_tokens":2,"prompt_cache_miss_tokens":6}}`,
 		`data: [DONE]`,
 		``,
 	}, "\n")
@@ -260,6 +260,7 @@ func TestChatUpstreamReturnsMessagesSSEWithPublicModel(t *testing.T) {
 	info.RelayMode = relayconstant.RelayModeChatCompletions
 	info.RelayFormat = types.RelayFormatClaude
 	info.OriginModelName = "claude-public"
+	info.ChannelMeta.ChannelType = constant.ChannelTypeAdvancedCustom
 	info.ChannelMeta.UpstreamModelName = "provider-chat-model"
 	info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
 

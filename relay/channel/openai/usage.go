@@ -13,9 +13,13 @@ func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, res
 	}
 
 	switch info.ChannelType {
-	case constant.ChannelTypeDeepSeek:
-		if usage.PromptTokensDetails.CachedTokens == 0 && usage.PromptCacheHitTokens != 0 {
-			usage.PromptTokensDetails.CachedTokens = usage.PromptCacheHitTokens
+	case constant.ChannelTypeDeepSeek, constant.ChannelTypeAdvancedCustom:
+		if usage.PromptTokensDetails.CachedTokens == 0 {
+			if usage.PromptCacheHitTokens != 0 {
+				usage.PromptTokensDetails.CachedTokens = usage.PromptCacheHitTokens
+			} else if cachedTokens, ok := extractCachedTokensFromBody(responseBody); ok && cachedTokens > 0 {
+				usage.PromptTokensDetails.CachedTokens = cachedTokens
+			}
 		}
 	case constant.ChannelTypeZhipu_v4:
 		// 智普的cached_tokens在标准位置: usage.prompt_tokens_details.cached_tokens
