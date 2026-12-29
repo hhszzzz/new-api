@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	corpuspack "github.com/QuantumNous/new-api/service/corpus"
 	"github.com/QuantumNous/new-api/setting/prompt_audit_setting"
 	"github.com/gin-gonic/gin"
@@ -107,13 +108,43 @@ func enqueuePromptAuditCorpus(c *gin.Context, audit *model.PromptAudit, request 
 	record.CreatedAt = audit.CreatedAt
 	record.UserID = audit.UserID
 	if len(scanned) > 0 {
-		record.ScannedPrompt = append([]byte(nil), scanned...)
+		record.ScannedPrompt = mergePromptAuditCorpusPayload(record.ScannedPrompt, scanned)
 	}
 	c.Set(promptAuditPendingCorpusKey, record)
 	if sink, ok := CurrentPromptAuditCorpusSink().(interface{ Stage(CorpusRecord) uint64 }); ok {
 		record.CacheRevision = sink.Stage(record)
 		c.Set(promptAuditPendingCorpusKey, record)
 	}
+}
+
+func mergePromptAuditCorpusPayload(existing, incoming []byte) []byte {
+	if len(existing) == 0 {
+		return append([]byte(nil), incoming...)
+	}
+	var merged, next promptAuditPayload
+	if common.Unmarshal(existing, &merged) != nil || common.Unmarshal(incoming, &next) != nil {
+		return append([]byte(nil), incoming...)
+	}
+	if next.Version != 0 {
+		merged.Version = next.Version
+	}
+	if len(next.Segments) > 0 {
+		merged.Segments = next.Segments
+	}
+	if next.Direction == PromptAuditDirectionOutput || next.Output != "" {
+		merged.Output = next.Output
+	}
+	if next.Direction == PromptAuditDirectionOutput || merged.Direction == "" {
+		merged.Direction = next.Direction
+		merged.CoverageComplete = next.CoverageComplete
+	} else if next.Direction != "" && len(next.Segments) > 0 {
+		merged.CoverageComplete = next.CoverageComplete
+	}
+	encoded, err := common.Marshal(merged)
+	if err != nil {
+		return append([]byte(nil), incoming...)
+	}
+	return encoded
 }
 
 func clonePromptAuditRequestForCorpus(request PromptAuditRequest) PromptAuditRequest {
@@ -203,7 +234,7 @@ func ResolvePromptAuditCorpusContent(audit *model.PromptAudit, stage model.Promp
 				if stage == model.PromptAuditContentStageRequest {
 					audit.RawRequestBody = append([]byte(nil), record.Record.RawRequestBody...)
 					audit.RawRequestBodyAvailable = len(audit.RawRequestBody) > 0
-				} else if err := projectPromptAuditCorpusContent(audit, record.Record.AuditPayload, stage); err != nil {
+				} else if err := projectPromptAuditCorpusContent(audit, promptAuditCorpusPayload(record.Record, record.Request.Protocol), stage); err != nil {
 					return err
 				}
 				audit.ContentState = "hot"
@@ -234,41 +265,64 @@ func ResolvePromptAuditCorpusContent(audit *model.PromptAudit, stage model.Promp
 		audit.RawRequestBody = append([]byte(nil), record.Record.RawRequestBody...)
 		audit.RawRequestBodyAvailable = len(record.Record.RawRequestBody) > 0
 	} else if len(audit.FlaggedBody) == 0 {
-		payload := record.Record.AuditPayload
-		if len(payload) == 0 {
-			// Early corpus packs retained role/content messages without an audit
-			// envelope. Read them through the same DTO as live chat requests.
-			body, err := common.Marshal(map[string]any{"messages": record.Record.Messages})
-			if err != nil {
-				return err
-			}
-			var request dto.GeneralOpenAIRequest
-			if err := common.Unmarshal(body, &request); err != nil {
-				return err
-			}
-			var output string
-			if content, ok := record.Record.Response.Content.(string); ok {
-				output = content
-			} else if record.Record.Response.Content != nil {
-				encoded, err := common.Marshal(record.Record.Response.Content)
-				if err != nil {
-					return err
-				}
-				output = string(encoded)
-			}
-			payload, err = common.Marshal(promptAuditPayload{
-				Version: 1, Segments: request.GetPromptAuditSnapshot().OrderedSegments(), Output: output,
-			})
-			if err != nil {
-				return err
-			}
-		}
+		payload := promptAuditCorpusPayload(record.Record, record.Request.Protocol)
 		if err := projectPromptAuditCorpusContent(audit, payload, stage); err != nil {
 			return err
 		}
 	}
 	audit.ContentState = "hot"
 	return nil
+}
+
+func promptAuditCorpusPayload(record corpuspack.CorpusRecord, protocol string) []byte {
+	payload := record.AuditPayload
+	var display promptAuditPayload
+	if len(payload) > 0 {
+		if common.Unmarshal(payload, &display) != nil {
+			return payload
+		}
+	} else {
+		var output string
+		if content, ok := record.Response.Content.(string); ok {
+			output = content
+		} else if record.Response.Content != nil {
+			encoded, err := common.Marshal(record.Response.Content)
+			if err != nil {
+				return nil
+			}
+			output = string(encoded)
+		}
+		display = promptAuditPayload{Version: 1, Output: output}
+	}
+	if len(display.Segments) == 0 {
+		rawBodyParsed := false
+		if len(record.RawRequestBody) > 0 {
+			format := relaytypes.RelayFormat(protocol)
+			if format == "openai_chat" {
+				format = relaytypes.RelayFormatOpenAI
+			}
+			if snapshot, err := PromptAuditSnapshotFromBody(format, "", record.RawRequestBody); err == nil {
+				display.Segments = snapshot.OrderedSegments()
+				rawBodyParsed = true
+			}
+		}
+		if !rawBodyParsed && len(record.Messages) > 0 {
+			body, err := common.Marshal(map[string]any{"messages": record.Messages})
+			if err == nil {
+				var request dto.GeneralOpenAIRequest
+				if common.Unmarshal(body, &request) == nil {
+					display.Segments = request.GetPromptAuditSnapshot().OrderedSegments()
+				}
+			}
+		}
+	}
+	if len(payload) == 0 || len(display.Segments) > 0 {
+		encoded, err := common.Marshal(display)
+		if err == nil {
+			return encoded
+		}
+	}
+	return payload
 }
 
 // A corpus sample pairs input and output, and both audit rows reference it.

@@ -56,6 +56,7 @@ func (sink *promptAuditMemoryCorpusSink) Enqueue(record CorpusRecord) bool {
 	ref := strconv.Itoa(sink.nextRef)
 	record.Record = corpuspack.CorpusRecord{
 		RequestID:      record.RequestID,
+		Protocol:       record.Request.Protocol,
 		RawRequestBody: append([]byte(nil), record.Request.RawRequestBody...),
 		AuditPayload:   append([]byte(nil), record.ScannedPrompt...),
 		Messages:       corpusMessages(record.Request.Snapshot),
@@ -996,33 +997,35 @@ func TestPromptAuditCorpusAdapterPersistsOneRequestWithInputAndOutput(t *testing
 	})
 
 	requestID := "corpus-input-output-request"
-	inputAudit := &model.PromptAudit{RequestID: requestID, Direction: PromptAuditDirectionInput, ModelName: "guarded-model", Protocol: "openai_chat", RawRequestBodyAvailable: true}
-	outputAudit := &model.PromptAudit{RequestID: requestID, Direction: PromptAuditDirectionOutput, ModelName: "guarded-model", Protocol: "openai_chat"}
-	require.NoError(t, model.CreatePromptAudit(inputAudit))
-	require.NoError(t, model.CreatePromptAudit(outputAudit))
+	configured.RecordAll = true
+	configured.Mode = prompt_audit_setting.ModeOff
+	configured.OutputMode = prompt_audit_setting.ModeOff
+	configured.PublishConfig()
 	snapshot := dto.PromptAuditSnapshot{Segments: []dto.PromptAuditSegment{{
-		Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "request prompt",
+		Scope: dto.PromptScopeUser, Role: "user", User: true, Text: "request user prompt",
+	}, {
+		Scope: dto.PromptScopeSystem, Role: "system", Text: "request context prompt",
 	}}}
-	input := PromptAuditRequest{Snapshot: snapshot, Direction: PromptAuditDirectionInput, RawRequestBody: []byte(`{"messages":[{"role":"user","content":"request prompt"}]}`), Protocol: "openai_chat", Model: "guarded-model"}
-	inputPayload, err := common.Marshal(promptAuditPayload{Version: 1, Direction: PromptAuditDirectionInput, Segments: snapshot.OrderedSegments()})
-	require.NoError(t, err)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	enqueuePromptAuditCorpus(c, inputAudit, input, inputPayload)
-	output := input
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set(common.RequestIdKey, requestID)
+	c.Set("role", common.RoleCommonUser)
+	rawBody := []byte(`{"messages":[{"role":"system","content":"request context prompt"},{"role":"user","content":"request user prompt"}]}`)
+	input := PromptAuditRequest{Snapshot: snapshot, Direction: PromptAuditDirectionInput, RawRequestBody: rawBody, Protocol: "openai_chat", Model: "guarded-model", Stage: "http"}
+	RecordPromptAuditStored(c, input)
+	output := PromptAuditRequest{Snapshot: snapshot, Protocol: input.Protocol, Model: input.Model, Stage: "text_executor"}
 	output.Direction = PromptAuditDirectionOutput
 	output.Output = "generated response"
 	output.DeliveryStatus = "delivered"
-	outputPayload, err := common.Marshal(promptAuditPayload{Version: 1, Direction: PromptAuditDirectionOutput, Segments: snapshot.OrderedSegments(), Output: output.Output})
-	require.NoError(t, err)
-	enqueuePromptAuditCorpus(c, outputAudit, output, outputPayload)
+	RecordPromptAuditStored(c, output)
 	FinalizePromptAuditCorpus(c)
 	require.NoError(t, adapter.Close())
 	assert.Empty(t, adapter.recent)
 	assert.Zero(t, adapter.recentBytes)
 
 	var storedInput, storedOutput model.PromptAudit
-	require.NoError(t, model.DB.First(&storedInput, inputAudit.ID).Error)
-	require.NoError(t, model.DB.First(&storedOutput, outputAudit.ID).Error)
+	require.NoError(t, model.DB.Where("request_id = ? AND direction = ?", requestID, PromptAuditDirectionInput).First(&storedInput).Error)
+	require.NoError(t, model.DB.Where("request_id = ? AND direction = ?", requestID, PromptAuditDirectionOutput).First(&storedOutput).Error)
 	assert.NotEmpty(t, storedInput.CorpusPack)
 	assert.Equal(t, storedInput.CorpusPack, storedOutput.CorpusPack)
 	assert.NotEmpty(t, storedInput.CorpusRef)
@@ -1033,16 +1036,41 @@ func TestPromptAuditCorpusAdapterPersistsOneRequestWithInputAndOutput(t *testing
 	require.NoError(t, err)
 	assert.Equal(t, requestID, packed.Record.RequestID)
 	assert.Equal(t, "generated response", packed.Record.Response.Content)
-	require.Len(t, packed.Record.Messages, 1)
-	assert.Equal(t, "request prompt", packed.Record.Messages[0]["content"])
+	require.Len(t, packed.Record.Messages, 2)
+	assert.ElementsMatch(t, []any{"request context prompt", "request user prompt"}, []any{
+		packed.Record.Messages[0]["content"], packed.Record.Messages[1]["content"],
+	})
 	loaded, err := model.GetPromptAudit(storedInput.ID)
 	require.NoError(t, err)
 	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageRequest))
-	assert.Equal(t, input.RawRequestBody, loaded.RawRequestBody)
-	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageBody))
-	assert.Contains(t, string(loaded.ScanPayload), "request prompt")
+	assert.Equal(t, rawBody, loaded.RawRequestBody)
+	loaded, err = model.GetPromptAudit(storedInput.ID)
+	require.NoError(t, err)
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageUser))
+	assert.Contains(t, string(loaded.ScanPayload), "request user prompt")
 	assert.NotContains(t, string(loaded.ScanPayload), "generated response")
-	assert.Equal(t, "request prompt", string(loaded.FullPrompt))
+	loaded, err = model.GetPromptAudit(storedInput.ID)
+	require.NoError(t, err)
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageContext))
+	assert.Contains(t, string(loaded.ScanPayload), "request context prompt")
+	assert.NotContains(t, string(loaded.ScanPayload), "generated response")
+	loaded, err = model.GetPromptAudit(storedInput.ID)
+	require.NoError(t, err)
+	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageBody))
+	assert.Contains(t, string(loaded.ScanPayload), "request user prompt")
+	assert.Contains(t, string(loaded.ScanPayload), "request context prompt")
+	assert.NotContains(t, string(loaded.ScanPayload), "generated response")
+	assert.Contains(t, string(loaded.FullPrompt), "request user prompt")
+	assert.Contains(t, string(loaded.FullPrompt), "request context prompt")
+	outputView, err := model.GetPromptAudit(storedOutput.ID)
+	require.NoError(t, err)
+	require.NoError(t, ResolvePromptAuditCorpusContent(outputView, model.PromptAuditContentStageOutput))
+	assert.Equal(t, "generated response", string(outputView.FullPrompt))
+	assert.NotContains(t, string(outputView.ScanPayload), "request user prompt")
+	requestView, err := model.GetPromptAudit(storedInput.ID)
+	require.NoError(t, err)
+	require.NoError(t, ResolvePromptAuditCorpusContent(requestView, model.PromptAuditContentStageRequest))
+	assert.Equal(t, rawBody, requestView.RawRequestBody)
 }
 
 func TestPromptAuditCorpusAdapterShowsActiveRequestBeforePackIsSealed(t *testing.T) {
@@ -1164,6 +1192,53 @@ func TestPromptAuditCorpusDisplaySeparatesQuestionContextAndReply(t *testing.T) 
 	}}
 	require.NoError(t, ResolvePromptAuditCorpusContent(legacyOutput, model.PromptAuditContentStageOutput))
 	assert.Equal(t, "legacy generated reply", string(legacyOutput.FullPrompt))
+}
+
+func TestPromptAuditCorpusRestoresSegmentsFromDamagedHistoricalPayload(t *testing.T) {
+	sink := withPromptAuditMemoryCorpusSink(t)
+	rawBody := []byte(`{"system":"historical context","messages":[{"role":"user","content":"historical user prompt"}]}`)
+	damaged, err := common.Marshal(promptAuditPayload{Version: 1, Direction: PromptAuditDirectionOutput, Output: "historical reply"})
+	require.NoError(t, err)
+	sink.records = map[string]CorpusRecord{"damaged": {
+		Request: PromptAuditRequest{Protocol: "claude"},
+		Record:  corpuspack.CorpusRecord{RawRequestBody: rawBody, AuditPayload: damaged, Response: corpuspack.Response{Content: "historical reply"}},
+	}}
+	for _, stage := range []model.PromptAuditContentStage{
+		model.PromptAuditContentStageUser,
+		model.PromptAuditContentStageContext,
+		model.PromptAuditContentStageBody,
+	} {
+		t.Run(string(stage), func(t *testing.T) {
+			audit := &model.PromptAudit{Direction: PromptAuditDirectionInput, CorpusPack: "test-hot-pack", CorpusRef: "damaged"}
+			require.NoError(t, ResolvePromptAuditCorpusContent(audit, stage))
+			assert.NotContains(t, string(audit.ScanPayload), "historical reply")
+			switch stage {
+			case model.PromptAuditContentStageUser:
+				assert.Contains(t, string(audit.ScanPayload), "historical user prompt")
+			case model.PromptAuditContentStageContext:
+				assert.Contains(t, string(audit.ScanPayload), "historical context")
+				assert.Contains(t, string(audit.ScanPayload), "historical user prompt")
+			case model.PromptAuditContentStageBody:
+				assert.Contains(t, string(audit.FullPrompt), "historical context")
+				assert.Contains(t, string(audit.FullPrompt), "historical user prompt")
+			}
+		})
+	}
+	sink.records["damaged-messages"] = CorpusRecord{
+		Request: PromptAuditRequest{Protocol: "unrecognized"},
+		Record: corpuspack.CorpusRecord{
+			AuditPayload: damaged,
+			Messages: []map[string]any{
+				{"role": "system", "content": "message-derived context"},
+				{"role": "user", "content": "message-derived user prompt"},
+			},
+			Response: corpuspack.Response{Content: "historical reply"},
+		},
+	}
+	fallback := &model.PromptAudit{Direction: PromptAuditDirectionInput, CorpusPack: "test-hot-pack", CorpusRef: "damaged-messages"}
+	require.NoError(t, ResolvePromptAuditCorpusContent(fallback, model.PromptAuditContentStageBody))
+	assert.Contains(t, string(fallback.FullPrompt), "message-derived context")
+	assert.Contains(t, string(fallback.FullPrompt), "message-derived user prompt")
 }
 
 func TestPromptAuditCorpusAdapterBatchRefsOnSQLDialects(t *testing.T) {
