@@ -395,6 +395,20 @@ func PersistentReasoningDeadline(req *dto.OpenAIResponsesRequest) (string, bool)
 	return deadline, true
 }
 
+// IsPersistentReasoningRequest recognizes both the public Responses API beta
+// shape and the Codex GPT-6.3 Astra wire alias. Codex keeps "persistent" in
+// local settings and sends reasoning.effort="disabled" for Astra.
+func IsPersistentReasoningRequest(req *dto.OpenAIResponsesRequest) bool {
+	if req == nil {
+		return false
+	}
+	if _, persistent := PersistentReasoningDeadline(req); persistent {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(req.Model), "gpt-6.3-astra") &&
+		req.Reasoning != nil && NormalizeEffort(req.Reasoning.Effort) == "disabled"
+}
+
 func FromOpenAIChat(req *dto.GeneralOpenAIRequest) (Intent, []types.ConversionDiagnostic, error) {
 	if req == nil {
 		return Intent{}, nil, nil
@@ -551,7 +565,7 @@ func FromOpenAIResponses(req *dto.OpenAIResponsesRequest) (Intent, []types.Conve
 	if req == nil {
 		return Intent{}, nil, nil
 	}
-	if _, persistent := PersistentReasoningDeadline(req); persistent {
+	if IsPersistentReasoningRequest(req) {
 		return Intent{}, nil, fmt.Errorf("%w: persistent reasoning cannot be converted away from OpenAI Responses", ErrUnsupportedReasoningMode)
 	}
 	var intent Intent

@@ -228,6 +228,29 @@ func TestPersistentReasoningIsDetectedAndRejectedForProtocolConversion(t *testin
 	require.ErrorIs(t, err, ErrUnsupportedReasoningMode)
 }
 
+func TestCodexPersistentEffortAliasIsLimitedToGPT63Astra(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		model    string
+		effort   string
+		wantMode bool
+	}{
+		{name: "Codex Astra persistent alias", model: "gpt-6.3-astra", effort: "disabled", wantMode: true},
+		{name: "Codex Astra alias is case insensitive", model: "GPT-6.3-ASTRA", effort: " DISABLED ", wantMode: true},
+		{name: "ordinary disabled effort on another model", model: "gpt-5.6-sol", effort: "disabled"},
+		{name: "Astra fixed effort", model: "gpt-6.3-astra", effort: "high"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := &dto.OpenAIResponsesRequest{Model: test.model, Reasoning: &dto.Reasoning{Effort: test.effort}}
+			assert.Equal(t, test.wantMode, IsPersistentReasoningRequest(req))
+			if test.wantMode {
+				_, _, err := FromOpenAIResponses(req)
+				require.ErrorIs(t, err, ErrUnsupportedReasoningMode)
+			}
+		})
+	}
+}
+
 func boolPtr(v bool) *bool {
 	return &v
 }

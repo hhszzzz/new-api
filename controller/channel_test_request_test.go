@@ -279,6 +279,30 @@ func TestDirectOpenAIResponsesPreservesPersistentReasoningAndRecordsIt(t *testin
 	assert.Equal(t, "persistent", info.GetReasoningMode())
 }
 
+func TestDirectOpenAIResponsesRecordsCodexPersistentWireAliasAsMode(t *testing.T) {
+	const body = `{"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"disabled"}}`
+	var request dto.OpenAIResponsesRequest
+	require.NoError(t, common.UnmarshalJsonStr(body, &request))
+	info := &relaycommon.RelayInfo{
+		Request:         &request,
+		OriginModelName: "gpt-6.3-astra",
+		RelayFormat:     types.RelayFormatOpenAIResponses,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:       constant.ChannelTypeOpenAI,
+			UpstreamModelName: "gpt-6.3-astra",
+		},
+	}
+
+	converted, err := (&openai.Adaptor{}).ConvertOpenAIResponsesRequest(nil, info, request)
+	require.NoError(t, err)
+	encoded, err := common.Marshal(converted)
+	require.NoError(t, err)
+
+	assert.JSONEq(t, body, string(encoded))
+	assert.Empty(t, info.GetReasoningEffort())
+	assert.Equal(t, "persistent", info.GetReasoningMode())
+}
+
 func TestDirectOpenAIResponsesRejectsInvalidPersistentReasoningCombinations(t *testing.T) {
 	for _, test := range []struct {
 		name     string

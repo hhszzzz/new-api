@@ -225,6 +225,7 @@ func TestGenRelayInfoCapturesRequestReasoningEffort(t *testing.T) {
 		relayFormat types.RelayFormat
 		request     dto.Request
 		expected    string
+		mode        string
 	}{
 		{
 			name:        "OpenAI chat top-level effort",
@@ -253,6 +254,20 @@ func TestGenRelayInfoCapturesRequestReasoningEffort(t *testing.T) {
 			relayFormat: types.RelayFormatOpenAIResponses,
 			request:     &dto.OpenAIResponsesRequest{Model: "gpt-5.6-sol", Reasoning: &dto.Reasoning{Effort: "none"}},
 			expected:    "none",
+		},
+		{
+			name:        "Codex persistent wire alias on GPT-6.3 Astra is a mode",
+			path:        "/v1/responses",
+			relayFormat: types.RelayFormatOpenAIResponses,
+			request:     &dto.OpenAIResponsesRequest{Model: "gpt-6.3-astra", Reasoning: &dto.Reasoning{Effort: "disabled"}},
+			mode:        "persistent",
+		},
+		{
+			name:        "disabled effort on another model remains an effort value",
+			path:        "/v1/responses",
+			relayFormat: types.RelayFormatOpenAIResponses,
+			request:     &dto.OpenAIResponsesRequest{Model: "gpt-5.6-sol", Reasoning: &dto.Reasoning{Effort: "disabled"}},
+			expected:    "disabled",
 		},
 		{
 			name:        "non-string nested effort is ignored",
@@ -305,6 +320,7 @@ func TestGenRelayInfoCapturesRequestReasoningEffort(t *testing.T) {
 			info, err := GenRelayInfo(ctx, tt.relayFormat, tt.request, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, info.ReasoningEffort)
+			assert.Equal(t, tt.mode, info.GetReasoningMode())
 		})
 	}
 }

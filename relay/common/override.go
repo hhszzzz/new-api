@@ -273,6 +273,10 @@ func syncReasoningEffortAfterParamOverride(info *RelayInfo, before, after []byte
 	_, existedBefore := ReasoningEffortFromJSON(info.GetFinalRequestRelayFormat(), before)
 	effort, existsAfter := ReasoningEffortFromJSON(info.GetFinalRequestRelayFormat(), after)
 	if existsAfter {
+		if effort == "disabled" && info.GetReasoningMode() == "persistent" {
+			info.SetReasoningEffort("")
+			return
+		}
 		info.SetReasoningEffort(effort)
 		return
 	}

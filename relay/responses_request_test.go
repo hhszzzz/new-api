@@ -126,6 +126,32 @@ func TestPrepareResponsesRequestPreservesPersistentReasoning(t *testing.T) {
 	assert.Equal(t, "persistent", info.GetReasoningMode())
 }
 
+func TestPrepareResponsesRequestRecordsCodexPersistentWireAlias(t *testing.T) {
+	disableGlobalPassThrough(t)
+	const raw = `{"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"disabled"}}`
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+	c.Request.Header.Set("Content-Type", "application/json")
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-6.3-astra")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, constant.GetChannelBaseURL(constant.ChannelTypeOpenAI))
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, hostdto.ChannelSettings{})
+	var request dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal([]byte(raw), &request))
+	info := relaycommon.GenRelayInfoResponses(c, &request)
+
+	_, body, closer, apiErr := PrepareResponsesRequest(c, info, &request)
+	require.Nil(t, apiErr)
+	t.Cleanup(func() { require.NoError(t, closer.Close()) })
+	wire, err := io.ReadAll(body)
+	require.NoError(t, err)
+
+	assert.JSONEq(t, raw, string(wire))
+	assert.Empty(t, info.GetReasoningEffort())
+	assert.Equal(t, "persistent", info.GetReasoningMode())
+}
+
 // finalizedEgressPlugin rejects a body whose first input item is reasoning,
 // which only the DeepSeek finalizer adds to the test request.
 const finalizedEgressPlugin = `export const meta = {apiVersion: 1, key: "rp-finalized-egress", name: "Finalized egress", version: "1.0.0", author: {name: "Test"}};

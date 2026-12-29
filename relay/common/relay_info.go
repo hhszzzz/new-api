@@ -947,7 +947,7 @@ func reasoningEffortFromRequest(request dto.Request) string {
 			}
 		}
 	case *dto.OpenAIResponsesRequest:
-		if req != nil && req.Reasoning != nil {
+		if req != nil && req.Reasoning != nil && !kitreasoning.IsPersistentReasoningRequest(req) {
 			effort = req.Reasoning.Effort
 		}
 	case *dto.ClaudeRequest:
@@ -980,7 +980,7 @@ func (info *RelayInfo) GetReasoningMode() string {
 	if !ok || request == nil {
 		return ""
 	}
-	if _, persistent := kitreasoning.PersistentReasoningDeadline(request); persistent {
+	if kitreasoning.IsPersistentReasoningRequest(request) {
 		return "persistent"
 	}
 	return ""

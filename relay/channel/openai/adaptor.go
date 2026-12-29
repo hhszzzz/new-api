@@ -693,8 +693,9 @@ func detectImageMimeType(filename string) string {
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
 	//  转换模型推理力度后缀
 	effort, originModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(request.Model)
-	deadline, persistent := kitreasoning.PersistentReasoningDeadline(&request)
-	if persistent && deadline != "24h" {
+	deadline, hasPersistentConfig := kitreasoning.PersistentReasoningDeadline(&request)
+	persistent := kitreasoning.IsPersistentReasoningRequest(&request)
+	if hasPersistentConfig && deadline != "24h" {
 		return nil, kitreasoning.AsClientError(fmt.Errorf("persistent reasoning deadline must be 24h"))
 	}
 	preserveSuffix := model_setting.ShouldPreserveThinkingSuffix(request.Model) || (info != nil && model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName))
@@ -705,7 +706,7 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	if info != nil && !preserveSuffix {
 		originEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.OriginModelName)
 	}
-	if persistent && request.Reasoning != nil && request.Reasoning.Effort != "" {
+	if hasPersistentConfig && request.Reasoning != nil && request.Reasoning.Effort != "" {
 		return nil, kitreasoning.AsClientError(fmt.Errorf("persistent reasoning cannot be combined with reasoning effort"))
 	}
 	if persistent && (effort != "" || originEffort != "") {
@@ -715,7 +716,7 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	if (info == nil || info.ChannelType != constant.ChannelTypeOpenRouter) && !crossProtocol && effort == "" && originEffort == "" && request.ReasoningConversion == nil && info.ReasoningState() == nil {
 		if info != nil {
 			rawEffort := ""
-			if request.Reasoning != nil {
+			if request.Reasoning != nil && !persistent {
 				rawEffort = request.Reasoning.Effort
 			}
 			info.SetReasoningEffort(rawEffort)

@@ -135,6 +135,23 @@ func TestGenerateTextOtherInfoRecordsPersistentReasoningAsMode(t *testing.T) {
 	assert.NotContains(t, other.Snapshot(), "reasoning_effort")
 }
 
+func TestGenerateTextOtherInfoRecordsCodexPersistentWireAliasAsMode(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	relayInfo := &relaycommon.RelayInfo{
+		Request: &dto.OpenAIResponsesRequest{
+			Model:     "gpt-6.3-astra",
+			Reasoning: &dto.Reasoning{Effort: "disabled"},
+		},
+		ChannelMeta: &relaycommon.ChannelMeta{},
+	}
+
+	other := GenerateTextOtherInfo(ctx, relayInfo, 1, 1, 1, 0, 0, 0, 1)
+
+	assert.Equal(t, "persistent", other.Snapshot()["reasoning_mode"])
+	assert.NotContains(t, other.Snapshot(), "reasoning_effort")
+}
+
 func TestGenerateTextOtherInfoRecordsStreamTerminalDiagnostics(t *testing.T) {
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
