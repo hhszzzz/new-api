@@ -211,6 +211,26 @@ export function RequestMetadataPanel(props: Props) {
         />
       )}
 
+      {other?.reasoning_mode && (
+        <DetailRow
+          label={t('Reasoning Mode')}
+          value={
+            <StatusBadge
+              label={other.reasoning_mode}
+              variant={
+                other.reasoning_mode === 'persistent'
+                  ? 'purple'
+                  : getReasoningEffortVariant(other.reasoning_mode)
+              }
+              size='sm'
+              type='text'
+              copyable={false}
+              className='font-mono !text-xs leading-normal'
+            />
+          }
+        />
+      )}
+
       {showAutoEffort && (
         <DetailRow
           label={t('Automatic reasoning effort')}

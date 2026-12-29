@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,6 +114,25 @@ func TestGenerateTextOtherInfoRecordsMillisecondDuration(t *testing.T) {
 	durationMs, ok := other.Snapshot()["duration_ms"].(int64)
 	require.True(t, ok)
 	assert.GreaterOrEqual(t, durationMs, int64(1250))
+}
+
+func TestGenerateTextOtherInfoRecordsPersistentReasoningAsMode(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	relayInfo := &relaycommon.RelayInfo{
+		Request: &dto.OpenAIResponsesRequest{
+			Model: "gpt-6.3-astra",
+			Reasoning: &dto.Reasoning{
+				Experimental: []byte(`{"persistent":{"deadline":"24h"}}`),
+			},
+		},
+		ChannelMeta: &relaycommon.ChannelMeta{},
+	}
+
+	other := GenerateTextOtherInfo(ctx, relayInfo, 1, 1, 1, 0, 0, 0, 1)
+
+	assert.Equal(t, "persistent", other.Snapshot()["reasoning_mode"])
+	assert.NotContains(t, other.Snapshot(), "reasoning_effort")
 }
 
 func TestGenerateTextOtherInfoRecordsStreamTerminalDiagnostics(t *testing.T) {

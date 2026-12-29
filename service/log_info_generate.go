@@ -167,6 +167,9 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	if relayInfo.ReasoningEffort != "" {
 		other.SetPublic("reasoning_effort", relayInfo.ReasoningEffort)
 	}
+	if reasoningMode := relayInfo.GetReasoningMode(); reasoningMode != "" {
+		other.SetPublic("reasoning_mode", reasoningMode)
+	}
 	// The user's own auto-effort decision is public so the usage log can explain
 	// why a request ran on a different tier than the client asked for.
 	if decision := relayInfo.RadarAutoEffort; decision != nil {

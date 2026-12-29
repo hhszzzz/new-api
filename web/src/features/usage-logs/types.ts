@@ -387,6 +387,8 @@ export interface LogOtherData {
   request_rules?: RequestRuleTrace[]
   usage_facts?: Record<string, string | number>
   reasoning_effort?: string
+  /** Execution mode separate from fixed reasoning effort, such as persistent. */
+  reasoning_mode?: string
   /**
    * Radar auto-effort outcome for this request: whether the reasoning tier was
    * replaced before it was sent upstream, and why when it was not.

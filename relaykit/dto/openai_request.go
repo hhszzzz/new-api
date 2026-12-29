@@ -1250,8 +1250,10 @@ type OpenAIResponsesRequest struct {
 	Model   string          `json:"model"`
 	Input   json.RawMessage `json:"input,omitempty"`
 	Include json.RawMessage `json:"include,omitempty"`
-	// 在后台运行推理，暂时还不支持依赖的接口
-	// Background         json.RawMessage `json:"background,omitempty"`
+	// Background runs long-lived Responses reasoning asynchronously. It is kept
+	// as raw JSON because OpenAI-compatible providers may accept a boolean or a
+	// provider-specific value.
+	Background        json.RawMessage `json:"background,omitempty"`
 	Conversation      json.RawMessage `json:"conversation,omitempty"`
 	ContextManagement json.RawMessage `json:"context_management,omitempty"`
 	Instructions      json.RawMessage `json:"instructions,omitempty"`
@@ -1416,6 +1418,10 @@ type Reasoning struct {
 	Summary string          `json:"summary,omitempty"`
 	Mode    json.RawMessage `json:"mode,omitempty"`
 	Context json.RawMessage `json:"context,omitempty"`
+	// Experimental carries Responses API beta controls such as persistent
+	// reasoning. Keep this as raw JSON so compatible upstream extensions are
+	// forwarded without being discarded by the gateway.
+	Experimental json.RawMessage `json:"experimental,omitempty"`
 }
 
 type Input struct {

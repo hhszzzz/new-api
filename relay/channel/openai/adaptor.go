@@ -693,6 +693,10 @@ func detectImageMimeType(filename string) string {
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
 	//  转换模型推理力度后缀
 	effort, originModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(request.Model)
+	deadline, persistent := kitreasoning.PersistentReasoningDeadline(&request)
+	if persistent && deadline != "24h" {
+		return nil, kitreasoning.AsClientError(fmt.Errorf("persistent reasoning deadline must be 24h"))
+	}
 	preserveSuffix := model_setting.ShouldPreserveThinkingSuffix(request.Model) || (info != nil && model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName))
 	if preserveSuffix {
 		effort = ""
@@ -700,6 +704,12 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	originEffort := ""
 	if info != nil && !preserveSuffix {
 		originEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.OriginModelName)
+	}
+	if persistent && request.Reasoning != nil && request.Reasoning.Effort != "" {
+		return nil, kitreasoning.AsClientError(fmt.Errorf("persistent reasoning cannot be combined with reasoning effort"))
+	}
+	if persistent && (effort != "" || originEffort != "") {
+		return nil, kitreasoning.AsClientError(fmt.Errorf("persistent reasoning cannot be combined with a model reasoning-effort suffix"))
 	}
 	crossProtocol := info != nil && len(info.RequestConversionChain) > 1
 	if (info == nil || info.ChannelType != constant.ChannelTypeOpenRouter) && !crossProtocol && effort == "" && originEffort == "" && request.ReasoningConversion == nil && info.ReasoningState() == nil {

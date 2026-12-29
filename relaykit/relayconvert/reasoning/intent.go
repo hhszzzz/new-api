@@ -1,6 +1,7 @@
 package reasoning
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -67,9 +68,10 @@ const (
 )
 
 var (
-	ErrEffortConflict      = errors.New("reasoning settings conflict")
-	ErrUnsupportedEffort   = errors.New("unsupported reasoning effort")
-	ErrThinkingNotDisabled = errors.New("thinking cannot be disabled")
+	ErrEffortConflict           = errors.New("reasoning settings conflict")
+	ErrUnsupportedEffort        = errors.New("unsupported reasoning effort")
+	ErrUnsupportedReasoningMode = errors.New("unsupported reasoning mode")
+	ErrThinkingNotDisabled      = errors.New("thinking cannot be disabled")
 )
 
 // Intent is the protocol-independent part of a request's reasoning controls.
@@ -367,6 +369,32 @@ type openRouterReasoning struct {
 	Exclude   *bool  `json:"exclude,omitempty"`
 }
 
+type persistentReasoningConfig struct {
+	Persistent *struct {
+		Deadline json.RawMessage `json:"deadline,omitempty"`
+	} `json:"persistent,omitempty"`
+}
+
+// PersistentReasoningDeadline reports whether a Responses request carries the
+// experimental persistent-reasoning control. The deadline is returned as-is so
+// callers can enforce the currently supported value without rewriting input.
+func PersistentReasoningDeadline(req *dto.OpenAIResponsesRequest) (string, bool) {
+	if req == nil || req.Reasoning == nil || len(req.Reasoning.Experimental) == 0 {
+		return "", false
+	}
+	var config persistentReasoningConfig
+	if err := kitutil.Unmarshal(req.Reasoning.Experimental, &config); err != nil || config.Persistent == nil {
+		return "", false
+	}
+	var deadline string
+	if kitutil.GetJsonType(config.Persistent.Deadline) == "string" {
+		if err := kitutil.Unmarshal(config.Persistent.Deadline, &deadline); err != nil {
+			return "", true
+		}
+	}
+	return deadline, true
+}
+
 func FromOpenAIChat(req *dto.GeneralOpenAIRequest) (Intent, []types.ConversionDiagnostic, error) {
 	if req == nil {
 		return Intent{}, nil, nil
@@ -522,6 +550,9 @@ func ApplyToOpenAIResponses(req *dto.OpenAIResponsesRequest, intent Intent) erro
 func FromOpenAIResponses(req *dto.OpenAIResponsesRequest) (Intent, []types.ConversionDiagnostic, error) {
 	if req == nil {
 		return Intent{}, nil, nil
+	}
+	if _, persistent := PersistentReasoningDeadline(req); persistent {
+		return Intent{}, nil, fmt.Errorf("%w: persistent reasoning cannot be converted away from OpenAI Responses", ErrUnsupportedReasoningMode)
 	}
 	var intent Intent
 	if req.Reasoning != nil {

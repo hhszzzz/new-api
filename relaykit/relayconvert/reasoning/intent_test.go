@@ -212,6 +212,22 @@ func TestIntentStateRoundTrip(t *testing.T) {
 	assert.Nil(t, StateFromIntent(Intent{}))
 }
 
+func TestPersistentReasoningIsDetectedAndRejectedForProtocolConversion(t *testing.T) {
+	req := &dto.OpenAIResponsesRequest{
+		Model: "gpt-6.3-astra",
+		Reasoning: &dto.Reasoning{
+			Experimental: []byte(`{"persistent":{"deadline":"24h"}}`),
+		},
+	}
+
+	deadline, ok := PersistentReasoningDeadline(req)
+	require.True(t, ok)
+	assert.Equal(t, "24h", deadline)
+
+	_, _, err := FromOpenAIResponses(req)
+	require.ErrorIs(t, err, ErrUnsupportedReasoningMode)
+}
+
 func boolPtr(v bool) *bool {
 	return &v
 }

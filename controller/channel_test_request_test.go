@@ -257,6 +257,64 @@ func TestDirectOpenAIResponsesKeepsExistingParameters(t *testing.T) {
 	assert.JSONEq(t, body, string(encoded))
 }
 
+func TestDirectOpenAIResponsesPreservesPersistentReasoningAndRecordsIt(t *testing.T) {
+	const body = `{"model":"gpt-6.3-astra","input":"hi","background":true,"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}]}`
+	var request dto.OpenAIResponsesRequest
+	require.NoError(t, common.UnmarshalJsonStr(body, &request))
+	info := &relaycommon.RelayInfo{
+		Request:         &request,
+		OriginModelName: "gpt-6.3-astra",
+		RelayFormat:     types.RelayFormatOpenAIResponses,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:       constant.ChannelTypeOpenAI,
+			UpstreamModelName: "gpt-6.3-astra",
+		},
+	}
+	converted, err := (&openai.Adaptor{}).ConvertOpenAIResponsesRequest(nil, info, request)
+	require.NoError(t, err)
+	encoded, err := common.Marshal(converted)
+	require.NoError(t, err)
+	assert.JSONEq(t, body, string(encoded))
+	assert.Empty(t, info.GetReasoningEffort())
+	assert.Equal(t, "persistent", info.GetReasoningMode())
+}
+
+func TestDirectOpenAIResponsesRejectsInvalidPersistentReasoningCombinations(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		model    string
+		effort   string
+		deadline string
+		wantErr  string
+	}{
+		{name: "unsupported deadline", model: "gpt-6.3-astra", deadline: "12h", wantErr: "deadline must be 24h"},
+		{name: "fixed effort in same request", model: "gpt-6.3-astra", effort: "high", deadline: "24h", wantErr: "cannot be combined with reasoning effort"},
+		{name: "effort suffix", model: "gpt-6.3-astra-high", deadline: "24h", wantErr: "cannot be combined with a model reasoning-effort suffix"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{
+				OriginModelName: test.model,
+				RelayFormat:     types.RelayFormatOpenAIResponses,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType:       constant.ChannelTypeOpenAI,
+					UpstreamModelName: test.model,
+				},
+			}
+			request := dto.OpenAIResponsesRequest{
+				Model: test.model,
+				Reasoning: &dto.Reasoning{
+					Effort:       test.effort,
+					Experimental: []byte(`{"persistent":{"deadline":"` + test.deadline + `"}}`),
+				},
+			}
+
+			_, err := (&openai.Adaptor{}).ConvertOpenAIResponsesRequest(nil, info, request)
+
+			require.ErrorContains(t, err, test.wantErr)
+		})
+	}
+}
+
 func TestCloudflareEmbeddingResponseCompatibility(t *testing.T) {
 	tests := []struct {
 		name        string

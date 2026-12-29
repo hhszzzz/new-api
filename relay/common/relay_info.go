@@ -969,6 +969,23 @@ func reasoningEffortFromRequest(request dto.Request) string {
 	return strings.TrimSpace(effort)
 }
 
+// GetReasoningMode reports an execution mode carried by the original request
+// when it is distinct from a fixed reasoning effort. Persistent reasoning is a
+// Responses API mode, so it must not be folded into ReasoningEffort.
+func (info *RelayInfo) GetReasoningMode() string {
+	if info == nil {
+		return ""
+	}
+	request, ok := info.Request.(*dto.OpenAIResponsesRequest)
+	if !ok || request == nil {
+		return ""
+	}
+	if _, persistent := kitreasoning.PersistentReasoningDeadline(request); persistent {
+		return "persistent"
+	}
+	return ""
+}
+
 func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 
 	//channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)

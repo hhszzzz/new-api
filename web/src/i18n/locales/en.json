@@ -5357,6 +5357,7 @@
     "Reason: {{reason}}": "Reason: {{reason}}",
     "Reasoning": "Reasoning",
     "Reasoning Effort": "Reasoning Effort",
+    "Reasoning Mode": "Reasoning Mode",
     "Reasoning effort: {{effort}}": "Reasoning effort: {{effort}}",
     "Recalculated from tokens: tokens {{tokens}}, model ratio {{model_ratio}}, group ratio {{group_ratio}}, other multiplier {{other_multiplier}}": "Recalculated from tokens: tokens {{tokens}}, model ratio {{model_ratio}}, group ratio {{group_ratio}}, other multiplier {{other_multiplier}}",
     "Received": "Received",

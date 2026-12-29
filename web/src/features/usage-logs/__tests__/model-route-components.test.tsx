@@ -556,6 +556,25 @@ describe('usage-log model route component visibility', () => {
     expect(systemPromptBadge).not.toHaveClass('rounded-4xl')
   })
 
+  test('shows persistent reasoning as a mode in usage-log details', () => {
+    const persistentLog: UsageLog = {
+      ...routedLog,
+      other: JSON.stringify({ reasoning_mode: 'persistent' }),
+    }
+
+    renderDetailsDialog(ROLE.USER, 'all', persistentLog)
+
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByText('Reasoning Mode')).toBeVisible()
+    const modeRow = within(dialog).getByText('persistent').closest('.grid')
+    expect(modeRow).toHaveTextContent('persistent')
+    expect(within(dialog).queryByText('Reasoning Effort')).toBeNull()
+    const badge = within(dialog)
+      .getByText('persistent')
+      .closest('[data-slot="status-badge"]')
+    expect(badge).toHaveClass('text-chart-4')
+  })
+
   test('explains a radar-replaced reasoning tier beside the applied tier', () => {
     const autoAppliedLog: UsageLog = {
       ...routedLog,

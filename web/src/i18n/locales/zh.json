@@ -5357,6 +5357,7 @@
     "Reason: {{reason}}": "原因：{{reason}}",
     "Reasoning": "推理",
     "Reasoning Effort": "推理强度",
+    "Reasoning Mode": "推理模式",
     "Reasoning effort: {{effort}}": "推理强度：{{effort}}",
     "Recalculated from tokens: tokens {{tokens}}, model ratio {{model_ratio}}, group ratio {{group_ratio}}, other multiplier {{other_multiplier}}": "按 token 重算：tokens {{tokens}}，模型倍率 {{model_ratio}}，分组倍率 {{group_ratio}}，其他倍数 {{other_multiplier}}",
     "Received": "获得",
