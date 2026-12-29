@@ -623,7 +623,7 @@ func RecordPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
 		segments = request.Snapshot.OrderedSegments()
 	}
 	payload, _ := common.Marshal(promptAuditPayload{Version: 1, Direction: direction, CoverageComplete: coverageComplete, Segments: segments, Output: request.Output})
-	if CurrentPromptAuditCorpusSink() == nil && (direction != PromptAuditDirectionOutput || request.GenerationID == "") {
+	if audit.RequestID != "" && CurrentPromptAuditCorpusSink() == nil && (direction != PromptAuditDirectionOutput || request.GenerationID == "") {
 		audit.ScanPayload = payload
 	}
 	enqueuePromptAuditCorpus(c, audit, request, payload)
