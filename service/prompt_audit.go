@@ -575,6 +575,7 @@ func CommitPromptAuditStored(c *gin.Context) {
 	if !ok || request == nil {
 		return
 	}
+	c.Set("prompt_audit_deferred_commit", true)
 	RecordPromptAuditStored(c, *request)
 }
 
@@ -623,7 +624,12 @@ func RecordPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
 		segments = request.Snapshot.OrderedSegments()
 	}
 	payload, _ := common.Marshal(promptAuditPayload{Version: 1, Direction: direction, CoverageComplete: coverageComplete, Segments: segments, Output: request.Output})
-	if audit.RequestID != "" && CurrentPromptAuditCorpusSink() == nil && (direction != PromptAuditDirectionOutput || request.GenerationID == "") {
+	var deferredCommit any
+	if c != nil {
+		deferredCommit, _ = c.Get("prompt_audit_deferred_commit")
+	}
+	if (direction == PromptAuditDirectionOutput || request.Stage == "text_executor" || request.Stage == "request_processing" || audit.RequestID != "" || len(request.RawRequestBody) > 0 && deferredCommit != true) &&
+		CurrentPromptAuditCorpusSink() == nil && (direction != PromptAuditDirectionOutput || request.GenerationID == "") {
 		audit.ScanPayload = payload
 	}
 	enqueuePromptAuditCorpus(c, audit, request, payload)
