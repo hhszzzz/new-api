@@ -75,7 +75,6 @@ func GetChannelAggregateChannels(c *gin.Context) {
 	}
 	canViewSensitiveConfig := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
 	for _, channel := range channels {
-		clearChannelInfo(channel)
 		if !canViewSensitiveConfig {
 			channel.Key = ""
 			channel.OpenAIOrganization = nil
@@ -92,7 +91,7 @@ func GetChannelAggregateChannels(c *gin.Context) {
 		}
 	}
 	populateChannelScheduleStates(channels)
-	common.ApiSuccess(c, channels)
+	common.ApiSuccess(c, channelsForReader(c, channels))
 }
 
 func UpdateChannelAggregate(c *gin.Context) {

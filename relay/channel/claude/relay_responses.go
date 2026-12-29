@@ -6,7 +6,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -31,38 +30,24 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	var upstreamErr, writeErr *types.NewAPIError
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var claudeResponse dto.ClaudeResponse
-		if err := common.UnmarshalJsonStr(data, &claudeResponse); err != nil {
-			logger.LogError(c, common.LogText("failed to unmarshal Claude stream event: %s", err.Error()))
-			upstreamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+		upstreamErr = stream.decodeEvent(c, info, data, &claudeResponse)
+		if upstreamErr != nil {
 			sr.Stop(upstreamErr)
 			return
-		}
-		if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
-			upstreamErr = types.WithClaudeError(*claudeError, http.StatusInternalServerError)
-			sr.Stop(upstreamErr)
-			return
-		}
-
-		if claudeResponse.StopReason != "" {
-			maybeMarkClaudeRefusal(c, info, claudeResponse.StopReason)
-		}
-		if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
-			maybeMarkClaudeRefusal(c, info, *claudeResponse.Delta.StopReason)
-		}
-		if claudeResponse.Type == "message_stop" {
-			info.StreamStatus.MarkCompleted()
 		}
 		if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
-			info.ObserveResponseModel(claudeResponse.Message.Model)
-			info.UpstreamModelName = claudeResponse.Message.Model
+			if !info.IsModelMapped || info.UpstreamModelName == "" {
+				info.UpstreamModelName = claudeResponse.Message.Model
+			}
 		}
-		FormatClaudeResponseInfo(&claudeResponse, nil, stream.ClaudeResponseInfo)
-		countClaudeStreamBillableTools(info, &claudeResponse)
 		hostedEvents, consumed, err := hostedBridge.Convert(&claudeResponse, state)
 		if err != nil {
 			upstreamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 			sr.Stop(upstreamErr)
 			return
+		}
+		if consumed {
+			stream.acceptBlock(info, &claudeResponse)
 		}
 		for _, event := range hostedEvents {
 			if writeErr = stream.sendResponsesEvent(c, event); writeErr != nil {
@@ -80,12 +65,13 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			sr.Stop(upstreamErr)
 			return
 		}
+		stream.acceptBlock(info, &claudeResponse)
 		if writeErr = stream.sendResponsesResults(c, results); writeErr != nil {
 			sr.Stop(writeErr)
 		}
 	})
 	info.StreamStatus.RequireTerminal()
-	if stream.hasOutput || upstreamErr == nil && writeErr == nil {
+	if stream.sentOutput || upstreamErr == nil && writeErr == nil {
 		completeClaudeStreamUsage(c, info, stream.ClaudeResponseInfo)
 	}
 	if upstreamErr == nil && writeErr == nil {
@@ -95,8 +81,37 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		if err == nil {
 			writeErr = stream.sendResponsesResults(c, results)
 		} else {
-			upstreamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			info.StreamStatus.MarkFailed(string(upstreamErr.GetErrorCode()), "", upstreamErr.StatusCode)
+			// Claude can legally end with message_start/message_stop and no
+			// content. The generic Chat-to-Responses finalizer rejects that
+			// empty state because it has no finish_reason. Preserve the
+			// protocol terminal event and let billing distinguish a clean empty
+			// stop from a cut-short stream.
+			snapshot := info.StreamStatus.Snapshot()
+			emptyOutput := !stream.sentOutput && !info.Generation.HasOutput && !service.UsageHasOutputTokens(&usage)
+			terminalSuccess := snapshot.TerminalState == relaycommon.StreamTerminalSuccess ||
+				snapshot.Response == relaycommon.ResponseOutcomeCompleted
+			if emptyOutput && (terminalSuccess || info.ChannelSetting.NoChargeEmptyFailure) {
+				if !terminalSuccess {
+					info.Generation.JSONUnfinished = true
+					info.StreamStatus.MarkTerminalFailure(fmt.Errorf("Claude stream ended before producing output or a message_stop"))
+				}
+				terminal := relayconvert.ChatToResponsesStreamEvent{
+					Type: "response.completed",
+					Payload: dto.ResponsesStreamResponse{
+						Response: &dto.OpenAIResponsesResponse{
+							ID: stream.ResponseId, Object: "response", CreatedAt: dto.IntValue(stream.Created),
+							Status: []byte(`"completed"`), Model: info.PublicResponseModelName(), Usage: &usage,
+						},
+					},
+				}
+				writeErr = stream.sendResponsesEvent(c, terminal)
+				if writeErr == nil {
+					info.StreamStatus.MarkTerminalFrameDelivered()
+				}
+			} else {
+				upstreamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+				info.StreamStatus.MarkFailed(string(upstreamErr.GetErrorCode()), "", upstreamErr.StatusCode)
+			}
 		}
 	}
 
@@ -115,14 +130,14 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		}
 		// A zero usage object can still incur a fixed charge. Return the
 		// actual failure so the relay refunds the reservation.
-		if !stream.hasOutput {
+		if !stream.sentOutput {
 			return nil, upstreamErr
 		}
 	}
 	if writeErr != nil {
 		// A failed terminal write cannot undo output delivered earlier.
 		info.StreamStatus.MarkFailed(string(writeErr.GetErrorCode()), "", writeErr.StatusCode)
-		if !stream.hasOutput {
+		if !stream.sentOutput {
 			return nil, writeErr
 		}
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
@@ -156,10 +171,10 @@ func (s *Stream) sendResponsesEvent(c *gin.Context, event relayconvert.ChatToRes
 	// Text and reasoning items start as empty placeholders. Tool calls
 	// carry their identity on the item itself, before the first argument.
 	if event.Payload.Delta != "" {
-		s.hasOutput = true
+		s.sentOutput = true
 	}
 	if item := event.Payload.Item; event.Type == dto.ResponsesOutputTypeItemAdded && item != nil && item.Type != "message" && item.Type != "reasoning" {
-		s.hasOutput = true
+		s.sentOutput = true
 	}
 	return nil
 }

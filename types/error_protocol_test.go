@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestClaudeErrorTypeForStatus(t *testing.T) {
@@ -80,4 +81,28 @@ func TestProtocolUnsupportedEvidenceTracksNegativeInspection(t *testing.T) {
 	apiError.MarkProtocolUnsupported()
 	assert.True(t, apiError.ProtocolUnsupportedChecked())
 	assert.True(t, apiError.HasProtocolUnsupportedEvidence())
+}
+
+func TestFromRelayKitErrorPreservesClientDetailForClientView(t *testing.T) {
+	internal := kittypes.NewOpenAIError(
+		errors.New("responses stream error: provider_failure"),
+		kittypes.ErrorCodeBadResponse,
+		http.StatusBadGateway,
+		kittypes.ErrOptionWithClientDetail(kittypes.OpenAIError{
+			Type:    "upstream_error",
+			Code:    "provider_failure",
+			Message: "provider diagnostic",
+			Param:   "input",
+		}),
+	)
+	hostError := FromRelayKitError(internal)
+	require.NotNil(t, hostError)
+	assert.Equal(t, "responses stream error: provider_failure", hostError.Error())
+	assert.Equal(t, ErrorCodeBadResponse, hostError.GetErrorCode())
+
+	clientError := hostError.ForClient()
+	require.NotNil(t, clientError)
+	assert.Equal(t, "provider diagnostic", clientError.Error())
+	assert.Equal(t, "provider_failure", clientError.ToOpenAIError().Code)
+	assert.Equal(t, "input", clientError.ToOpenAIError().Param)
 }

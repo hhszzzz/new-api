@@ -45,7 +45,9 @@ export function getBillingModeLabelKey(
   const model = withBasePricing(listedModel)
   // Task-usage models badge as one business category; the metering unit
   // ($/1M token, $/credit, $/second) is already carried by the price line.
-  if (hasTaskUsageSchema(model)) return 'Task billing'
+  if (model.price_unavailable || hasTaskUsageSchema(model)) {
+    return 'Task billing'
+  }
   if (isDynamicPricingModel(model)) {
     if (hasVaryingBilling(model)) return 'Dynamic Pricing'
     const kind = getBillingContentKind(model)

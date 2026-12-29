@@ -1,10 +1,11 @@
 package oaichat
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,6 +57,7 @@ type ChatToResponsesStreamState struct {
 	nextOutputIndex      int
 	nextSequenceNumber   int
 	nextToolIndexToAdd   int
+	nextToolOrder        int
 	toolsByIndex         map[int]*chatToResponsesStreamTool
 	usedToolCallIDs      map[string]struct{}
 	reasoningItems       []*chatToResponsesStreamReasoning
@@ -66,6 +68,7 @@ type ChatToResponsesStreamState struct {
 
 type chatToResponsesStreamTool struct {
 	ChatIndex     int
+	SeenOrder     int
 	OutputIndex   int
 	CallID        string
 	SourceCallID  string
@@ -498,6 +501,21 @@ func (s *ChatToResponsesStreamState) UsageText() string {
 		text.WriteString(s.text.String())
 		text.WriteString(s.refusal.String())
 	}
+	tools := make([]*chatToResponsesStreamTool, 0, len(s.toolsByIndex))
+	for _, tool := range s.toolsByIndex {
+		if !tool.Skipped {
+			tools = append(tools, tool)
+		}
+	}
+	slices.SortFunc(tools, func(left, right *chatToResponsesStreamTool) int {
+		return cmp.Compare(left.SeenOrder, right.SeenOrder)
+	})
+	for _, tool := range tools {
+		arguments := tool.Arguments.String()
+		if arguments != "{}" {
+			text.WriteString(arguments)
+		}
+	}
 	return text.String()
 }
 
@@ -741,11 +759,13 @@ func (s *ChatToResponsesStreamState) appendToolCallDelta(toolCall dto.ToolCallRe
 	if tool == nil {
 		tool = &chatToResponsesStreamTool{
 			ChatIndex:    chatIndex,
+			SeenOrder:    s.nextToolOrder,
 			OutputIndex:  -1,
 			CallID:       strings.TrimSpace(toolCall.ID),
 			SourceCallID: strings.TrimSpace(toolCall.ID),
 			Name:         strings.TrimSpace(toolCall.Function.Name),
 		}
+		s.nextToolOrder++
 		s.toolsByIndex[chatIndex] = tool
 	}
 	if tool.Done {
@@ -1092,15 +1112,15 @@ func (s *ChatToResponsesStreamState) nextHostedIndex(id string) int {
 }
 
 func (s *ChatToResponsesStreamState) sortedTools() []*chatToResponsesStreamTool {
-	indexes := make([]int, 0, len(s.toolsByIndex))
-	for index := range s.toolsByIndex {
-		indexes = append(indexes, index)
+	// Chat indexes may arrive out of order. Finish calls in the order in
+	// which their Responses output items were announced.
+	tools := make([]*chatToResponsesStreamTool, 0, len(s.toolsByIndex))
+	for _, tool := range s.toolsByIndex {
+		tools = append(tools, tool)
 	}
-	sort.Ints(indexes)
-	tools := make([]*chatToResponsesStreamTool, 0, len(indexes))
-	for _, index := range indexes {
-		tools = append(tools, s.toolsByIndex[index])
-	}
+	slices.SortFunc(tools, func(a, b *chatToResponsesStreamTool) int {
+		return cmp.Compare(a.OutputIndex, b.OutputIndex)
+	})
 	return tools
 }
 

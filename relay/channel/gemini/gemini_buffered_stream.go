@@ -46,6 +46,7 @@ func GeminiBufferedStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 	var chatStream strings.Builder
 	var usage *dto.Usage
 	sawTerminal := false
+	var blockedPromptReason string
 	appendResults := func(results []relayconvert.ResponseResult) error {
 		for _, result := range results {
 			chunk, ok := result.Value.(*dto.ChatCompletionsStreamResponse)
@@ -86,7 +87,7 @@ func GeminiBufferedStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 			return false, err
 		}
 		if blockReason := geminiPromptBlockReason(&geminiResponse); blockReason != "" {
-			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", blockReason))
+			blockedPromptReason = blockReason
 			sawTerminal = true
 		}
 		for _, candidate := range geminiResponse.Candidates {
@@ -135,5 +136,9 @@ func GeminiBufferedStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 		Header:     header,
 		Body:       io.NopCloser(strings.NewReader(chatStream.String())),
 	}
-	return openai.OaiChatBufferedStreamHandler(c, info, bufferedResponse)
+	usage, apiError := openai.OaiChatBufferedStreamHandler(c, info, bufferedResponse)
+	if blockedPromptReason != "" {
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", blockedPromptReason))
+	}
+	return usage, apiError
 }

@@ -82,6 +82,11 @@ export function DynamicPriceEntryLabel(props: { entry: DynamicPriceEntry }) {
 
 export function UnconfiguredTaskPricingNotice(props: { model: PricingModel }) {
   const { t, i18n } = useTranslation()
+  if (props.model.price_unavailable) {
+    return (
+      <p className='text-muted-foreground text-sm'>{t('No available price')}</p>
+    )
+  }
   const numberFields = getTaskNumberFields(props.model.billing_usage_schema)
   const enumFields = getTaskEnumFields(props.model.billing_usage_schema)
 

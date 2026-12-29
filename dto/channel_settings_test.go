@@ -596,6 +596,15 @@ func TestAdvancedCustomRouteModelRegexRulesAreCachedCompiled(t *testing.T) {
 	require.False(t, matchAdvancedCustomRouteModelRule("re:^cache-probe-", "other-model"))
 }
 
+func TestAdvancedCustomRouteAcceptsUnnormalizedModelRules(t *testing.T) {
+	route := AdvancedCustomRoute{Models: []string{" ", "re:(", " re:^gpt- ", " exact "}}
+	assert.True(t, route.AcceptsModel(" gpt-4o "))
+	assert.True(t, route.AcceptsModel("exact"))
+	assert.False(t, route.AcceptsModel("other-model"))
+	assert.False(t, route.AcceptsModel("re:("))
+	assert.True(t, (AdvancedCustomRoute{Models: []string{" "}}).AcceptsModel("other-model"))
+}
+
 func TestAdvancedCustomMatchPathForModelExactRuleDoesNotMatchPrefix(t *testing.T) {
 	config := &AdvancedCustomConfig{
 		Routes: []AdvancedCustomRoute{

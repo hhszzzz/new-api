@@ -1077,6 +1077,9 @@ func GetTaskPluginOptions(c *gin.Context) {
 					option["native_settings"] = nativeSettings
 				}
 			}
+			if hash := loaded.MediaReadHash(); hash != "" {
+				option["media_read_hash"] = hash
+			}
 			if len(loaded.Meta.KeyHint) > 0 {
 				option["keyHint"] = loaded.Meta.KeyHint
 			}

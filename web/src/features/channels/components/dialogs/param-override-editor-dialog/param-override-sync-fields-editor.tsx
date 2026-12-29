@@ -47,6 +47,10 @@ type SyncFieldsEditorProps = {
 
 export function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
   const { t } = useTranslation()
+  const isClaudeCache = syncFieldsEditorProps.syncFromTarget.type === 'context'
+  const sourceOptions = isClaudeCache
+    ? [{ label: 'Context', value: 'context' }]
+    : SYNC_TARGET_TYPE_OPTIONS
   return (
     <div className='space-y-3'>
       <label className='text-xs font-medium'>{t('Sync Endpoints')}</label>
@@ -57,7 +61,8 @@ export function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
           </label>
           <div className='flex gap-2'>
             <Select
-              items={SYNC_TARGET_TYPE_OPTIONS.map((o) => ({
+              disabled={isClaudeCache}
+              items={sourceOptions.map((o) => ({
                 value: o.value,
                 label: t(o.label),
               }))}
@@ -80,7 +85,7 @@ export function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
               </SelectTrigger>
               <SelectContent alignItemWithTrigger={false}>
                 <SelectGroup>
-                  {SYNC_TARGET_TYPE_OPTIONS.map((o) => (
+                  {sourceOptions.map((o) => (
                     <SelectItem key={o.value} value={o.value}>
                       {t(o.label)}
                     </SelectItem>
@@ -89,6 +94,7 @@ export function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
               </SelectContent>
             </Select>
             <Input
+              readOnly={isClaudeCache}
               value={syncFieldsEditorProps.syncFromTarget.key}
               onChange={(e) =>
                 syncFieldsEditorProps.updateOperation(
@@ -112,6 +118,7 @@ export function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
           </label>
           <div className='flex gap-2'>
             <Select
+              disabled={isClaudeCache}
               items={SYNC_TARGET_TYPE_OPTIONS.map((o) => ({
                 value: o.value,
                 label: t(o.label),
@@ -144,6 +151,7 @@ export function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
               </SelectContent>
             </Select>
             <Input
+              readOnly={isClaudeCache}
               value={syncFieldsEditorProps.syncToTarget.key}
               onChange={(e) =>
                 syncFieldsEditorProps.updateOperation(
@@ -164,6 +172,11 @@ export function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
       </div>
       <div className='flex flex-wrap gap-1'>
         {[
+          {
+            label: t('Claude prompt cache key'),
+            from: 'context:claude_prompt_cache_key',
+            to: 'json:prompt_cache_key',
+          },
           {
             label: 'header:session_id -> json:prompt_cache_key',
             from: 'header:session_id',

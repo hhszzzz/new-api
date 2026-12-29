@@ -354,7 +354,7 @@ test('switching a plugin on lists the models it cannot charge and refreshes the 
 
 test('deleting the active custom version lists what the version taking over cannot charge', async () => {
   const user = userEvent.setup()
-  const remove = vi.spyOn(api, 'delete').mockResolvedValue({
+  const remove = vi.spyOn(api, 'post').mockResolvedValue({
     data: {
       success: true,
       data: { pricing_issues: [pricingIssue('example-old', 'stale')] },
@@ -374,7 +374,8 @@ test('deleting the active custom version lists what the version taking over cann
   )
 
   expect(remove).toHaveBeenCalledWith(
-    '/api/plugin/task/example/versions/1.0.0',
+    '/api/plugin/task/example/versions/1.0.0/delete',
+    undefined,
     expect.any(Object)
   )
   expect(await screen.findByText('Plugin version deleted')).toBeVisible()

@@ -224,6 +224,13 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 	}
 	var body io.Reader
 	passthrough := !summaryCompact && info.ShouldPassThroughBody() && !protocolPlanRequiresConversion(plan) && !protocolPlanRequiresStructuredRequest(info, plan) && !protocolstate.Active(c) && !protocolstate.ResponsesRequestNormalized(c)
+	if !passthrough {
+		if geminiRequest, ok := request.(*dto.GeminiChatRequest); ok {
+			if err := normalizeGeminiInlineData(geminiRequest); err != nil {
+				return newConvertRequestFailedError(c, info, err)
+			}
+		}
+	}
 	if passthrough {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
@@ -295,7 +302,8 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 			return apiErr
 		}
 		jsonBody = transformedJSON
-		if apiErr := requestplugin.Egress(c, info, jsonBody); apiErr != nil {
+		jsonBody, apiErr = finalizeTextRequest(c, info, adaptor, jsonBody)
+		if apiErr != nil {
 			return apiErr
 		}
 		outbound, closer, err := relaycommon.NewOutboundJSONBody(jsonBody)
@@ -416,10 +424,13 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 		// Responses upstreams charge generation that was produced before an
 		// interruption. Keep the failure visible, settle once, and never retry
 		// an attempt whose usage has already been charged.
-		if info.IsStream && usage != nil &&
-			(info.RelayFormat == types.RelayFormatOpenAIResponses || info.GetFinalRequestRelayFormat() == types.RelayFormatOpenAIResponses) {
-			billable := usage.TotalTokens > 0 || usage.PromptTokensDetails.CachedTokens > 0 ||
-				usage.PromptTokensDetails.CachedCreationTokens > 0 ||
+		isResponsesRequest := info.RelayFormat == types.RelayFormatOpenAIResponses || info.GetFinalRequestRelayFormat() == types.RelayFormatOpenAIResponses
+		if info.IsStream && isResponsesRequest {
+			if usage == nil {
+				usage = info.Generation.Usage
+			}
+			billable := usage != nil && (usage.TotalTokens > 0 || usage.PromptTokensDetails.CachedTokens > 0 ||
+				usage.PromptTokensDetails.CachedCreationTokens > 0) ||
 				(info.StreamStatus.ResponseOutcome() != "" && info.StreamStatus.Snapshot().ResponseAccepted)
 			if info.ResponsesUsageInfo != nil {
 				for _, tool := range info.ResponsesUsageInfo.BuiltInTools {
@@ -427,16 +438,42 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 				}
 			}
 			if billable {
-				if info.IsChannelTest {
+				emptyFailure := info.ChannelSetting.NoChargeEmptyFailure && !info.Generation.HasOutput &&
+					!info.Generation.DownstreamStopped && !service.UsageHasOutputTokens(usage)
+				if emptyFailure {
+					settleTextUsage(c, info, usage)
+				} else if info.IsChannelTest {
 					info.TestUsage = usage
 				} else {
 					ConsumeResponsesQuota(c, info, usage)
 				}
 				hosttypes.ErrOptionWithSkipRetry()(apiError)
 			}
+		} else if !isResponsesRequest && (usage != nil || info.Generation.Usage != nil ||
+			info.Generation.HasOutput || info.Generation.JSONUnfinished ||
+			info.StreamStatus != nil && (info.StreamStatus.Snapshot().TerminalState == relaycommon.StreamTerminalFailure ||
+				info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeFailed) ||
+				info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeIncomplete) ||
+				info.StreamStatus.FailedOrInterrupted())) {
+			// A failed generation can still carry billable upstream usage. Settle
+			// that snapshot (or the zero charge for a waived empty failure) before
+			// returning the provider error. RefundFailedRequestBilling is idempotent
+			// after the BillingSession has settled.
+			claudeRejectedBeforeOutput := info.IsStream && info.RelayFormat == types.RelayFormatClaude &&
+				info.StreamStatus != nil && info.StreamStatus.HasErrors() && !info.Generation.HasOutput &&
+				!service.UsageHasOutputTokens(usage) && !service.UsageHasOutputTokens(info.Generation.Usage) &&
+				!service.ValidUsage(usage) && !service.ValidUsage(info.Generation.Usage)
+			if !claudeRejectedBeforeOutput {
+				settleTextUsage(c, info, usage)
+			}
 		}
 		service.ResetStatusCode(apiError, statusMapping)
 		return apiError
+	}
+	if info.StreamStatus != nil && info.StreamStatus.HasTerminalDelivered() &&
+		info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeFailed) &&
+		!info.Generation.HasOutput && !service.UsageHasOutputTokens(usage) {
+		return nil
 	}
 	if usage == nil {
 		return hosttypes.NewError(fmt.Errorf("text response returned no accounting usage"), hosttypes.ErrorCodeBadResponseBody)
@@ -487,7 +524,11 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 			})
 			if outputAuditWriter.blocking && auditErr != nil {
 				_ = model.UpdatePromptAuditDelivery(result.AuditID, "not_delivered")
-				settleTextUsage(c, info, usage)
+				terminalDelivered := info.StreamStatus != nil && info.StreamStatus.HasTerminalDelivered()
+				if !terminalDelivered || info.Generation.HasOutput || service.UsageHasOutputTokens(usage) {
+					settleTextUsage(c, info, usage)
+					hosttypes.ErrOptionWithSkipRetry()(apiError)
+				}
 				code := hosttypes.ErrorCodeOutputAuditUnavailable
 				status := http.StatusServiceUnavailable
 				messageID := i18n.MsgOutputAuditServiceUnavailable
@@ -541,12 +582,27 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 }
 
 func settleTextUsage(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
-	if usage == nil || info.IsChannelTest {
+	if info.IsChannelTest {
 		return
 	}
-	containsAudio := usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0
+	if usage == nil {
+		usage = info.Generation.Usage
+	}
+	if usage == nil && info.Generation.Usage == nil && !info.Generation.HasOutput && !info.Generation.JSONUnfinished {
+		if info.StreamStatus == nil {
+			return
+		}
+		snapshot := info.StreamStatus.Snapshot()
+		if snapshot.TerminalState != relaycommon.StreamTerminalFailure &&
+			snapshot.Response != relaycommon.ResponseOutcomeFailed &&
+			snapshot.Response != relaycommon.ResponseOutcomeIncomplete &&
+			!info.StreamStatus.FailedOrInterrupted() {
+			return
+		}
+	}
+	containsAudio := usage != nil && (usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0)
 	audioPricing := ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-	if containsAudio && audioPricing || info.RelayFormat == types.RelayFormatOpenAIResponses && strings.HasPrefix(info.OriginModelName, "gpt-4o-audio") {
+	if usage != nil && (containsAudio && audioPricing || info.RelayFormat == types.RelayFormatOpenAIResponses && strings.HasPrefix(info.OriginModelName, "gpt-4o-audio")) {
 		service.PostAudioConsumeQuota(c, info, usage, nil)
 	} else {
 		service.PostTextConsumeQuota(c, info, usage, nil)

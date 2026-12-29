@@ -453,7 +453,7 @@ describe('pricing synchronization', () => {
         },
       }
     })
-    const post = vi.spyOn(api, 'post').mockResolvedValue({
+    const fetchPrices = vi.fn().mockResolvedValue({
       data: {
         success: true,
         data: {
@@ -485,8 +485,8 @@ describe('pricing synchronization', () => {
         },
       },
     })
-    const patch = vi
-      .spyOn(api, 'patch')
+    const save = vi
+      .fn()
       .mockResolvedValueOnce({
         data: {
           success: false,
@@ -494,6 +494,11 @@ describe('pricing synchronization', () => {
         },
       })
       .mockResolvedValue({ data: { success: true } })
+    vi.spyOn(api, 'post').mockImplementation(async (url, body) => {
+      if (url === '/api/ratio_sync/fetch') return fetchPrices(body)
+      if (url === '/api/option/model_pricing') return save(url, body)
+      throw new Error(`Unexpected POST ${url}`)
+    })
     const client = new QueryClient({
       defaultOptions: {
         queries: { retry: false },
@@ -537,7 +542,7 @@ describe('pricing synchronization', () => {
       'Output: $8'
     )
     expect(within(preview).queryByText(expression)).not.toBeInTheDocument()
-    expect(patch).not.toHaveBeenCalled()
+    expect(save).not.toHaveBeenCalled()
     await user.click(
       within(preview).getByRole('button', { name: 'Confirm Changes' })
     )
@@ -563,7 +568,7 @@ describe('pricing synchronization', () => {
     expect(
       await screen.findByText('No upstream price differences found')
     ).toBeVisible()
-    expect(patch).toHaveBeenLastCalledWith('/api/option/model_pricing', {
+    expect(save).toHaveBeenLastCalledWith('/api/option/model_pricing', {
       changes: [
         {
           model_name: 'm',
@@ -575,7 +580,7 @@ describe('pricing synchronization', () => {
         },
       ],
     })
-    expect(post).toHaveBeenCalledTimes(2)
+    expect(fetchPrices).toHaveBeenCalledTimes(2)
     expect(
       get.mock.calls.filter(([url]) => url === '/api/option/model_pricing')
         .length
@@ -783,19 +788,23 @@ async function renderAdjustmentSync(
             },
     },
   }))
-  vi.spyOn(api, 'post').mockResolvedValue({
-    data: {
-      success: true,
+  const save = vi.fn().mockResolvedValue({ data: { success: true } })
+  vi.spyOn(api, 'post').mockImplementation(async (url, body) => {
+    if (url === '/api/option/model_pricing') return save(url, body)
+    if (url !== '/api/ratio_sync/fetch') {
+      throw new Error(`Unexpected POST ${url}`)
+    }
+    return {
       data: {
-        prices: candidates,
-        differences: {},
-        test_results: [{ name: 'Upstream(7)', status: 'success' }],
+        success: true,
+        data: {
+          prices: candidates,
+          differences: {},
+          test_results: [{ name: 'Upstream(7)', status: 'success' }],
+        },
       },
-    },
+    }
   })
-  const patch = vi
-    .spyOn(api, 'patch')
-    .mockResolvedValue({ data: { success: true } })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
@@ -815,11 +824,11 @@ async function renderAdjustmentSync(
       screen.queryByText('Fetching upstream prices...')
     ).not.toBeInTheDocument()
   )
-  return { user, patch }
+  return { user, save }
 }
 
 it('applies bulk changes only to existing selections, allows row overrides and saves the frozen preview', async () => {
-  const { user, patch } = await renderAdjustmentSync()
+  const { user, save } = await renderAdjustmentSync()
   await user.click(
     await screen.findByRole('checkbox', {
       name: 'Select price for a from Upstream(7)',
@@ -904,7 +913,7 @@ it('applies bulk changes only to existing selections, allows row overrides and s
     within(dialog).getByRole('button', { name: 'Confirm Changes' })
   )
   await waitFor(() =>
-    expect(patch).toHaveBeenCalledWith('/api/option/model_pricing', {
+    expect(save).toHaveBeenCalledWith('/api/option/model_pricing', {
       changes: expect.arrayContaining([
         {
           model_name: 'a',
@@ -929,7 +938,7 @@ it('applies bulk changes only to existing selections, allows row overrides and s
       ]),
     })
   )
-  expect(patch.mock.calls[0][1]).toHaveProperty('changes.length', 3)
+  expect(save.mock.calls[0][1]).toHaveProperty('changes.length', 3)
 })
 
 it('does not compound repeated bulk conversion and resets adjustments when switching sources or clearing selection', async () => {
@@ -994,7 +1003,7 @@ it('allows matching prices to be selected and adjusted in the mobile list', asyn
     ...original(query),
     matches: query === '(max-width: 640px)',
   }))
-  const { user, patch } = await renderAdjustmentSync({
+  const { user, save } = await renderAdjustmentSync({
     same: {
       current: { model_price: 7 },
       upstreams: { 'Upstream(7)': { model_price: 7 } },
@@ -1024,7 +1033,7 @@ it('allows matching prices to be selected and adjusted in the mobile list', asyn
   await user.click(screen.getByRole('button', { name: 'Apply Sync' }))
   expect(screen.getByRole('alertdialog')).toHaveTextContent('Per-request: $1')
   await user.click(screen.getByRole('button', { name: 'Confirm Changes' }))
-  await waitFor(() => expect(patch).toHaveBeenCalled())
+  await waitFor(() => expect(save).toHaveBeenCalled())
 })
 
 it('blocks unsupported expressions until restored and disables conversion for invalid site rates', async () => {

@@ -1,11 +1,12 @@
 package model
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	hostdto "github.com/QuantumNous/new-api/dto"
 	"math/rand"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -55,37 +56,89 @@ func InitChannelCache() {
 		}
 	}
 	var abilities []*Ability
-	if err := DB.Where("enabled = ?", true).Find(&abilities).Error; err != nil {
-		common.SysError(fmt.Sprintf("failed to load channel abilities for cache: %v", err))
-		return
+	abilitiesErr := DB.Find(&abilities).Error
+	if abilitiesErr != nil {
+		common.SysError(fmt.Sprintf("failed to load channel abilities for cache, building routes from channels only: %v", abilitiesErr))
+	}
+	groups := make(map[string]bool)
+	abilitiesByChannel := make(map[int][]*Ability)
+	for _, ability := range abilities {
+		group := strings.TrimSpace(ability.Group)
+		if group != "" {
+			groups[group] = true
+		}
+		if abilitiesErr == nil && ability.Enabled {
+			abilitiesByChannel[ability.ChannelId] = append(abilitiesByChannel[ability.ChannelId], ability)
+		}
 	}
 	newGroup2model2channels := make(map[string]map[string][]int)
-	for _, ability := range abilities {
-		channel := newChannelId2channel[ability.ChannelId]
-		if channel == nil || channel.Status != common.ChannelStatusEnabled {
-			continue
-		}
-		group := strings.TrimSpace(ability.Group)
-		model := strings.TrimSpace(ability.Model)
+	for group := range groups {
+		newGroup2model2channels[group] = make(map[string][]int)
+	}
+	appendRoute := func(group, model string, channelID int) {
+		group, model = strings.TrimSpace(group), strings.TrimSpace(model)
 		if group == "" || model == "" {
-			continue
+			return
 		}
 		if newGroup2model2channels[group] == nil {
 			newGroup2model2channels[group] = make(map[string][]int)
 		}
-		newGroup2model2channels[group][model] = append(
-			newGroup2model2channels[group][model],
-			ability.ChannelId,
-		)
+		newGroup2model2channels[group][model] = append(newGroup2model2channels[group][model], channelID)
+	}
+	if abilitiesErr == nil {
+		for _, ability := range abilities {
+			channel := newChannelId2channel[ability.ChannelId]
+			if channel == nil || channel.Status != common.ChannelStatusEnabled || !ability.Enabled {
+				continue
+			}
+			appendRoute(ability.Group, ability.Model, ability.ChannelId)
+		}
 	}
 
-	// sort by priority
-	for group, model2channels := range newGroup2model2channels {
-		for model, channels := range model2channels {
-			sort.Slice(channels, func(i, j int) bool {
-				return newChannelId2channel[channels[i]].GetPriority() > newChannelId2channel[channels[j]].GetPriority()
-			})
-			newGroup2model2channels[group][model] = channels
+	// Sort once by priority so every group/model bucket inherits that order.
+	enabledChannels := make([]*Channel, 0, len(newChannelId2channel))
+	for _, channel := range newChannelId2channel {
+		if channel.Status == common.ChannelStatusEnabled {
+			enabledChannels = append(enabledChannels, channel)
+			for group := range strings.SplitSeq(channel.Group, ",") {
+				group = strings.TrimSpace(group)
+				if group != "" && newGroup2model2channels[group] == nil {
+					newGroup2model2channels[group] = make(map[string][]int)
+				}
+			}
+		}
+	}
+	slices.SortFunc(enabledChannels, func(a, b *Channel) int {
+		return cmp.Compare(b.GetPriority(), a.GetPriority())
+	})
+	for _, channel := range enabledChannels {
+		for group := range strings.SplitSeq(channel.Group, ",") {
+			group = strings.TrimSpace(group)
+			if group == "" {
+				continue
+			}
+			if abilitiesErr == nil {
+				hasExactAbility := false
+				for _, ability := range abilitiesByChannel[channel.Id] {
+					if strings.TrimSpace(ability.Group) == group {
+						hasExactAbility = true
+						break
+					}
+				}
+				if hasExactAbility || groups[group] {
+					continue
+				}
+				// The channel and ability tables are read separately. A group that
+				// appears only on the channel snapshot still inherits this channel's
+				// enabled abilities until the next consistent reload.
+				for _, ability := range abilitiesByChannel[channel.Id] {
+					appendRoute(group, ability.Model, channel.Id)
+				}
+				continue
+			}
+			for _, model := range channel.GetModels() {
+				appendRoute(group, model, channel.Id)
+			}
 		}
 	}
 
@@ -174,7 +227,7 @@ func GetRandomSatisfiedChannelInPoolWithClassifier(group string, model string, r
 	for _, channelId := range channels {
 		channel, ok := channelsIDM[channelId]
 		if !ok {
-			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channelId)
+			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact administrator", channelId)
 		}
 		if channel.IsSchedulableAt(now) {
 			schedulableChannels = append(schedulableChannels, channelId)
@@ -205,24 +258,48 @@ func GetRandomSatisfiedChannelInPoolWithClassifier(group string, model string, r
 		return eligibleChannels[0], nil
 	}
 
-	tiers := buildChannelSelectionTiers(eligibleChannels, candidateClassifier)
-	if retry >= len(tiers) {
-		retry = len(tiers) - 1
+	retry = max(retry, 0)
+	targetPriority := eligibleChannels[0].GetPriority()
+	sorted := true
+	for i := 1; i < len(eligibleChannels); i++ {
+		if eligibleChannels[i].GetPriority() > eligibleChannels[i-1].GetPriority() {
+			sorted = false
+			break
+		}
 	}
-	if retry < 0 {
-		retry = 0
+	if sorted {
+		priorityBand := -1
+		var previousPriority int64
+		for index, channel := range eligibleChannels {
+			priority := channel.GetPriority()
+			if index == 0 || priority != previousPriority {
+				priorityBand++
+				previousPriority = priority
+				targetPriority = priority
+				if priorityBand == retry {
+					break
+				}
+			}
+		}
+	} else {
+		priorities := make([]int64, 0, len(eligibleChannels))
+		for _, channel := range eligibleChannels {
+			priorities = append(priorities, channel.GetPriority())
+		}
+		slices.SortFunc(priorities, func(a, b int64) int { return cmp.Compare(b, a) })
+		priorities = slices.Compact(priorities)
+		targetPriority = priorities[min(retry, len(priorities)-1)]
 	}
-	targetTier := tiers[retry]
 
 	targetChannels := make([]*Channel, 0, len(eligibleChannels))
 	for _, channel := range eligibleChannels {
-		if channel.GetPriority() == targetTier.Priority {
+		if channel.GetPriority() == targetPriority {
 			targetChannels = append(targetChannels, channel)
 		}
 	}
 
 	if len(targetChannels) == 0 {
-		return nil, fmt.Errorf("no channel found, group: %s, model: %s, priority: %d", group, model, targetTier.Priority)
+		return nil, fmt.Errorf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority)
 	}
 	channel := selectWeightedChannel(targetChannels)
 	if channel == nil {

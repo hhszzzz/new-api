@@ -90,8 +90,8 @@ func TestFetchModelRadarFiveTaskDiscoversPublishedResults(t *testing.T) {
 		switch request.URL.Path {
 		case "/page":
 			writer.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = writer.Write([]byte(`<a href="/data/codex-nailong-20261223-final.json">Five-task results</a>`))
-		case "/data/codex-nailong-20261223-final.json":
+			_, _ = writer.Write([]byte(`<a href="/data/codex-nailong-20261228-r2-final.json">Five-task results</a>`))
+		case "/data/codex-nailong-20261228-r2-final.json":
 			writer.Header().Set("Content-Type", "application/json")
 			_, _ = writer.Write(payload)
 		default:
@@ -103,5 +103,48 @@ func TestFetchModelRadarFiveTaskDiscoversPublishedResults(t *testing.T) {
 	board, err := fetchModelRadarFiveTask(context.Background(), server.Client(), server.URL+"/page")
 	require.NoError(t, err)
 	assert.Equal(t, "codex-five-nailong-test", board.RoundID)
-	assert.Equal(t, server.URL+"/data/codex-nailong-20261223-final.json", board.ResultsURL)
+	assert.Equal(t, server.URL+"/data/codex-nailong-20261228-r2-final.json", board.ResultsURL)
+}
+
+func TestFindModelRadarFiveTaskResultsURLValidatesPublishedFilenames(t *testing.T) {
+	pageURL := "https://codexradar.com/en/?station=codex"
+	tests := []struct {
+		name      string
+		href      string
+		want      string
+		wantError bool
+	}{
+		{
+			name: "revisioned publication",
+			href: "/data/codex-nailong-20261228-r2-final.json",
+			want: "https://codexradar.com/data/codex-nailong-20261228-r2-final.json",
+		},
+		{
+			name: "unversioned publication",
+			href: "/data/codex-nailong-20261223-final.json",
+			want: "https://codexradar.com/data/codex-nailong-20261223-final.json",
+		},
+		{
+			name:      "nested path",
+			href:      "/data/archive/codex-nailong-20261228-r2-final.json",
+			wantError: true,
+		},
+		{
+			name:      "unexpected filename suffix",
+			href:      "/data/codex-nailong-20261228-preview-final.json",
+			wantError: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			page := `<a href="` + test.href + `">Five-task results</a>`
+			got, err := findModelRadarFiveTaskResultsURL(page, pageURL)
+			if test.wantError {
+				require.ErrorContains(t, err, "outside the published data path")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.want, got)
+		})
+	}
 }

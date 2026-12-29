@@ -130,6 +130,7 @@ function findTimezone(condition: VisualCondition): string | null {
     return TIME_PROBES.has(condition.probe) ? condition.timezone : null
   }
   if (condition.kind === 'not') return findTimezone(condition.child)
+  if (condition.kind !== 'all' && condition.kind !== 'any') return null
   for (const child of condition.children) {
     const timezone = findTimezone(child)
     if (timezone) return timezone

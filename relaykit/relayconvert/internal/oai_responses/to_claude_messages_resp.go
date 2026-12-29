@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/reasonmap"
+	sharedbridge "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/bridge"
 	sharedclaude "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 )
@@ -15,9 +16,6 @@ import (
 func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse) (*dto.ClaudeResponse, *dto.Usage, error) {
 	if resp == nil {
 		return nil, nil, errors.New("response is nil")
-	}
-	if err := validateResponsesTerminalResponse(resp); err != nil {
-		return nil, nil, err
 	}
 
 	usage := UsageFromResponsesUsage(resp.Usage)
@@ -29,7 +27,6 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 		Usage: sharedclaude.UsageFromOpenAI(usage),
 	}
 	sawToolCall := false
-	usedIDs := make(map[string]bool)
 	for index := range resp.Output {
 		output := resp.Output[index]
 		if output.Type == responsesOutputTypeMessage && output.Role != "" && output.Role != "assistant" {
@@ -37,7 +34,7 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 		}
 		switch output.Type {
 		case responsesOutputTypeReasoning:
-			if thinking := extractReasoningTextFromOutput(&output); thinking != "" {
+			if thinking := reasoningOutputText(&output); thinking != "" {
 				claudeResponse.Content = append(claudeResponse.Content, dto.ClaudeMediaMessage{
 					Type:     "thinking",
 					Thinking: kitutil.GetPointer(thinking),
@@ -45,10 +42,6 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 			}
 		case responsesOutputTypeMessage:
 			for _, content := range output.Content {
-				if content.Type == "refusal" {
-					claudeResponse.Content = append(claudeResponse.Content, dto.ClaudeMediaMessage{Type: "text", Text: kitutil.GetPointer(content.Refusal)})
-					continue
-				}
 				if content.Type != "output_text" {
 					continue
 				}
@@ -58,25 +51,22 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 				}
 				claudeResponse.Content = append(claudeResponse.Content, block)
 			}
-		case responsesOutputTypeFunctionCall, responsesOutputTypeCustomToolCall, responsesOutputTypeToolSearchCall:
-			name := responsesToolCallName(&output)
-			if name == "" {
-				continue
-			}
+		case responsesOutputTypeFunctionCall, responsesOutputTypeCustomToolCall, responsesOutputTypeToolSearchCall, "local_shell_call":
 			sawToolCall = true
-			callID := strings.TrimSpace(output.CallId)
-			if callID == "" {
-				callID = strings.TrimSpace(output.ID)
+			callID := responsesToolCallID(output.CallId, output.ID)
+			name := output.Name
+			arguments := output.ArgumentsString()
+			if output.Type == responsesOutputTypeToolSearchCall {
+				name = "tool_search"
+			} else if output.Type == "local_shell_call" {
+				name = sharedbridge.LocalShellToolName
+				arguments = string(output.Action)
 			}
-			for callID == "" || usedIDs[callID] {
-				callID = "toolu_" + kitutil.GetUUID()
-			}
-			usedIDs[callID] = true
 			claudeResponse.Content = append(claudeResponse.Content, dto.ClaudeMediaMessage{
 				Type:  "tool_use",
 				Id:    callID,
 				Name:  name,
-				Input: responsesArgumentsToClaudeInput(responsesToolCallArguments(&output)),
+				Input: responsesArgumentsToClaudeInput(arguments),
 			})
 		}
 	}

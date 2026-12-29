@@ -181,6 +181,49 @@ export const deepSeekExpression = `${peakCondition} ? tier("peak", p * 3 + cr * 
 afterEach(() => vi.useRealTimers())
 
 describe('local billing expression evaluation', () => {
+  test.each([
+    ['2026-12-31T15:59:59Z', false],
+    ['2026-12-31T16:00:00Z', true],
+    ['2027-01-03T16:00:00Z', false],
+    ['2027-01-09T02:00:00Z', false],
+    ['2027-01-31T02:00:00Z', false],
+    ['2099-01-01T02:00:00Z', false],
+  ])('traces a Chinese holiday multiplier at %s as %s', (now, matched) => {
+    expect(
+      evaluateBillingExpression(
+        'tier("call", fixed(0.01)) * (holiday("CN") ? 0.5 : 1)',
+        { now: new Date(now) }
+      )
+    ).toMatchObject({
+      status: 'success',
+      cost: matched ? 5000 : 10000,
+      requestRules: [{ matched, multiplier: 0.5 }],
+    })
+  })
+  test.each(['holiday("US")', 'holiday(header("region"))', 'holiday()'])(
+    'rejects unsupported holiday call %s even when skipped',
+    (call) => {
+      expect(
+        compileBillingExpression(`true ? p : (${call} ? 0 : p)`).status
+      ).toBe('invalid')
+    }
+  )
+  test('keeps the holiday exception in the localized price and the visual editor', async () => {
+    const translations = createInstance()
+    await translations.init({ lng: 'zh', resources: { zh } })
+    const condition = `${peakCondition} && !holiday("CN")`
+    const source = `${condition} ? tier("peak", p * 2) : tier("off_peak", p * 1)`
+    const document = parseVisualBillingDocument(source)
+    assert(document)
+    expect(serializeVisualBillingDocument(document)).toEqual({
+      ok: true,
+      source,
+    })
+    const label = formatBillingCondition(condition, translations.t, 'zh')
+    expect(label).toBe(
+      '周一至周五 09:00至12:00或14:00至18:00，中国法定节假日除外（Asia/Shanghai）'
+    )
+  })
   test('evaluates request prices without token inputs and retains an explicit zero price', () => {
     expect(
       evaluateBillingExpression('tier("request", fixed(0.01))')
@@ -210,14 +253,14 @@ describe('local billing expression evaluation', () => {
   test('localizes peak and complement conditions without exposing source code', async () => {
     const translations = createInstance()
     await translations.init({ lng: 'zh', resources: { zh } })
-    // zh maps to Asia/Shanghai, so the timezone suffix is omitted as implied
-    // by the interface language.
     expect(formatBillingCondition(peakCondition, translations.t, 'zh')).toBe(
-      '周一 - 周五 09:00 - 12:00或14:00 - 18:00'
+      '周一至周五 09:00至12:00或14:00至18:00（Asia/Shanghai）'
     )
     expect(
       formatBillingCondition(`!(${peakCondition})`, translations.t, 'zh')
-    ).toBe('周一 - 周五 09:00 - 12:00或14:00 - 18:00以外的时段')
+    ).toBe(
+      '周一至周五 09:00至12:00或14:00至18:00以外的时段（Asia/Shanghai）'
+    )
     // A negated pure clock window renders as the concrete complement instead
     // of an "outside these times" sentence.
     expect(
@@ -237,15 +280,16 @@ describe('local billing expression evaluation', () => {
     // A weekday bound prevents a pure clock complement, keeping the fallback.
     expect(
       formatBillingConditionLines(`!(${peakCondition})`, translations.t, 'zh')
-    ).toEqual(['周一 - 周五 09:00 - 12:00或14:00 - 18:00以外的时段'])
-    // A zone other than the language default keeps the suffix.
+    ).toEqual([
+      '周一至周五 09:00至12:00或14:00至18:00以外的时段（Asia/Shanghai）',
+    ])
     expect(
       formatBillingCondition(
         peakCondition.replaceAll('Asia/Shanghai', 'America/New_York'),
         translations.t,
         'zh'
       )
-    ).toBe('周一 - 周五 09:00 - 12:00或14:00 - 18:00（America/New_York）')
+    ).toBe('周一至周五 09:00至12:00或14:00至18:00（America/New_York）')
   })
   test('formats weekday and number conditions for the zhCN and zhTW interface codes', async () => {
     // The interface language codes `zhCN` / `zhTW` are not valid BCP-47 tags,
@@ -254,12 +298,12 @@ describe('local billing expression evaluation', () => {
     const translations = createInstance()
     await translations.init({ lng: 'zh', resources: { zh } })
     expect(formatBillingCondition(peakCondition, translations.t, 'zhCN')).toBe(
-      '周一 - 周五 09:00 - 12:00或14:00 - 18:00'
+      '周一至周五 09:00至12:00或14:00至18:00（Asia/Shanghai）'
     )
     // zhTW maps to Asia/Taipei while the expression targets Asia/Shanghai,
     // so the non-default zone keeps its suffix.
     expect(formatBillingCondition(peakCondition, translations.t, 'zhTW')).toBe(
-      '週一 - 週五 09:00 - 12:00或14:00 - 18:00（Asia/Shanghai）'
+      '週一至週五 09:00至12:00或14:00至18:00（Asia/Shanghai）'
     )
     expect(formatBillingCondition('p < 1000', translations.t, 'zhTW')).toBe(
       '输入 < 1,000'
@@ -438,27 +482,27 @@ describe('local billing expression evaluation', () => {
     [
       '2026-01-31T16:05:00Z',
       'Asia/Shanghai',
-      { hour: 0, minute: 5, weekday: 0, month: 2, day: 1 },
+      { year: 2026, hour: 0, minute: 5, weekday: 0, month: 2, day: 1 },
     ],
     [
       '2026-03-08T06:59:00Z',
       'America/New_York',
-      { hour: 1, minute: 59, weekday: 0, month: 3, day: 8 },
+      { year: 2026, hour: 1, minute: 59, weekday: 0, month: 3, day: 8 },
     ],
     [
       '2026-03-08T07:00:00Z',
       'America/New_York',
-      { hour: 3, minute: 0, weekday: 0, month: 3, day: 8 },
+      { year: 2026, hour: 3, minute: 0, weekday: 0, month: 3, day: 8 },
     ],
     [
       '2026-09-07T01:02:00Z',
       '',
-      { hour: 1, minute: 2, weekday: 1, month: 9, day: 7 },
+      { year: 2026, hour: 1, minute: 2, weekday: 1, month: 9, day: 7 },
     ],
     [
       '2026-09-07T01:02:00Z',
       'Invalid/Zone',
-      { hour: 1, minute: 2, weekday: 1, month: 9, day: 7 },
+      { year: 2026, hour: 1, minute: 2, weekday: 1, month: 9, day: 7 },
     ],
   ])('resolves the full local date at %s in %s', (now, zone, expected) => {
     expect(timeInBillingZone(new Date(now), zone)).toEqual(expected)

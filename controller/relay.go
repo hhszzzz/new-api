@@ -64,13 +64,10 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPI
 }
 
 func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIError {
-	var err *hosttypes.NewAPIError
-	if strings.Contains(c.Request.URL.Path, "embed") {
-		err = relay.GeminiEmbeddingHandler(c, info)
-	} else {
-		err = relay.GeminiHelper(c, info)
+	if info.IsNativeGeminiEmbedding() {
+		return relay.GeminiEmbeddingHandler(c, info)
 	}
-	return err
+	return relay.GeminiHelper(c, info)
 }
 
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
@@ -110,8 +107,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				logger.LogInfo(c, "relay client disconnected before stream completion")
 				return
 			}
-			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
-			publicMessage := newAPIError.Error()
+			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
+			clientErr := newAPIError.ForClient()
 			privacyInfo := relayInfo
 			if privacyInfo == nil {
 				if routeTarget := common.GetContextKeyString(c, constant.ContextKeyUserModelRouteTarget); routeTarget != "" {
@@ -123,9 +120,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 					}
 				}
 			}
+			publicMessage := clientErr.Error()
 			publicMessage = relaycommon.RedactUserModelRouteText(publicMessage, privacyInfo)
-			newAPIError.SetMessage(common.MessageWithRequestId(publicMessage, requestId))
-			writeRelayErrorResponse(c, relayFormat, newAPIError, privacyInfo, ws)
+			clientErr.SetMessage(common.MessageWithRequestId(publicMessage, requestId))
+			if privacyInfo != nil && privacyInfo.IsStream && !c.Writer.Written() && service.RelayErrorSource(clientErr) == "local" {
+				common.SetContextKey(c, constant.ContextKeyStreamErrorBeforeOutput, true)
+			}
+			writeRelayErrorResponse(c, relayFormat, clientErr, privacyInfo, ws)
 		}
 	}()
 
@@ -484,6 +485,12 @@ func writeRelayErrorResponse(c *gin.Context, relayFormat types.RelayFormat, apiE
 	if apiError == nil {
 		return
 	}
+	if privacyInfo != nil && privacyInfo.StreamStatus != nil {
+		snapshot := privacyInfo.StreamStatus.Snapshot()
+		if snapshot.TerminalDelivered && snapshot.TerminalState == relaycommon.StreamTerminalFailure {
+			return
+		}
+	}
 	streamResponse := c.Writer.Written() || privacyInfo != nil && privacyInfo.IsStream &&
 		!common.GetContextKeyBool(c, constant.ContextKeyStreamErrorBeforeOutput)
 	switch relayFormat {
@@ -502,6 +509,8 @@ func writeRelayErrorResponse(c *gin.Context, relayFormat types.RelayFormat, apiE
 			helper.SetEventStreamHeaders(c)
 			if err := helper.ClaudeData(c, relaydto.ClaudeResponse{Type: "error", Error: publicError}); err != nil {
 				logger.LogError(c, "failed to write Messages stream error: "+err.Error())
+			} else if privacyInfo != nil && privacyInfo.StreamStatus != nil {
+				privacyInfo.StreamStatus.MarkTerminalFrameDelivered()
 			}
 			return
 		}
@@ -511,7 +520,14 @@ func writeRelayErrorResponse(c *gin.Context, relayFormat types.RelayFormat, apiE
 			"error": publicError,
 		})
 	case types.RelayFormatOpenAIResponses:
+		if privacyInfo != nil && privacyInfo.StreamStatus != nil && privacyInfo.StreamStatus.HasTerminalDelivered() &&
+			privacyInfo.StreamStatus.ResponseOutcome() != string(relaycommon.ResponseOutcomeCompleted) {
+			return
+		}
 		publicError := relaycommon.SanitizeUserModelRouteOpenAIError(apiError.ToOpenAIError(), privacyInfo)
+		if apiError.HasProtocolUnsupportedEvidence() {
+			publicError.Code = "unsupported_endpoint"
+		}
 		publicError.Message = common.MaskSensitiveInfo(publicError.Message, common.UpstreamAddresses(c)...)
 		// 超限拦截按上游的流内失败事件（response.failed）下发：Codex 只有在流内
 		// 事件里才能识别 error.code=context_length_exceeded 并把本轮判定为上下文
@@ -521,6 +537,8 @@ func writeRelayErrorResponse(c *gin.Context, relayFormat types.RelayFormat, apiE
 			helper.SetEventStreamHeaders(c)
 			if err := helper.ResponsesFailedData(c, "resp_"+c.GetString(common.RequestIdKey), publicError); err != nil {
 				logger.LogError(c, "failed to write Responses context-limit event: "+err.Error())
+			} else if privacyInfo.StreamStatus != nil {
+				privacyInfo.StreamStatus.MarkTerminalFrameDelivered()
 			}
 			return
 		}
@@ -529,6 +547,8 @@ func writeRelayErrorResponse(c *gin.Context, relayFormat types.RelayFormat, apiE
 			helper.SetEventStreamHeaders(c)
 			if err := helper.ResponsesErrorData(c, publicError); err != nil {
 				logger.LogError(c, "failed to write Responses stream error: "+err.Error())
+			} else if privacyInfo != nil && privacyInfo.StreamStatus != nil {
+				privacyInfo.StreamStatus.MarkTerminalFrameDelivered()
 			}
 			return
 		}
@@ -545,14 +565,19 @@ func writeRelayErrorResponse(c *gin.Context, relayFormat types.RelayFormat, apiE
 			return
 		}
 		if streamResponse {
-			streamAlreadyStarted := c.Writer.Written()
 			markRelayStreamFailure(c, apiError, privacyInfo, publicError.Type)
 			helper.SetEventStreamHeaders(c)
+			hadPriorOutput := c.Writer.Written()
 			if err := helper.ObjectData(c, gin.H{"error": publicError}); err != nil {
 				logger.LogError(c, "failed to write Chat Completions stream error: "+err.Error())
-			} else if streamAlreadyStarted {
+			} else if hadPriorOutput {
 				if err := helper.Done(c); err != nil {
 					logger.LogError(c, "failed to terminate Chat Completions error stream: "+err.Error())
+				}
+			}
+			if c.Writer.Written() {
+				if privacyInfo != nil && privacyInfo.StreamStatus != nil {
+					privacyInfo.StreamStatus.MarkTerminalFrameDelivered()
 				}
 			}
 			return
@@ -610,10 +635,16 @@ func CountClaudeTokens(c *gin.Context) {
 	info := relaycommon.GenRelayInfoClaude(c, request)
 	inputTokens, err := service.CountRequestToken(c, request.GetTokenCountMeta(), info)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
+		statusCode := http.StatusInternalServerError
+		errType := "api_error"
+		if service.IsMediaInputError(err) {
+			statusCode = http.StatusBadRequest
+			errType = "invalid_request_error"
+		}
+		c.JSON(statusCode, gin.H{
 			"type": "error",
 			"error": gin.H{
-				"type":    "api_error",
+				"type":    errType,
 				"message": common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)),
 			},
 		})
@@ -1502,9 +1533,28 @@ func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 // taskSubmissionAPIError adapts a task error for the shared relay error paths.
 // TaskError.Error is nil for many local rejections, so fall back to the message.
 func taskSubmissionAPIError(taskErr *taskdto.TaskError) *hosttypes.NewAPIError {
+	if taskErr == nil {
+		return nil
+	}
+	if apiErr, ok := errors.AsType[*hosttypes.NewAPIError](taskErr.Error); ok && apiErr != nil {
+		return apiErr
+	}
+	if apiErr, ok := errors.AsType[*types.NewAPIError](taskErr.Error); ok && apiErr != nil {
+		return hosttypes.FromRelayKitError(apiErr)
+	}
 	err := taskErr.Error
 	if err == nil {
 		err = errors.New(taskErr.Message)
+	}
+	if taskErr.LocalError {
+		code := hosttypes.ErrorCode(taskErr.Code)
+		if code == "" {
+			code = hosttypes.ErrorCodeInvalidRequest
+		}
+		return hosttypes.NewErrorWithStatusCode(err, code, taskErr.StatusCode)
+	}
+	if taskErr.Code == string(hosttypes.ErrorCodeDoRequestFailed) {
+		return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeDoRequestFailed, taskErr.StatusCode)
 	}
 	return hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
 }
@@ -1514,6 +1564,7 @@ func taskSubmissionAPIError(taskErr *taskdto.TaskError) *hosttypes.NewAPIError {
 func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, apiErr *hosttypes.NewAPIError, retryTimes int) service.PolicyDecision {
 	stop := service.PolicyDecision{Action: "stop", Source: "system"}
 	retry := service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "system"}
+	skipRetry := apiErr != nil && !hosttypes.IsChannelError(apiErr) && hosttypes.IsSkipRetryError(apiErr)
 	switch {
 	case taskErr == nil:
 		stop.Reason = "request_completed"
@@ -1525,6 +1576,12 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, apiErr *hosttyp
 		stop.Reason, stop.Source = "local_rejection", "plugin"
 	case taskErr.LocalError && taskErr.Code == string(hosttypes.ErrorCodePromptAuditUnavailable):
 		stop.Reason = "local_rejection"
+	case skipRetry:
+		if taskErr.LocalError {
+			stop.Reason = "local_rejection"
+		} else {
+			stop.Reason = "non_retryable_error"
+		}
 	case service.ShouldSkipRetryAfterChannelAffinityFailure(c):
 		stop.Reason, stop.Source = "strict_session", "session_rule"
 		if source := service.RequestPolicy(c).SessionModeSource; source != "" {

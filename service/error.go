@@ -305,10 +305,35 @@ func TaskErrorFromAPIError(apiErr *hosttypes.NewAPIError) *taskdto.TaskError {
 	if apiErr == nil {
 		return nil
 	}
+	cause := apiErr.Err
+	if cause == nil {
+		cause = errors.New(apiErr.Error())
+	}
+	code := string(apiErr.GetErrorCode())
+	localError := RelayErrorSource(apiErr) == "local"
+	if relayError, ok := apiErr.RelayError.(types.OpenAIError); ok {
+		switch types.ErrorCode(strings.TrimSpace(relayError.Type)) {
+		case types.ErrorCodePreConsumeTokenQuotaFailed, types.ErrorCodeInsufficientUserQuota,
+			types.ErrorCodeQueryDataError, types.ErrorCodeUpdateDataError:
+			code = strings.TrimSpace(relayError.Type)
+			localError = true
+		}
+	}
+	if localError && code != string(apiErr.GetErrorCode()) {
+		options := make([]hosttypes.NewAPIErrorOptions, 0, 2)
+		if hosttypes.IsSkipRetryError(apiErr) {
+			options = append(options, hosttypes.ErrOptionWithSkipRetry())
+		}
+		if !hosttypes.IsRecordErrorLog(apiErr) {
+			options = append(options, hosttypes.ErrOptionWithNoRecordErrorLog())
+		}
+		apiErr = hosttypes.NewErrorWithStatusCode(cause, hosttypes.ErrorCode(code), apiErr.StatusCode, options...)
+	}
 	return &taskdto.TaskError{
-		Code:       string(apiErr.GetErrorCode()),
-		Message:    common.PublicError(apiErr.Err).Error(),
+		Code:       code,
+		Message:    common.PublicError(cause).Error(),
 		StatusCode: apiErr.StatusCode,
-		Error:      apiErr.Err,
+		LocalError: localError,
+		Error:      apiErr,
 	}
 }

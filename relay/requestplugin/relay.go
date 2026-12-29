@@ -202,7 +202,7 @@ func TaskEgress(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (io
 		if len(plan.scope(StageEgress, call.Group, call.Model, call.channelType(), call.Bound)) > 0 {
 			if body != nil {
 				if buffered, ok := body.(interface{ Bytes() []byte }); ok {
-					if raw := buffered.Bytes(); gjson.ValidBytes(raw) {
+					if raw := buffered.Bytes(); common.Valid(raw) {
 						call.Body = raw
 						body = bytes.NewReader(raw)
 					}
@@ -212,7 +212,7 @@ func TaskEgress(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (io
 						return nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
 					}
 					body = bytes.NewReader(raw)
-					if gjson.ValidBytes(raw) {
+					if common.Valid(raw) {
 						call.Body = raw
 					}
 				}
@@ -287,7 +287,7 @@ func readStageBody(c *gin.Context) stageBody {
 	}
 	read.storage, read.raw = storage, raw
 	if boundary == "" {
-		if gjson.ValidBytes(raw) {
+		if common.Valid(raw) {
 			read.body = raw
 		}
 		return read
@@ -490,7 +490,7 @@ func PassThrough(c *gin.Context, info *relaycommon.RelayInfo, storage common.Bod
 		call.Stage, call.Late = attempt.stage, attempt.late
 		if attempt.stage == StageEgress && storage != nil && jsonRequest(c) &&
 			(len(plan.scope(StageEgress, call.Group, call.Model, call.channelType(), call.Bound)) > 0 || hasChannelTextTransform(info.ChannelOtherSettings)) {
-			if body, err := storage.Bytes(); err == nil && gjson.ValidBytes(body) {
+			if body, err := storage.Bytes(); err == nil && common.Valid(body) {
 				call.Body = body
 			}
 		}

@@ -618,7 +618,14 @@ func RecordPromptAuditStored(c *gin.Context, request PromptAuditRequest) {
 	applyPromptAuditRequestContext(audit, c)
 	setPromptAuditContent(audit, fullText)
 	setPromptAuditInputContext(audit, request)
-	payload, _ := common.Marshal(promptAuditPayload{Version: 1, Direction: direction, CoverageComplete: coverageComplete, Segments: request.Snapshot.OrderedSegments(), Output: request.Output})
+	var segments []dto.PromptAuditSegment
+	if direction != PromptAuditDirectionOutput {
+		segments = request.Snapshot.OrderedSegments()
+	}
+	payload, _ := common.Marshal(promptAuditPayload{Version: 1, Direction: direction, CoverageComplete: coverageComplete, Segments: segments, Output: request.Output})
+	if CurrentPromptAuditCorpusSink() == nil && (direction != PromptAuditDirectionOutput || request.GenerationID == "") {
+		audit.ScanPayload = payload
+	}
 	enqueuePromptAuditCorpus(c, audit, request, payload)
 	if err := model.CreatePromptAudit(audit); err != nil {
 		logger.LogWarn(c, "prompt audit storage failed: %s", err.Error())

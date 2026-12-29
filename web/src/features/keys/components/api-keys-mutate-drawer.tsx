@@ -79,7 +79,7 @@ import {
   getApiKey,
   getTokenAutoGroups,
 } from '../api'
-import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
+import { DEFAULT_GROUP, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import {
   getApiKeyFormSchema,
   type ApiKeyFormValues,
@@ -181,6 +181,7 @@ export function ApiKeysMutateDrawer({
       '',
     [groups]
   )
+
   const backendHasAuto = groups.some((g) => g.value === 'auto')
   const availableAutoGroupNames = useMemo(
     () => groups.filter((group) => group.value !== 'auto').map((g) => g.value),
@@ -266,11 +267,12 @@ export function ApiKeysMutateDrawer({
   const isFormInitialized = dataReady
   const selectedGroup = useWatch({ control: form.control, name: 'group' })
   const groupOptions = useMemo(() => {
-    if (
-      !selectedGroup ||
-      groups.some((group) => group.value === selectedGroup)
-    ) {
-      return groups
+    const options = [
+      { value: DEFAULT_GROUP, label: t('Follow user group') },
+      ...groups.filter((group) => group.value !== DEFAULT_GROUP),
+    ]
+    if (!selectedGroup || options.some((group) => group.value === selectedGroup)) {
+      return options
     }
     return [
       {
@@ -278,7 +280,7 @@ export function ApiKeysMutateDrawer({
         label: selectedGroup,
         desc: t('This group is no longer available'),
       },
-      ...groups,
+      ...options,
     ]
   }, [groups, selectedGroup, t])
 

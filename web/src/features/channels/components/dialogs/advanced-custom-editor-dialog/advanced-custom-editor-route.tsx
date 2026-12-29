@@ -32,6 +32,7 @@ import {
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import type { ProtocolCatalog } from '@/features/protocols/types'
+import { modelRegexPattern } from '@/lib/model-rule'
 import { cn } from '@/lib/utils'
 
 import {
@@ -44,8 +45,6 @@ import {
   getAdvancedCustomTarget,
   getAdvancedCustomTargetDefaults,
   getAdvancedCustomTargetOptions,
-  getAdvancedCustomModelRuleKind,
-  getAdvancedCustomRegexModelPattern,
   isAdvancedCustomPassThroughAllowed,
   parseAdvancedCustomRouteModels,
 } from '../../../lib/advanced-custom'
@@ -275,21 +274,17 @@ export function RouteEditor({
                   <Badge variant='outline'>{t('Fallback')}</Badge>
                 ) : (
                   parsedRouteModels.map((model) => {
-                    const ruleKind = getAdvancedCustomModelRuleKind(model)
-                    const displayModel =
-                      ruleKind === 'regex'
-                        ? getAdvancedCustomRegexModelPattern(model) || model
-                        : model
+                    const pattern = modelRegexPattern(model)
                     return (
                       <Badge
                         key={model}
-                        variant={ruleKind === 'regex' ? 'outline' : 'secondary'}
+                        variant={pattern !== null ? 'outline' : 'secondary'}
                         className='max-w-full gap-1.5 font-mono'
                       >
                         <span className='font-sans text-[10px] font-semibold tracking-normal uppercase'>
-                          {t(ruleKind === 'regex' ? 'Regex' : 'Exact')}
+                          {t(pattern !== null ? 'Regex' : 'Exact')}
                         </span>
-                        <span className='truncate'>{displayModel}</span>
+                        <span className='truncate'>{pattern || model}</span>
                       </Badge>
                     )
                   })

@@ -6,11 +6,10 @@ import (
 	"maps"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	sharedbridge "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/bridge"
-	sharedchat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/chat"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 )
 
@@ -28,32 +27,128 @@ const (
 	responsesEventOutputTextDone            = "response.output_text.done"
 	responsesEventRefusalDelta              = "response.refusal.delta"
 	responsesEventRefusalDone               = "response.refusal.done"
+	responsesEventOutputTextAnnotationAdded = "response.output_text.annotation.added"
 	responsesEventOutputItemAdded           = "response.output_item.added"
 	responsesEventOutputItemDone            = "response.output_item.done"
 	responsesEventFunctionArgsDelta         = "response.function_call_arguments.delta"
 	responsesEventFunctionArgsDone          = "response.function_call_arguments.done"
+	responsesEventCustomToolInputDelta      = "response.custom_tool_call_input.delta"
+	responsesEventCustomToolInputDone       = "response.custom_tool_call_input.done"
+	responsesEventReasoningSummaryPartAdded = "response.reasoning_summary_part.added"
 	responsesEventReasoningSummaryDelta     = "response.reasoning_summary_text.delta"
 	responsesEventReasoningSummaryDone      = "response.reasoning_summary_text.done"
-	responsesEventReasoningPartAdded        = "response.reasoning_summary_part.added"
-	responsesEventReasoningPartDone         = "response.reasoning_summary_part.done"
+	responsesEventReasoningSummaryPartDone  = "response.reasoning_summary_part.done"
+	responsesEventReasoningPartAdded        = responsesEventReasoningSummaryPartAdded
+	responsesEventReasoningPartDone         = responsesEventReasoningSummaryPartDone
 	responsesOutputTypeFunctionCall         = "function_call"
 	responsesOutputTypeCustomToolCall       = "custom_tool_call"
 	responsesOutputTypeMessage              = "message"
 	responsesOutputTypeReasoning            = "reasoning"
 	responsesIncompleteReasonContentFilter  = "content_filter"
 	responsesIncompleteReasonMaxTokens      = "max_output_tokens"
-	responsesEventOutputTextAnnotationAdded = "response.output_text.annotation.added"
 )
 
+func normalizeResponsesResponseID(id string) string {
+	id = strings.TrimSpace(id)
+	if strings.HasPrefix(id, "resp_") && len(id) > len("resp_") {
+		return id
+	}
+	seed := responsesIDSeed(id)
+	if seed == "" {
+		seed = responsesIDSeed(kitutil.GetUUID())
+	}
+	return "resp_" + seed
+}
+
+func responsesSyntheticItemID(prefix, responseID string, index int) string {
+	seed := strings.TrimPrefix(normalizeResponsesResponseID(responseID), "resp_")
+	return fmt.Sprintf("%s_%s_%d", prefix, seed, index)
+}
+
+func responsesIDSeed(id string) string {
+	id = strings.TrimSpace(id)
+	var seed strings.Builder
+	seed.Grow(len(id))
+	for _, char := range id {
+		switch {
+		case char >= 'a' && char <= 'z', char >= 'A' && char <= 'Z', char >= '0' && char <= '9':
+			seed.WriteRune(char)
+		case char == '_' || char == '-':
+			seed.WriteRune(char)
+		default:
+			seed.WriteByte('_')
+		}
+	}
+	return strings.Trim(seed.String(), "_-")
+}
+
+func uniqueResponsesToolCallID(used map[string]struct{}, candidate string, responseID string, index int) string {
+	if used == nil {
+		used = make(map[string]struct{})
+	}
+	candidate = strings.TrimSpace(candidate)
+	if candidate != "" {
+		if _, exists := used[candidate]; !exists {
+			used[candidate] = struct{}{}
+			return candidate
+		}
+	}
+
+	base := responsesSyntheticItemID("call", responseID, index)
+	candidate = base
+	for suffix := 1; ; suffix++ {
+		if _, exists := used[candidate]; !exists {
+			used[candidate] = struct{}{}
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s_%d", base, suffix)
+	}
+}
+
 func ChatCompletionsResponseToResponsesResponse(resp *dto.OpenAITextResponse, id string) (*dto.OpenAIResponsesResponse, *dto.Usage, error) {
-	return ChatCompletionsResponseToResponsesResponseWithToolState(resp, id, nil)
+	return ChatCompletionsResponseToResponsesResponseWithTools(resp, id, nil)
 }
 
 func ChatCompletionsResponseToResponsesResponseWithToolState(resp *dto.OpenAITextResponse, id string, toolState *sharedbridge.ToolState) (*dto.OpenAIResponsesResponse, *dto.Usage, error) {
-	return ChatCompletionsResponseToResponsesResponseWithBridgeState(resp, id, toolState, nil)
+	return ChatCompletionsResponseToResponsesResponseWithTools(resp, id, responsesToolStateFromBridge(resp, toolState))
 }
 
 func ChatCompletionsResponseToResponsesResponseWithBridgeState(resp *dto.OpenAITextResponse, id string, toolState *sharedbridge.ToolState, outputState *sharedbridge.ResponseOutputState) (*dto.OpenAIResponsesResponse, *dto.Usage, error) {
+	return chatCompletionsResponseToResponsesResponseWithBridgeState(resp, id, responsesToolStateFromBridge(resp, toolState), toolState, outputState)
+}
+
+func responsesToolStateFromBridge(resp *dto.OpenAITextResponse, bridge *sharedbridge.ToolState) *convmeta.ResponsesToolState {
+	if resp == nil || bridge == nil {
+		return nil
+	}
+	state := &convmeta.ResponsesToolState{CustomToolNames: make(map[string]struct{}), Namespaces: make(map[string]string)}
+	for _, choice := range resp.Choices {
+		for _, call := range choice.Message.ParseToolCalls() {
+			identity, ok := bridge.ResolveUpstream(call.Function.Name)
+			if !ok {
+				continue
+			}
+			if identity.Kind == sharedbridge.ToolKindCustom {
+				state.CustomToolNames[identity.UpstreamName] = struct{}{}
+			}
+			if identity.Namespace != "" && identity.Namespace != convmeta.DefaultResponsesToolNamespace {
+				state.Namespaces[identity.UpstreamName] = identity.Namespace
+			}
+		}
+	}
+	if len(state.CustomToolNames) == 0 && len(state.Namespaces) == 0 {
+		return nil
+	}
+	return state
+}
+
+// ChatCompletionsResponseToResponsesResponseWithTools also restores function
+// calls that tools marks as Responses custom tools into custom_tool_call items.
+func ChatCompletionsResponseToResponsesResponseWithTools(resp *dto.OpenAITextResponse, id string, tools *convmeta.ResponsesToolState) (*dto.OpenAIResponsesResponse, *dto.Usage, error) {
+	return chatCompletionsResponseToResponsesResponseWithBridgeState(resp, id, tools, nil, nil)
+}
+
+func chatCompletionsResponseToResponsesResponseWithBridgeState(resp *dto.OpenAITextResponse, id string, tools *convmeta.ResponsesToolState, bridge *sharedbridge.ToolState, outputState *sharedbridge.ResponseOutputState) (*dto.OpenAIResponsesResponse, *dto.Usage, error) {
 	if resp == nil {
 		return nil, nil, errors.New("response is nil")
 	}
@@ -71,7 +166,7 @@ func ChatCompletionsResponseToResponsesResponseWithBridgeState(resp *dto.OpenAIT
 	}
 
 	if len(resp.Choices) == 0 {
-		return out, usage, attachChatResponseAnnotations(out, resp)
+		return out, usage, nil
 	}
 
 	choice := resp.Choices[0]
@@ -81,45 +176,75 @@ func ChatCompletionsResponseToResponsesResponseWithBridgeState(resp *dto.OpenAIT
 		out.IncompleteDetails = details
 	}
 
-	toolOutputs := make([]dto.ResponsesOutput, 0, len(toolCalls))
+	if reasoning := choice.Message.GetReasoningContent(); reasoning != "" {
+		out.Output = append(out.Output, dto.ResponsesOutput{
+			Type:   responsesOutputTypeReasoning,
+			ID:     responsesSyntheticItemID("rs", responseID, 0),
+			Status: responseOutputStatus(out),
+			Summary: []dto.ResponsesReasoningSummaryPart{
+				{
+					Type: "summary_text",
+					Text: reasoning,
+				},
+			},
+		})
+	}
+	if text, refusal := choice.Message.StringContent(), choice.Message.GetRefusalContent(); text != "" || refusal != "" {
+		annotations, err := chatAnnotationsToResponses(choice.Message.Annotations)
+		if err != nil {
+			return nil, nil, err
+		}
+		out.Output = append(out.Output, dto.ResponsesOutput{
+			Type:    responsesOutputTypeMessage,
+			ID:      responsesSyntheticItemID("msg", responseID, 0),
+			Status:  responseOutputStatus(out),
+			Role:    "assistant",
+			Phase:   chatMessagePhase(len(toolCalls) > 0),
+			Content: make([]dto.ResponsesOutputContent, 0, 2),
+		})
+		content := make([]dto.ResponsesOutputContent, 0, 2)
+		if text != "" {
+			content = append(content, dto.ResponsesOutputContent{Type: "output_text", Text: text, Annotations: annotations})
+		}
+		if refusal != "" {
+			content = append(content, dto.ResponsesOutputContent{Type: "refusal", Refusal: refusal})
+		}
+		out.Output[len(out.Output)-1].Content = content
+	}
+
 	usedToolCallIDs := make(map[string]struct{}, len(toolCalls))
 	for i, toolCall := range toolCalls {
 		if (toolCall.Type == "" || toolCall.Type == "function") && strings.TrimSpace(toolCall.Function.Name) == "" {
 			continue
 		}
-		toolOutput, err := chatToolCallToResponsesOutput(toolCall, responseID, i, responseOutputStatus(out), toolState, usedToolCallIDs)
+		toolOutput, err := chatToolCallToResponsesOutputWithBridge(toolCall, responseID, i, responseOutputStatus(out), tools, bridge)
 		if err != nil {
 			return nil, nil, err
 		}
-		toolOutputs = append(toolOutputs, toolOutput)
+		callID := uniqueResponsesToolCallID(usedToolCallIDs, toolOutput.CallId, responseID, i)
+		toolOutput.CallId = callID
+		toolOutput.ID = responsesSyntheticItemID("fc", responseID, i)
+		out.Output = append(out.Output, toolOutput)
+	}
+	if outputState != nil && len(outputState.Items) > 0 {
+		out.Output = orderChatResponsesOutput(out.Output, outputState, responseID, responseOutputStatus(out), choice.Message.StringContent(), choice.Message.GetRefusalContent(), choice.Message.GetReasoningContent(), len(toolCalls) > 0)
 	}
 
-	text := choice.Message.StringContent()
-	refusal := choice.Message.GetRefusalContent()
-	reasoning := choice.Message.GetReasoningContent()
-	if reasoning == "" {
-		if split, answer, ok := sharedchat.SplitThinkTagText(text); ok {
-			reasoning, text = split, answer
-		}
-	}
-	if outputState == nil || len(outputState.Items) == 0 {
-		if reasoning != "" {
-			out.Output = append(out.Output, chatResponseReasoningOutput(responseID, 0, reasoning, "", responseOutputStatus(out)))
-		}
-		if text != "" || refusal != "" {
-			out.Output = append(out.Output, chatResponseMessageOutput(responseID, 0, text, refusal, len(toolCalls) > 0, responseOutputStatus(out)))
-		}
-		out.Output = append(out.Output, toolOutputs...)
-		return out, usage, attachChatResponseAnnotations(out, resp)
-	}
+	return out, usage, nil
+}
 
-	usedTools := make([]bool, len(toolOutputs))
-	messageIndex := 0
-	reasoningIndex := 0
-	usedMessage := false
-	usedRefusal := false
-	usedReasoning := false
-	for _, item := range outputState.Items {
+func orderChatResponsesOutput(outputs []dto.ResponsesOutput, state *sharedbridge.ResponseOutputState, responseID string, status string, text string, refusal string, reasoning string, hasToolCalls bool) []dto.ResponsesOutput {
+	tools := make([]dto.ResponsesOutput, 0)
+	for _, output := range outputs {
+		if output.Type == responsesOutputTypeFunctionCall || output.Type == responsesOutputTypeCustomToolCall || output.Type == "tool_search_call" || output.Type == "local_shell_call" {
+			tools = append(tools, output)
+		}
+	}
+	ordered := make([]dto.ResponsesOutput, 0, len(outputs))
+	usedTools := make([]bool, len(tools))
+	usedMessage, usedReasoning, usedRefusal := false, false, false
+	messageIndex, reasoningIndex := 0, 0
+	for _, item := range state.Items {
 		switch item.Kind {
 		case sharedbridge.ResponseOutputKindMessage:
 			messageRefusal := ""
@@ -130,90 +255,73 @@ func ChatCompletionsResponseToResponsesResponseWithBridgeState(resp *dto.OpenAIT
 			if item.Text == "" && messageRefusal == "" {
 				continue
 			}
-			out.Output = append(out.Output, chatResponseMessageOutput(responseID, messageIndex, item.Text, messageRefusal, len(toolCalls) > 0, responseOutputStatus(out)))
+			ordered = append(ordered, chatResponseMessageOutput(responseID, messageIndex, item.Text, messageRefusal, hasToolCalls, status))
 			messageIndex++
 			usedMessage = true
 		case sharedbridge.ResponseOutputKindReasoning:
 			if item.Text == "" && item.EncryptedContent == "" {
 				continue
 			}
-			out.Output = append(out.Output, chatResponseReasoningOutput(responseID, reasoningIndex, item.Text, item.EncryptedContent, responseOutputStatus(out)))
+			ordered = append(ordered, chatResponseReasoningOutput(responseID, reasoningIndex, item.Text, item.EncryptedContent, status))
 			reasoningIndex++
 			usedReasoning = true
 		case sharedbridge.ResponseOutputKindTool:
-			if item.ToolIndex < 0 || item.ToolIndex >= len(toolOutputs) || usedTools[item.ToolIndex] {
+			if item.ToolIndex < 0 || item.ToolIndex >= len(tools) || usedTools[item.ToolIndex] {
 				continue
 			}
-			out.Output = append(out.Output, toolOutputs[item.ToolIndex])
+			ordered = append(ordered, tools[item.ToolIndex])
 			usedTools[item.ToolIndex] = true
 		}
 	}
 	if reasoning != "" && !usedReasoning {
-		out.Output = append(out.Output, chatResponseReasoningOutput(responseID, reasoningIndex, reasoning, "", responseOutputStatus(out)))
+		ordered = append(ordered, chatResponseReasoningOutput(responseID, reasoningIndex, reasoning, "", status))
 	}
 	if (text != "" && !usedMessage) || (refusal != "" && !usedRefusal) {
-		messageText := ""
+		messageText, messageRefusal := "", ""
 		if !usedMessage {
 			messageText = text
 		}
-		messageRefusal := ""
 		if !usedRefusal {
 			messageRefusal = refusal
 		}
-		out.Output = append(out.Output, chatResponseMessageOutput(responseID, messageIndex, messageText, messageRefusal, len(toolCalls) > 0, responseOutputStatus(out)))
+		ordered = append(ordered, chatResponseMessageOutput(responseID, messageIndex, messageText, messageRefusal, hasToolCalls, status))
 	}
-	for i := range toolOutputs {
-		if !usedTools[i] {
-			out.Output = append(out.Output, toolOutputs[i])
+	for index, tool := range tools {
+		if !usedTools[index] {
+			ordered = append(ordered, tool)
 		}
 	}
-
-	return out, usage, attachChatResponseAnnotations(out, resp)
+	return ordered
 }
 
-func chatResponseMessageOutput(responseID string, index int, text string, refusal string, hasToolCalls bool, status string) dto.ResponsesOutput {
-	phase := "final_answer"
+func chatMessagePhase(hasToolCalls bool) string {
 	if hasToolCalls {
-		phase = "commentary"
+		return "commentary"
 	}
+	return "final_answer"
+}
+
+func chatResponseMessageOutput(responseID string, index int, text, refusal string, hasToolCalls bool, status string) dto.ResponsesOutput {
 	content := make([]dto.ResponsesOutputContent, 0, 2)
 	if text != "" {
-		content = append(content, dto.ResponsesOutputContent{
-			Type:        "output_text",
-			Text:        text,
-			Annotations: []interface{}{},
-		})
+		content = append(content, dto.ResponsesOutputContent{Type: "output_text", Text: text, Annotations: []any{}})
 	}
 	if refusal != "" {
-		content = append(content, dto.ResponsesOutputContent{
-			Type:    "refusal",
-			Refusal: refusal,
-		})
+		content = append(content, dto.ResponsesOutputContent{Type: "refusal", Refusal: refusal})
 	}
 	return dto.ResponsesOutput{
-		Type:    responsesOutputTypeMessage,
-		ID:      responsesSyntheticItemID("msg", responseID, index),
-		Status:  status,
-		Role:    "assistant",
-		Phase:   phase,
-		Content: content,
+		Type: responsesOutputTypeMessage, ID: responsesSyntheticItemID("msg", responseID, index),
+		Status: status, Role: "assistant", Phase: chatMessagePhase(hasToolCalls), Content: content,
 	}
 }
 
-func chatResponseReasoningOutput(responseID string, index int, reasoning string, encryptedContent string, status string) dto.ResponsesOutput {
+func chatResponseReasoningOutput(responseID string, index int, text, encryptedContent, status string) dto.ResponsesOutput {
 	output := dto.ResponsesOutput{
-		Type:             responsesOutputTypeReasoning,
-		ID:               responsesSyntheticItemID("rs", responseID, index),
-		Status:           status,
-		EncryptedContent: encryptedContent,
+		Type: responsesOutputTypeReasoning, ID: responsesSyntheticItemID("rs", responseID, index),
+		Status: status, EncryptedContent: encryptedContent,
 	}
-	if reasoning != "" {
-		output.Summary = []dto.ResponsesReasoningSummaryPart{
-			{
-				Type: "summary_text",
-				Text: reasoning,
-			},
-		}
+	if text != "" {
+		output.Summary = []dto.ResponsesReasoningSummaryPart{{Type: "summary_text", Text: text}}
 	}
 	return output
 }
@@ -303,71 +411,61 @@ func UsageFromChatUsage(src *dto.Usage) *dto.Usage {
 }
 
 func responseOutputStatus(resp *dto.OpenAIResponsesResponse) string {
-	if resp == nil || responseStatusString(resp) != "incomplete" {
+	if resp == nil || resp.StatusString() != "incomplete" {
 		return "completed"
 	}
 	return "incomplete"
 }
 
-func responseStatusString(resp *dto.OpenAIResponsesResponse) string {
-	if resp == nil || len(resp.Status) == 0 {
-		return ""
-	}
-	var status string
-	_ = kitutil.Unmarshal(resp.Status, &status)
-	return strings.TrimSpace(status)
+func chatToolCallToResponsesOutput(toolCall dto.ToolCallRequest, responseID string, index int, status string, tools *convmeta.ResponsesToolState) (dto.ResponsesOutput, error) {
+	return chatToolCallToResponsesOutputWithBridge(toolCall, responseID, index, status, tools, nil)
 }
 
-func chatToolCallToResponsesOutput(toolCall dto.ToolCallRequest, responseID string, index int, status string, toolState *sharedbridge.ToolState, usedCallIDs map[string]struct{}) (dto.ResponsesOutput, error) {
-	callID := uniqueResponsesToolCallID(usedCallIDs, toolCall.ID, responseID, index)
+func chatToolCallToResponsesOutputWithBridge(toolCall dto.ToolCallRequest, responseID string, index int, status string, tools *convmeta.ResponsesToolState, bridge *sharedbridge.ToolState) (dto.ResponsesOutput, error) {
+	callID := strings.TrimSpace(toolCall.ID)
+	if callID == "" {
+		callID = fmt.Sprintf("call_%d", index)
+	}
 	if toolCall.Type == "" || toolCall.Type == "function" {
-		if identity, ok := toolState.ResolveUpstream(toolCall.Function.Name); ok {
-			switch identity.Kind {
-			case sharedbridge.ToolKindCustom:
-				return dto.ResponsesOutput{
-					Type:      "custom_tool_call",
-					ID:        responsesSyntheticItemID("ctc", responseID, index),
-					Status:    status,
-					CallId:    callID,
-					Name:      identity.Name,
-					Namespace: identity.Namespace,
-					Input:     chatArgumentsRawMessage(sharedbridge.DecodeCustomInput(toolCall.Function.Arguments)),
-				}, nil
-			case sharedbridge.ToolKindToolSearch:
-				return dto.ResponsesOutput{
-					Type:      "tool_search_call",
-					ID:        responsesSyntheticItemID("tsc", responseID, index),
-					Status:    status,
-					CallId:    callID,
-					Execution: "client",
-					Arguments: sharedbridge.ToolSearchArgumentsRaw(toolCall.Function.Arguments),
-				}, nil
-			case sharedbridge.ToolKindLocalShell:
-				return dto.ResponsesOutput{
-					Type:   "local_shell_call",
-					ID:     responsesSyntheticItemID("lsc", responseID, index),
-					Status: status,
-					CallId: callID,
-					Action: sharedbridge.LocalShellActionRaw(toolCall.Function.Arguments),
-				}, nil
-			case sharedbridge.ToolKindFunction:
-				return dto.ResponsesOutput{
-					Type:      responsesOutputTypeFunctionCall,
-					ID:        responsesSyntheticItemID("fc", responseID, index),
-					Status:    status,
-					CallId:    callID,
-					Name:      identity.Name,
-					Namespace: identity.Namespace,
-					Arguments: chatArgumentsRawMessage(toolCall.Function.Arguments),
-				}, nil
+		if bridge != nil {
+			if identity, ok := bridge.ResolveUpstream(toolCall.Function.Name); ok {
+				switch identity.Kind {
+				case sharedbridge.ToolKindCustom:
+					return dto.ResponsesOutput{
+						Type:      responsesOutputTypeCustomToolCall,
+						ID:        callID,
+						Status:    status,
+						CallId:    callID,
+						Name:      identity.Name,
+						Namespace: identity.Namespace,
+						Input:     chatArgumentsRawMessage(customToolInputFromArguments(toolCall.Function.Arguments)),
+					}, nil
+				case sharedbridge.ToolKindToolSearch:
+					return dto.ResponsesOutput{Type: "tool_search_call", ID: responsesSyntheticItemID("ts", responseID, index), Status: status, CallId: callID, Execution: "client", Arguments: []byte(toolCall.Function.Arguments)}, nil
+				case sharedbridge.ToolKindLocalShell:
+					return dto.ResponsesOutput{Type: "local_shell_call", ID: responsesSyntheticItemID("ls", responseID, index), Status: status, CallId: callID, Action: sharedbridge.LocalShellActionRaw(toolCall.Function.Arguments)}, nil
+				}
 			}
+		}
+		namespace, name := tools.ResponsesToolName(toolCall.Function.Name)
+		if tools.IsCustomTool(toolCall.Function.Name) {
+			return dto.ResponsesOutput{
+				Type:      responsesOutputTypeCustomToolCall,
+				ID:        callID,
+				Status:    status,
+				CallId:    callID,
+				Name:      name,
+				Namespace: namespace,
+				Input:     chatArgumentsRawMessage(customToolInputFromArguments(toolCall.Function.Arguments)),
+			}, nil
 		}
 		return dto.ResponsesOutput{
 			Type:      responsesOutputTypeFunctionCall,
-			ID:        responsesSyntheticItemID("fc", responseID, index),
+			ID:        callID,
 			Status:    status,
 			CallId:    callID,
-			Name:      toolCall.Function.Name,
+			Name:      name,
+			Namespace: namespace,
 			Arguments: chatArgumentsRawMessage(toolCall.Function.Arguments),
 		}, nil
 	}
@@ -377,10 +475,7 @@ func chatToolCallToResponsesOutput(toolCall dto.ToolCallRequest, responseID stri
 			Input string `json:"input"`
 		}
 		if err := kitutil.Unmarshal(toolCall.Custom, &custom); err == nil {
-			namespace, name := "", strings.TrimSpace(custom.Name)
-			if identity, ok := toolState.ResolveUpstream(name); ok && identity.Kind == sharedbridge.ToolKindCustom {
-				namespace, name = identity.Namespace, identity.Name
-			}
+			namespace, name := tools.ResponsesToolName(strings.TrimSpace(custom.Name))
 			return dto.ResponsesOutput{
 				Type:      responsesOutputTypeCustomToolCall,
 				ID:        callID,
@@ -394,72 +489,33 @@ func chatToolCallToResponsesOutput(toolCall dto.ToolCallRequest, responseID stri
 	}
 	return dto.ResponsesOutput{
 		Type:      toolCall.Type,
-		ID:        responsesSyntheticItemID("tc", responseID, index),
+		ID:        callID,
 		Status:    status,
 		CallId:    callID,
 		Arguments: toolCall.Custom,
 	}, nil
 }
 
-func uniqueResponsesToolCallID(used map[string]struct{}, candidate string, responseID string, index int) string {
-	if used == nil {
-		used = make(map[string]struct{})
+// customToolInputFromArguments unwraps the raw custom tool input from the
+// {"input": ...} arguments a Chat function call carries. Arguments of any other
+// shape are returned unchanged so the model's output is never dropped.
+func customToolInputFromArguments(arguments string) string {
+	var value map[string]any
+	if err := kitutil.UnmarshalJsonStr(arguments, &value); err != nil {
+		return arguments
 	}
-	candidate = strings.TrimSpace(candidate)
-	if candidate != "" {
-		if _, exists := used[candidate]; !exists {
-			used[candidate] = struct{}{}
-			return candidate
-		}
+	input, ok := value[convmeta.CustomToolInputArgument]
+	if !ok {
+		return arguments
 	}
-
-	base := responsesSyntheticItemID("call", responseID, index)
-	candidate = base
-	for suffix := 1; ; suffix++ {
-		if _, exists := used[candidate]; !exists {
-			used[candidate] = struct{}{}
-			return candidate
-		}
-		candidate = fmt.Sprintf("%s_%d", base, suffix)
+	if text, ok := input.(string); ok {
+		return text
 	}
-}
-
-func normalizeResponsesResponseID(id string) string {
-	id = strings.TrimSpace(id)
-	if strings.HasPrefix(id, "resp_") && len(id) > len("resp_") {
-		return id
+	raw, err := kitutil.Marshal(input)
+	if err != nil {
+		return arguments
 	}
-	seed := responsesIDSeed(id)
-	if seed == "" {
-		seed = responsesIDSeed(kitutil.GetUUID())
-	}
-	return "resp_" + seed
-}
-
-func responsesSyntheticItemID(prefix, responseID string, index int) string {
-	seed := strings.TrimPrefix(normalizeResponsesResponseID(responseID), "resp_")
-	return fmt.Sprintf("%s_%s_%d", prefix, seed, index)
-}
-
-func responsesIDSeed(id string) string {
-	id = strings.TrimSpace(id)
-	var seed strings.Builder
-	seed.Grow(len(id))
-	for _, char := range id {
-		switch {
-		case char >= 'a' && char <= 'z':
-			seed.WriteRune(char)
-		case char >= 'A' && char <= 'Z':
-			seed.WriteRune(char)
-		case char >= '0' && char <= '9':
-			seed.WriteRune(char)
-		case char == '_' || char == '-':
-			seed.WriteRune(char)
-		default:
-			seed.WriteByte('_')
-		}
-	}
-	return strings.Trim(seed.String(), "_-")
+	return string(raw)
 }
 
 func chatArgumentsRawMessage(arguments string) []byte {
@@ -502,73 +558,4 @@ func intPtr(v int) *int {
 
 func stringPtr(v string) *string {
 	return &v
-}
-
-// attachChatResponseAnnotations maps citation offsets onto the preserved output
-// message sequence; reasoning and tool items do not consume visible text offsets.
-func attachChatResponseAnnotations(out *dto.OpenAIResponsesResponse, source *dto.OpenAITextResponse) error {
-	if len(source.Choices) == 0 {
-		return nil
-	}
-	annotations, err := chatAnnotationsToResponses(source.Choices[0].Message.Annotations)
-	if err != nil {
-		return err
-	}
-	var probabilities dto.ChatLogprobs
-	if source.Choices[0].Logprobs != nil {
-		probabilities, err = kitutil.Any2Type[dto.ChatLogprobs](*source.Choices[0].Logprobs)
-		if err != nil {
-			return err
-		}
-	}
-	offset := 0
-	for i := range out.Output {
-		for j := range out.Output[i].Content {
-			part := &out.Output[i].Content[j]
-			if part.Type != "output_text" {
-				continue
-			}
-			remaining := len(part.Text)
-			for len(probabilities.Content) > 0 {
-				probability := probabilities.Content[0]
-				size := len(probability.Bytes)
-				if size == 0 {
-					size = len(probability.Token)
-				}
-				if size > remaining {
-					break
-				}
-				part.Logprobs = append(part.Logprobs, probability)
-				probabilities.Content = probabilities.Content[1:]
-				remaining -= size
-			}
-			length := utf8.RuneCountInString(part.Text)
-			for _, value := range annotations {
-				annotation, ok := value.(map[string]any)
-				if !ok {
-					continue
-				}
-				start, hasStart := annotation["start_index"].(float64)
-				end, hasEnd := annotation["end_index"].(float64)
-				if !hasStart || !hasEnd {
-					if offset == 0 {
-						part.Annotations = append(part.Annotations, value)
-					}
-					continue
-				}
-				if start < float64(offset) || start >= float64(offset+length) {
-					continue
-				}
-				adjusted := make(map[string]any, len(annotation))
-				for key, item := range annotation {
-					adjusted[key] = item
-				}
-				adjusted["start_index"] = start - float64(offset)
-				adjusted["end_index"] = min(end-float64(offset), float64(length))
-				part.Annotations = append(part.Annotations, adjusted)
-			}
-			offset += length
-		}
-	}
-	return nil
 }

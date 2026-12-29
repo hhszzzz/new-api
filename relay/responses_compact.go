@@ -86,12 +86,8 @@ func enforceCompactionSummaryRequest(body []byte, protocol relayconvert.Protocol
 		request["stream"] = json.RawMessage("false")
 		request["store"] = json.RawMessage("false")
 	case relayconvert.ProtocolChat:
-		if _, exists := request["max_completion_tokens"]; exists {
-			request["max_completion_tokens"] = maxTokens
-			delete(request, "max_tokens")
-		} else {
-			request["max_tokens"] = maxTokens
-		}
+		request["max_tokens"] = maxTokens
+		delete(request, "max_completion_tokens")
 		request["stream"] = json.RawMessage("false")
 		request["store"] = json.RawMessage("false")
 	case relayconvert.ProtocolMessages:

@@ -32,7 +32,7 @@ var (
 		"pelican":  9,
 		"candy":    9,
 	}
-	modelRadarFiveTaskURLPattern = regexp.MustCompile(`^/data/codex-nailong-[0-9]{8}-final\.json$`)
+	modelRadarFiveTaskURLPattern = regexp.MustCompile(`^/data/codex-nailong-[0-9]{8}(-r[1-9][0-9]*)?-final\.json$`)
 )
 
 type ModelRadarFiveTask struct {

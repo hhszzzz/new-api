@@ -112,6 +112,9 @@ func ResponseIsJSON(resp *http.Response) bool {
 		return false
 	}
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "ndjson") || strings.Contains(contentType, "json-seq") {
+		return false
+	}
 	if strings.Contains(contentType, "application/json") || strings.Contains(contentType, "+json") {
 		return true
 	}

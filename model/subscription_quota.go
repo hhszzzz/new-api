@@ -366,12 +366,13 @@ func RefundSubscriptionPreConsume(requestId string) error {
 		if record.Status == "refunded" {
 			return nil
 		}
-		if record.PreConsumed <= 0 {
-			record.Status = "refunded"
-			return tx.Save(&record).Error
-		}
-		if err := postConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, -record.PreConsumed); err != nil {
-			return err
+		if record.PreConsumed > 0 {
+			if record.UserSubscriptionId <= 0 {
+				return errors.New("invalid userSubscriptionId")
+			}
+			if err := postConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, -record.PreConsumed); err != nil {
+				return err
+			}
 		}
 		record.Status = "refunded"
 		return tx.Save(&record).Error
@@ -398,13 +399,20 @@ func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error
 // to AmountTotal and logs the uncovered part so subsequent requests do not keep
 // passing small pre-consumes on an unexhausted plan.
 func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64) (applied int64, err error) {
+	return SettleSubscriptionQuota(userSubscriptionId, delta, nil)
+}
+
+// SettleSubscriptionQuota applies the subscription charge and token adjustment
+// through the shared settlement transaction. Usage-window counters follow the
+// amount actually applied to the subscription's total quota.
+func SettleSubscriptionQuota(userSubscriptionId int, delta int64, token *SettlementToken) (applied int64, err error) {
 	if userSubscriptionId <= 0 {
 		return 0, errors.New("invalid userSubscriptionId")
 	}
 	if delta == 0 {
 		return 0, nil
 	}
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	err = settleQuota(delta, token, 0, func(tx *gorm.DB) error {
 		var sub UserSubscription
 		if err := lockForUpdate(tx).Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
 			return err

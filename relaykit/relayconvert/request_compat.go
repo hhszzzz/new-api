@@ -65,12 +65,18 @@ func RecordGeminiReasoningEffort(geminiRequest *dto.GeminiChatRequest, info conv
 	sharedgemini.RecordReasoningEffort(geminiRequest, info)
 }
 
+// ChatCompletionsRequestToResponsesRequest uses the default allow policy.
+// Use ConvertRequest to inspect omitted cache hints or reject lossy conversion.
 func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*dto.OpenAIResponsesRequest, error) {
-	return convertCompatRequest[dto.OpenAIResponsesRequest](context.Background(), nil, types.RelayFormatOpenAIResponses, req)
+	info := &convmeta.Values{Options: &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicyAllow}}
+	return convertCompatRequest[dto.OpenAIResponsesRequest](context.Background(), info, types.RelayFormatOpenAIResponses, req)
 }
 
+// ResponsesRequestToChatCompletionsRequest uses the default allow policy.
+// Use ConvertRequest to inspect omitted cache options or set a strict policy.
 func ResponsesRequestToChatCompletionsRequest(req *dto.OpenAIResponsesRequest) (*dto.GeneralOpenAIRequest, error) {
-	return convertCompatRequest[dto.GeneralOpenAIRequest](context.Background(), nil, types.RelayFormatOpenAI, req)
+	info := &convmeta.Values{Options: &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicyAllow}}
+	return convertCompatRequest[dto.GeneralOpenAIRequest](context.Background(), info, types.RelayFormatOpenAI, req)
 }
 
 func OpenAIResponsesRequestToClaudeMessages(c context.Context, info convmeta.Meta, req *dto.OpenAIResponsesRequest) (*dto.ClaudeRequest, error) {

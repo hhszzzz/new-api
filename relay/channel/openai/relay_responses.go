@@ -2,10 +2,11 @@ package openai
 
 import (
 	"fmt"
-	hosttypes "github.com/QuantumNous/new-api/types"
 	"io"
 	"net/http"
+	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
@@ -14,216 +15,179 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/protocolstate"
-
-	"github.com/MoeForge/moego/ojson"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
 
+// Only a fully decoded response can establish a terminal status. A response
+// may carry both a cancellation status and a typed upstream error.
+func decodeResponsesResponse(info *relaycommon.RelayInfo, statusCode int, body []byte) (*dto.OpenAIResponsesResponse, *hosttypes.NewAPIError) {
+	var response dto.OpenAIResponsesResponse
+	if err := common.Unmarshal(body, &response); err != nil {
+		return nil, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	}
+	if upstream := response.GetOpenAIError(); upstream != nil && upstream.Type != "" {
+		return &response, hosttypes.WithOpenAIError(*upstream, statusCode)
+	}
+	service.ObserveResponsesJSON(info, &response, body)
+	return &response, nil
+}
+
 func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *hosttypes.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
-
-	// read response body
-	var responsesResponse dto.OpenAIResponsesResponse
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	err = common.Unmarshal(responseBody, &responsesResponse)
-	if err != nil {
-		return nil, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	response, apiErr := decodeResponsesResponse(info, resp.StatusCode, responseBody)
+	if apiErr != nil {
+		return nil, apiErr
 	}
-	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, hosttypes.WithOpenAIError(*oaiError, resp.StatusCode)
-	}
-	info.ObserveResponseModel(responsesResponse.Model)
-	responseBody = rewriteSGLangResponsesCreatedAt(info, responseBody, "created_at", responsesResponse.CreatedAt)
-	if err := protocolstate.ValidateResponsesContinuation(c, responsesResponse.PreviousResponseID); err != nil {
+	responseBody = rewriteSGLangResponsesCreatedAt(info, responseBody, "created_at", response.CreatedAt)
+	if err := protocolstate.ValidateResponsesContinuation(c, response.PreviousResponseID); err != nil {
 		return nil, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusBadGateway)
 	}
 	if protocolstate.PublicResponseID(c, "") != "" {
-		upstreamResponseID := responsesResponse.ID
-		responseBody, err = protocolstate.CaptureResponsesResponseData(c, upstreamResponseID, &responsesResponse, responseBody)
+		responseBody, err = protocolstate.CaptureResponsesResponseData(c, response.ID, response, responseBody)
 		if err != nil {
 			return nil, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 		}
 	}
 	if info.HasModelRouting() {
-		responsesResponse.Model = info.PublicResponseModelName()
+		response.Model = info.PublicResponseModelName()
 		responseBody, err = relaycommon.RedactUserModelRouteJSON(responseBody, info)
 		if err != nil {
 			return nil, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 		}
 	}
-
-	// 写入新的 response body
 	if err := service.IOCopyBytesGracefully(c, resp, responseBody); err != nil {
-		return nil, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError)
+		return info.Generation.Usage, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
-
-	// compute usage
-	usage := &dto.Usage{}
-	service.ApplyResponsesUsage(usage, responsesResponse.Usage)
-	// Count actual tool invocations from Output (not tool declarations).
-	for _, output := range responsesResponse.Output {
-		switch output.Type {
-		case dto.BuildInCallWebSearchCall:
-			info.CountBillableToolCall(dto.BuildInCallWebSearchCall, "")
-		case dto.BuildInCallFileSearchCall:
-			info.CountBillableToolCall(dto.BuildInCallFileSearchCall, "")
-		case dto.BuildInCallFunctionCall:
-			info.CountBillableToolCall(dto.BuildInCallFunctionCall, output.Name)
-		}
-	}
-	info.ApplyVendorToolUsage(responseBody)
-
-	imageCounter := &relaycommon.ImageGenerationCallCounter{}
-	for i := range responsesResponse.Output {
-		imageCounter.Observe(&responsesResponse.Output[i], &i)
-	}
-	imageCounter.Commit(info)
-
-	return usage, nil
+	return info.Generation.Usage, nil
 }
 
 func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *hosttypes.NewAPIError) {
 	if resp == nil || resp.Body == nil {
-		logger.LogError(c, "invalid response or response body")
+		logger.LogError(c, common.LogText("invalid response or response body"))
 		return nil, hosttypes.NewError(fmt.Errorf("invalid response"), hosttypes.ErrorCodeBadResponse)
 	}
-
 	defer service.CloseResponseBodyGracefully(resp)
-
 	accumulator := service.NewResponsesUsageAccumulator(info)
 	var streamErr *hosttypes.NewAPIError
-	terminalSeen := false
-	terminalSucceeded := false
-	semanticOutputSeen := false
-	usageComplete := false
-
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		// 检查当前数据是否包含 completed 状态和 usage 信息
-		var streamResponse dto.ResponsesStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-			logger.LogError(c, "failed to unmarshal stream response: "+err.Error())
+		event, err := accumulator.Decode(data)
+		if err != nil {
+			logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
 			streamErr = hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusBadGateway)
-			info.StreamStatus.MarkTerminalFailure(streamErr)
 			sr.Stop(streamErr)
 			return
 		}
-		rawData := []byte(data)
-		accumulator.Observe(&streamResponse, rawData)
-		if streamResponse.Response != nil {
-			data = string(rewriteSGLangResponsesCreatedAt(info, rawData, "response.created_at", streamResponse.Response.CreatedAt))
-		}
-		if streamResponse.Type == "error" || streamResponse.Type == "response.error" || streamResponse.Type == "response.failed" {
-			if openAIError := streamResponse.GetOpenAIError(); openAIError != nil {
-				streamErr = hosttypes.WithOpenAIError(*openAIError, http.StatusInternalServerError)
-			} else {
-				streamErr = hosttypes.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResponse.Type), hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError)
-			}
-			// Keep upstream messages in the client error only; stream diagnostics
-			// are persisted with consume logs and must contain classification only.
-			outcome := info.StreamStatus.OutcomeSnapshot()
-			statusErr := fmt.Errorf("Responses stream failed: code=%s type=%s", outcome.ErrorCode, outcome.ErrorType)
-			info.StreamStatus.MarkTerminalFailure(statusErr)
-			service.MarkProtocolUnsupportedStreamError(streamErr)
-			sr.Stop(statusErr)
-			return
-		}
-		switch streamResponse.Type {
-		case "response.completed", "response.done":
-			terminalSeen = true
-		case "response.incomplete", "response.cancelled", "response.canceled":
-			terminalSeen = true
-			if streamResponse.Type == "response.incomplete" && streamResponse.Response != nil && streamResponse.Response.IncompleteDetails != nil &&
-				(streamResponse.Response.IncompleteDetails.Reason == "max_output_tokens" || streamResponse.Response.IncompleteDetails.Reason == "max_tokens") {
-				// Reaching the requested output limit is a valid terminal result.
-				// Preserve its incomplete status instead of emitting a second error.
-				terminalSucceeded = true
-			} else {
-				streamErr = hosttypes.NewOpenAIError(
-					fmt.Errorf("Responses stream ended with terminal event %s", streamResponse.Type),
-					hosttypes.ErrorCodeBadResponse,
-					http.StatusBadGateway,
-				)
-				info.StreamStatus.MarkTerminalFailure(streamErr)
-			}
-		}
-		if streamResponse.Response != nil {
-			if streamResponse.Response.Usage != nil {
-				usageComplete = true
-				info.StreamStatus.MarkUsageComplete()
-			}
-			if len(streamResponse.Response.Output) > 0 {
-				semanticOutputSeen = true
-				info.StreamStatus.MarkSemanticOutput()
-			}
-		}
-		if (streamResponse.Delta != "") ||
-			(streamResponse.Type == dto.ResponsesOutputTypeItemDone && streamResponse.Item != nil) {
-			semanticOutputSeen = true
-			info.StreamStatus.MarkSemanticOutput()
-		}
-		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") && !usageComplete && !semanticOutputSeen {
-			streamErr = hosttypes.NewOpenAIError(
-				fmt.Errorf("Responses stream completed without usage or semantic output"),
-				hosttypes.ErrorCodeEmptyResponse,
-				http.StatusBadGateway,
-			)
-			info.StreamStatus.MarkTerminalFailure(streamErr)
-			sr.Stop(streamErr)
-			return
-		}
-		if streamResponse.Response != nil {
-			if err := protocolstate.ValidateResponsesContinuation(c, streamResponse.Response.PreviousResponseID); err != nil {
+		if event.Response != nil {
+			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", event.Response.CreatedAt))
+			if err := protocolstate.ValidateResponsesContinuation(c, event.Response.PreviousResponseID); err != nil {
 				streamErr = hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusBadGateway)
-				info.StreamStatus.MarkTerminalFailure(streamErr)
 				sr.Stop(streamErr)
 				return
 			}
 		}
 		if protocolstate.PublicResponseID(c, "") != "" {
-			encoded, encodeErr := protocolstate.ObserveResponsesStreamData(c, &streamResponse, []byte(data))
-			if encodeErr != nil {
-				streamErr = hosttypes.NewOpenAIError(encodeErr, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError)
-				info.StreamStatus.MarkTerminalFailure(streamErr)
+			encoded, err := protocolstate.ObserveResponsesStreamData(c, event, []byte(data))
+			if err != nil {
+				streamErr = hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 				sr.Stop(streamErr)
 				return
 			}
 			data = string(encoded)
 		} else {
-			protocolstate.ObserveResponsesStream(c, &streamResponse)
+			protocolstate.ObserveResponsesStream(c, event)
 		}
 		if info.HasModelRouting() {
-			if streamResponse.Response != nil {
-				streamResponse.Response.Model = info.PublicResponseModelName()
+			if event.Response != nil {
+				event.Response.Model = info.PublicResponseModelName()
 			}
-			redacted, redactErr := relaycommon.RedactUserModelRouteJSON([]byte(data), info)
-			if redactErr != nil {
-				streamErr = hosttypes.NewOpenAIError(redactErr, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			for _, privateName := range []string{info.RouteTargetModelName, info.UpstreamModelName} {
+				privateName = strings.TrimSpace(privateName)
+				if privateName == "" || privateName == info.PublicResponseModelName() || !strings.Contains(data, privateName) {
+					continue
+				}
+				redacted, err := relaycommon.RedactUserModelRouteJSON([]byte(data), info)
+				if err != nil {
+					streamErr = hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+					sr.Stop(streamErr)
+					return
+				}
+				data = string(redacted)
+				break
+			}
+		}
+		if event.Type == "response.incomplete" {
+			reason := ""
+			if event.Response != nil && event.Response.IncompleteDetails != nil {
+				reason = event.Response.IncompleteDetails.Reason
+			}
+			if reason != "max_output_tokens" && reason != "max_tokens" {
+				if err := sendResponsesStreamData(c, *event, data); err != nil {
+					streamErr = hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError)
+					info.StreamStatus.MarkWriteError(err)
+					sr.Stop(streamErr)
+					return
+				}
+				streamErr = hosttypes.NewOpenAIError(fmt.Errorf("Responses stream ended with terminal event %s", event.Type), hosttypes.ErrorCodeBadResponse, http.StatusBadGateway)
 				info.StreamStatus.MarkTerminalFailure(streamErr)
-				sr.Stop(streamErr)
+				info.StreamStatus.MarkTerminalFrameDelivered()
+				sr.Done()
 				return
 			}
-			data = string(redacted)
 		}
-		if err := sendResponsesStreamData(c, streamResponse, data); err != nil {
+		if event.FailureType() != "" {
+			if event.Type == "response.failed" || event.Type == "response.error" ||
+				event.Type == "response.incomplete" || event.Type == "response.cancelled" || event.Type == "response.canceled" {
+				var writeErr error
+				preservePromptOnlyUsage := event.Type == "response.failed" && event.Response != nil && event.Response.Usage != nil &&
+					event.Response.Usage.InputTokens > 0 && event.Response.Usage.OutputTokens == 0
+				if event.Type == "response.failed" && !preservePromptOnlyUsage || event.Type == "response.error" {
+					failure := hosttypes.FromRelayKitError(responsesStreamAPIError(event)).ForClient()
+					openAIError := relaycommon.SanitizeUserModelRouteOpenAIError(failure.ToOpenAIError(), info)
+					openAIError.Message = common.MaskSensitiveInfo(openAIError.Message, common.UpstreamAddresses(c)...)
+					writeErr = helper.ResponsesErrorData(c, openAIError)
+				} else {
+					writeErr = sendResponsesStreamData(c, *event, data)
+				}
+				if writeErr != nil {
+					streamErr = hosttypes.NewOpenAIError(writeErr, hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError)
+					info.StreamStatus.MarkWriteError(writeErr)
+					sr.Stop(streamErr)
+					return
+				}
+				streamErr = hosttypes.FromRelayKitError(responsesStreamAPIError(event))
+				service.MarkProtocolUnsupportedStreamError(streamErr)
+				info.StreamStatus.MarkTerminalFailure(streamErr)
+				info.StreamStatus.MarkTerminalFrameDelivered()
+				sr.Done()
+				return
+			}
+			failure := hosttypes.FromRelayKitError(responsesStreamAPIError(event))
+			if event.FailureType() == dto.ResponsesEventCancelled {
+				streamErr = failure
+			} else {
+				message := common.MaskSensitiveInfo(failure.ForClient().Error(), common.UpstreamAddresses(c)...)
+				streamErr = hosttypes.NewOpenAIError(fmt.Errorf("%s", message), hosttypes.ErrorCodeBadResponse, http.StatusBadGateway)
+			}
+			service.MarkProtocolUnsupportedStreamError(streamErr)
+			sr.Stop(streamErr)
+			return
+		}
+		if err := sendResponsesStreamData(c, *event, data); err != nil {
 			streamErr = hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError)
 			info.StreamStatus.MarkWriteError(err)
 			sr.Stop(streamErr)
 			return
 		}
-		if streamErr != nil {
-			sr.Stop(streamErr)
-			return
-		}
-		if streamResponse.Type == "response.completed" || streamResponse.Type == "response.done" || terminalSucceeded {
-			terminalSucceeded = true
-			info.StreamStatus.MarkTerminalSuccess()
+		if (event.Type == "response.completed" || event.Type == "response.done") &&
+			event.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
 			info.StreamStatus.MarkTerminalDelivered()
-			if streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
-				sr.Done()
-			}
+			protocolstate.MarkStreamCompleted(c)
+			sr.Done()
 		}
 	})
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
@@ -235,20 +199,21 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	if err := streamStatusError(info); err != nil {
 		return usage, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponse, http.StatusBadGateway)
 	}
-	if !terminalSeen || !terminalSucceeded {
-		terminalErr := fmt.Errorf("Responses stream ended without a terminal response event")
-		info.StreamStatus.MarkTerminalFailure(terminalErr)
-		return usage, hosttypes.NewOpenAIError(
-			terminalErr,
-			hosttypes.ErrorCodeBadResponse,
-			http.StatusBadGateway,
-		)
+	snapshot := info.StreamStatus.Snapshot()
+	if snapshot.ExpectsTerminal && !snapshot.TerminalSeen && snapshot.Response == relaycommon.ResponseOutcomeUnknown {
+		if info.ResponsesUsageInfo != nil {
+			for _, tool := range info.ResponsesUsageInfo.BuiltInTools {
+				if tool != nil && tool.CallCount > 0 {
+					info.StreamStatus.MarkTerminalFailure(fmt.Errorf("Responses stream ended without a terminal response event"))
+					return usage, nil
+				}
+			}
+		}
+		return usage, hosttypes.NewOpenAIError(fmt.Errorf("Responses stream ended without a terminal response event"), hosttypes.ErrorCodeBadResponse, http.StatusBadGateway)
 	}
-
-	if info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
-		protocolstate.MarkStreamCompleted(c)
+	if snapshot.Response == relaycommon.ResponseOutcomeCompleted && !snapshot.SemanticOutput && !snapshot.UsageComplete {
+		return usage, hosttypes.NewOpenAIError(fmt.Errorf("empty response from Responses API"), hosttypes.ErrorCodeEmptyResponse, http.StatusBadGateway)
 	}
-
 	return usage, nil
 }
 

@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { ProtocolCatalog } from '@/features/protocols/types'
+import { modelRegexPattern } from '@/lib/model-rule'
 
 import type {
   AdvancedCustomAuthType,
@@ -204,10 +205,6 @@ export type AdvancedCustomTargetDefaults = {
   upstream_path: string
   auth?: AdvancedCustomRouteAuth
 }
-
-export const ADVANCED_CUSTOM_MODEL_REGEX_PREFIX = 're:'
-
-export type AdvancedCustomModelRuleKind = 'exact' | 'regex'
 
 const openAIChatPath = '/v1/chat/completions'
 const claudeMessagesPath = '/v1/messages'
@@ -593,18 +590,6 @@ export function parseAdvancedCustomRouteModels(value: string): string[] {
   ]
 }
 
-export function getAdvancedCustomModelRuleKind(
-  modelRule: string
-): AdvancedCustomModelRuleKind {
-  return modelRule.startsWith(ADVANCED_CUSTOM_MODEL_REGEX_PREFIX)
-    ? 'regex'
-    : 'exact'
-}
-
-export function getAdvancedCustomRegexModelPattern(modelRule: string): string {
-  return modelRule.slice(ADVANCED_CUSTOM_MODEL_REGEX_PREFIX.length)
-}
-
 export function validateAdvancedCustomConfig(
   config: AdvancedCustomConfig | null,
   catalog?: ProtocolCatalog
@@ -920,10 +905,7 @@ function validateAdvancedCustomRouteModels(
 
   const seenInRoute = new Set<string>()
   for (const model of models) {
-    if (
-      getAdvancedCustomModelRuleKind(model) === 'regex' &&
-      getAdvancedCustomRegexModelPattern(model) === ''
-    ) {
+    if (modelRegexPattern(model) === '') {
       return { routeIndex, message: 'Model regex cannot be empty' }
     }
     if (seenInRoute.has(model)) {

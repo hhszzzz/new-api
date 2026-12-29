@@ -169,6 +169,8 @@ export const SYNC_TARGET_TYPE_OPTIONS = [
   { label: 'Request Header Field', value: 'header' },
 ]
 
+const CLAUDE_CACHE_CONTEXT_KEY = 'claude_prompt_cache_key'
+
 export const getOperationSummary = (
   operation: ParamOverrideOperation,
   index: number
@@ -288,6 +290,9 @@ export const parseSyncTargetSpec = (
   if (idx < 0) return { type: 'json', key: raw }
   const prefix = raw.slice(0, idx).trim().toLowerCase()
   const key = raw.slice(idx + 1).trim()
+  if (prefix === 'context' && key === CLAUDE_CACHE_CONTEXT_KEY) {
+    return { type: 'context', key }
+  }
   return prefix === 'header' ? { type: 'header', key } : { type: 'json', key }
 }
 

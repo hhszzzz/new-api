@@ -13,6 +13,9 @@ func validateClaudeRequestConversion(request *dto.ClaudeRequest, target string) 
 	if request == nil {
 		return nil
 	}
+	if meaningfulClaudeRawField(request.OutputFormat) {
+		return fmt.Errorf("output_format requires a native Messages upstream and cannot be converted to %s", target)
+	}
 	if target == "Responses" {
 		if len(request.StopSequences) > 0 {
 			return fmt.Errorf("stop_sequences cannot be represented by a Responses request")
@@ -75,7 +78,7 @@ func claudeOutputConfigHasUnsupportedFields(raw []byte) bool {
 		return true
 	}
 	for field, value := range config {
-		if field != "effort" && field != "format" && value != nil {
+		if field != "effort" && value != nil {
 			return true
 		}
 	}

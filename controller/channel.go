@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -74,13 +75,66 @@ func parseStatusFilter(statusParam string) int {
 	}
 }
 
-func clearChannelInfo(channel *model.Channel) {
-	channel.OtherInfo = common.PublicErrorFieldsJSON(channel.OtherInfo)
-	channel.BalanceDetail = channel.GetBalanceDetail()
-	if channel.ChannelInfo.IsMultiKey {
-		channel.ChannelInfo.MultiKeyDisabledReason = nil
-		channel.ChannelInfo.MultiKeyDisabledTime = nil
+type channelResponse struct {
+	model.Channel
+	HasParamOverride bool `json:"has_param_override,omitempty"`
+}
+
+// Project a copy. The model getters can repair invalid settings in storage,
+// which must never happen while listing channels.
+func channelForReader(stored *model.Channel, sensitive bool) channelResponse {
+	view := channelResponse{Channel: *stored}
+	view.Key = ""
+	view.OtherInfo = common.PublicErrorFieldsJSON(view.OtherInfo)
+	view.BalanceDetail = view.GetBalanceDetail()
+	view.ChannelInfo.MultiKeyDisabledReason = nil
+	view.ChannelInfo.MultiKeyDisabledTime = nil
+	view.HasParamOverride = view.ParamOverride != nil && strings.TrimSpace(*view.ParamOverride) != ""
+	if sensitive {
+		return view
 	}
+	view.HeaderOverride, view.ParamOverride, view.Setting = nil, nil, nil
+	var routing struct {
+		Plugin      string   `json:"task_plugin_key,omitempty"`
+		Extensions  []string `json:"task_extend_plugin_keys,omitempty"`
+		PassThrough bool     `json:"pass_through_body_enabled,omitempty"`
+	}
+	if stored.Setting != nil && common.UnmarshalJsonStr(*stored.Setting, &routing) == nil {
+		if data, err := common.Marshal(routing); err == nil {
+			view.Setting = new(string(data))
+		}
+	}
+	view.OtherSettings = modelUpdateSettings(stored.OtherSettings)
+	return view
+}
+
+func modelUpdateSettings(raw string) string {
+	var updates struct {
+		AllowServiceTier bool     `json:"allow_service_tier,omitempty"`
+		Check     bool     `json:"upstream_model_update_check_enabled,omitempty"`
+		Sync      bool     `json:"upstream_model_update_auto_sync_enabled,omitempty"`
+		CheckedAt int64    `json:"upstream_model_update_last_check_time,omitempty"`
+		Added     []string `json:"upstream_model_update_last_detected_models,omitempty"`
+		Removed   []string `json:"upstream_model_update_last_removed_models,omitempty"`
+		Ignored   []string `json:"upstream_model_update_ignored_models,omitempty"`
+	}
+	if raw == "" || common.UnmarshalJsonStr(raw, &updates) != nil {
+		return ""
+	}
+	data, err := common.Marshal(updates)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func channelsForReader(c *gin.Context, channels []*model.Channel) []channelResponse {
+	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	views := make([]channelResponse, 0, len(channels))
+	for _, ch := range channels {
+		views = append(views, channelForReader(ch, sensitive))
+	}
+	return views
 }
 
 func channelIDsFromChannels(channels []*model.Channel) []int {
@@ -354,9 +408,6 @@ func GetAllChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	for _, datum := range channelData {
-		clearChannelInfo(datum)
-	}
 	redactChannelReadSettings(c.GetInt("id"), c.GetInt("role"), channelData)
 	if err := model.HydrateChannelAggregateSnapshots(channelData); err != nil {
 		common.ApiError(c, err)
@@ -371,7 +422,7 @@ func GetAllChannels(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"items":       channelData,
+		"items":       channelsForReader(c, channelData),
 		"total":       total,
 		"page":        pageInfo.GetPage(),
 		"page_size":   pageInfo.GetPageSize(),
@@ -515,16 +566,13 @@ func SearchChannels(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-		for _, channel := range channels {
-			clearChannelInfo(channel)
-		}
 		redactChannelReadSettings(c.GetInt("id"), c.GetInt("role"), channels)
 		populateChannelScheduleStates(channels)
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
 			"message": "",
 			"data": gin.H{
-				"items":       channels,
+				"items":       channelsForReader(c, channels),
 				"total":       total,
 				"page":        pageInfo.GetPage(),
 				"page_size":   pageInfo.GetPageSize(),
@@ -631,17 +679,13 @@ func SearchChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	for _, datum := range pagedData {
-		clearChannelInfo(datum)
-	}
 	redactChannelReadSettings(c.GetInt("id"), c.GetInt("role"), pagedData)
 	populateChannelScheduleStates(pagedData)
-
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"items":       pagedData,
+			"items":       channelsForReader(c, pagedData),
 			"total":       total,
 			"type_counts": typeCounts,
 		},
@@ -660,21 +704,19 @@ func GetChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if channel != nil {
-		if err := model.HydrateChannelUpstreamModelSettingsForResponse([]*model.Channel{channel}); err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		clearChannelInfo(channel)
-		redactChannelReadSettings(c.GetInt("id"), c.GetInt("role"), []*model.Channel{channel})
-		channel.PopulateScheduleStateAt(time.Now())
-		model.HydrateChannelUserRateLimitUsernames(channel)
+	if channel == nil {
+		common.ApiSuccess(c, nil)
+		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    channel,
-	})
+	if err := model.HydrateChannelUpstreamModelSettingsForResponse([]*model.Channel{channel}); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	redactChannelReadSettings(c.GetInt("id"), c.GetInt("role"), []*model.Channel{channel})
+	channel.PopulateScheduleStateAt(time.Now())
+	model.HydrateChannelUserRateLimitUsernames(channel)
+	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	common.ApiSuccess(c, channelForReader(channel, sensitive))
 	return
 }
 
@@ -1879,11 +1921,11 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	clearChannelInfo(&channel.Channel)
 	if !canWriteSensitive {
 		redactChannelSensitivePromptReplacements(&channel.Channel)
 	}
 	model.HydrateChannelUserRateLimitUsernames(&channel.Channel)
+	channel.Channel = channelForReader(&channel.Channel, canWriteSensitive).Channel
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -2503,7 +2545,7 @@ type KeyStatus struct {
 	Status       int    `json:"status"` // 1: enabled, 2: disabled
 	DisabledTime int64  `json:"disabled_time,omitempty"`
 	Reason       string `json:"reason,omitempty"`
-	KeyPreview   string `json:"key_preview"` // first 10 chars of key for identification
+	KeyPreview   string `json:"key_preview"`
 }
 
 // ManageMultiKeys handles multi-key management operations
@@ -2596,12 +2638,13 @@ func ManageMultiKeys(c *gin.Context) {
 				}
 			}
 
-			// Create key preview (first 10 chars); a plugin credential shows its label.
-			keyPreview := key
-			if preview, ok := service.PluginCredentialPreview(key); ok {
-				keyPreview = preview
-			} else if len(key) > 10 {
-				keyPreview = key[:10] + "..."
+			// Status never returns a full key. Show only a short, valid prefix.
+			keyPreview, labeled := service.PluginCredentialPreview(key)
+			if !labeled {
+				keyPreview = "****"
+				if len(key) >= 16 && utf8.ValidString(key[:4]) {
+					keyPreview = key[:4] + "****"
+				}
 			}
 
 			allKeyStatusList = append(allKeyStatusList, KeyStatus{

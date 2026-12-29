@@ -25,6 +25,7 @@ import { Button } from '@/components/ui/button'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { resolveProviderIconKey } from '@/lib/provider-icon'
 
+import { withBasePricing } from '../lib/plugin-pricing'
 import type { PricingModel } from '../types'
 import { CachedPriceCell } from './cached-price-cell'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
@@ -101,7 +102,10 @@ export function usePricingColumns(
       accessorKey: 'quota_type',
       header: t('Type'),
       cell: ({ row }) => (
-        <ModelBillingModeBadge model={row.original} className='-ml-1.5' />
+        <ModelBillingModeBadge
+          model={withBasePricing(row.original, options.selectedGroup)}
+          className='-ml-1.5'
+        />
       ),
       size: 110,
       enableSorting: false,

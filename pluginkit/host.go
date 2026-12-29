@@ -38,9 +38,9 @@ const MaxPluginKeyLength = 30
 // test derives the set from new-api's routers and checks this list.
 var newAPIReservedKeys = []string{
 	"401", "403", "404", "500", "503", "about", "account-pool", "ali", "api", "assets", "channels", "chat", "chat2link",
-	"console", "dashboard", "degradation-test", "distribution-risk", "errors", "fingerprint-test", "forbidden", "forgot-password", "keys", "login", "mj", "models",
+	"console", "content-moderation", "dashboard", "degradation-test", "distribution-risk", "errors", "fingerprint-test", "forbidden", "forgot-password", "keys", "login", "mj", "models",
 	"oauth", "otp", "pg", "playground", "pricing", "privacy-policy", "profile", "prompt-audit", "rankings",
-	"redemption-codes", "register", "request-processing", "reset", "security", "setup", "sign-in",
+	"redemption-codes", "register", "request-processing", "reset", "security", "sensitive-words", "setup", "sign-in",
 	"sign-up", "subscriptions", "suno", "system-info", "system-settings", "task-plugins", "usage-logs",
 	"user", "user-agreement", "users", "v1", "v1beta", "wallet",
 }
@@ -53,12 +53,13 @@ func NewAPIReservedKeys() []string {
 }
 
 // Bounds of the usage facts a plugin reports and of its usage examples:
-// second facts at most MaxUsageSeconds, count facts at most MaxUsageCount,
-// token and credit facts at most MaxUsageQuota.
+// seconds default to one hour. Long recordings may have up to 12 hours
+// per independently metered track, bounded by the host's count limit.
 const (
-	MaxUsageSeconds = 3600
-	MaxUsageCount   = dto.MaxImageN
-	MaxUsageQuota   = math.MaxInt32
+	MaxUsageSeconds          = 3600
+	MaxUsageCount            = dto.MaxImageN
+	MaxUsageQuota            = math.MaxInt32
+	MaxAggregateUsageSeconds = 12 * 60 * 60 * MaxUsageCount
 )
 
 // Host is what the gateway running the plugins sets for all of them. A zero

@@ -275,14 +275,8 @@ func TestRelayKeepAliveHonorsStreamSettings(t *testing.T) {
 			c.Request.Header.Set("Content-Type", "application/json")
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-sonnet-4-20250514")
 			Relay(c, types.RelayFormatClaude)
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
 			require.NotContains(t, recorder.Body.String(), ": PING")
-			if test.stream {
-				require.Equal(t, http.StatusOK, recorder.Code)
-				require.Contains(t, recorder.Header().Get("Content-Type"), "text/event-stream")
-				require.Contains(t, recorder.Body.String(), "event: error\n")
-				return
-			}
-			require.Equal(t, http.StatusInternalServerError, recorder.Code)
 			require.Contains(t, recorder.Header().Get("Content-Type"), "application/json")
 			var response map[string]any
 			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))

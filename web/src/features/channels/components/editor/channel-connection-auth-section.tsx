@@ -26,12 +26,13 @@ import {
   RefreshCw,
   Route,
 } from 'lucide-react'
-import type { ReactNode } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import { toast } from 'sonner'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ComboboxInput } from '@/components/ui/combobox-input'
 import {
   FormControl,
   FormDescription,
@@ -70,6 +71,24 @@ import type { ChannelEditorSectionProps } from './channel-editor-section-context
 import { ChannelEditorSubHeading as SubHeading } from './channel-editor-section-heading'
 
 export function ChannelConnectionAuthSection(props: ChannelEditorSectionProps) {
+  const t = props.t
+  const isAlibabaChannel =
+    props.currentType === 17 ||
+    (props.currentType === CHANNEL_TYPE_TASK_PLUGIN &&
+      props.currentTaskPluginKey === 'alibaba')
+  const bailianBaseUrl =
+    props.defaultBaseURLs?.[17] || 'https://dashscope.aliyuncs.com'
+  const alibabaEndpoints = useMemo(() => {
+    const singapore = 'https://ap-southeast-1.maas.qwencloudapi.com'
+    return [
+      { value: bailianBaseUrl, label: `${t('Ali')} · ${bailianBaseUrl}` },
+      {
+        value: singapore,
+        label: `${t('QwenCloud (Singapore)')} · ${singapore}`,
+      },
+    ]
+  }, [bailianBaseUrl, t])
+
   return (
     <div className='scroll-mt-4'>
       <ChannelApiAccessSection>
@@ -787,19 +806,44 @@ export function ChannelConnectionAuthSection(props: ChannelEditorSectionProps) {
                       {props.t('Base URL')}
                     </FormLabel>
                     <FormControl>
-                      <Input
-                        placeholder={props.baseUrlPlaceholder}
-                        {...field}
-                      />
+                      {isAlibabaChannel ? (
+                        <ComboboxInput
+                          options={alibabaEndpoints}
+                          value={field.value}
+                          onValueChange={field.onChange}
+                          placeholder={
+                            props.currentType === 17
+                              ? bailianBaseUrl
+                              : props.t('Select or enter a Base URL')
+                          }
+                          emptyText='No matching items'
+                          allowCustomValue
+                          disabled={props.sensitiveLocked}
+                        />
+                      ) : (
+                        <Input
+                          placeholder={props.baseUrlPlaceholder}
+                          {...field}
+                        />
+                      )}
                     </FormControl>
-                    {props.currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
+                    {isAlibabaChannel && (
+                      <FormDescription>
+                        {props.t(
+                          'Select an endpoint or enter a custom Base URL. Use an API key for the selected region.'
+                        )}
+                      </FormDescription>
+                    )}
+                    {!isAlibabaChannel &&
+                      props.currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
                       <FormDescription>
                         {props.t(
                           'Custom API base URL. For official channels, New API has built-in addresses. Only fill this for third-party proxy sites or special endpoints. Do not add /v1 or trailing slash.'
                         )}
                       </FormDescription>
                     )}
-                    {props.currentType === CHANNEL_TYPE_TASK_PLUGIN &&
+                    {!isAlibabaChannel &&
+                      props.currentType === CHANNEL_TYPE_TASK_PLUGIN &&
                       !props.boundTaskPlugin?.baseUrl && (
                         <FormDescription>
                           {props.t(

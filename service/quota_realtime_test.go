@@ -73,12 +73,12 @@ func TestPreWssConsumeQuotaUsesFrozenAudioRatios(t *testing.T) {
 
 	require.NoError(t, PreWssConsumeQuota(ctx, relayInfo, usage))
 
-	// (10 + 20*3 + 5*4 + 2*4*5) * 2 * 0.5 = 130.
-	assert.Equal(t, []int{130}, recorder.reserves)
+	// The 130 quota usage extends the existing 50 quota reservation.
+	assert.Equal(t, []int{180}, recorder.reserves)
 	assert.Empty(t, recorder.settles)
 }
 
-func TestPreWssConsumeQuotaUsesFrozenQuotaPerUnitForFixedPrice(t *testing.T) {
+func TestPreWssConsumeQuotaDoesNotReserveFixedPriceUsageTwice(t *testing.T) {
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	previousQuotaPerUnit := common.GetQuotaPerUnit()
 	require.NoError(t, common.SetQuotaPerUnit(10_000))
@@ -97,7 +97,7 @@ func TestPreWssConsumeQuotaUsesFrozenQuotaPerUnitForFixedPrice(t *testing.T) {
 
 	require.NoError(t, PreWssConsumeQuota(ctx, relayInfo, &dto.RealtimeUsage{TotalTokens: 1}))
 
-	assert.Equal(t, []int{50}, recorder.reserves)
+	assert.Empty(t, recorder.reserves)
 	assert.Empty(t, recorder.settles)
 }
 

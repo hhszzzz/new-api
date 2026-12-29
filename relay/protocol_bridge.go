@@ -123,6 +123,14 @@ func convertRequestForProtocolPlan(c *gin.Context, info *relaycommon.RelayInfo, 
 				}
 			}
 		}
+		if plan.Status == channelcompat.StatusConvertible && plan.RequestProtocol == channelcompat.ProtocolResponses &&
+			!dto.GetOpenAIChatCapabilities(info.UpstreamModelName, info.ReasoningEffort).UseDeveloperRole {
+			for messageIndex := range chatRequest.Messages {
+				if chatRequest.Messages[messageIndex].Role == "developer" {
+					chatRequest.Messages[messageIndex].Role = "system"
+				}
+			}
+		}
 		return adaptor.ConvertOpenAIRequest(c, info, chatRequest)
 	case channelcompat.ProtocolMessages:
 		messagesRequest, ok := converted.(*dto.ClaudeRequest)

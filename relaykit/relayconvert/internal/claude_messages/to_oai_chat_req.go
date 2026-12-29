@@ -3,19 +3,22 @@ package claudemessages
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
-	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
-	sharedbridge "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/bridge"
-	sharedchat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/chat"
-	sharedclaude "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
-	sharedtoolmedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/toolmedia"
-	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/toolconv"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oaicache"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
+)
+
+const (
+	webSearchMaxUsesLow    = 1
+	webSearchMaxUsesMedium = 5
+	webSearchMaxUsesHigh   = 10
 )
 
 type openRouterRequestReasoning struct {
@@ -25,23 +28,45 @@ type openRouterRequestReasoning struct {
 	Exclude   bool   `json:"exclude,omitempty"`
 }
 
-func ClaudeMessagesRequestToOpenAIChat(claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
-	return ClaudeMessagesRequestToOpenAIChatWithContext(context.Background(), claudeRequest, info)
-}
-
-func ClaudeMessagesRequestToOpenAIChatWithContext(c context.Context, claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
-	return claudeMessagesRequestToOpenAIChat(c, claudeRequest, info, sharedtoolmedia.AllSupported)
-}
-
-func ClaudeMessagesRequestToOpenAIChatForGeminiBridge(c context.Context, claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
-	request, err := claudeMessagesRequestToOpenAIChat(c, claudeRequest, info, sharedtoolmedia.InlineImagesOnly)
-	if err == nil {
-		request.TopK = claudeRequest.TopK
+func ClaudeMessagesRequestToOpenAIChat(first any, arguments ...any) (*dto.GeneralOpenAIRequest, error) {
+	ctx := context.Background()
+	var claudeRequest dto.ClaudeRequest
+	var info convmeta.Meta
+	if requestContext, ok := first.(context.Context); ok {
+		if len(arguments) != 2 {
+			return nil, fmt.Errorf("expected Claude request and conversion metadata, got %d arguments", len(arguments))
+		}
+		ctx = requestContext
+		claudeRequest, ok = arguments[0].(dto.ClaudeRequest)
+		if !ok {
+			return nil, fmt.Errorf("expected Claude request, got %T", arguments[0])
+		}
+		if arguments[1] != nil {
+			info, ok = arguments[1].(convmeta.Meta)
+			if !ok {
+				return nil, fmt.Errorf("expected conversion metadata, got %T", arguments[1])
+			}
+		}
+	} else {
+		if len(arguments) != 1 {
+			return nil, fmt.Errorf("expected conversion metadata, got %d arguments", len(arguments))
+		}
+		var ok bool
+		claudeRequest, ok = first.(dto.ClaudeRequest)
+		if !ok {
+			return nil, fmt.Errorf("expected Claude request, got %T", first)
+		}
+		if arguments[0] != nil {
+			info, ok = arguments[0].(convmeta.Meta)
+			if !ok {
+				return nil, fmt.Errorf("expected conversion metadata, got %T", arguments[0])
+			}
+		}
 	}
-	return request, err
+	return ClaudeMessagesRequestToOpenAIChatWithContext(ctx, claudeRequest, info)
 }
 
-func claudeMessagesRequestToOpenAIChat(c context.Context, claudeRequest dto.ClaudeRequest, info convmeta.Meta, toolMediaScope sharedtoolmedia.Scope) (*dto.GeneralOpenAIRequest, error) {
+func ClaudeMessagesRequestToOpenAIChatWithContext(ctx context.Context, claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
 	if err := validateClaudeRequestConversion(&claudeRequest, "Chat Completions"); err != nil {
 		return nil, err
 	}
@@ -50,45 +75,23 @@ func claudeMessagesRequestToOpenAIChat(c context.Context, claudeRequest dto.Clau
 		Temperature: claudeRequest.Temperature,
 		Metadata:    append([]byte(nil), claudeRequest.Metadata...),
 	}
-	format, err := sharedclaude.OutputFormat(&claudeRequest)
-	if err != nil {
-		return nil, err
-	}
-	openAIRequest.ResponseFormat = format
-	if tier := claudeRequest.ServiceTier; tier != "" {
-		if tier == "standard_only" {
-			tier = "default"
-		}
-		openAIRequest.ServiceTier, _ = kitutil.Marshal(tier)
-	}
 	if claudeRequest.MaxTokens != nil {
-		if sharedchat.UsesMaxCompletionTokens(claudeRequest.Model) {
-			openAIRequest.MaxCompletionTokens = kitutil.GetPointer(*claudeRequest.MaxTokens)
-		} else {
-			openAIRequest.MaxTokens = kitutil.GetPointer(*claudeRequest.MaxTokens)
-		}
+		openAIRequest.MaxTokens = kitutil.GetPointer(*claudeRequest.MaxTokens)
 	}
 	if claudeRequest.TopP != nil {
 		openAIRequest.TopP = kitutil.GetPointer(*claudeRequest.TopP)
 	}
 	if claudeRequest.Stream != nil {
 		openAIRequest.Stream = kitutil.GetPointer(*claudeRequest.Stream)
-		if *claudeRequest.Stream {
-			openAIRequest.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
-		}
 	}
-	reasoningIntent, effectiveEffort, err := claudeRequestReasoningIntent(c, &claudeRequest, info)
+	reasoningIntent, effectiveEffort, err := claudeRequestReasoningIntent(ctx, &claudeRequest, info)
 	if err != nil {
 		return nil, reasoning.AsClientError(err)
 	}
 
-	options := convmeta.OptionsOf(info)
-	isOpenRouter := options.OpenRouterDialect
-	// cache_control is an Anthropic-only content field; strict OpenAI-compatible
-	// vendors reject it. OpenRouter's anthropic/claude chat surface is the one
-	// upstream that understands it, so only that dialect keeps the markers.
-	isOpenRouterClaude := isOpenRouter && strings.HasPrefix(convmeta.UpstreamModelName(info), "anthropic/claude")
-	preserveReasoningContent := options.PreserveChatReasoningContent
+	opts := convmeta.OptionsOf(info)
+	isOpenRouter := opts.OpenRouterDialect
+	keepCacheControl := isOpenRouter || opts.ChatCacheControl
 	if isOpenRouter {
 		if effort := claudeRequest.GetEfforts(); effort != "" {
 			effortBytes, _ := kitutil.Marshal(effort)
@@ -135,65 +138,72 @@ func claudeMessagesRequestToOpenAIChat(c context.Context, claudeRequest dto.Clau
 		info.SetReasoningEffort(string(effectiveEffort))
 	}
 
+	// Some Chat-compatible providers require an array even for one stop.
 	if len(claudeRequest.StopSequences) > 0 {
-		// Preserve the array shape for OpenAI-compatible upstreams that reject
-		// the spec-valid scalar form when only one stop sequence is provided.
 		openAIRequest.Stop = claudeRequest.StopSequences
 	}
-	if err := toolconv.RenderRequestTools(c, types.RelayFormatClaude, types.RelayFormatOpenAI, &claudeRequest, &openAIRequest, options); err != nil {
-		return nil, err
-	}
 
+	tools, _ := kitutil.Any2Type[[]dto.Tool](claudeRequest.Tools)
+	openAITools := make([]dto.ToolCallRequest, 0)
+	for _, claudeTool := range tools {
+		openAITool := dto.ToolCallRequest{
+			Type: "function",
+			Function: dto.FunctionRequest{
+				Name:        claudeTool.Name,
+				Description: claudeTool.Description,
+				Parameters:  claudeTool.InputSchema,
+			},
+		}
+		openAITools = append(openAITools, openAITool)
+	}
+	openAIRequest.Tools = openAITools
+
+	breakpoints := openAIBreakpoints(info, types.RelayFormatOpenAI)
 	openAIMessages := make([]dto.Message, 0)
 	if claudeRequest.System != nil {
 		if claudeRequest.IsStringSystem() && claudeRequest.GetStringSystem() != "" {
-			systemText := sharedclaude.StripLeadingBillingHeader(claudeRequest.GetStringSystem())
-			if systemText != "" {
-				openAIMessage := dto.Message{Role: "system"}
-				openAIMessage.SetStringContent(systemText)
-				openAIMessages = append(openAIMessages, openAIMessage)
+			openAIMessage := dto.Message{
+				Role: "system",
 			}
+			openAIMessage.SetStringContent(claudeRequest.GetStringSystem())
+			openAIMessages = append(openAIMessages, openAIMessage)
 		} else {
 			systems := claudeRequest.ParseSystem()
 			if len(systems) > 0 {
-				for index, system := range systems {
-					if system.Type != "text" {
-						return nil, fmt.Errorf("Claude system content %d type %q cannot be converted to Chat Completions", index, system.Type)
-					}
+				openAIMessage := dto.Message{
+					Role: "system",
 				}
-				if isOpenRouterClaude {
+				// Preserve the existing shape of unmarked system prompts.
+				routerClaude := isOpenRouter && strings.HasPrefix(convmeta.UpstreamModelName(info), "anthropic/claude")
+				if routerClaude || keepCacheControl && slices.ContainsFunc(systems, func(part dto.ClaudeMediaMessage) bool {
+					return len(part.CacheControl) > 0
+				}) {
 					systemMediaMessages := make([]dto.MediaContent, 0, len(systems))
 					for _, system := range systems {
-						text := sharedclaude.StripLeadingBillingHeader(system.GetText())
-						if text == "" {
-							continue
-						}
 						message := dto.MediaContent{
 							Type:         "text",
-							Text:         text,
+							Text:         system.GetText(),
 							CacheControl: system.CacheControl,
 						}
 						systemMediaMessages = append(systemMediaMessages, message)
 					}
-					if len(systemMediaMessages) > 0 {
-						openAIMessage := dto.Message{Role: "system"}
-						openAIMessage.SetMediaContent(systemMediaMessages)
-						openAIMessages = append(openAIMessages, openAIMessage)
-					}
-				} else {
-					systemParts := make([]string, 0, len(systems))
+					openAIMessage.SetMediaContent(systemMediaMessages)
+				} else if breakpoints.hasMarker(systems) {
+					parts := make([]dto.MediaContent, 0, len(systems))
 					for _, system := range systems {
-						text := sharedclaude.StripLeadingBillingHeader(system.GetText())
-						if strings.TrimSpace(text) != "" {
-							systemParts = append(systemParts, text)
+						parts = append(parts, dto.MediaContent{Type: "text", Text: system.GetText(), PromptCacheBreakpoint: breakpoints.marker(system)})
+					}
+					openAIMessage.SetMediaContent(parts)
+				} else {
+					var systemStr strings.Builder
+					for _, system := range systems {
+						if system.Text != nil {
+							systemStr.WriteString(*system.Text)
 						}
 					}
-					if len(systemParts) > 0 {
-						openAIMessage := dto.Message{Role: "system"}
-						openAIMessage.SetStringContent(strings.Join(systemParts, "\n\n"))
-						openAIMessages = append(openAIMessages, openAIMessage)
-					}
+					openAIMessage.SetStringContent(systemStr.String())
 				}
+				openAIMessages = append(openAIMessages, openAIMessage)
 			}
 		}
 	}
@@ -204,6 +214,7 @@ func claudeMessagesRequestToOpenAIChat(c context.Context, claudeRequest dto.Clau
 	}
 	toolNames := make(map[string]string)
 	var unnamedToolResults []unnamedToolResult
+	var prefix oaicache.Prefix
 	for messageIndex, claudeMessage := range claudeRequest.Messages {
 		openAIMessage := dto.Message{
 			Role: claudeMessage.Role,
@@ -217,37 +228,84 @@ func claudeMessagesRequestToOpenAIChat(c context.Context, claudeRequest dto.Clau
 			}
 			var toolCalls []dto.ToolCallRequest
 			mediaMessages := make([]dto.MediaContent, 0, len(content))
-			pendingToolMedia := make([]dto.MediaContent, 0)
-			reasoningParts := make([]string, 0)
 
-			for contentIndex, mediaMsg := range content {
+			lastResult := -1
+			if breakpoints != noBreakpoints || keepCacheControl {
+				for i := len(content) - 1; i >= 0; i-- {
+					if content[i].Type == "tool_result" {
+						lastResult = i
+						break
+					}
+				}
+			}
+			for blockIndex, mediaMsg := range content {
 				if _, exists := toolNames[mediaMsg.Id]; !exists {
 					toolNames[mediaMsg.Id] = mediaMsg.Name
 				}
+				// Chat emits tool messages before the remaining user content.
+				// A marker on that content would now include a later tool result.
+				if blockIndex < lastResult && mediaMsg.Type != "tool_result" && len(mediaMsg.CacheControl) > 0 &&
+					(len(breakpoints.marker(mediaMsg)) > 0 || keepCacheControl && (mediaMsg.Type == "text" || mediaMsg.Type == "input_text")) {
+					prefix.Lose("cache_breakpoint_reordered", fmt.Sprintf("messages[%d].content[%d].cache_control", messageIndex, blockIndex), "Chat would move a later tool result before the cache boundary")
+					mediaMsg.CacheControl = nil
+				}
 				switch mediaMsg.Type {
 				case "text", "input_text":
-					message := dto.MediaContent{
-						Type: "text",
-						Text: mediaMsg.GetText(),
+					message := dto.MediaContent{Type: "text", Text: mediaMsg.GetText()}
+					if keepCacheControl {
+						message.CacheControl = prefix.Keep(mediaMsg.CacheControl)
 					}
-					if isOpenRouterClaude {
-						message.CacheControl = mediaMsg.CacheControl
-					}
+					message.PromptCacheBreakpoint = prefix.Keep(breakpoints.marker(mediaMsg))
 					mediaMessages = append(mediaMessages, message)
-				case "image", "document":
-					mediaMessage, err := claudeMediaToChatContent(c, mediaMsg)
-					if err != nil {
-						return nil, fmt.Errorf("Claude message %d %s content %d: %w", messageIndex, mediaMsg.Type, contentIndex, err)
+				case "image":
+					url := claudeImageSourceURL(mediaMsg.Source)
+					if url == "" {
+						prefix.OmitContent(breakpoints.marker(mediaMsg))
+						sourceType := ""
+						if mediaMsg.Source != nil {
+							sourceType = mediaMsg.Source.Type
+						}
+						convdiag.Add(ctx, types.ConversionDiagnostic{
+							Code:     "unsupported_media_source",
+							Path:     fmt.Sprintf("messages[%d].content[%d].source", messageIndex, blockIndex),
+							Message:  fmt.Sprintf("OpenAI Chat Completions cannot reference a Claude image with source type %q; the image was omitted", sourceType),
+							Severity: types.ConversionDiagnosticError,
+						})
+						continue
 					}
-					mediaMessages = append(mediaMessages, mediaMessage)
-				case "thinking":
-					if preserveReasoningContent && mediaMsg.Thinking != nil && strings.TrimSpace(*mediaMsg.Thinking) != "" {
-						reasoningParts = append(reasoningParts, *mediaMsg.Thinking)
+					mediaMessages = append(mediaMessages, dto.MediaContent{
+						Type:                  "image_url",
+						ImageUrl:              &dto.MessageImageUrl{Url: url},
+						PromptCacheBreakpoint: prefix.Keep(breakpoints.marker(mediaMsg)),
+					})
+				case "document":
+					if mediaMsg.Source != nil && mediaMsg.Source.Type == "text" {
+						// A plain-text document keeps its content as a Chat text part.
+						mediaMessages = append(mediaMessages, dto.MediaContent{Type: "text", Text: kitutil.Interface2String(mediaMsg.Source.Data), PromptCacheBreakpoint: prefix.Keep(breakpoints.marker(mediaMsg))})
+						continue
 					}
-				case "redacted_thinking":
-					if preserveReasoningContent {
-						reasoningParts = append(reasoningParts, "[redacted thinking]")
+					if mediaMsg.Source == nil || mediaMsg.Source.Type != "base64" || mediaMsg.Source.MediaType != "application/pdf" {
+						prefix.OmitContent(breakpoints.marker(mediaMsg))
+						sourceType, mediaType := "", ""
+						if mediaMsg.Source != nil {
+							sourceType, mediaType = mediaMsg.Source.Type, mediaMsg.Source.MediaType
+						}
+						convdiag.Add(ctx, types.ConversionDiagnostic{
+							Code:     "unsupported_media_source",
+							Path:     fmt.Sprintf("messages[%d].content[%d].source", messageIndex, blockIndex),
+							Message:  fmt.Sprintf("OpenAI Chat Completions carries only base64 PDF and plain-text documents, not a %q source of type %q; the document was omitted", sourceType, mediaType),
+							Severity: types.ConversionDiagnosticError,
+						})
+						continue
 					}
+					mediaMessages = append(mediaMessages, dto.MediaContent{
+						Type:                  dto.ContentTypeFile,
+						PromptCacheBreakpoint: prefix.Keep(breakpoints.marker(mediaMsg)),
+						File: &dto.MessageFile{
+							FileName: "document.pdf",
+							FileData: "data:application/pdf;base64," + kitutil.Interface2String(mediaMsg.Source.Data),
+						},
+					})
 				case "tool_use":
 					toolCall := dto.ToolCallRequest{
 						ID:   mediaMsg.Id,
@@ -268,25 +326,39 @@ func claudeMessagesRequestToOpenAIChat(c context.Context, claudeRequest dto.Clau
 						Name:       &toolName,
 						ToolCallId: mediaMsg.ToolUseId,
 					}
-					toolText, toolMedia, err := claudeToolResultToChatContent(mediaMsg, toolMediaScope)
-					if err != nil {
-						return nil, fmt.Errorf("Claude message %d tool_result content %d: %w", messageIndex, contentIndex, err)
+					var markedText []dto.MediaContent
+					if mediaMsg.IsStringContent() {
+						oaiToolMessage.SetStringContent(mediaMsg.GetStringContent())
+					} else {
+						blocks := mediaMsg.ParseMediaContent()
+						markedText = breakpoints.markedToolText(&prefix, blocks, len(mediaMessages) > 0)
+						if len(markedText) == 0 {
+							content, media := claudeToolResultToChat(blocks)
+							oaiToolMessage.SetStringContent(content)
+							// A Chat tool message only carries text. Images from the tool result
+							// join the user message this Claude message becomes, which lands right
+							// after the tool batch and keeps the tool messages contiguous.
+							mediaMessages = append(mediaMessages, media...)
+						}
 					}
-					oaiToolMessage.SetStringContent(toolText)
+					if marker := breakpoints.toolResultMarker(mediaMsg, &prefix); len(marker) > 0 {
+						switch {
+						case len(mediaMessages) > 0 && blockIndex != lastResult:
+							// Parallel tool messages must precede all hoisted images.
+							prefix.Lose("cache_breakpoint_reordered", fmt.Sprintf("messages[%d].content[%d].cache_control", messageIndex, blockIndex), "The cache boundary would split a Chat tool batch, so it was omitted")
+						case len(mediaMessages) > 0:
+							mediaMessages[len(mediaMessages)-1].PromptCacheBreakpoint = marker
+						case len(markedText) > 0:
+							markedText[len(markedText)-1].PromptCacheBreakpoint = marker
+						case oaiToolMessage.StringContent() != "":
+							oaiToolMessage.SetMediaContent([]dto.MediaContent{{Type: "text", Text: oaiToolMessage.StringContent(), PromptCacheBreakpoint: marker}})
+						}
+					}
+					if len(markedText) > 0 {
+						oaiToolMessage.SetMediaContent(markedText)
+					}
 					openAIMessages = append(openAIMessages, oaiToolMessage)
-					if len(toolMedia) > 0 {
-						pendingToolMedia = append(pendingToolMedia, dto.MediaContent{
-							Type: "text",
-							Text: fmt.Sprintf("[new-api: media output of tool call %s]", mediaMsg.ToolUseId),
-						})
-						pendingToolMedia = append(pendingToolMedia, toolMedia...)
-					}
 				}
-			}
-			if len(pendingToolMedia) > 0 {
-				mediaMessage := dto.Message{Role: "user"}
-				mediaMessage.SetMediaContent(pendingToolMedia)
-				openAIMessages = append(openAIMessages, mediaMessage)
 			}
 
 			if len(toolCalls) > 0 {
@@ -294,13 +366,6 @@ func claudeMessagesRequestToOpenAIChat(c context.Context, claudeRequest dto.Clau
 			}
 			if len(mediaMessages) > 0 {
 				openAIMessage.SetMediaContent(mediaMessages)
-			}
-			if preserveReasoningContent && claudeMessage.Role == "assistant" && len(toolCalls) > 0 {
-				reasoningContent := "tool call"
-				if len(reasoningParts) > 0 {
-					reasoningContent = strings.Join(reasoningParts, "\n")
-				}
-				openAIMessage.ReasoningContent = &reasoningContent
 			}
 		}
 		if len(openAIMessage.ParseContent()) > 0 || len(openAIMessage.ToolCalls) > 0 {
@@ -311,8 +376,63 @@ func claudeMessagesRequestToOpenAIChat(c context.Context, claudeRequest dto.Clau
 		*openAIMessages[result.index].Name = toolNames[result.id]
 	}
 
+	if err := prefix.Check(ctx, info, types.RelayFormatClaude, types.RelayFormatOpenAI); err != nil {
+		return nil, err
+	}
 	openAIRequest.Messages = openAIMessages
 	return &openAIRequest, nil
+}
+
+// claudeToolResultToChat maps a structured tool_result content array onto Chat Completions,
+// where a tool message may only carry text. Text blocks stay on the tool message and image
+// blocks come back in Chat shape for the caller to place on the following user message;
+// stringifying them instead would hand base64 image data to the upstream text tokenizer.
+// Arrays holding any other block type keep the historical stringified form so nothing is lost.
+func claudeToolResultToChat(blocks []dto.ClaudeMediaMessage) (string, []dto.MediaContent) {
+	texts := make([]string, 0, len(blocks))
+	media := make([]dto.MediaContent, 0, len(blocks))
+	for _, block := range blocks {
+		switch {
+		case block.Type == "text" || block.Type == "input_text":
+			if text := block.GetText(); text != "" {
+				texts = append(texts, text)
+			}
+		case block.Type == "image":
+			url := claudeImageSourceURL(block.Source)
+			if url == "" {
+				return requestToJSONString(blocks), nil
+			}
+			media = append(media, dto.MediaContent{Type: "image_url", ImageUrl: &dto.MessageImageUrl{Url: url}})
+		default:
+			return requestToJSONString(blocks), nil
+		}
+	}
+	switch {
+	case len(texts) == 0 && len(media) == 0:
+		return requestToJSONString(blocks), nil
+	case len(texts) == 0:
+		// Upstreams reject empty tool content; the images ride on the following user message.
+		return "[image]", media
+	default:
+		return strings.Join(texts, "\n"), media
+	}
+}
+
+// claudeImageSourceURL is the Chat image_url for a Claude image source: a data
+// URL for base64 data or the URL of a url source. Other sources, such as Files
+// API references, have no Chat equivalent and yield "".
+func claudeImageSourceURL(source *dto.ClaudeMessageSource) string {
+	if source == nil || source.Type == "file" {
+		return ""
+	}
+	if source.Url != "" {
+		return source.Url
+	}
+	data := kitutil.Interface2String(source.Data)
+	if data == "" {
+		return ""
+	}
+	return fmt.Sprintf("data:%s;base64,%s", source.MediaType, data)
 }
 
 func requestToJSONString(v any) string {
@@ -321,97 +441,4 @@ func requestToJSONString(v any) string {
 		return "{}"
 	}
 	return string(b)
-}
-
-func claudeMediaToChatContent(c context.Context, media dto.ClaudeMediaMessage) (dto.MediaContent, error) {
-	if media.Source == nil {
-		return dto.MediaContent{}, fmt.Errorf("%s source is missing", media.Type)
-	}
-	var data string
-	switch strings.TrimSpace(media.Source.Type) {
-	case "base64":
-		mediaType := strings.TrimSpace(media.Source.MediaType)
-		payload := strings.TrimSpace(kitutil.Interface2String(media.Source.Data))
-		if mediaType == "" || payload == "" {
-			return dto.MediaContent{}, fmt.Errorf("base64 source is incomplete")
-		}
-		data = fmt.Sprintf("data:%s;base64,%s", mediaType, payload)
-	case "url":
-		data = strings.TrimSpace(media.Source.Url)
-		if data == "" {
-			return dto.MediaContent{}, fmt.Errorf("URL source is empty")
-		}
-	default:
-		return dto.MediaContent{}, fmt.Errorf("unsupported source type %q", media.Source.Type)
-	}
-	if media.Type == "image" {
-		return dto.MediaContent{
-			Type:     dto.ContentTypeImageURL,
-			ImageUrl: &dto.MessageImageUrl{Url: data},
-		}, nil
-	}
-	filename := strings.TrimSpace(media.Title)
-	if filename == "" {
-		filename = strings.TrimSpace(media.Filename)
-	}
-	if filename == "" {
-		filename = "document.pdf"
-	}
-	if strings.TrimSpace(media.Source.Type) == "url" {
-		base64Data, mimeType, err := relaymedia.ResolveBase64Data(c, media.ToFileSource(), "formatting Claude document for Chat Completions")
-		if err != nil {
-			return dto.MediaContent{}, fmt.Errorf("get document data failed: %w", err)
-		}
-		if strings.TrimSpace(mimeType) == "" {
-			mimeType = "application/pdf"
-		}
-		data = fmt.Sprintf("data:%s;base64,%s", mimeType, base64Data)
-	}
-	return dto.MediaContent{
-		Type: dto.ContentTypeFile,
-		File: &dto.MessageFile{
-			FileName: filename,
-			FileData: data,
-		},
-	}, nil
-}
-
-func claudeToolResultToChatContent(result dto.ClaudeMediaMessage, scope sharedtoolmedia.Scope) (string, []dto.MediaContent, error) {
-	prefix := ""
-	if result.IsError != nil && *result.IsError {
-		prefix = sharedbridge.ClaudeToolResultErrorMarker
-	}
-	if result.Content == nil {
-		return prefix, nil, nil
-	}
-	plan, err := sharedtoolmedia.PlanChatToolOutputWithScope(result.Content, scope)
-	if err != nil {
-		return "", nil, err
-	}
-	if plan != nil {
-		content := plan.Content
-		if prefix != "" && content != "" {
-			content = prefix + "\n" + content
-		} else if prefix != "" {
-			content = prefix
-		}
-		return content, plan.Media, nil
-	}
-
-	content := ""
-	if result.IsStringContent() {
-		content = result.GetStringContent()
-	} else {
-		encoded, err := kitutil.Marshal(result.Content)
-		if err != nil {
-			return "", nil, err
-		}
-		content = string(encoded)
-	}
-	if prefix != "" && content != "" {
-		content = prefix + "\n" + content
-	} else if prefix != "" {
-		content = prefix
-	}
-	return content, nil, nil
 }

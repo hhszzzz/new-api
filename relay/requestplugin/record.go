@@ -40,7 +40,7 @@ func recorded(entry relaycommon.RequestPluginRecord) bool {
 // describeChanges lists the body changes of effects as users read them, the
 // first 20 and the count of the rest. before and after are the body around
 // the effects; they tell array items from object members.
-func describeChanges(effects []requestpatch.Effect, before, after []byte) ([]relaycommon.RequestPluginChange, int) {
+func describeChanges(effects []requestpatch.Effect, before, after []byte, rawRead bool) ([]relaycommon.RequestPluginChange, int) {
 	var changes []relaycommon.RequestPluginChange
 	more := 0
 	add := func(change relaycommon.RequestPluginChange) {
@@ -62,7 +62,7 @@ func describeChanges(effects []requestpatch.Effect, before, after []byte) ([]rel
 				case "move", "copy":
 					change.From = dottedPath(op.From, before, after)
 				case "add", "replace":
-					describeValue(&change, op.Value)
+					describeValue(&change, op.Value, rawRead)
 				}
 				add(change)
 			}
@@ -81,7 +81,7 @@ func describeChanges(effects []requestpatch.Effect, before, after []byte) ([]rel
 // describeBodyChanges lists, for logs, the fields that differ between before
 // and after. It compares values only; the parameter override effect has no
 // operation list to describe.
-func describeBodyChanges(before, after []byte) ([]relaycommon.RequestPluginChange, int) {
+func describeBodyChanges(before, after []byte, rawRead bool) ([]relaycommon.RequestPluginChange, int) {
 	var changes []relaycommon.RequestPluginChange
 	more := 0
 	add := func(change relaycommon.RequestPluginChange) {
@@ -104,7 +104,7 @@ func describeBodyChanges(before, after []byte) ([]relaycommon.RequestPluginChang
 				change.Op = "remove"
 			} else {
 				change.Op = "add"
-				describeValue(&change, json.RawMessage(right.Raw))
+				describeValue(&change, json.RawMessage(right.Raw), rawRead)
 			}
 			add(change)
 			return
@@ -138,7 +138,7 @@ func describeBodyChanges(before, after []byte) ([]relaycommon.RequestPluginChang
 			return
 		}
 		change := relaycommon.RequestPluginChange{Op: "replace", Pointer: pointer, Path: dottedPath(pointer, before, after)}
-		describeValue(&change, json.RawMessage(right.Raw))
+		describeValue(&change, json.RawMessage(right.Raw), rawRead)
 		add(change)
 	}
 	diff("", beforeRoot, afterRoot, true, true)
@@ -198,7 +198,7 @@ func jsonObjectMembers(value gjson.Result) map[string]gjson.Result {
 // describeValue omits string contents from public logs and shows only their
 // type and length. Other short scalar values stay useful for diagnosing a
 // request without exposing prompt text.
-func describeValue(change *relaycommon.RequestPluginChange, raw []byte) {
+func describeValue(change *relaycommon.RequestPluginChange, raw []byte, _ bool) {
 	value := gjson.ParseBytes(raw)
 	length := 0
 	switch {

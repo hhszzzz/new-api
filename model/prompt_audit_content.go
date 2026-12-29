@@ -660,6 +660,14 @@ func LoadPromptAuditContent(tx *gorm.DB, audit *PromptAudit, work bool) error {
 		return ErrPromptAuditContentUnavailable
 	}
 	if audit.ContentManifest == "" {
+		joined, output, valid := promptAuditPayloadText(audit.ScanPayload)
+		if valid {
+			if audit.Direction == "output" {
+				joined = output
+			}
+			audit.FullPrompt = []byte(joined)
+			audit.ContentSnapshot = bytes.Clone(audit.ScanPayload)
+		}
 		return nil
 	}
 	var manifest promptAuditContentManifest

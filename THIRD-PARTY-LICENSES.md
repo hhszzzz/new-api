@@ -11,6 +11,10 @@ The bundled password blocklist is selected in source rank order from Dropbox's
 Upstream acknowledges Mark Burnett's password corpus. The MIT license text
 below applies to this data as distributed by `zxcvbn`.
 
+The shared Chinese holiday calendar in `pkg/billingexpr/holiday-cn.json`
+uses [holiday-cn](https://github.com/NateScarlet/holiday-cn) data,
+Copyright (c) 2019 NateScarlet, under the [MIT license](#mit).
+
 ## Dependency Inventory
 
 | Area     | Scope       | Ecosystem | Dependency                                              | Version                              | License                 |
@@ -21,8 +25,8 @@ below applies to this data as distributed by `zxcvbn`.
 | backend  | production  | Go        | `github.com/ClickHouse/clickhouse-go/v2`                | `v2.46.0`                            | Apache-2.0              |
 | backend  | production  | Go        | `github.com/HugoSmits86/nativewebp`                     | `v1.3.0`                             | MIT                     |
 | backend  | production  | Go        | `github.com/Ikaleio/lm-detector/sdk/go`                 | `v0.2.0`                             | MIT                     |
-| backend  | production  | Go        | `github.com/MoeForge/moego`                             | `v0.1.0-alpha.5`                     | MIT                     |
-| backend  | production  | Go        | `github.com/MoeForge/moejs`                             | `v0.1.0`                             | Apache-2.0              |
+| backend  | production  | Go        | `github.com/MoeForge/moego`                             | `v0.1.0-alpha.6`                     | MIT                     |
+| backend  | production  | Go        | `github.com/MoeForge/moejs`                             | `v0.2.0-alpha.6`                     | Apache-2.0              |
 | backend  | production  | Go        | `github.com/abema/go-mp4`                               | `v1.4.1`                             | MIT                     |
 | backend  | test        | Go        | `github.com/alicebob/miniredis/v2`                      | `v2.38.0`                            | MIT                     |
 | backend  | production  | Go        | `github.com/andybalholm/brotli`                         | `v1.2.7`                             | MIT                     |
@@ -360,7 +364,7 @@ For more information, please refer to https://unlicense.org/
 
 ## moejs Bundled Notices
 
-[moejs v0.1.0 — THIRD_PARTY_NOTICES, sections 1–4](https://github.com/MoeForge/moejs/blob/v0.1.0/THIRD_PARTY_NOTICES)
+[moejs v0.2.0-alpha.6 — THIRD_PARTY_NOTICES, sections 1–4](https://github.com/MoeForge/moejs/blob/v0.2.0-alpha.6/THIRD_PARTY_NOTICES)
 
 ```text
 ------------------------------------------------------------------------

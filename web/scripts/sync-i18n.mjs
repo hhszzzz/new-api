@@ -84,6 +84,7 @@ const BRAND_AND_LITERAL_KEYS = new Set([
   'OpenAI Alpha Search',
   'OpenAI Chat Completions',
   'OpenAIMax',
+  'OpenCode',
   'OpenRouter',
   'OpenAI Realtime',
   'OpenAI Responses',

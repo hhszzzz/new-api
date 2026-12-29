@@ -1295,10 +1295,35 @@ func TestWebFallbackDoesNotCacheMissingAPIOrAssets(t *testing.T) {
 			assert.NotContains(t, response.Header().Get("Cache-Control"), "604800")
 		})
 	}
-	page := performPluginRequest(outer, http.MethodGet, "/security")
-	assert.Equal(t, http.StatusOK, page.Code)
-	assert.Equal(t, "dashboard", page.Body.String())
-	assert.Equal(t, "no-cache", page.Header().Get("Cache-Control"))
+	for _, path := range []string{"/", "/?from=bookmark", "/security"} {
+		t.Run(path, func(t *testing.T) {
+			page := performPluginRequest(outer, http.MethodGet, path)
+			assert.Equal(t, http.StatusOK, page.Code)
+			assert.Equal(t, "dashboard", page.Body.String())
+			assert.Equal(t, "no-store", page.Header().Get("Cache-Control"))
+		})
+	}
+}
+
+func TestDashboardCacheEntryPointHeaders(t *testing.T) {
+	outer := gin.New()
+	outer.NoRoute(middleware.Cache(), func(c *gin.Context) { c.Status(http.StatusOK) })
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/", "no-store"},
+		{"/?from=bookmark", "no-store"},
+		{"/index.html", "no-store"},
+		{"/index.html?from=bookmark", "no-store"},
+		{"/static/js/index.1234567890.js", "max-age=604800"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			res := performPluginRequest(outer, http.MethodGet, tc.path)
+			assert.Equal(t, http.StatusOK, res.Code)
+			assert.Equal(t, tc.want, res.Header().Get("Cache-Control"))
+		})
+	}
 }
 
 func TestSecurityRoutesDisableCachingBeforeAuthentication(t *testing.T) {
@@ -1339,6 +1364,7 @@ func TestNewAPIReservedKeysMatchHostRoutes(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join("..", "pkg", "jsplugin", "host.go"), nil, 0)
 	require.NoError(t, err)
 	namespaces := 0
+	localNamespaces := make(map[string]struct{})
 	ast.Inspect(file, func(node ast.Node) bool {
 		spec, ok := node.(*ast.ValueSpec)
 		if !ok || len(spec.Names) != 1 || spec.Names[0].Name != "reservedRouteNamespaces" {
@@ -1348,6 +1374,10 @@ func TestNewAPIReservedKeysMatchHostRoutes(t *testing.T) {
 			namespace, unquoteErr := strconv.Unquote(element.(*ast.BasicLit).Value)
 			require.NoError(t, unquoteErr)
 			addFirstSegment(namespace)
+			first, _, _ := strings.Cut(strings.TrimPrefix(namespace, "/"), "/")
+			if first != "" {
+				localNamespaces[first] = struct{}{}
+			}
 			namespaces++
 		}
 		return false
@@ -1364,7 +1394,15 @@ func TestNewAPIReservedKeysMatchHostRoutes(t *testing.T) {
 			}
 		}
 	}
-	assert.Equal(t, slices.Sorted(maps.Keys(keys)), pluginkit.NewAPIReservedKeys())
+	derivedKeys := slices.Sorted(maps.Keys(keys))
+	publicKeys := pluginkit.NewAPIReservedKeys()
+	// model-lab is a local reserved route namespace supplied through the host
+	// config. It remains protected for routing, while the public pluginkit list
+	// describes the upstream host-route set.
+	derivedKeys = slices.DeleteFunc(derivedKeys, func(key string) bool { return key == "model-lab" })
+	assert.Equal(t, publicKeys, derivedKeys)
+	_, modelLabReserved := localNamespaces["model-lab"]
+	assert.True(t, modelLabReserved)
 }
 
 func TestEarlyNativeErrorInProductionPluginRouter(t *testing.T) {

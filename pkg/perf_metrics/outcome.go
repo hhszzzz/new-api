@@ -109,6 +109,10 @@ func classifyFailure(local bool, code, errorType string, status int) Outcome {
 			// by policy; it is not a channel or model failure. An upstream 429
 			// keeps the same code but is not local, so it stays a failure below.
 			return OutcomeIgnored
+		case types.ErrorCodeCountTokenFailed:
+			if status >= 400 && status < 500 {
+				return OutcomeIgnored
+			}
 		}
 		return OutcomeFailure
 	}

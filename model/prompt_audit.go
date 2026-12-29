@@ -436,10 +436,13 @@ func CreatePromptAudit(audit *PromptAudit) error {
 		if err := StorePromptAuditPolicyVersion(tx, audit.ConfigVersion, audit.PolicySnapshot); err != nil {
 			return err
 		}
-		// New rows never use the legacy CAS columns. Keep them nullable for old
-		// records while ensuring writes cannot reintroduce the large storage path.
+		// Preserve the bounded scan payload on the row. The legacy full-prompt and
+		// snapshot columns remain empty on new records.
 		audit.PolicySnapshot = ""
-		audit.FullPrompt, audit.ScanPayload, audit.ContentSnapshot = nil, nil, nil
+		if audit.ContentManifest != "" || audit.CorpusPack != "" && audit.CorpusRef != "" {
+			audit.ScanPayload = nil
+		}
+		audit.FullPrompt, audit.ContentSnapshot = nil, nil
 		audit.ContentManifest = ""
 		audit.RawRequestBody, audit.RawPayload = nil, nil
 		if audit.RedactedPreview != "" {

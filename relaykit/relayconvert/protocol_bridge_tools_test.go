@@ -859,7 +859,7 @@ func TestResponsesMessagesBridgePreservesSignedThinkingInStream(t *testing.T) {
 	for _, event := range events {
 		if event.Type == "response.output_item.done" && event.Payload.Item != nil && event.Payload.Item.Type == "reasoning" {
 			require.NotEmpty(t, event.Payload.Item.EncryptedContent)
-			assert.Equal(t, "inspect inputs\n", event.Payload.Item.Summary[0].Text)
+			assert.Equal(t, "inspect inputs", event.Payload.Item.Summary[0].Text)
 		}
 		if event.Type == "response.completed" {
 			completed = event.Payload.Response
@@ -954,10 +954,10 @@ func TestMessagesResponsesBridgePreservesMultipleThinkingBlocksInStream(t *testi
 	require.NotNil(t, completed)
 	require.Len(t, completed.Output, 2)
 	assert.Equal(t, "reasoning", completed.Output[0].Type)
-	assert.Equal(t, "first thought\n", completed.Output[0].Summary[0].Text)
+	assert.Equal(t, "first thought", completed.Output[0].Summary[0].Text)
 	require.NotEmpty(t, completed.Output[0].EncryptedContent)
 	assert.Equal(t, "reasoning", completed.Output[1].Type)
-	assert.Equal(t, "second thought\n", completed.Output[1].Summary[0].Text)
+	assert.Equal(t, "second thought", completed.Output[1].Summary[0].Text)
 	require.NotEmpty(t, completed.Output[1].EncryptedContent)
 	assert.NotEqual(t, completed.Output[0].EncryptedContent, completed.Output[1].EncryptedContent)
 }

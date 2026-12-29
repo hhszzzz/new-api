@@ -28,7 +28,7 @@ import { TIME_FUNCTIONS, type ExpressionNode, type TimeFunction } from './types'
 type Translate = (key: string, options?: TOptions) => string
 type Description = {
   text: string
-  kind: 'calendar' | 'clock' | 'combined'
+  kind: 'calendar' | 'clock' | 'combined' | 'holiday-exclusion'
   timezone: string
   disjunction?: boolean
 }
@@ -100,7 +100,7 @@ function describeTimeRange(
   let kind: Description['kind'] = 'calendar'
   if (first.name === 'hour') {
     kind = 'clock'
-    text = t('{{start}} - {{end}}', {
+    text = t('{{start}}–{{end}}', {
       start: `${String(start).padStart(2, '0')}:00`,
       end: `${String(end).padStart(2, '0')}:00`,
     })
@@ -115,7 +115,7 @@ function describeTimeRange(
     text =
       start === end - 1
         ? from
-        : t('{{start}} - {{end}}', { start: from, end: to })
+        : t('{{start}}–{{end}}', { start: from, end: to })
   } else {
     const labels: Record<string, string> = {
       minute: 'Minute',
@@ -125,7 +125,7 @@ function describeTimeRange(
     const values =
       start === end - 1
         ? String(start)
-        : t('{{start}} - {{end}}', { start, end: end - 1 })
+        : t('{{start}}–{{end}}', { start, end: end - 1 })
     text = `${t(labels[first.name])}: ${values}`
   }
   return { text, kind, timezone: first.timezone }
@@ -136,7 +136,16 @@ function describeBillingCondition(
   t: Translate,
   locale: string
 ): Description | null {
-  if (node.kind === 'unary' && node.operator === '!') {
+  const negated = node.kind === 'unary' && node.operator === '!'
+  const predicate = negated ? node.operand : node
+  if (predicate.kind === 'call' && predicate.name === 'holiday') {
+    return {
+      text: negated ? t('Non-holiday in China') : t('Chinese public holiday'),
+      kind: negated ? 'holiday-exclusion' : 'calendar',
+      timezone: 'Asia/Shanghai',
+    }
+  }
+  if (negated) {
     const description = describeBillingCondition(node.operand, t, locale)
     if (!description) return null
     return {
@@ -209,12 +218,15 @@ function describeBillingCondition(
   const clocks = parts.filter((part) => part.kind === 'clock')
   if (
     node.operator === '&&' &&
-    parts.length === 2 &&
+    parts.every((part) => part.kind !== 'combined') &&
     calendars.length === 1 &&
     clocks.length === 1
   ) {
+    const condition = `${calendars[0].text} ${clocks[0].text}`
     return {
-      text: `${calendars[0].text} ${clocks[0].text}`,
+      text: parts.some((part) => part.kind === 'holiday-exclusion')
+        ? t('{{condition}}, excluding Chinese public holidays', { condition })
+        : condition,
       kind: 'combined',
       timezone: parts[0].timezone,
     }
@@ -259,11 +271,6 @@ export function formatBillingCondition(
     )
     if (!description) return null
     if (!description.timezone) return description.text
-    // The timezone is implied by the interface language, so hide the suffix
-    // unless the expression targets a zone other than the language default.
-    if (description.timezone === languageTimezone(locale)) {
-      return description.text
-    }
     return translate('{{condition}} ({{timezone}})', {
       condition: description.text,
       timezone: description.timezone,

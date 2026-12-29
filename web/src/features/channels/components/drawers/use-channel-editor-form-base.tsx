@@ -67,6 +67,7 @@ import {
 import {
   CHANNEL_FORM_DEFAULT_VALUES,
   channelFormSchema,
+  routingFormSchema,
   channelsQueryKeys,
   getAdvancedCustomStats,
   type ChannelFormInput,
@@ -322,7 +323,9 @@ export function useChannelEditorBaseState(props: {
 
   // Form setup
   const form = useForm<ChannelFormInput, unknown, ChannelFormValues>({
-    resolver: zodResolver(channelFormSchema),
+    resolver: zodResolver(
+      sensitiveLocked ? routingFormSchema : channelFormSchema
+    ),
     defaultValues: CHANNEL_FORM_DEFAULT_VALUES,
   })
 

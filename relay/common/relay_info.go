@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	hostdto "github.com/QuantumNous/new-api/dto"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -105,6 +106,26 @@ type RadarAutoEffortDecision struct {
 	FetchedAt int64
 }
 
+// GenerationFacts 只保存本次尝试在格式转换前观察到的上游事实。Usage 保存上游
+// 用量快照，不能被下游回包的估算用量覆盖。流式终态由 StreamStatus 记录。
+// 无法识别的协议保持零值，不能仅凭零输出 Token 判定生成失败。
+type GenerationFacts struct {
+	Usage             *dto.Usage
+	OpenAIFields      OpenAIUsageFields
+	HasOutput         bool
+	JSONUnfinished    bool
+	DownstreamStopped bool
+	toolCalls         map[string]struct{}
+}
+
+// OpenAIUsageFields 记录原文中实际出现的字段。DTO 中缺失和显式 0 都会变成 int(0)。
+// 内层 billing_usage 独立计量，只能用同一口径的外层用量补缺。
+type OpenAIUsageFields struct {
+	CacheReadCleared bool
+	BillingInput     bool
+	BillingCacheRead bool
+}
+
 type RelayInfo struct {
 	Conversion           *relayconvert.ConversionSession
 	ConversionLossPolicy types.ConversionLossPolicy
@@ -179,6 +200,11 @@ type RelayInfo struct {
 	// Billing 是计费会话，封装了预扣费/结算/退款的统一生命周期。
 	// 初始免费组可为 nil；若 auto 重试切换到付费组，会在发送前创建。
 	Billing BillingSettler
+	// A realtime response may already have been charged despite a lost
+	// commit acknowledgement. Neither cleanup nor the final bill may replay it.
+	RealtimeCommitUnknown bool
+	// Confirmed response charges count towards the final cumulative bill.
+	RealtimeChargedQuota int
 	// BillingSource indicates whether this request is billed from wallet quota or subscription.
 	// "" or "wallet" => wallet; "subscription" => subscription
 	BillingSource string
@@ -262,6 +288,9 @@ type RelayInfo struct {
 	FinalRequestRelayFormat types.RelayFormat
 
 	StreamStatus *StreamStatus
+	Generation   GenerationFacts
+	// EmptyFailure is the settlement classification recorded in the usage log.
+	EmptyFailure bool
 	// VendorToolUsage reads the upstream's own billed tool counts from a raw
 	// response body (non-stream) or the raw terminal stream frame. The channel
 	// adaptor's Init sets it for upstreams whose usage extension names a billed
@@ -285,9 +314,11 @@ type RelayInfo struct {
 	requestInferredToolKey string
 	// PerformanceOutputTokens is captured by settlement and sampled once at
 	// the request boundary, independently of billing success or failure.
-	PerformanceOutputTokens      int64
-	PerformanceCacheHitTokens    int64
-	PerformanceCacheMissTokens   int64
+	PerformanceOutputTokens    int64
+	PerformanceCacheHitTokens  int64
+	PerformanceCacheMissTokens int64
+	// PerformanceBusinessRejection records upstream moderation or refusal.
+	// Both settlement and health classification use the same observation.
 	PerformanceBusinessRejection bool
 
 	// AllowDirectiveDrop records that the selected protocol plan permits dropping
@@ -469,6 +500,9 @@ func (info *RelayInfo) ShouldPassThroughBody() bool {
 	if info == nil || info.HasUserModelRoute() {
 		return false
 	}
+	if info.ChannelMeta != nil && info.ChannelSetting.PassThroughBodyEnabled {
+		return true
+	}
 	global := model_setting.GetGlobalSettings()
 	policy := global.EffectiveProtocolPolicy()
 	if info.ChannelMeta != nil && info.ChannelOtherSettings.ProtocolPolicy != nil && info.ChannelOtherSettings.ProtocolPolicy.RequestMode != "" {
@@ -519,6 +553,16 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	// into the next channel's request, billing usage, stream state, or logs.
 	info.ReasoningEffort = ""
 	info.ResponseModel = nil
+	info.Generation = GenerationFacts{}
+	info.EmptyFailure = false
+	if info.RetryIndex > 0 && info.ResponsesUsageInfo != nil {
+		// Keep declared tool names, but never bill calls from a failed attempt.
+		for _, tool := range info.ResponsesUsageInfo.BuiltInTools {
+			if tool != nil {
+				tool.CallCount = 0
+			}
+		}
+	}
 	info.RequestConversionChain = nil
 	info.InitRequestConversionChain()
 	info.FinalRequestRelayFormat = ""
@@ -567,7 +611,6 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	} else {
 		info.ResponsesUsageInfo = nil
 	}
-
 	info.ClaudeToChatStreamState = nil
 	info.ChatToGeminiStreamState = nil
 	info.RequestPluginHeaders = nil
@@ -609,11 +652,27 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	}
 
 	channelSetting, ok := common.GetContextKeyType[hostdto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	if !ok {
+		if legacy, legacyOK := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting); legacyOK {
+			if encoded, err := common.Marshal(legacy); err == nil {
+				_ = common.Unmarshal(encoded, &channelSetting)
+				ok = true
+			}
+		}
+	}
 	if ok {
 		channelMeta.ChannelSetting = channelSetting
 	}
 
 	channelOtherSettings, ok := common.GetContextKeyType[hostdto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
+	if !ok {
+		if legacy, legacyOK := common.GetContextKeyType[dto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting); legacyOK {
+			if encoded, err := common.Marshal(legacy); err == nil {
+				_ = common.Unmarshal(encoded, &channelOtherSettings)
+				ok = true
+			}
+		}
+	}
 	if ok {
 		channelMeta.ChannelOtherSettings = channelOtherSettings
 	}
@@ -627,7 +686,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 		}
 	}
 
-	if streamSupportedChannels[channelMeta.ChannelType] || providerPlugin {
+	if streamSupportedChannels[channelMeta.ChannelType] {
 		channelMeta.SupportStreamOptions = true
 	}
 
@@ -761,6 +820,7 @@ var streamSupportedChannels = map[int]bool{
 	constant.ChannelTypeNewAPI:         true,
 	constant.ChannelTypeVLLM:           true,
 	constant.ChannelTypeSGLang:         true,
+	constant.ChannelTypeOpenCode:       true,
 	constant.ChannelTypeTencent:        true,
 }
 
@@ -778,9 +838,7 @@ func GenRelayInfoClaude(c *gin.Context, request dto.Request) *RelayInfo {
 	info := genBaseRelayInfo(c, request)
 	info.RelayFormat = types.RelayFormatClaude
 	info.ShouldIncludeUsage = false
-	info.ClaudeConvertInfo = &ClaudeConvertInfo{
-		LastMessagesType: LastMessageTypeNone,
-	}
+	info.EnsureClaudeConvertInfo()
 	info.IsClaudeBetaQuery = c.Query("beta") == "true"
 	return info
 }
@@ -849,6 +907,17 @@ func GenRelayInfoGemini(c *gin.Context, request dto.Request) *RelayInfo {
 	info.ShouldIncludeUsage = false
 
 	return info
+}
+
+// IsNativeGeminiEmbedding uses the action already parsed by request validation.
+// Matching "embed" in the URL misses batchEmbedContents and can match a model name.
+func (info *RelayInfo) IsNativeGeminiEmbedding() bool {
+	switch info.Request.(type) {
+	case *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest:
+		return true
+	default:
+		return false
+	}
 }
 
 func GenRelayInfoImage(c *gin.Context, request dto.Request) *RelayInfo {
@@ -1282,6 +1351,37 @@ func (info *RelayInfo) IncrSendResponseCount() {
 	info.SendResponseCount++
 }
 
+// chatCacheCapabilities is scoped to Chat conversion. A custom base URL
+// must not turn on unrelated OpenRouter or native OpenAI extensions.
+func (info *RelayInfo) chatCacheCapabilities() (blockControl, longTTL bool) {
+	if info.ChannelType != constant.ChannelTypeOpenAI && info.ChannelType != constant.ChannelTypeAdvancedCustom {
+		return false, false
+	}
+	endpoint, err := url.Parse(info.ChannelBaseUrl)
+	if err != nil || endpoint.Hostname() == "" {
+		return false, false
+	}
+	host := strings.ToLower(endpoint.Hostname())
+	if host == "api.openai.com" {
+		return false, false
+	}
+	longTTL = host == "openrouter.ai"
+	if override := info.ChannelOtherSettings.ChatCacheControl; override != nil {
+		return *override, longTTL
+	}
+	if longTTL {
+		return true, true
+	}
+	switch host {
+	case "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com", "cn-hongkong.dashscope.aliyuncs.com":
+		return strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "qwen"), false
+	}
+	// Claude bridges such as CLIProxyAPI are self-hosted. Only infer the
+	// legacy Chat extension for recognized Claude targets on custom OpenAI
+	// channels, never from the client's alias.
+	return info.ChannelType == constant.ChannelTypeOpenAI && kitreasoning.IsKnownClaudeModel(info.UpstreamModelName), false
+}
+
 // ConvOptions snapshots host settings for the converters. Rebuilt on each
 // call site's first use; cached so one relay session sees one snapshot.
 func (info *RelayInfo) ConvOptions() *convmeta.Options {
@@ -1313,11 +1413,20 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 				return channelType == constant.ChannelTypeVertexAi || model_setting.GetGeminiVersionSetting(modelName) != "v1"
 			},
 		},
-		OpenRouterDialect:      info != nil && info.GetChannelType() == constant.ChannelTypeOpenRouter,
+		OpenRouterDialect: channelType == constant.ChannelTypeOpenRouter,
+		NativeOpenAI: channelType == constant.ChannelTypeOpenAI &&
+			strings.TrimRight(info.ChannelBaseUrl, "/") == constant.GetChannelBaseURL(constant.ChannelTypeOpenAI),
 		PreserveThinkingSuffix: model_setting.ShouldPreserveThinkingSuffix,
 		PreserveEffortTail:     model_setting.ShouldPreserveEffortTail,
 	}
 	if info != nil {
+		if info.ChannelMeta != nil {
+			if !options.NativeOpenAI {
+				options.ChatCacheControl, options.ChatCacheTTL12h = info.chatCacheCapabilities()
+			}
+			options.Claude.ResponsesPromptCaching = channelType == constant.ChannelTypeAnthropic &&
+				strings.TrimRight(info.ChannelBaseUrl, "/") == constant.GetChannelBaseURL(constant.ChannelTypeAnthropic)
+		}
 		options.ToolLossPolicy = types.ConversionLossPolicySafe
 		if info.ConversionLossPolicy != "" {
 			options.ToolLossPolicy = info.ConversionLossPolicy

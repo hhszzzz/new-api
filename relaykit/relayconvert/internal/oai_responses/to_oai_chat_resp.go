@@ -1,9 +1,9 @@
 package oairesponses
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/toolconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -22,6 +22,7 @@ const (
 	responsesEventLegacyError               = "response.error"
 	responsesEventOutputTextDelta           = "response.output_text.delta"
 	responsesEventOutputTextDone            = "response.output_text.done"
+	responsesEventOutputTextAnnotationAdded = "response.output_text.annotation.added"
 	responsesEventOutputItemAdded           = "response.output_item.added"
 	responsesEventOutputItemDone            = "response.output_item.done"
 	responsesEventFunctionArgsDelta         = "response.function_call_arguments.delta"
@@ -41,7 +42,6 @@ const (
 	responsesOutputTypeReasoning            = "reasoning"
 	responsesIncompleteReasonContentFilter  = "content_filter"
 	responsesIncompleteReasonMaxTokens      = "max_output_tokens"
-	responsesEventOutputTextAnnotationAdded = "response.output_text.annotation.added"
 )
 
 func ResponsesFinishReasonFromStatus(resp *dto.OpenAIResponsesResponse) (string, bool) {
@@ -49,7 +49,7 @@ func ResponsesFinishReasonFromStatus(resp *dto.OpenAIResponsesResponse) (string,
 		return "", false
 	}
 
-	status := responseStatusString(resp)
+	status := resp.StatusString()
 	if status != "incomplete" {
 		return "", false
 	}
@@ -68,11 +68,8 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 	if resp == nil {
 		return nil, nil, errors.New("response is nil")
 	}
-	if err := validateResponsesTerminalResponse(resp); err != nil {
-		return nil, nil, err
-	}
 
-	text := ExtractOutputTextFromResponses(resp)
+	text := ExtractAssistantTextFromResponses(resp)
 	reasoning := ExtractReasoningTextFromResponses(resp)
 
 	usage := UsageFromResponsesUsage(resp.Usage)
@@ -85,14 +82,11 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 			if !isResponsesToolOutputType(out.Type) {
 				continue
 			}
-			name := responsesToolCallName(&out)
+			name := strings.TrimSpace(out.Name)
 			if name == "" {
 				continue
 			}
-			callId := strings.TrimSpace(out.CallId)
-			if callId == "" {
-				callId = strings.TrimSpace(out.ID)
-			}
+			callId := responsesToolCallID(out.CallId, out.ID)
 			if out.Type == responsesOutputTypeCustomToolCall {
 				toolCalls = append(toolCalls, dto.ToolCallResponse{
 					ID:   callId,
@@ -109,7 +103,7 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 				Type: "function",
 				Function: dto.FunctionResponse{
 					Name:      name,
-					Arguments: responsesToolCallArguments(&out),
+					Arguments: out.ArgumentsString(),
 				},
 			})
 		}
@@ -151,18 +145,6 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 			},
 		},
 		Usage: *usage,
-	}
-	probabilities := dto.ChatLogprobs{}
-	for _, output := range resp.Output {
-		for _, content := range output.Content {
-			if content.Type == "output_text" {
-				probabilities.Content = append(probabilities.Content, content.Logprobs...)
-			}
-		}
-	}
-	if len(probabilities.Content) > 0 {
-		var value any = probabilities
-		out.Choices[0].Logprobs = &value
 	}
 
 	return out, usage, nil
@@ -268,7 +250,18 @@ func usageFromResponsesUsage(src *dto.Usage, createBillingSnapshot bool) *dto.Us
 	return usage
 }
 
+// ExtractAssistantTextFromResponses excludes reasoning, which can have its own deltas.
+func ExtractAssistantTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
+	return extractOutputText(resp, false)
+}
+
+// ExtractOutputTextFromResponses keeps the full fallback for callers that
+// estimate usage when the upstream omits it.
 func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
+	return extractOutputText(resp, true)
+}
+
+func extractOutputText(resp *dto.OpenAIResponsesResponse, includeReasoning bool) string {
 	if resp == nil || len(resp.Output) == 0 {
 		return ""
 	}
@@ -277,7 +270,7 @@ func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
 
 	// Prefer assistant message outputs.
 	for _, out := range resp.Output {
-		if out.Type != "message" {
+		if out.Type != responsesOutputTypeMessage {
 			continue
 		}
 		if out.Role != "" && out.Role != "assistant" {
@@ -287,8 +280,6 @@ func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
 		for _, c := range out.Content {
 			if c.Type == "output_text" && c.Text != "" {
 				outputText.WriteString(c.Text)
-			} else if c.Type == "refusal" && c.Refusal != "" {
-				outputText.WriteString(c.Refusal)
 			}
 		}
 		appendSeparatedText(&sb, outputText.String())
@@ -298,15 +289,20 @@ func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
 	}
 	for _, out := range resp.Output {
 		if out.Type == responsesOutputTypeReasoning {
-			// Reasoning text must never leak into visible message content.
+			if includeReasoning {
+				// Empty terminal streams are reconstructed as summaries. Prefer
+				// reasoning content when both forms describe the same output.
+				appendSeparatedText(&sb, reasoningOutputText(&out))
+			}
 			continue
 		}
 		var outputText strings.Builder
 		for _, c := range out.Content {
+			if !includeReasoning && c.Type == "reasoning_text" {
+				continue
+			}
 			if c.Text != "" {
 				outputText.WriteString(c.Text)
-			} else if c.Refusal != "" {
-				outputText.WriteString(c.Refusal)
 			}
 		}
 		appendSeparatedText(&sb, outputText.String())
@@ -324,36 +320,40 @@ func ExtractReasoningTextFromResponses(resp *dto.OpenAIResponsesResponse) string
 		if out.Type != responsesOutputTypeReasoning {
 			continue
 		}
-		appendSeparatedText(&sb, extractReasoningTextFromOutput(&out))
+		appendSeparatedText(&sb, reasoningOutputText(&out))
 	}
 	return sb.String()
 }
 
-func extractReasoningTextFromOutput(out *dto.ResponsesOutput) string {
-	if out == nil || out.Type != responsesOutputTypeReasoning {
+func reasoningOutputText(output *dto.ResponsesOutput) string {
+	if output == nil {
 		return ""
 	}
-
-	var summary strings.Builder
-	for _, part := range out.Summary {
-		if part.Type == "summary_text" && part.Text != "" {
-			appendSeparatedText(&summary, part.Text)
+	var text strings.Builder
+	hasContentText := false
+	for _, part := range output.Content {
+		if part.Text != "" {
+			hasContentText = true
+			break
 		}
 	}
-
-	var visible strings.Builder
-	for _, part := range out.Content {
-		if (part.Type == "reasoning_text" || part.Type == "summary_text") && part.Text != "" {
-			appendSeparatedText(&visible, part.Text)
+	if hasContentText {
+		for _, part := range output.Content {
+			appendSeparatedText(&text, part.Text)
 		}
+		return text.String()
 	}
-	if visible.Len() == 0 || visible.String() == summary.String() {
-		return summary.String()
+	for _, part := range output.Summary {
+		appendSeparatedText(&text, part.Text)
 	}
-	if summary.Len() == 0 {
-		return visible.String()
+	return text.String()
+}
+
+func extractReasoningTextFromOutput(output *dto.ResponsesOutput) string {
+	if output == nil || output.Type != responsesOutputTypeReasoning {
+		return ""
 	}
-	return summary.String() + "\n\n" + visible.String()
+	return reasoningOutputText(output)
 }
 
 func appendSeparatedText(builder *strings.Builder, text string) {
@@ -377,80 +377,20 @@ func appendSeparatedText(builder *strings.Builder, text string) {
 	builder.WriteString(text)
 }
 
-func responseStatusString(resp *dto.OpenAIResponsesResponse) string {
-	if resp == nil || len(resp.Status) == 0 {
-		return ""
-	}
-	var status string
-	_ = kitutil.Unmarshal(resp.Status, &status)
-	return strings.TrimSpace(status)
-}
-
-func validateResponsesTerminalResponse(resp *dto.OpenAIResponsesResponse) error {
-	if resp == nil {
-		return errors.New("response is nil")
-	}
-	status := responseStatusString(resp)
-	if status != "failed" && status != "cancelled" && status != "canceled" && resp.Error == nil {
-		return nil
-	}
-	fallback := "Responses upstream returned an error"
-	if status == "failed" {
-		fallback = "Responses upstream failed"
-	} else if status == "cancelled" || status == "canceled" {
-		fallback = "Responses upstream cancelled the response"
-	}
-	if upstreamError := resp.GetOpenAIError(); upstreamError != nil {
-		if message := strings.TrimSpace(upstreamError.Message); message != "" {
-			return fmt.Errorf("%s: %s", fallback, message)
-		}
-	}
-	return errors.New(fallback)
-}
-
 func ensureIncompleteResponse(resp *dto.OpenAIResponsesResponse) *dto.OpenAIResponsesResponse {
 	if resp == nil {
 		resp = &dto.OpenAIResponsesResponse{}
 	}
-	if len(resp.Status) == 0 {
-		resp.Status = []byte(`"incomplete"`)
-	}
+	resp.MarkIncomplete()
 	return resp
 }
 
+func responsesToolCallID(callID, itemID string) string {
+	return cmp.Or(strings.TrimSpace(callID), strings.TrimSpace(itemID))
+}
+
 func isResponsesToolOutputType(outputType string) bool {
-	return outputType == responsesOutputTypeFunctionCall || outputType == responsesOutputTypeCustomToolCall || outputType == responsesOutputTypeToolSearchCall
-}
-
-func responsesToolCallName(output *dto.ResponsesOutput) string {
-	if output == nil {
-		return ""
-	}
-	if output.Type == responsesOutputTypeToolSearchCall {
-		return "tool_search"
-	}
-	return strings.TrimSpace(output.Name)
-}
-
-func responsesToolCallArguments(output *dto.ResponsesOutput) string {
-	if output == nil {
-		return "{}"
-	}
-	switch output.Type {
-	case responsesOutputTypeCustomToolCall:
-		return toolconv.CustomInputArguments(output.Input)
-	case responsesOutputTypeToolSearchCall:
-		if args := toolconv.ToolSearchArguments(output.Arguments); args != "" {
-			return args
-		}
-		return "{}"
-	default:
-		arguments := output.ArgumentsString()
-		if strings.TrimSpace(arguments) == "" {
-			return "{}"
-		}
-		return arguments
-	}
+	return outputType == responsesOutputTypeFunctionCall || outputType == responsesOutputTypeCustomToolCall
 }
 
 func responseStreamEventItemID(event *dto.ResponsesStreamResponse) string {

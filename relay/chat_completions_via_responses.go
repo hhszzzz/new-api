@@ -103,12 +103,8 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 			}
 		}
 	}
-	transformedJSON, apiErr := requestplugin.ApplyChannelTextTransformForInfo(c, info, jsonData)
+	jsonData, apiErr := finalizeTextRequest(c, info, adaptor, jsonData)
 	if apiErr != nil {
-		return nil, apiErr
-	}
-	jsonData = transformedJSON
-	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
 		return nil, apiErr
 	}
 

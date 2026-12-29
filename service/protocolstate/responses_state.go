@@ -345,9 +345,33 @@ func ObserveResponsesStreamData(c *gin.Context, event *dto.ResponsesStreamRespon
 	if err != nil {
 		return nil, err
 	}
+	if len(pending.streamOutput) == 0 {
+		unchanged := true
+		if rawID, ok := responseFields["id"]; ok {
+			unchanged = unchanged && bytes.Equal(bytes.TrimSpace(rawID), publicID)
+		} else if event.Response.ID != "" {
+			unchanged = false
+		}
+		if rawModel, ok := responseFields["model"]; ok {
+			unchanged = unchanged && bytes.Equal(bytes.TrimSpace(rawModel), publicModel)
+		} else if event.Response.Model != "" {
+			unchanged = false
+		}
+		if previous, ok := responseFields["previous_response_id"]; ok {
+			unchanged = unchanged && (len(event.Response.PreviousResponseID) == 0 ||
+				bytes.Equal(bytes.TrimSpace(previous), bytes.TrimSpace(event.Response.PreviousResponseID)))
+		} else if len(event.Response.PreviousResponseID) > 0 {
+			unchanged = false
+		}
+		if unchanged {
+			return data, nil
+		}
+	}
 	responseFields["id"] = publicID
 	responseFields["model"] = publicModel
-	responseFields["previous_response_id"] = append(json.RawMessage(nil), event.Response.PreviousResponseID...)
+	if len(event.Response.PreviousResponseID) > 0 {
+		responseFields["previous_response_id"] = append(json.RawMessage(nil), event.Response.PreviousResponseID...)
+	}
 	encodedResponse, err := common.Marshal(responseFields)
 	if err != nil {
 		return nil, err

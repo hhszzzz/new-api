@@ -30,14 +30,9 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	var chatResp dto.OpenAITextResponse
-	if err := common.Unmarshal(body, &chatResp); err != nil {
-		return nil, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	if apiErr := decodeChatResponse(c, info, resp.StatusCode, body, &chatResp); apiErr != nil {
+		return nil, hosttypes.FromRelayKitError(apiErr)
 	}
-	if oaiError := chatResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, hosttypes.WithOpenAIError(*oaiError, resp.StatusCode)
-	}
-
-	info.ObserveResponseModel(chatResp.Model)
 	upstreamResponseID := chatResp.Id
 	if responseID := protocolstate.PublicResponseID(c, helper.GetResponseID(c)); responseID != "" {
 		chatResp.Id = responseID
@@ -77,6 +72,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	defer service.CloseResponseBodyGracefully(resp)
 
 	responseID := protocolstate.PublicResponseID(c, helper.GetResponseID(c))
+	createdAt := common.GetTimestamp()
 	state, err := info.ConversionSession().StreamState(types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses, relayconvert.ResponseStreamOptions{
 		ID:                 responseID,
 		Model:              info.PublicResponseModelName(),
@@ -88,11 +84,19 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	streamErr := (*hosttypes.NewAPIError)(nil)
 	upstreamCompleted := false
 	var upstreamFailure *hosttypes.NewAPIError
+	lastSequence := -1
+	var terminalOutput []dto.ResponsesOutput
 	// Repair duplicated parallel tool-call indexes before the Responses
 	// converter, which requires a distinct index per function call.
 	toolIndexNormalizer := &toolCallIndexNormalizer{}
 
 	sendEvent := func(event relayconvert.ChatToResponsesStreamEvent) bool {
+		if event.Payload.SequenceNumber != nil && *event.Payload.SequenceNumber > lastSequence {
+			lastSequence = *event.Payload.SequenceNumber
+		}
+		if event.Type == dto.ResponsesOutputTypeItemDone && event.Payload.Item != nil {
+			terminalOutput = append(terminalOutput, *event.Payload.Item)
+		}
 		protocolstate.ObserveResponsesStream(c, &event.Payload)
 		data, err := common.Marshal(event.Payload)
 		if err != nil {
@@ -111,6 +115,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if !handled {
 			return false
 		}
+		info.StreamStatus.MarkFailed("", "", 0)
 		for _, result := range failureResults {
 			event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
 			if !ok {
@@ -128,7 +133,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return true
 	}
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	scanChatStream(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if streamErr != nil {
 			stopStream(sr, streamErr)
 			return
@@ -190,6 +195,10 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		info.ObserveResponseModel(chunk.Model)
 		results, err := service.ConvertStreamResponseChunk(c, info, state, &chunk)
 		if err != nil {
+			if info.ChannelSetting.NoChargeEmptyFailure && !info.Generation.HasOutput && !service.UsageHasOutputTokens(chunk.Usage) {
+				state.SetUsage(chunk.Usage)
+				return
+			}
 			if failResponsesStream(err) {
 				upstreamFailure = hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError, hosttypes.ErrOptionWithSkipRetry())
 				streamErr = upstreamFailure
@@ -212,7 +221,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				return
 			}
 		}
-	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
+	})
 
 	usage := state.Usage()
 	noUpstreamUsage := usage == nil || usage.TotalTokens == 0
@@ -222,20 +231,51 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if noUpstreamUsage && (upstreamCompleted || state.UsageText() != "") {
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
+	} else {
+		service.EstimateForwardedOutput(info, info.Generation.Usage, state.UsageText)
+	}
+	hasBillableToolCalls := false
+	if info.ResponsesUsageInfo != nil {
+		for _, tool := range info.ResponsesUsageInfo.BuiltInTools {
+			hasBillableToolCalls = hasBillableToolCalls || tool != nil && tool.CallCount > 0
+		}
+	}
+	emptyFailure := info.ChannelSetting.NoChargeEmptyFailure && !upstreamCompleted && !info.Generation.HasOutput &&
+		!info.Generation.DownstreamStopped && !service.UsageHasOutputTokens(usage) && !hasBillableToolCalls
+	if emptyFailure {
+		info.StreamStatus.MarkTerminalFailure(fmt.Errorf("Chat Completions stream ended without a terminal finish_reason"))
 	}
 	if streamErr != nil {
 		return usage, streamErr
 	}
-	if err := streamStatusError(info); err != nil {
+	if err := streamStatusError(info); err != nil && !emptyFailure && !hasBillableToolCalls {
 		return usage, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponse, http.StatusBadGateway)
 	}
 	if !upstreamCompleted {
-		info.StreamStatus.MarkTerminalFailure(fmt.Errorf("Chat Completions stream ended without a terminal finish_reason"))
-		return usage, hosttypes.NewOpenAIError(
-			fmt.Errorf("Chat Completions stream ended without a terminal finish_reason"),
-			hosttypes.ErrorCodeBadResponse,
-			http.StatusBadGateway,
-		)
+		terminalErr := fmt.Errorf("Chat Completions stream ended without a terminal finish_reason")
+		info.StreamStatus.MarkTerminalFailure(terminalErr)
+		if !emptyFailure && !hasBillableToolCalls {
+			return usage, hosttypes.NewOpenAIError(terminalErr, hosttypes.ErrorCodeBadResponse, http.StatusBadGateway)
+		}
+		sequence := lastSequence + 1
+		terminal := dto.ResponsesStreamResponse{
+			Type: "response.completed", SequenceNumber: &sequence,
+			Response: &dto.OpenAIResponsesResponse{
+				ID: responseID, Object: "response", CreatedAt: dto.IntValue(createdAt),
+				Status: []byte(`"completed"`), Model: info.PublicResponseModelName(),
+				Output: terminalOutput, Usage: usage,
+			},
+		}
+		data, marshalErr := common.Marshal(terminal)
+		if marshalErr != nil {
+			return usage, hosttypes.NewOpenAIError(marshalErr, hosttypes.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
+		}
+		if writeErr := helper.ResponseChunkData(c, terminal, string(data)); writeErr != nil {
+			info.StreamStatus.MarkWriteError(writeErr)
+			return usage, hosttypes.NewOpenAIError(writeErr, hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError)
+		}
+		info.StreamStatus.MarkTerminalFrameDelivered()
+		return usage, nil
 	}
 
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)

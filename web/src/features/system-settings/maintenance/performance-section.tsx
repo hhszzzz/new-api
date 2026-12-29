@@ -17,7 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { useEffect, useMemo, useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -52,6 +53,7 @@ import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import { api } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
   SettingsForm,
@@ -188,7 +190,6 @@ type PerformanceStats = {
 export function PerformanceSection(props: Props) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
-  const [stats, setStats] = useState<PerformanceStats | null>(null)
 
   const defaultsSignature = JSON.stringify(props.defaultValues)
   const [baseline, setBaseline] = useState<FlatPerfDefaults>(
@@ -220,25 +221,15 @@ export function PerformanceSection(props: Props) {
     form.reset(formDefaults)
   }, [form, formDefaults])
 
-  const fetchStats = useCallback(async () => {
-    try {
+  const { data: stats, refetch: fetchStats } = useQuery({
+    queryKey: ['performance-stats'],
+    queryFn: async (): Promise<PerformanceStats | null> => {
       const res = await api.get('/api/performance/stats')
-      if (res.data.success) {
-        setStats(res.data.data)
-      } else {
-        handleServerError(res.data)
-      }
-    } catch (error) {
-      handleServerError(error)
-    }
-  }, [])
-
-  useEffect(() => {
-    const load = async () => {
-      await fetchStats()
-    }
-    void load()
-  }, [fetchStats])
+      return requireServerSuccess(res.data).data ?? null
+    },
+    gcTime: 0,
+    retry: false,
+  })
 
   const onSubmit = async (values: PerfFormValues) => {
     const normalized = normalizeFormValues(values)
@@ -266,7 +257,7 @@ export function PerformanceSection(props: Props) {
 
   const clearDiskCache = async () => {
     try {
-      const res = await api.delete('/api/performance/disk_cache')
+      const res = await api.post('/api/performance/disk_cache/clear')
       if (res.data.success) {
         toast.success(t('Disk cache cleared'))
         fetchStats()
@@ -306,17 +297,13 @@ export function PerformanceSection(props: Props) {
     }
   }
 
-  const diskEnabled = useWatch({
+  const [diskEnabled, monitorEnabled, maxCacheSizeRaw] = useWatch({
     control: form.control,
-    name: 'performance_setting.disk_cache_enabled',
-  })
-  const monitorEnabled = useWatch({
-    control: form.control,
-    name: 'performance_setting.monitor_enabled',
-  })
-  const maxCacheSizeRaw = useWatch({
-    control: form.control,
-    name: 'performance_setting.disk_cache_max_size_mb',
+    name: [
+      'performance_setting.disk_cache_enabled',
+      'performance_setting.monitor_enabled',
+      'performance_setting.disk_cache_max_size_mb',
+    ],
   })
   const maxCacheSizeMb =
     typeof maxCacheSizeRaw === 'number'
@@ -343,9 +330,9 @@ export function PerformanceSection(props: Props) {
   return (
     <SettingsSection title={t('Performance Settings')}>
       <Form {...form}>
-        <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
+        <SettingsForm onSubmit={(event) => form.handleSubmit(onSubmit)(event)}>
           <SettingsPageFormActions
-            onSave={form.handleSubmit(onSubmit)}
+            onSave={() => form.handleSubmit(onSubmit)()}
             isSaving={updateOption.isPending}
           />
           {/* Disk Cache Settings */}
@@ -563,7 +550,7 @@ export function PerformanceSection(props: Props) {
       <div className='space-y-4'>
         <div className='flex items-center gap-2'>
           <h4 className='font-medium'>{t('Performance Monitor')}</h4>
-          <Button variant='outline' size='sm' onClick={fetchStats}>
+          <Button variant='outline' size='sm' onClick={() => fetchStats()}>
             {t('Refresh Stats')}
           </Button>
           <AlertDialog>

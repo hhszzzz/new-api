@@ -208,6 +208,22 @@ func (s *StreamStatus) MarkTerminalDelivered() {
 	s.mu.Unlock()
 }
 
+// MarkTerminalFrameDelivered records that a failure or incomplete terminal
+// frame was written to the client. It does not turn that protocol outcome into
+// a successful response.
+func (s *StreamStatus) MarkTerminalFrameDelivered() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.clientGone {
+		s.terminalSeen = true
+		s.terminalDelivered = true
+		s.responseCommitted = true
+	}
+	s.mu.Unlock()
+}
+
 func (s *StreamStatus) MarkClientGone(err error) {
 	s.SetEndReason(StreamEndReasonClientGone, err)
 }
@@ -380,6 +396,34 @@ func (s *StreamStatus) EndedWithoutEvent() bool {
 	defer s.mu.Unlock()
 	_, pingFailed := s.observedReasons[StreamEndReasonPingFail]
 	return s.noEvent && !s.clientGone && !pingFailed
+}
+
+// FailedOrInterrupted distinguishes an upstream failure or missing terminal
+// event from a completed reply and a client disconnect. It says nothing
+// about whether the stream delivered any output before it ended.
+func (s *StreamStatus) FailedOrInterrupted() bool {
+	if s == nil {
+		return false
+	}
+	snapshot := s.Snapshot()
+	// Only upstream decoders that track output and require a terminal event
+	// can distinguish an interrupted generation from a valid empty result.
+	if !snapshot.ExpectsTerminal || snapshot.EndReason == StreamEndReasonClientGone || snapshot.EndReason == StreamEndReasonPingFail {
+		return false
+	}
+	if s.EndedWithoutEvent() {
+		return true
+	}
+	switch snapshot.Response {
+	case ResponseOutcomeFailed, ResponseOutcomeIncomplete:
+		return true
+	case ResponseOutcomeUnknown:
+		// A downstream write failure can stop the handler before the
+		// upstream finishes. Only an upstream interruption qualifies.
+		return snapshot.EndReason == StreamEndReasonTimeout || snapshot.EndReason == StreamEndReasonScannerErr ||
+			snapshot.EndReason == StreamEndReasonEOF || snapshot.EndReason == StreamEndReasonDone
+	}
+	return false
 }
 
 // NonEventText returns what the upstream sent outside SSE events in a stream

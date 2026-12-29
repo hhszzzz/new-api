@@ -2,514 +2,161 @@ package claudemessages
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
+	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oaicache"
 	sharedbridge "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/bridge"
 	sharedclaude "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
 	sharedtoolmedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/toolmedia"
-	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/toolconv"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
-func ClaudeMessagesRequestToOpenAIResponses(claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.OpenAIResponsesRequest, error) {
-	return ClaudeMessagesRequestToOpenAIResponsesWithContext(context.Background(), claudeRequest, info)
+func ClaudeMessagesRequestToOpenAIResponses(first any, arguments ...any) (*dto.OpenAIResponsesRequest, error) {
+	ctx := context.Background()
+	var claudeRequest dto.ClaudeRequest
+	var info convmeta.Meta
+	if requestContext, ok := first.(context.Context); ok {
+		if len(arguments) != 2 {
+			return nil, fmt.Errorf("expected Claude request and conversion metadata, got %d arguments", len(arguments))
+		}
+		ctx = requestContext
+		claudeRequest, ok = arguments[0].(dto.ClaudeRequest)
+		if !ok {
+			return nil, fmt.Errorf("expected Claude request, got %T", arguments[0])
+		}
+		if arguments[1] != nil {
+			info, ok = arguments[1].(convmeta.Meta)
+			if !ok {
+				return nil, fmt.Errorf("expected conversion metadata, got %T", arguments[1])
+			}
+		}
+	} else {
+		if len(arguments) != 1 {
+			return nil, fmt.Errorf("expected conversion metadata, got %d arguments", len(arguments))
+		}
+		var ok bool
+		claudeRequest, ok = first.(dto.ClaudeRequest)
+		if !ok {
+			return nil, fmt.Errorf("expected Claude request, got %T", first)
+		}
+		if arguments[0] != nil {
+			info, ok = arguments[0].(convmeta.Meta)
+			if !ok {
+				return nil, fmt.Errorf("expected conversion metadata, got %T", arguments[0])
+			}
+		}
+	}
+	return ClaudeMessagesRequestToOpenAIResponsesWithContext(ctx, claudeRequest, info)
 }
 
-func ClaudeMessagesRequestToOpenAIResponsesWithContext(c context.Context, claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.OpenAIResponsesRequest, error) {
-	if strings.TrimSpace(claudeRequest.Model) == "" {
-		return nil, fmt.Errorf("model is required")
-	}
+func ClaudeMessagesRequestToOpenAIResponsesWithContext(ctx context.Context, claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.OpenAIResponsesRequest, error) {
 	if err := validateClaudeRequestConversion(&claudeRequest, "Responses"); err != nil {
 		return nil, err
 	}
-
-	instructions, err := claudeSystemInstructions(claudeRequest.System)
-	if err != nil {
-		return nil, err
-	}
-	input, err := claudeMessagesToResponsesInput(claudeRequest.Messages)
-	if err != nil {
-		return nil, err
-	}
-	inputRaw, err := kitutil.Marshal(input)
-	if err != nil {
-		return nil, err
+	if strings.TrimSpace(claudeRequest.Model) == "" {
+		return nil, errors.New("model is required")
 	}
 
-	request := &dto.OpenAIResponsesRequest{
-		Model:           claudeRequest.Model,
-		Input:           inputRaw,
-		MaxOutputTokens: claudeRequest.MaxTokens,
-		Stream:          claudeRequest.Stream,
-		Temperature:     claudeRequest.Temperature,
-		TopP:            claudeRequest.TopP,
-		Metadata:        append([]byte(nil), claudeRequest.Metadata...),
-		ServiceTier:     claudeRequest.ServiceTier,
-	}
-	if request.ServiceTier == "standard_only" {
-		request.ServiceTier = "default"
-	}
-	format, err := sharedclaude.OutputFormat(&claudeRequest)
+	breakpoints := openAIBreakpoints(info, types.RelayFormatOpenAIResponses)
+	instructions, err := claudeSystemToResponsesInstructions(&claudeRequest, breakpoints)
 	if err != nil {
 		return nil, err
 	}
-	if format != nil {
-		var schema map[string]any
-		if err := kitutil.Unmarshal(format.JsonSchema, &schema); err != nil {
-			return nil, err
-		}
-		schema["type"] = "json_schema"
-		request.Text, err = kitutil.Marshal(map[string]any{"format": schema})
-		if err != nil {
-			return nil, err
-		}
+	var prefix oaicache.Prefix
+	input, err := claudeMessagesToResponsesInput(claudeRequest.Messages, breakpoints, &prefix, convmeta.OptionsOf(info).IncludeReasoningEncryptedContent)
+	if err != nil {
+		return nil, err
+	}
+	if err := prefix.Check(ctx, info, types.RelayFormatClaude, types.RelayFormatOpenAIResponses); err != nil {
+		return nil, err
+	}
+	tools, err := claudeToolsToResponsesTools(claudeRequest.Tools)
+	if err != nil {
+		return nil, err
+	}
+	toolChoice, parallelToolCalls, err := claudeToolChoiceToResponses(claudeRequest.ToolChoice)
+	if err != nil {
+		return nil, err
+	}
+
+	// Claude context_management is an object containing protocol-specific edit
+	// strategies. Responses expects an array of compaction entries, so copying
+	// the raw Claude value would produce an invalid upstream request.
+	responsesRequest := &dto.OpenAIResponsesRequest{
+		Model:             claudeRequest.Model,
+		Input:             input,
+		Instructions:      instructions,
+		Metadata:          append(json.RawMessage(nil), claudeRequest.Metadata...),
+		ServiceTier:       claudeRequest.ServiceTier,
+		Stream:            claudeRequest.Stream,
+		Temperature:       claudeRequest.Temperature,
+		Tools:             tools,
+		ToolChoice:        toolChoice,
+		ParallelToolCalls: parallelToolCalls,
+		TopP:              claudeRequest.TopP,
 	}
 	if convmeta.OptionsOf(info).IncludeReasoningEncryptedContent {
-		request.Include, err = kitutil.Marshal([]string{"reasoning.encrypted_content"})
+		responsesRequest.Include, err = kitutil.Marshal([]string{"reasoning.encrypted_content"})
 		if err != nil {
 			return nil, err
 		}
 	}
-	if instructions != "" {
-		request.Instructions, err = kitutil.Marshal(instructions)
-		if err != nil {
-			return nil, err
+	if info != nil && !convmeta.OptionsOf(info).OpenRouterDialect {
+		// Keep the outgoing -thinking suffix so a cascaded downstream new-api
+		// can recover reasoning intent from the model name. This is an
+		// emission-side policy, not converter-side suffix parsing.
+		thinkingSuffix := "-thinking"
+		if strings.HasSuffix(info.GetOriginModelName(), thinkingSuffix) && !strings.HasSuffix(responsesRequest.Model, thinkingSuffix) {
+			responsesRequest.Model += thinkingSuffix
 		}
 	}
-	if request.MaxOutputTokens == nil {
-		request.MaxOutputTokens = claudeRequest.MaxTokensToSample
+	if claudeRequest.MaxTokens != nil {
+		maxOutputTokens := *claudeRequest.MaxTokens
+		responsesRequest.MaxOutputTokens = &maxOutputTokens
+	} else if claudeRequest.MaxTokensToSample != nil {
+		maxOutputTokens := *claudeRequest.MaxTokensToSample
+		responsesRequest.MaxOutputTokens = &maxOutputTokens
 	}
 
-	reasoningIntent, effectiveEffort, err := claudeRequestReasoningIntent(c, &claudeRequest, info)
+	reasoningIntent, effectiveEffort, err := claudeRequestReasoningIntent(ctx, &claudeRequest, info)
 	if err != nil {
 		return nil, reasoning.AsClientError(err)
 	}
-	if err := reasoning.ApplyToOpenAIResponses(request, reasoningIntent); err != nil {
+	if err := reasoning.ApplyToOpenAIResponses(responsesRequest, reasoningIntent); err != nil {
 		return nil, reasoning.AsClientError(err)
 	}
 	if info != nil && effectiveEffort != "" {
 		info.SetReasoningEffort(string(effectiveEffort))
 	}
-
-	tools, err := sharedbridge.EnsureResponsesFunctionTools(nil, input)
+	var inputItems []map[string]any
+	if err := kitutil.Unmarshal(responsesRequest.Input, &inputItems); err != nil {
+		return nil, fmt.Errorf("decode converted Claude input: %w", err)
+	}
+	var declaredTools []map[string]any
+	if len(responsesRequest.Tools) > 0 {
+		if err := kitutil.Unmarshal(responsesRequest.Tools, &declaredTools); err != nil {
+			return nil, fmt.Errorf("decode converted Claude tools: %w", err)
+		}
+	}
+	declaredTools, err = sharedbridge.EnsureResponsesFunctionTools(declaredTools, inputItems)
 	if err != nil {
 		return nil, err
 	}
-	if len(tools) > 0 {
-		request.Tools, err = kitutil.Marshal(tools)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := toolconv.RenderRequestTools(c, types.RelayFormatClaude, types.RelayFormatOpenAIResponses, &claudeRequest, request, convmeta.OptionsOf(info)); err != nil {
-		return nil, err
-	}
-	return request, nil
-}
-
-func claudeSystemInstructions(system any) (string, error) {
-	if system == nil {
-		return "", nil
-	}
-	if text, ok := system.(string); ok {
-		text = sharedclaude.StripLeadingBillingHeader(text)
-		if strings.TrimSpace(text) == "" {
-			return "", nil
-		}
-		return text, nil
-	}
-	parts, err := kitutil.Any2Type[[]dto.ClaudeMediaMessage](system)
-	if err != nil {
-		return "", fmt.Errorf("invalid Claude system content: %w", err)
-	}
-	texts := make([]string, 0, len(parts))
-	for index, part := range parts {
-		if part.Type != "text" {
-			return "", fmt.Errorf("Claude system content %d type %q cannot be converted to Responses instructions", index, part.Type)
-		}
-		text := sharedclaude.StripLeadingBillingHeader(part.GetText())
-		if strings.TrimSpace(text) != "" {
-			texts = append(texts, text)
-		}
-	}
-	return strings.Join(texts, "\n\n"), nil
-}
-
-func claudeMessagesToResponsesInput(messages []dto.ClaudeMessage) ([]map[string]any, error) {
-	input := make([]map[string]any, 0, len(messages))
-	for messageIndex, message := range messages {
-		messageInputStart := len(input)
-		role := strings.TrimSpace(message.Role)
-		if role != "user" && role != "assistant" {
-			return nil, fmt.Errorf("Claude message %d has unsupported role %q", messageIndex, message.Role)
-		}
-		if role == "assistant" && len(message.ProviderResponsesRawOutput) > 0 {
-			for outputIndex, output := range message.ProviderResponsesRawOutput {
-				var restored map[string]any
-				if convertErr := kitutil.Unmarshal(output, &restored); convertErr != nil {
-					return nil, fmt.Errorf("Claude message %d raw provider Responses output %d: %w", messageIndex, outputIndex, convertErr)
-				}
-				if strings.TrimSpace(kitutil.Interface2String(restored["type"])) == "" {
-					return nil, fmt.Errorf("Claude message %d raw provider Responses output %d is missing type", messageIndex, outputIndex)
-				}
-				input = append(input, restored)
-			}
-			continue
-		}
-		if role == "assistant" && len(message.ProviderResponsesOutput) > 0 {
-			for outputIndex, output := range message.ProviderResponsesOutput {
-				if strings.TrimSpace(output.Type) == "" {
-					return nil, fmt.Errorf("Claude message %d provider Responses output %d is missing type", messageIndex, outputIndex)
-				}
-				restored, convertErr := kitutil.Any2Type[map[string]any](output)
-				if convertErr != nil {
-					return nil, fmt.Errorf("Claude message %d provider Responses output %d: %w", messageIndex, outputIndex, convertErr)
-				}
-				input = append(input, restored)
-			}
-			continue
-		}
-		if message.IsStringContent() {
-			textType := "input_text"
-			if role == "assistant" {
-				textType = "output_text"
-			}
-			input = append(input, map[string]any{
-				"type": "message",
-				"role": role,
-				"content": []map[string]any{{
-					"type": textType,
-					"text": message.GetStringContent(),
-				}},
-			})
-			continue
-		}
-
-		blocks, err := message.ParseContent()
-		if err != nil {
-			return nil, fmt.Errorf("invalid Claude message %d content: %w", messageIndex, err)
-		}
-		messageContent := make([]map[string]any, 0, len(blocks))
-		flushMessage := func() {
-			if len(messageContent) == 0 {
-				return
-			}
-			content := append([]map[string]any(nil), messageContent...)
-			input = append(input, map[string]any{
-				"type":    "message",
-				"role":    role,
-				"content": content,
-			})
-			messageContent = messageContent[:0]
-		}
-
-		for contentIndex, block := range blocks {
-			switch block.Type {
-			case "text", "input_text":
-				textType := "input_text"
-				if role == "assistant" {
-					textType = "output_text"
-				}
-				messageContent = append(messageContent, map[string]any{
-					"type": textType,
-					"text": block.GetText(),
-				})
-			case "image":
-				if role != "user" {
-					return nil, fmt.Errorf("Claude assistant message %d image content %d cannot be converted to Responses input", messageIndex, contentIndex)
-				}
-				part, err := claudeImageToResponsesPart(block)
-				if err != nil {
-					return nil, fmt.Errorf("Claude message %d image content %d: %w", messageIndex, contentIndex, err)
-				}
-				messageContent = append(messageContent, part)
-			case "document":
-				if role != "user" {
-					return nil, fmt.Errorf("Claude assistant message %d document content %d cannot be converted to Responses input", messageIndex, contentIndex)
-				}
-				part, err := claudeDocumentToResponsesPart(block)
-				if err != nil {
-					return nil, fmt.Errorf("Claude message %d document content %d: %w", messageIndex, contentIndex, err)
-				}
-				messageContent = append(messageContent, part)
-			case "tool_use":
-				flushMessage()
-				callID := strings.TrimSpace(block.Id)
-				name := strings.TrimSpace(block.Name)
-				if callID == "" || name == "" {
-					return nil, fmt.Errorf("Claude message %d tool_use content %d requires id and name", messageIndex, contentIndex)
-				}
-				arguments := block.Input
-				if arguments == nil {
-					arguments = map[string]any{}
-				}
-				argumentsRaw, err := kitutil.Marshal(arguments)
-				if err != nil {
-					return nil, fmt.Errorf("Claude message %d tool_use content %d input: %w", messageIndex, contentIndex, err)
-				}
-				input = append(input, map[string]any{
-					"type":      "function_call",
-					"call_id":   callID,
-					"name":      name,
-					"arguments": string(argumentsRaw),
-				})
-			case "tool_result":
-				flushMessage()
-				callID := strings.TrimSpace(block.ToolUseId)
-				if callID == "" {
-					return nil, fmt.Errorf("Claude message %d tool_result content %d requires tool_use_id", messageIndex, contentIndex)
-				}
-				output, err := claudeToolResultToResponsesOutput(block)
-				if err != nil {
-					return nil, fmt.Errorf("Claude message %d tool_result content %d: %w", messageIndex, contentIndex, err)
-				}
-				input = append(input, map[string]any{
-					"type":    "function_call_output",
-					"call_id": callID,
-					"output":  output,
-				})
-			case "thinking", "redacted_thinking":
-				// Anthropic signatures and redacted thinking are provider-bound. A
-				// Messages client must never be able to smuggle either value into a
-				// Responses provider. Same-channel Responses state is restored only
-				// from ProviderResponsesOutput, which the host keeps server-side.
-				flushMessage()
-				continue
-			default:
-				return nil, fmt.Errorf("Claude message %d content %d type %q cannot be converted to Responses", messageIndex, contentIndex, block.Type)
-			}
-		}
-		flushMessage()
-		if role == "assistant" {
-			hasGeneratedFollower := false
-			for index := len(input) - 1; index >= messageInputStart; index-- {
-				itemType := strings.TrimSpace(kitutil.Interface2String(input[index]["type"]))
-				if itemType == "reasoning" {
-					if !hasGeneratedFollower {
-						input = append(input[:index], input[index+1:]...)
-					}
-					continue
-				}
-				if itemType == "function_call" || strings.TrimSpace(kitutil.Interface2String(input[index]["role"])) == "assistant" {
-					hasGeneratedFollower = true
-				}
-			}
-		}
-	}
-	return input, nil
-}
-
-func claudeImageToResponsesPart(block dto.ClaudeMediaMessage) (map[string]any, error) {
-	if block.Source == nil {
-		return nil, fmt.Errorf("image source is missing")
-	}
-	switch strings.TrimSpace(block.Source.Type) {
-	case "url":
-		url := strings.TrimSpace(block.Source.Url)
-		if url == "" {
-			return nil, fmt.Errorf("image URL is empty")
-		}
-		return map[string]any{"type": "input_image", "image_url": url}, nil
-	case "base64", "":
-		data := strings.TrimSpace(kitutil.Interface2String(block.Source.Data))
-		if data == "" {
-			return nil, fmt.Errorf("base64 image data is empty")
-		}
-		mediaType := strings.TrimSpace(block.Source.MediaType)
-		if mediaType == "" {
-			mediaType = "image/png"
-		}
-		return map[string]any{
-			"type":      "input_image",
-			"image_url": fmt.Sprintf("data:%s;base64,%s", mediaType, data),
-		}, nil
-	default:
-		return nil, fmt.Errorf("unsupported image source type %q", block.Source.Type)
-	}
-}
-
-func claudeDocumentToResponsesPart(block dto.ClaudeMediaMessage) (map[string]any, error) {
-	if block.Source == nil {
-		return nil, fmt.Errorf("document source is missing")
-	}
-	filename := strings.TrimSpace(block.Title)
-	if filename == "" {
-		filename = strings.TrimSpace(block.Filename)
-	}
-	if filename == "" {
-		filename = "document.pdf"
-	}
-	switch strings.TrimSpace(block.Source.Type) {
-	case "url":
-		url := strings.TrimSpace(block.Source.Url)
-		if url == "" {
-			return nil, fmt.Errorf("document URL is empty")
-		}
-		return map[string]any{
-			"type":     "input_file",
-			"file_url": url,
-			"filename": filename,
-		}, nil
-	case "base64":
-		data := strings.TrimSpace(kitutil.Interface2String(block.Source.Data))
-		if data == "" {
-			return nil, fmt.Errorf("base64 document data is empty")
-		}
-		mediaType := strings.TrimSpace(block.Source.MediaType)
-		if mediaType == "" {
-			mediaType = "application/pdf"
-		}
-		return map[string]any{
-			"type":      "input_file",
-			"file_data": fmt.Sprintf("data:%s;base64,%s", mediaType, data),
-			"filename":  filename,
-		}, nil
-	default:
-		return nil, fmt.Errorf("unsupported document source type %q", block.Source.Type)
-	}
-}
-
-func claudeToolResultToResponsesOutput(block dto.ClaudeMediaMessage) (any, error) {
-	isError := block.IsError != nil && *block.IsError
-	cleaned, media, changed, err := sharedtoolmedia.StripAndClamp(
-		block.Content,
-		sharedtoolmedia.ImagesOnly,
-		map[string]any{"type": "input_text", "text": sharedtoolmedia.ToolResultMediaAttachedMarker},
-		sharedtoolmedia.ToolResultMediaAttachedMarker,
-	)
+	responsesRequest.Tools, err = kitutil.Marshal(declaredTools)
 	if err != nil {
 		return nil, err
 	}
-	if changed {
-		output := make([]map[string]any, 0, len(media)+2)
-		if isError {
-			output = append(output, map[string]any{
-				"type": "input_text",
-				"text": sharedbridge.ClaudeToolResultErrorMarker,
-			})
-		}
-		if err := appendResponsesToolOutputValue(&output, cleaned); err != nil {
-			return nil, err
-		}
-		for _, item := range media {
-			url := sharedtoolmedia.ImageURL(item)
-			if url == "" {
-				continue
-			}
-			part := map[string]any{"type": "input_image", "image_url": url}
-			if detail := sharedtoolmedia.ImageDetail(item); detail != nil {
-				part["detail"] = detail
-			}
-			output = append(output, part)
-		}
-		return output, nil
-	}
-	if block.IsStringContent() && !isError {
-		return block.GetStringContent(), nil
-	}
 
-	output := make([]map[string]any, 0)
-	if isError {
-		output = append(output, map[string]any{
-			"type": "input_text",
-			"text": sharedbridge.ClaudeToolResultErrorMarker,
-		})
-	}
-	if block.Content == nil {
-		return output, nil
-	}
-	if block.IsStringContent() {
-		output = append(output, map[string]any{"type": "input_text", "text": block.GetStringContent()})
-		return output, nil
-	}
-
-	parts, err := kitutil.Any2Type[[]dto.ClaudeMediaMessage](block.Content)
-	if err != nil {
-		encoded, marshalErr := kitutil.Marshal(block.Content)
-		if marshalErr != nil {
-			return nil, marshalErr
-		}
-		output = append(output, map[string]any{"type": "input_text", "text": string(encoded)})
-		return output, nil
-	}
-	for _, part := range parts {
-		switch part.Type {
-		case "text", "input_text":
-			output = append(output, map[string]any{"type": "input_text", "text": part.GetText()})
-		case "image":
-			converted, err := claudeImageToResponsesPart(part)
-			if err != nil {
-				return nil, err
-			}
-			output = append(output, converted)
-		case "document":
-			converted, err := claudeDocumentToResponsesPart(part)
-			if err != nil {
-				return nil, err
-			}
-			output = append(output, converted)
-		default:
-			encoded, err := kitutil.Marshal(part)
-			if err != nil {
-				return nil, err
-			}
-			output = append(output, map[string]any{"type": "input_text", "text": string(encoded)})
-		}
-	}
-	return output, nil
-}
-
-func appendResponsesToolOutputValue(output *[]map[string]any, value any) error {
-	switch typed := value.(type) {
-	case nil:
-		return nil
-	case string:
-		if typed != "" {
-			*output = append(*output, map[string]any{"type": "input_text", "text": typed})
-		}
-		return nil
-	case []any:
-		for _, item := range typed {
-			part, ok := item.(map[string]any)
-			if ok {
-				partType := strings.TrimSpace(kitutil.Interface2String(part["type"]))
-				if partType == "input_text" || partType == "output_text" || partType == "text" {
-					*output = append(*output, map[string]any{
-						"type": "input_text",
-						"text": kitutil.Interface2String(part["text"]),
-					})
-					continue
-				}
-			}
-			raw, err := kitutil.Marshal(item)
-			if err != nil {
-				return err
-			}
-			*output = append(*output, map[string]any{"type": "input_text", "text": string(raw)})
-		}
-		return nil
-	case map[string]any:
-		partType := strings.TrimSpace(kitutil.Interface2String(typed["type"]))
-		if partType == "input_text" || partType == "output_text" || partType == "text" {
-			*output = append(*output, map[string]any{
-				"type": "input_text",
-				"text": kitutil.Interface2String(typed["text"]),
-			})
-			return nil
-		}
-	}
-	raw, err := kitutil.Marshal(value)
-	if err != nil {
-		return err
-	}
-	*output = append(*output, map[string]any{"type": "input_text", "text": string(raw)})
-	return nil
+	return responsesRequest, nil
 }
 
 func claudeRequestReasoningIntent(ctx context.Context, claudeRequest *dto.ClaudeRequest, info convmeta.Meta) (reasoning.Intent, reasoning.Effort, error) {
@@ -531,4 +178,330 @@ func claudeRequestReasoningIntent(ctx context.Context, claudeRequest *dto.Claude
 	}
 	reasoningIntent = reasoning.ResolveClaudeDefault(sourceModel, reasoningIntent)
 	return reasoningIntent, reasoning.EffectiveEffort(reasoningIntent), nil
+}
+
+func claudeSystemToResponsesInstructions(request *dto.ClaudeRequest, breakpoints breakpointTarget) (json.RawMessage, error) {
+	if request == nil || request.System == nil {
+		return nil, nil
+	}
+	if request.IsStringSystem() {
+		text := sharedclaude.StripLeadingBillingHeader(request.GetStringSystem())
+		if strings.TrimSpace(text) == "" {
+			return nil, nil
+		}
+		return kitutil.Marshal(text)
+	}
+
+	systemBlocks, err := kitutil.Any2Type[[]dto.ClaudeMediaMessage](request.System)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Claude system content: %w", err)
+	}
+	instructions := make([]string, 0, len(systemBlocks))
+	// Top-level instructions cannot carry a breakpoint. A developer
+	// message keeps the exact boundary and the unmarked suffix together.
+	if breakpoints.hasMarker(systemBlocks) {
+		for i := range systemBlocks {
+			if systemBlocks[i].Type == "" {
+				systemBlocks[i].Type = "text"
+			}
+		}
+		request.Messages = append([]dto.ClaudeMessage{{Role: "developer", Content: systemBlocks}}, request.Messages...)
+		return nil, nil
+	}
+	for _, block := range systemBlocks {
+		if block.Type == "text" || block.Type == "input_text" || block.Type == "" {
+			text := sharedclaude.StripLeadingBillingHeader(block.GetText())
+			if strings.TrimSpace(text) != "" {
+				instructions = append(instructions, text)
+			}
+		}
+	}
+	if len(instructions) == 0 {
+		return nil, nil
+	}
+	return kitutil.Marshal(strings.Join(instructions, "\n\n"))
+}
+
+func claudeMessagesToResponsesInput(messages []dto.ClaudeMessage, breakpoints breakpointTarget, prefix *oaicache.Prefix, includeProviderState bool) (json.RawMessage, error) {
+	input := make([]any, 0, len(messages))
+	for messageIndex := range messages {
+		message := messages[messageIndex]
+		role := strings.TrimSpace(message.Role)
+		// The host attaches raw output only for a replay on the same upstream.
+		// Keep unknown provider fields and the original JSON values intact.
+		if role == "assistant" && len(message.ProviderResponsesRawOutput) > 0 {
+			for outputIndex, output := range message.ProviderResponsesRawOutput {
+				var item struct {
+					Type string `json:"type"`
+				}
+				if err := kitutil.Unmarshal(output, &item); err != nil {
+					return nil, fmt.Errorf("messages[%d].provider_responses_raw_output[%d]: %w", messageIndex, outputIndex, err)
+				}
+				if strings.TrimSpace(item.Type) == "" {
+					return nil, fmt.Errorf("messages[%d].provider_responses_raw_output[%d] is missing type", messageIndex, outputIndex)
+				}
+				input = append(input, output)
+			}
+			continue
+		}
+		if role == "assistant" && len(message.ProviderResponsesOutput) > 0 {
+			for outputIndex, output := range message.ProviderResponsesOutput {
+				if strings.TrimSpace(output.Type) == "" {
+					return nil, fmt.Errorf("messages[%d].provider_responses_output[%d] is missing type", messageIndex, outputIndex)
+				}
+				restored, err := kitutil.Any2Type[map[string]any](output)
+				if err != nil {
+					return nil, fmt.Errorf("messages[%d].provider_responses_output[%d]: %w", messageIndex, outputIndex, err)
+				}
+				if !includeProviderState {
+					delete(restored, "encrypted_content")
+				}
+				input = append(input, restored)
+			}
+			continue
+		}
+		if role == "" {
+			continue
+		}
+		if message.IsStringContent() {
+			input = append(input, map[string]any{
+				"role":    role,
+				"content": message.GetStringContent(),
+			})
+			continue
+		}
+
+		blocks, err := message.ParseContent()
+		if err != nil {
+			return nil, fmt.Errorf("messages[%d].content: %w", messageIndex, err)
+		}
+		contentParts := make([]map[string]any, 0, len(blocks))
+		flushContent := func() {
+			if len(contentParts) == 0 {
+				return
+			}
+			input = append(input, map[string]any{
+				"role":    role,
+				"content": contentParts,
+			})
+			contentParts = nil
+		}
+
+		for blockIndex := range blocks {
+			block := blocks[blockIndex]
+			switch block.Type {
+			case "text", "input_text", "image", "document":
+				part := claudeResponsesPart(block, role)
+				if part == nil {
+					prefix.OmitContent(breakpoints.marker(block))
+					continue
+				}
+				breakpoints.markResponsesPart(prefix, part, role, prefix.Keep(breakpoints.marker(block)))
+				contentParts = append(contentParts, part)
+			case "tool_use":
+				flushContent()
+				arguments, err := kitutil.Marshal(block.Input)
+				if err != nil {
+					return nil, fmt.Errorf("messages[%d].content[%d].input: %w", messageIndex, blockIndex, err)
+				}
+				if block.Input == nil {
+					arguments = []byte("{}")
+				}
+				input = append(input, map[string]any{
+					"type":      "function_call",
+					"call_id":   block.Id,
+					"name":      block.Name,
+					"arguments": string(arguments),
+				})
+			case "tool_result":
+				flushContent()
+				output, err := claudeToolResultToResponsesOutput(block.Content, breakpoints, prefix)
+				if err != nil {
+					return nil, fmt.Errorf("messages[%d].content[%d].content: %w", messageIndex, blockIndex, err)
+				}
+				if marker := breakpoints.toolResultMarker(block, prefix); len(marker) > 0 {
+					var last map[string]any
+					switch v := output.(type) {
+					case string:
+						last = map[string]any{"type": "input_text", "text": v}
+						output = []map[string]any{last}
+					case []map[string]any:
+						if len(v) > 0 {
+							last = v[len(v)-1]
+						}
+					}
+					breakpoints.markResponsesPart(prefix, last, "tool", marker)
+				}
+				input = append(input, map[string]any{
+					"type":    "function_call_output",
+					"call_id": block.ToolUseId,
+					"output":  output,
+				})
+			}
+		}
+		flushContent()
+	}
+	return kitutil.Marshal(input)
+}
+
+func claudeToolsToResponsesTools(value any) (json.RawMessage, error) {
+	if value == nil {
+		return nil, nil
+	}
+	tools, err := kitutil.Any2Type[[]dto.Tool](value)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Claude tools: %w", err)
+	}
+	converted := make([]map[string]any, 0, len(tools))
+	for _, tool := range tools {
+		function := map[string]any{
+			"type":        "function",
+			"name":        tool.Name,
+			"description": tool.Description,
+			"parameters":  tool.InputSchema,
+		}
+		if tool.Strict != nil {
+			function["strict"] = *tool.Strict
+		}
+		converted = append(converted, function)
+	}
+	return kitutil.Marshal(converted)
+}
+
+func claudeToolChoiceToResponses(value any) (json.RawMessage, json.RawMessage, error) {
+	if value == nil {
+		return nil, nil, nil
+	}
+	choice, err := kitutil.Any2Type[dto.ClaudeToolChoice](value)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid Claude tool_choice: %w", err)
+	}
+
+	var converted any
+	switch choice.Type {
+	case "", "auto":
+		converted = "auto"
+	case "any":
+		converted = "required"
+	case "none":
+		converted = "none"
+	case "tool":
+		converted = map[string]any{"type": "function", "name": choice.Name}
+	default:
+		return nil, nil, fmt.Errorf("unsupported Claude tool_choice type %q", choice.Type)
+	}
+	toolChoice, err := kitutil.Marshal(converted)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var parallelToolCalls json.RawMessage
+	if choice.DisableParallelToolUse && choice.Type != "none" {
+		parallelToolCalls, err = kitutil.Marshal(false)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return toolChoice, parallelToolCalls, nil
+}
+
+// A missing source in a tool result changes the same prefix as a missing
+// image or document in an ordinary message.
+func claudeResponsesPart(block dto.ClaudeMediaMessage, role string) map[string]any {
+	switch block.Type {
+	case "text", "input_text":
+		partType := "input_text"
+		if role == "assistant" {
+			partType = "output_text"
+		}
+		return map[string]any{"type": partType, "text": block.GetText()}
+	case "image":
+		if source := claudeSourceURL(block.Source); source != "" {
+			return map[string]any{"type": "input_image", "image_url": source, "detail": relaymedia.DefaultResponsesImageDetail}
+		}
+	case "document":
+		if source := claudeSourceURL(block.Source); source != "" {
+			return map[string]any{"type": "input_file", "file_data": source}
+		}
+	}
+	return nil
+}
+
+func claudeToolResultToResponsesOutput(content any, breakpoints breakpointTarget, prefix *oaicache.Prefix) (any, error) {
+	if content == nil {
+		return "", nil
+	}
+	if sharedtoolmedia.ContainsMCPImage(content) {
+		cleaned, media, changed, err := sharedtoolmedia.StripAndClamp(
+			content,
+			sharedtoolmedia.ImagesOnly,
+			map[string]any{"type": "input_text", "text": sharedtoolmedia.ToolResultMediaAttachedMarker},
+			sharedtoolmedia.ToolResultMediaAttachedMarker,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			output := make([]map[string]any, 0, len(media)+1)
+			if text, ok := cleaned.([]any); ok {
+				for _, item := range text {
+					part, ok := item.(map[string]any)
+					if ok {
+						output = append(output, part)
+					}
+				}
+			} else if text, ok := cleaned.([]map[string]any); ok {
+				output = append(output, text...)
+			}
+			for _, item := range media {
+				url := sharedtoolmedia.ImageURL(item)
+				if url == "" {
+					continue
+				}
+				part := map[string]any{"type": "input_image", "image_url": url}
+				if detail := sharedtoolmedia.ImageDetail(item); detail != nil {
+					part["detail"] = detail
+				}
+				output = append(output, part)
+			}
+			return output, nil
+		}
+	}
+	if text, ok := content.(string); ok {
+		return text, nil
+	}
+	blocks, err := kitutil.Any2Type[[]dto.ClaudeMediaMessage](content)
+	if err != nil {
+		return content, nil
+	}
+	parts := make([]map[string]any, 0, len(blocks))
+	for _, block := range blocks {
+		if part := claudeResponsesPart(block, "user"); part != nil {
+			breakpoints.markResponsesPart(prefix, part, "tool", prefix.Keep(breakpoints.marker(block)))
+			parts = append(parts, part)
+		} else {
+			prefix.OmitContent(breakpoints.marker(block))
+		}
+	}
+	if len(parts) == 0 {
+		return content, nil
+	}
+	return parts, nil
+}
+
+func claudeSourceURL(source *dto.ClaudeMessageSource) string {
+	if source == nil {
+		return ""
+	}
+	if strings.TrimSpace(source.Url) != "" {
+		return source.Url
+	}
+	data := kitutil.Interface2String(source.Data)
+	if data == "" {
+		return ""
+	}
+	if strings.HasPrefix(data, "data:") {
+		return data
+	}
+	return fmt.Sprintf("data:%s;base64,%s", source.MediaType, data)
 }

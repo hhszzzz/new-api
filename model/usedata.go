@@ -1,8 +1,10 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -137,6 +139,39 @@ func UpdateQuotaData() {
 	}
 }
 
+// StartQuotaDataUpdater owns periodic and final dashboard writes. Its shutdown
+// budget includes an in-flight write and the final flush.
+func StartQuotaDataUpdater() func(context.Context) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if common.DataExportEnabled {
+				if err := saveQuotaDataCache(ctx); err != nil && ctx.Err() == nil {
+					common.SysError(common.LogText("dashboard data save failed: %v", err))
+				}
+			}
+			select {
+			case <-stop:
+				if common.DataExportEnabled {
+					if err := saveQuotaDataCache(ctx); err != nil && ctx.Err() == nil {
+						common.SysError(common.LogText("dashboard data final save failed: %v", err))
+					}
+				}
+				return
+			case <-time.After(time.Duration(max(1, common.DataExportInterval)) * time.Minute):
+			}
+		}
+	}()
+	return func(deadline context.Context) error {
+		defer cancel()
+		close(stop)
+		return common.WaitForShutdown(deadline, done)
+	}
+}
+
 var CacheQuotaData = make(map[string]*QuotaData)
 var CacheQuotaDataLock = sync.Mutex{}
 var quotaDataFlushLock sync.Mutex
@@ -194,8 +229,15 @@ func LogQuotaData(params QuotaDataLogParams) {
 }
 
 func SaveQuotaDataCache() error {
+	return saveQuotaDataCache(context.Background())
+}
+
+func saveQuotaDataCache(ctx context.Context) error {
 	quotaDataFlushLock.Lock()
 	defer quotaDataFlushLock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	CacheQuotaDataLock.Lock()
 	batch := CacheQuotaData
@@ -208,8 +250,19 @@ func SaveQuotaDataCache() error {
 
 	var flushErrors []error
 	saved := 0
+	pending := maps.Clone(batch)
 	for key, quotaData := range batch {
-		if err := persistQuotaData(scopedQuotaData(quotaData)); err != nil {
+		if err := ctx.Err(); err != nil {
+			CacheQuotaDataLock.Lock()
+			for _, remaining := range pending {
+				logQuotaDataCache(remaining)
+			}
+			CacheQuotaDataLock.Unlock()
+			return err
+		}
+		err := persistQuotaData(ctx, scopedQuotaData(quotaData))
+		delete(pending, key)
+		if err != nil {
 			CacheQuotaDataLock.Lock()
 			logQuotaDataCache(quotaData)
 			CacheQuotaDataLock.Unlock()
@@ -225,20 +278,24 @@ func SaveQuotaDataCache() error {
 	return nil
 }
 
-func persistQuotaData(quotaData *ScopedQuotaData) error {
+func persistQuotaData(ctx context.Context, quotaData *ScopedQuotaData) error {
 	var existing ScopedQuotaData
-	result := DB.Model(&ScopedQuotaData{}).
+	db := DB.WithContext(ctx)
+	result := db.Model(&ScopedQuotaData{}).
 		Where("user_id = ? and username = ? and model_name = ? and model_scope = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
 			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.ModelScope, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
 		First(&existing)
 	if errors.Is(result.Error, gorm.ErrRecordNotFound) {
-		return DB.Create(quotaData).Error
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return db.Create(quotaData).Error
 	}
 	if result.Error != nil {
 		return result.Error
 	}
 
-	result = DB.Model(&ScopedQuotaData{}).
+	result = db.Model(&ScopedQuotaData{}).
 		Where("id = ?", existing.Id).
 		Updates(map[string]any{
 			"count":                 gorm.Expr("count + ?", quotaData.Count),

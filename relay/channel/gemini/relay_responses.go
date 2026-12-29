@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
@@ -32,29 +31,24 @@ func GeminiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *h
 	logger.LogDebug(c, "Gemini responses response body: %s", responseBody)
 
 	var geminiResponse dto.GeminiChatResponse
-	if err := common.Unmarshal(responseBody, &geminiResponse); err != nil {
-		return nil, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	usage, apiErr := decodeGeminiResponse(c, info, responseBody, &geminiResponse)
+	if apiErr != nil {
+		return nil, hosttypes.FromRelayKitError(apiErr)
 	}
-	info.ObserveResponseModel(ojson.GetBytes(responseBody, "modelVersion").Str)
-	var grounding geminiGroundingCounter
-	grounding.observe(&geminiResponse)
-	grounding.commit(info)
-	countGeminiBillableFunctionCalls(info, &geminiResponse)
-	blockReason := geminiPromptBlockReason(&geminiResponse)
-	if blockReason != "" {
-		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", blockReason))
+	if len(geminiResponse.Candidates) == 0 {
+		if geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
+			blockReason := *geminiResponse.PromptFeedback.BlockReason
+			info.PerformanceBusinessRejection = true
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", blockReason))
+		} else {
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
+			return usage, hosttypes.NewOpenAIError(
+				errors.New("empty response from Gemini API"),
+				hosttypes.ErrorCodeEmptyResponse,
+				http.StatusInternalServerError,
+			)
+		}
 	}
-	if len(geminiResponse.Candidates) == 0 && blockReason == "" {
-		usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
-		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
-		return &usage, hosttypes.NewOpenAIError(
-			errors.New("empty response from Gemini API"),
-			hosttypes.ErrorCodeEmptyResponse,
-			http.StatusInternalServerError,
-		)
-	}
-
-	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
 
 	convertResult, err := service.ConvertResponse(c, info, types.RelayFormatOpenAIResponses, &geminiResponse)
 	if err != nil {
@@ -68,7 +62,7 @@ func GeminiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *h
 		responsesResp.ID = responseID
 	}
 	responsesResp.Model = info.PublicResponseModelName()
-	responsesResp.Usage = relayconvert.UsageFromChatUsage(&usage)
+	responsesResp.Usage = relayconvert.UsageFromChatUsage(usage)
 	protocolstate.CaptureResponsesResponse(c, responsesResp.ID, responsesResp)
 
 	responseBody, err = common.Marshal(responsesResp)
@@ -78,7 +72,10 @@ func GeminiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *h
 	if err := service.IOCopyBytesGracefully(c, resp, responseBody); err != nil {
 		return nil, hosttypes.NewOpenAIError(err, hosttypes.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
-	return &usage, nil
+	if geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
+	}
+	return usage, nil
 }
 
 func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *hosttypes.NewAPIError) {

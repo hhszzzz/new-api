@@ -133,18 +133,63 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	if relayInfo == nil || usage == nil {
 		return fmt.Errorf("invalid realtime billing input")
 	}
+	if relayInfo.RealtimeCommitUnknown {
+		return model.ErrSettlementCommitUnknown
+	}
+	if relayInfo.PriceData.UsePrice {
+		return nil
+	}
 	quota, _, clamp := calculateRealtimeQuota(relayInfo, usage)
 	if clamp != nil {
 		noteQuotaClamp(relayInfo, clamp)
 		return clamp
 	}
-	if relayInfo.Billing == nil {
+	if quota < 0 || relayInfo.FinalPreConsumedQuota > common.MaxQuota-quota {
+		return errors.New("realtime charges exceed the request quota limit")
+	}
+	if _, ok := relayInfo.Billing.(*BillingSession); ok {
+		var err error
+		if relayInfo.BillingSource == BillingSourceSubscription {
+			err = PostConsumeQuota(relayInfo, quota, 0, false)
+		} else {
+			err = model.SettleWalletQuota(relayInfo.UserId, quota, settlementToken(relayInfo))
+		}
+		if err != nil {
+			if errors.Is(err, model.ErrSettlementCommitUnknown) {
+				relayInfo.RealtimeCommitUnknown = true
+			}
+			return err
+		}
+		relayInfo.RealtimeChargedQuota += quota
+		relayInfo.FinalPreConsumedQuota += quota
+		logger.LogInfo(ctx, common.LogText("realtime streaming consume quota success, quota: %d", quota))
 		return nil
 	}
-	if err := relayInfo.Billing.Reserve(quota); err != nil {
+	if relayInfo.Billing != nil {
+		baseReservation := relayInfo.Billing.GetPreConsumedQuota() - relayInfo.RealtimeChargedQuota
+		if baseReservation < 0 || baseReservation > common.MaxQuota-quota {
+			return errors.New("realtime charges exceed the request quota limit")
+		}
+		return relayInfo.Billing.Reserve(baseReservation + quota)
+	}
+	var err error
+	if relayInfo.BillingSource == BillingSourceSubscription {
+		err = PostConsumeQuota(relayInfo, quota, 0, false)
+	} else {
+		err = model.SettleWalletQuota(relayInfo.UserId, quota, settlementToken(relayInfo))
+	}
+	if err != nil {
+		if errors.Is(err, model.ErrSettlementCommitUnknown) {
+			relayInfo.RealtimeCommitUnknown = true
+		}
 		return err
 	}
-	logger.LogInfo(ctx, "realtime streaming reserve quota success, target quota: "+fmt.Sprintf("%d", quota))
+	if relayInfo.RealtimeCommitUnknown {
+		return model.ErrSettlementCommitUnknown
+	}
+	relayInfo.RealtimeChargedQuota += quota
+	relayInfo.FinalPreConsumedQuota += quota
+	logger.LogInfo(ctx, common.LogText("realtime streaming consume quota success, quota: %d", quota))
 	return nil
 }
 
@@ -195,8 +240,16 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
+	var settlementAdmin map[string]any
 	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+		settlementAdmin = map[string]any{
+			"settlement_failure": map[string]any{
+				"expected_quota":     quota,
+				"pre_consumed_quota": relayInfo.FinalPreConsumedQuota,
+				"commit_unknown":     errors.Is(err, model.ErrSettlementCommitUnknown),
+			},
+		}
 	}
 
 	logModel := relayInfo.OriginModelName
@@ -206,6 +259,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
+	other.MergeAdmin(settlementAdmin)
 	attachQuotaSaturation(ctx, relayInfo, other)
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
@@ -332,14 +386,8 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		logContent = append(logContent, common.NewMessage("Possibly an upstream timeout"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d",
 			relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota))
-	} else {
-		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
-		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
-
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
-	}
+	charged, settlementAdmin := settleUsageQuota(ctx, relayInfo, usage, quota, totalTokens > 0 || fixedPriceBilling)
 
 	logModel := relayInfo.PublicResponseModelName()
 	logContent = append(logContent, extraContent...)
@@ -348,6 +396,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
+	other.MergeAdmin(settlementAdmin)
 	attachQuotaSaturation(ctx, relayInfo, other)
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
@@ -355,7 +404,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		CompletionTokens: usage.CompletionTokens,
 		ModelName:        logModel,
 		TokenName:        tokenName,
-		Quota:            quota,
+		Quota:            charged,
 		Content:          logContent,
 		TokenId:          relayInfo.TokenId,
 		UseTimeSeconds:   int(useTimeSeconds),

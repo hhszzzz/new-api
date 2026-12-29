@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/output"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -407,39 +409,6 @@ func ResponsesFailedData(c *gin.Context, responseID string, openAIError types.Op
 	return ResponseChunkData(c, dto.ResponsesStreamResponse{Type: payload.Type, SequenceNumber: &sequenceNumber}, string(data))
 }
 
-// StreamErrorData writes one protocol-native streaming error after a response
-// has already started. Retry and billing decisions remain with the caller.
-func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) error {
-	if apiError == nil {
-		return errors.New("stream error is nil")
-	}
-	switch format {
-	case types.RelayFormatClaude:
-		return ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(common.UpstreamAddresses(c)...)})
-	case types.RelayFormatOpenAIResponses:
-		return ResponsesErrorData(c, apiError.ToOpenAIError(common.UpstreamAddresses(c)...))
-	case types.RelayFormatGemini:
-		rawError, err := common.Marshal(apiError.ToOpenAIError(common.UpstreamAddresses(c)...))
-		if err != nil {
-			return err
-		}
-		encoded, err := common.Marshal(dto.GeneralErrorResponse{Error: rawError})
-		if err != nil {
-			return err
-		}
-		return StringData(c, string(encoded))
-	default:
-		encoded, err := common.Marshal(map[string]any{"error": apiError.ToOpenAIError(common.UpstreamAddresses(c)...)})
-		if err != nil {
-			return err
-		}
-		if err := StringData(c, string(encoded)); err != nil {
-			return err
-		}
-		return StringData(c, "[DONE]")
-	}
-}
-
 func StringData(c *gin.Context, str string) error {
 	if c == nil || c.Writer == nil {
 		return errors.New("context or writer is nil")
@@ -496,6 +465,46 @@ func ObjectData(c *gin.Context, object any) error {
 
 func Done(c *gin.Context) error {
 	return StringData(c, "[DONE]")
+}
+
+// StreamErrorData ends a stream whose response has already started with an
+// error event in the client's protocol, and records the failure on the
+// response stream status.
+func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
+	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+	if status == nil {
+		status = relaycommon.NewStreamStatus()
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
+	}
+	// An adaptor can return an error for a refund after it has already sent
+	// response.failed. Appending a Chat error and [DONE] corrupts that stream.
+	if format == types.RelayFormatOpenAIResponses && status.ResponseFailed() {
+		return
+	}
+	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
+	StreamErrorEvent(c, format, apiError)
+	if format != types.RelayFormatClaude && format != types.RelayFormatGemini {
+		_ = Done(c)
+	}
+}
+
+// StreamErrorEvent writes only the error frame. The caller owns stream termination.
+func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
+	upstreamURLs := common.UpstreamAddresses(c)
+	if format == types.RelayFormatClaude {
+		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
+		return
+	}
+	if format == types.RelayFormatGemini {
+		openAIError := apiError.ToOpenAIError(upstreamURLs...)
+		_ = ObjectData(c, gin.H{"error": gin.H{
+			"code":    apiError.StatusCode,
+			"type":    openAIError.Type,
+			"message": openAIError.Message,
+		}})
+		return
+	}
+	_ = ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
 }
 
 func WssString(c *gin.Context, ws *websocket.Conn, str string) error {

@@ -47,6 +47,7 @@ import { useWalletSubscriptions } from './hooks/use-wallet-subscriptions'
 import {
   getDefaultPaymentType,
   getMinTopupAmount,
+  getPaymentMinimum,
   dispatchSelectedPayment,
 } from './lib'
 import type {
@@ -136,21 +137,18 @@ export function Wallet(props: WalletProps) {
   }, [fetchUser])
 
   useEffect(() => {
-    void fetchUser()
-  }, [fetchUser])
-
-  const [prevInitialShowHistory, setPrevInitialShowHistory] = useState(
-    props.initialShowHistory
-  )
-  if (prevInitialShowHistory !== props.initialShowHistory) {
-    setPrevInitialShowHistory(props.initialShowHistory)
-    if (props.initialShowHistory) {
-      setBillingDialogOpen(true)
+    let cancelled = false
+    queueMicrotask(() => {
+      if (!cancelled) void fetchUser()
+    })
+    return () => {
+      cancelled = true
     }
-  }
+  }, [fetchUser])
 
   useEffect(() => {
     if (props.initialShowHistory) {
+      queueMicrotask(() => setBillingDialogOpen(true))
       window.history.replaceState({}, '', window.location.pathname)
     }
   }, [props.initialShowHistory])
@@ -170,40 +168,44 @@ export function Wallet(props: WalletProps) {
   }, [topupInfo, calculatePaymentAmount])
 
   // Get current payment type (selected or default)
-  const getCurrentPaymentType = useCallback(() => {
-    return selectedPaymentMethod?.type || getDefaultPaymentType(topupInfo)
-  }, [selectedPaymentMethod, topupInfo])
+  function getCurrentPaymentType(amount: number) {
+    if (
+      selectedPaymentMethod &&
+      amount >= getPaymentMinimum(topupInfo, selectedPaymentMethod)
+    ) {
+      return selectedPaymentMethod.type
+    }
+    return getDefaultPaymentType(topupInfo, amount)
+  }
 
   // Handle preset selection
   const handleSelectPreset = (preset: PresetAmount) => {
     setTopupAmount(preset.value)
     setSelectedPreset(preset.value)
-    calculatePaymentAmount(preset.value, getCurrentPaymentType())
+    calculatePaymentAmount(preset.value, getCurrentPaymentType(preset.value))
   }
 
   // Handle topup amount change
   const handleTopupAmountChange = (amount: number) => {
     setTopupAmount(amount)
     setSelectedPreset(null)
-    calculatePaymentAmount(amount, getCurrentPaymentType())
+    calculatePaymentAmount(amount, getCurrentPaymentType(amount))
   }
 
   // Handle payment method selection
-  const handlePaymentMethodSelect = async (method: PaymentMethod) => {
+  const handlePaymentMethodSelect = async (
+    method: PaymentMethod,
+    waffoIndex: number | null = null
+  ) => {
+    if (topupAmount < getPaymentMinimum(topupInfo, method)) return
     setSelectedPaymentMethod(method)
-    setSelectedWaffoMethodIndex(null)
-    setPaymentLoading(method.type)
+    setSelectedWaffoMethodIndex(waffoIndex)
+    setPaymentLoading(waffoIndex === null ? method.type : `waffo-${waffoIndex}`)
 
     try {
-      // Validate minimum topup
-      const minTopup = getMinTopupAmount(topupInfo)
-      if (topupAmount < minTopup) {
-        return
-      }
-
       // Calculate payment amount and show confirmation dialog
-      await calculatePaymentAmount(topupAmount, method.type)
-      setConfirmDialogOpen(true)
+      const quote = await calculatePaymentAmount(topupAmount, method.type, true)
+      if (quote > 0) setConfirmDialogOpen(true)
     } finally {
       setPaymentLoading(null)
     }
@@ -269,26 +271,11 @@ export function Wallet(props: WalletProps) {
     }
   }
 
-  const handleWaffoMethodSelect = async (
-    method: WaffoPayMethod,
-    index: number
-  ) => {
-    const loadingKey = `waffo-${index}`
-    setSelectedPaymentMethod({
-      name: method.name,
-      type: PAYMENT_TYPES.WAFFO,
-      icon: method.icon,
-    })
-    setSelectedWaffoMethodIndex(index)
-    setPaymentLoading(loadingKey)
-
-    try {
-      await calculatePaymentAmount(topupAmount, PAYMENT_TYPES.WAFFO)
-      setConfirmDialogOpen(true)
-    } finally {
-      setPaymentLoading(null)
-    }
-  }
+  const handleWaffoMethodSelect = (method: WaffoPayMethod, index: number) =>
+    handlePaymentMethodSelect(
+      { name: method.name, type: PAYMENT_TYPES.WAFFO, icon: method.icon },
+      index
+    )
 
   // Get discount rate for current topup amount
   const getDiscountRate = useCallback(() => {
@@ -386,7 +373,6 @@ export function Wallet(props: WalletProps) {
                 onCreemProductSelect={handleCreemProductSelect}
                 enableWaffoTopup={topupInfo?.enable_waffo_topup}
                 waffoPayMethods={topupInfo?.waffo_pay_methods}
-                waffoMinTopup={topupInfo?.waffo_min_topup}
                 onWaffoMethodSelect={handleWaffoMethodSelect}
                 enableWaffoPancakeTopup={topupInfo?.enable_waffo_pancake_topup}
               />

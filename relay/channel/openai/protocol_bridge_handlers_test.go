@@ -615,7 +615,8 @@ func TestBufferedResponsesTruncatedStreamDoesNotFabricateCompletedJSON(t *testin
 
 	usage, apiErr := OaiResponsesToChatBufferedStreamHandler(c, info, resp)
 
-	require.Nil(t, usage)
+	require.NotNil(t, usage)
+	assert.Equal(t, 1, usage.CompletionTokens)
 	require.NotNil(t, apiErr)
 	assert.Contains(t, apiErr.Error(), "terminal response event")
 	assert.Empty(t, recorder.Body.String())

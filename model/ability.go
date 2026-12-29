@@ -31,7 +31,8 @@ type Ability struct {
 
 type AbilityWithChannel struct {
 	Ability
-	ChannelType int `json:"channel_type"`
+	ChannelType int     `json:"channel_type"`
+	TaskSetting *string `json:"-"`
 }
 
 type ChannelCandidateFilter func(channel *Channel) bool
@@ -65,9 +66,13 @@ type channelSelectionTier struct {
 func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 	var abilities []AbilityWithChannel
 	err := DB.Table("abilities").
-		Select("abilities.*, channels.type as channel_type").
-		Joins("JOIN channels ON abilities.channel_id = channels.id").
-		Where("abilities.enabled = ? AND channels.status = ?", true, common.ChannelStatusEnabled).
+		// Read bindings in the same snapshot as enabled groups. A later
+		// channel-cache lookup can miss a just-enabled provider.
+		Select("abilities.*, channels.type as channel_type, CASE WHEN channels.type IN (?, ?) THEN channels.setting END as task_setting",
+			constant.ChannelTypeTaskPlugin, constant.ChannelTypeNewAPI).
+		Joins("join channels on abilities.channel_id = channels.id").
+		Where("abilities.enabled = ?", true).
+		Where("channels.status = ?", common.ChannelStatusEnabled).
 		Scan(&abilities).Error
 	return abilities, err
 }

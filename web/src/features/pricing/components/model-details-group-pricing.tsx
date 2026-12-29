@@ -152,6 +152,7 @@ const ORDINARY_PRICING_TAB = '__model__'
 
 export function GroupPricingSection(props: GroupPricingSectionProps) {
   const { t } = useTranslation()
+  if (props.model.price_unavailable) return null
   const variants = props.model.billing_plugin_variants
   if (!variants?.length) {
     return <ProviderGroupPricingSection {...props} />

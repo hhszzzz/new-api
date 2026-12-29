@@ -101,6 +101,52 @@ func ImageDetail(media dto.MediaContent) any {
 	return nil
 }
 
+// ContainsMCPImage identifies the embedded image shape used by tool outputs.
+// Native Claude and Responses media parts follow their own converters and do
+// not need the Chat tool-output extraction path.
+func ContainsMCPImage(value any) bool {
+	return containsMCPImage(value, 0)
+}
+
+func containsMCPImage(value any, depth int) bool {
+	if depth > maxTraversalDepth {
+		return false
+	}
+	switch typed := value.(type) {
+	case string:
+		trimmed := strings.TrimSpace(typed)
+		if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+			return false
+		}
+		var parsed any
+		return kitutil.Unmarshal([]byte(trimmed), &parsed) == nil && containsMCPImage(parsed, depth+1)
+	case map[string]any:
+		if strings.TrimSpace(kitutil.Interface2String(typed["type"])) == "image" &&
+			strings.TrimSpace(kitutil.Interface2String(typed["mimeType"])) != "" &&
+			strings.TrimSpace(kitutil.Interface2String(typed["data"])) != "" && typed["source"] == nil {
+			return true
+		}
+		for _, child := range typed {
+			if containsMCPImage(child, depth+1) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range typed {
+			if containsMCPImage(child, depth+1) {
+				return true
+			}
+		}
+	case []map[string]any:
+		for _, child := range typed {
+			if containsMCPImage(child, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func stripMedia(value any, scope Scope, replacementBlock map[string]any, replacementText string, depth int) (any, []dto.MediaContent, bool, error) {
 	if depth > maxTraversalDepth {
 		return value, nil, false, nil

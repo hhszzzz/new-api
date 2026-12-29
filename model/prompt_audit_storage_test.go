@@ -43,7 +43,7 @@ func TestPromptAuditStorageDeduplicatesPolicyAndKeepsOnlyL2Body(t *testing.T) {
 	require.NoError(t, db.First(&l1, allow.ID).Error)
 	assert.Empty(t, l1.PolicySnapshot)
 	assert.Empty(t, l1.FullPrompt)
-	assert.Empty(t, l1.ScanPayload)
+	assert.JSONEq(t, `{"text":"private scan"}`, string(l1.ScanPayload))
 	assert.Empty(t, l1.ContentSnapshot)
 	assert.Empty(t, l1.ContentManifest)
 	assert.LessOrEqual(t, len([]rune(l1.RedactedPreview)), 256)

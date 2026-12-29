@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
@@ -105,14 +106,28 @@ func applyGeminiLeadingSystemPrompt(c *gin.Context, info *relaycommon.RelayInfo,
 func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *hosttypes.NewAPIError) {
 	info.InitChannelMeta(c)
 
-	isBatch := strings.HasSuffix(c.Request.URL.Path, "batchEmbedContents")
-	info.IsGeminiBatchEmbedding = isBatch
+	_, info.IsGeminiBatchEmbedding = info.Request.(*dto.GeminiBatchEmbeddingRequest)
+	isBatch := info.IsGeminiBatchEmbedding
 
 	var req dto.Request
 	var err error
 	var inputTexts []string
 
 	if isBatch {
+		// Only native Gemini and native passthrough adaptors support
+		// batchEmbedContents. Reject other providers before dispatch so a vector
+		// request cannot be sent to a generation endpoint and retried there.
+		switch info.ApiType {
+		case constant.APITypeGemini, constant.APITypeNewAPI, constant.APITypeSub2API,
+			constant.APITypeAdvancedCustom, constant.APITypeProviderPlugin:
+		default:
+			return hosttypes.NewErrorWithStatusCode(
+				fmt.Errorf("unsupported Gemini batch embedding request for API type %d", info.ApiType),
+				hosttypes.ErrorCodeInvalidRequest,
+				http.StatusBadRequest,
+				hosttypes.ErrOptionWithSkipRetry(),
+			)
+		}
 		batchRequest := &dto.GeminiBatchEmbeddingRequest{}
 		err = common.UnmarshalBodyReusable(c, batchRequest)
 		if err != nil {
@@ -136,6 +151,20 @@ func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPI
 		for _, part := range singleRequest.Content.Parts {
 			if part.Text != "" {
 				inputTexts = append(inputTexts, part.Text)
+			}
+		}
+	}
+	if !model_setting.GetGlobalSettings().PassThroughRequestEnabled && !info.ShouldPassThroughBody() {
+		switch request := req.(type) {
+		case *dto.GeminiEmbeddingRequest:
+			if err := normalizeGeminiParts(request.Content.Parts); err != nil {
+				return newConvertRequestFailedError(c, info, err)
+			}
+		case *dto.GeminiBatchEmbeddingRequest:
+			for i, embedding := range request.Requests {
+				if err := normalizeGeminiParts(embedding.Content.Parts); err != nil {
+					return newConvertRequestFailedError(c, info, fmt.Errorf("requests[%d]: %w", i, err))
+				}
 			}
 		}
 	}
@@ -212,5 +241,78 @@ func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPI
 	}
 
 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
+	return nil
+}
+
+func normalizeGeminiInlineData(request *dto.GeminiChatRequest) error {
+	if request == nil {
+		return nil
+	}
+	if request.SystemInstructions != nil {
+		if err := normalizeGeminiParts(request.SystemInstructions.Parts); err != nil {
+			return fmt.Errorf("systemInstruction: %w", err)
+		}
+	}
+	for i, content := range request.Contents {
+		if err := normalizeGeminiParts(content.Parts); err != nil {
+			return fmt.Errorf("contents[%d]: %w", i, err)
+		}
+	}
+	for i := range request.Requests {
+		if err := normalizeGeminiInlineData(&request.Requests[i]); err != nil {
+			return fmt.Errorf("requests[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func normalizeGeminiParts(parts []dto.GeminiPart) error {
+	for i, part := range parts {
+		if part.InlineData != nil {
+			data, err := service.NormalizeBase64Data(part.InlineData.Data)
+			if err != nil {
+				return fmt.Errorf("parts[%d].inlineData.data: %w", i, err)
+			}
+			part.InlineData.Data = data
+		}
+		if response := part.FunctionResponse; response != nil && len(response.Parts) > 0 {
+			if err := normalizeGeminiFunctionMedia(response); err != nil {
+				return fmt.Errorf("parts[%d].functionResponse: %w", i, err)
+			}
+		}
+	}
+	return nil
+}
+
+func normalizeGeminiFunctionMedia(response *dto.GeminiFunctionResponse) error {
+	parts := ojson.GetBytesNoCopy(response.Parts, "@this")
+	if !parts.IsArray() {
+		return nil
+	}
+	var doc *ojson.Doc
+	for i, part := range parts.Array() {
+		for _, key := range []string{"inlineData", "inline_data"} {
+			value := part.Get(key + ".data")
+			if value.Type != ojson.String {
+				continue
+			}
+			data, err := service.NormalizeBase64Data(value.Str)
+			if err != nil {
+				return fmt.Errorf("parts[%d].%s.data: %w", i, key, err)
+			}
+			if data == value.Str {
+				continue
+			}
+			if doc == nil {
+				doc = ojson.NewDoc(response.Parts)
+			}
+			if err := relaycommon.SetJSONMember(doc, fmt.Sprintf("%d.%s", i, key), "data", data); err != nil {
+				return err
+			}
+		}
+	}
+	if doc != nil {
+		response.Parts = doc.Bytes()
+	}
 	return nil
 }

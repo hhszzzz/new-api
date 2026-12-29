@@ -15,6 +15,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/match"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
@@ -33,13 +34,14 @@ func supportsAliAnthropicMessages(modelName string) bool {
 		return false
 	}
 
+	patterns := make([]string, 0, 1)
 	for pattern := range strings.SplitSeq(common.GetEnvOrDefaultString(aliAnthropicMessagesModelsEnv, defaultAliAnthropicMessagesModels), ",") {
 		pattern = strings.ToLower(strings.TrimSpace(pattern))
-		if pattern != "" && strings.Contains(normalizedModelName, pattern) {
-			return true
+		if pattern != "" {
+			patterns = append(patterns, pattern)
 		}
 	}
-	return false
+	return match.Contains.Any(normalizedModelName, patterns)
 }
 
 func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dto.GeminiChatRequest) (any, error) {

@@ -4,19 +4,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	kittypes "github.com/QuantumNous/new-api/relaykit/types"
 	"log"
 	"net/http"
 	"slices"
 	"strings"
 
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
+	kittypes "github.com/QuantumNous/new-api/relaykit/types"
 )
 
 type OpenAIError = kittypes.OpenAIError
 type ClaudeError = kittypes.ClaudeError
 
-type ErrorType string
+type ErrorType = kittypes.ErrorType
 
 const (
 	ErrorTypeNewAPIError     ErrorType = "new_api_error"
@@ -28,7 +28,7 @@ const (
 	ErrorTypeUpstreamError   ErrorType = "upstream_error"
 )
 
-type ErrorCode string
+type ErrorCode = kittypes.ErrorCode
 
 const (
 	ErrorCodeInvalidRequest         ErrorCode = "invalid_request"
@@ -105,6 +105,7 @@ type NewAPIError struct {
 	StatusCode                 int
 	Metadata                   json.RawMessage
 	upstreamURLs               []string
+	clientDetail               *OpenAIError
 }
 
 func (e *NewAPIError) MarkProtocolUnsupported() {
@@ -309,6 +310,23 @@ func (e *NewAPIError) SetMessage(message string) {
 	}
 }
 
+// ForClient selects the provider detail recorded by relaykit after internal
+// retry, billing, and channel policy decisions have used the gateway error.
+func (e *NewAPIError) ForClient() *NewAPIError {
+	if e == nil || e.clientDetail == nil {
+		return e
+	}
+	clientError := WithOpenAIError(*e.clientDetail, e.StatusCode)
+	clientError.clientDetail = e.clientDetail
+	clientError.upstreamURLs = slices.Clone(e.upstreamURLs)
+	clientError.Metadata = append(json.RawMessage(nil), e.Metadata...)
+	clientError.skipRetry = e.skipRetry
+	clientError.protocolUnsupported = e.protocolUnsupported
+	clientError.protocolUnsupportedChecked = e.protocolUnsupportedChecked
+	clientError.recordErrorLog = e.recordErrorLog
+	return clientError
+}
+
 func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 	upstreamURLs = append(slices.Clone(e.upstreamURLs), upstreamURLs...)
 	var result OpenAIError
@@ -361,9 +379,13 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 	var result ClaudeError
 	switch e.errorType {
 	case ErrorTypeOpenAIError:
-		result = ClaudeError{
-			Message: e.Error(),
-			Type:    kittypes.ClaudeErrorTypeForStatus(e.StatusCode),
+		result = ClaudeError{Message: e.Error(), Type: kittypes.ClaudeErrorTypeForStatus(e.StatusCode)}
+		if e.clientDetail != nil {
+			if e.clientDetail.Code != nil && fmt.Sprint(e.clientDetail.Code) != "" {
+				result.Type = fmt.Sprint(e.clientDetail.Code)
+			} else if e.clientDetail.Type != "" {
+				result.Type = e.clientDetail.Type
+			}
 		}
 	case ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
@@ -420,7 +442,7 @@ func FromRelayKitError(err *kittypes.NewAPIError) *NewAPIError {
 		if cause == nil {
 			cause = errors.New(err.Error())
 		}
-		errorCode := ErrorCode(err.GetErrorCode())
+		errorCode := err.GetErrorCode()
 		if errorCode == "" {
 			errorCode = ErrorCodeBadResponse
 		}
@@ -428,6 +450,11 @@ func FromRelayKitError(err *kittypes.NewAPIError) *NewAPIError {
 	}
 	if len(err.Metadata) > 0 {
 		hostErr.Metadata = append(json.RawMessage(nil), err.Metadata...)
+	}
+	if clientErr := err.ForClient(); clientErr != err {
+		if detail, ok := clientErr.RelayError.(kittypes.OpenAIError); ok {
+			hostErr.clientDetail = &detail
+		}
 	}
 	return hostErr
 }

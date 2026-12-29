@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relaykit/match"
 	"github.com/QuantumNous/new-api/setting/config"
 )
 
@@ -297,7 +298,7 @@ func (snapshot *ToolPriceSnapshot) GetToolPriceForModel(toolName, modelName stri
 	}
 	if entries, ok := snapshot.prefixes[toolName]; ok && modelName != "" {
 		for _, e := range entries {
-			if strings.HasPrefix(modelName, e.prefix) {
+			if match.Prefix.Match(modelName, e.prefix) {
 				return e.price
 			}
 		}

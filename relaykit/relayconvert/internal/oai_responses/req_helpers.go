@@ -145,10 +145,15 @@ func responsesRequestFunctionDeclarations(raw []byte) ([]dto.FunctionRequest, er
 		if name == "" {
 			continue
 		}
+		var strict *bool
+		if value, ok := tool["strict"].(bool); ok {
+			strict = &value
+		}
 		functions = append(functions, dto.FunctionRequest{
 			Name:        name,
 			Description: kitutil.Interface2String(tool["description"]),
 			Parameters:  kitutil.ObjectMember(rawTool, "parameters"),
+			Strict:      strict,
 		})
 	}
 	return functions, nil
@@ -384,9 +389,7 @@ func ContentPartToFileSource(part map[string]any) types.FileSource {
 		data, mimeType = responsesPartDataAndMime(part, "input_audio", "data", "url")
 		if mimeType == "" {
 			if payload, ok := part["input_audio"].(map[string]any); ok {
-				if format := strings.TrimSpace(kitutil.Interface2String(payload["format"])); format != "" {
-					mimeType = "audio/" + format
-				}
+				mimeType = dto.InputAudioMimeType(kitutil.Interface2String(payload["format"]))
 			}
 		}
 	case "input_video":

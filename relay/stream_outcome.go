@@ -19,7 +19,7 @@ func normalizeStreamResult(c *gin.Context, info *relaycommon.RelayInfo, apiErr *
 		return apiErr
 	}
 	snapshot := info.StreamStatus.Snapshot()
-	if snapshot.TerminalDelivered {
+	if snapshot.TerminalDelivered && snapshot.TerminalState == relaycommon.StreamTerminalSuccess {
 		return nil
 	}
 	if !snapshot.ClientGone {
