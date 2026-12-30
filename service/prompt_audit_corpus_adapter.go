@@ -189,11 +189,12 @@ func (adapter *promptAuditCorpusAdapter) run() {
 }
 
 func corpusRecordForStorage(record CorpusRecord, includeSource bool) corpuspack.CorpusRecord {
+	messages := corpusMessages(record.Request.Snapshot)
 	packed := corpuspack.CorpusRecord{
 		RequestID: record.RequestID, SessionKey: record.Request.SessionKey,
 		TS: record.CreatedAt * 1000, Model: record.Request.Model, Protocol: record.Request.Protocol,
-		Messages: corpusMessages(record.Request.Snapshot), RawRequestBody: append([]byte(nil), record.Request.RawRequestBody...),
-		AuditPayload: append([]byte(nil), record.ScannedPrompt...), Audit: corpusAudit(record.Audit),
+		Messages: messages, RawRequestBody: append([]byte(nil), record.Request.RawRequestBody...),
+		AuditPayload: compactPromptAuditCorpusPayload(record.ScannedPrompt, messages), Audit: corpusAudit(record.Audit),
 		Response: corpuspack.Response{Content: record.Request.Output},
 	}
 	if record.UserID > 0 {

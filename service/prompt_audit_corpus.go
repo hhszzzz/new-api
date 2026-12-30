@@ -179,6 +179,68 @@ func corpusMessages(snapshot dto.PromptAuditSnapshot) []map[string]any {
 	return messages
 }
 
+type promptAuditCorpusSegmentMessageKey struct {
+	role string
+	text string
+}
+
+func compactPromptAuditCorpusPayload(payload []byte, messages []map[string]any) []byte {
+	if len(payload) == 0 || len(messages) == 0 {
+		return append([]byte(nil), payload...)
+	}
+	var display promptAuditPayload
+	if common.Unmarshal(payload, &display) != nil || len(display.Segments) == 0 {
+		return append([]byte(nil), payload...)
+	}
+
+	messageIndexes := make(map[promptAuditCorpusSegmentMessageKey][]int, len(messages))
+	for index, message := range messages {
+		role, roleOK := message["role"].(string)
+		text, textOK := message["content"].(string)
+		if !roleOK || !textOK || strings.Contains(text, "data:") {
+			continue
+		}
+		key := promptAuditCorpusSegmentMessageKey{role: role, text: text}
+		messageIndexes[key] = append(messageIndexes[key], index)
+	}
+
+	refs := make([]int, len(display.Segments))
+	for index := range refs {
+		refs[index] = -1
+	}
+	cursors := make(map[promptAuditCorpusSegmentMessageKey]int, len(messageIndexes))
+	compacted := false
+	for index := range display.Segments {
+		segment := &display.Segments[index]
+		if segment.Text == "" || strings.Contains(segment.Text, "data:") {
+			continue
+		}
+		role := segment.Role
+		if role == "" {
+			role = string(segment.SourceScope())
+		}
+		key := promptAuditCorpusSegmentMessageKey{role: role, text: segment.Text}
+		indexes := messageIndexes[key]
+		cursor := cursors[key]
+		if cursor >= len(indexes) {
+			continue
+		}
+		refs[index] = indexes[cursor]
+		cursors[key] = cursor + 1
+		segment.Text = ""
+		compacted = true
+	}
+	if !compacted {
+		return append([]byte(nil), payload...)
+	}
+	display.SegmentMessageRefs = refs
+	encoded, err := common.Marshal(display)
+	if err != nil {
+		return append([]byte(nil), payload...)
+	}
+	return encoded
+}
+
 func corpusAudit(audit corpusAuditMetadata) corpuspack.Audit {
 	var scores map[string]float64
 	if audit.Scores != "" {
@@ -234,7 +296,7 @@ func ResolvePromptAuditCorpusContent(audit *model.PromptAudit, stage model.Promp
 				if stage == model.PromptAuditContentStageRequest {
 					audit.RawRequestBody = append([]byte(nil), record.Record.RawRequestBody...)
 					audit.RawRequestBodyAvailable = len(audit.RawRequestBody) > 0
-				} else if err := projectPromptAuditCorpusContent(audit, promptAuditCorpusPayload(record.Record, record.Request.Protocol), stage); err != nil {
+				} else if err := projectPromptAuditCorpusContent(audit, promptAuditCorpusPayload(record.Record), stage); err != nil {
 					return err
 				}
 				audit.ContentState = "hot"
@@ -265,7 +327,7 @@ func ResolvePromptAuditCorpusContent(audit *model.PromptAudit, stage model.Promp
 		audit.RawRequestBody = append([]byte(nil), record.Record.RawRequestBody...)
 		audit.RawRequestBodyAvailable = len(record.Record.RawRequestBody) > 0
 	} else if len(audit.FlaggedBody) == 0 {
-		payload := promptAuditCorpusPayload(record.Record, record.Request.Protocol)
+		payload := promptAuditCorpusPayload(record.Record)
 		if err := projectPromptAuditCorpusContent(audit, payload, stage); err != nil {
 			return err
 		}
@@ -274,7 +336,7 @@ func ResolvePromptAuditCorpusContent(audit *model.PromptAudit, stage model.Promp
 	return nil
 }
 
-func promptAuditCorpusPayload(record corpuspack.CorpusRecord, protocol string) []byte {
+func promptAuditCorpusPayload(record corpuspack.CorpusRecord) []byte {
 	payload := record.AuditPayload
 	var display promptAuditPayload
 	if len(payload) > 0 {
@@ -294,10 +356,35 @@ func promptAuditCorpusPayload(record corpuspack.CorpusRecord, protocol string) [
 		}
 		display = promptAuditPayload{Version: 1, Output: output}
 	}
+	if len(display.SegmentMessageRefs) > 0 {
+		if len(display.SegmentMessageRefs) == len(display.Segments) {
+			for segmentIndex, messageIndex := range display.SegmentMessageRefs {
+				if messageIndex < 0 || messageIndex >= len(record.Messages) || display.Segments[segmentIndex].Text != "" {
+					continue
+				}
+				message := record.Messages[messageIndex]
+				role, roleOK := message["role"].(string)
+				text, textOK := message["content"].(string)
+				segment := &display.Segments[segmentIndex]
+				expectedRole := segment.Role
+				if expectedRole == "" {
+					expectedRole = string(segment.SourceScope())
+				}
+				if roleOK && textOK && role == expectedRole && !strings.Contains(text, "data:") {
+					segment.Text = text
+				}
+			}
+		}
+		display.SegmentMessageRefs = nil
+		encoded, err := common.Marshal(display)
+		if err == nil {
+			payload = encoded
+		}
+	}
 	if len(display.Segments) == 0 {
 		rawBodyParsed := false
 		if len(record.RawRequestBody) > 0 {
-			format := relaytypes.RelayFormat(protocol)
+			format := relaytypes.RelayFormat(record.Protocol)
 			if format == "openai_chat" {
 				format = relaytypes.RelayFormatOpenAI
 			}

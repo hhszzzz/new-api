@@ -1040,6 +1040,12 @@ func TestPromptAuditCorpusAdapterPersistsOneRequestWithInputAndOutput(t *testing
 	assert.ElementsMatch(t, []any{"request context prompt", "request user prompt"}, []any{
 		packed.Record.Messages[0]["content"], packed.Record.Messages[1]["content"],
 	})
+	var packedPayload promptAuditPayload
+	require.NoError(t, common.Unmarshal(packed.Record.AuditPayload, &packedPayload))
+	require.Len(t, packedPayload.Segments, 2)
+	assert.Equal(t, []int{0, 1}, packedPayload.SegmentMessageRefs)
+	assert.Empty(t, packedPayload.Segments[0].Text)
+	assert.Empty(t, packedPayload.Segments[1].Text)
 	loaded, err := model.GetPromptAudit(storedInput.ID)
 	require.NoError(t, err)
 	require.NoError(t, ResolvePromptAuditCorpusContent(loaded, model.PromptAuditContentStageRequest))
@@ -1200,8 +1206,10 @@ func TestPromptAuditCorpusRestoresSegmentsFromDamagedHistoricalPayload(t *testin
 	damaged, err := common.Marshal(promptAuditPayload{Version: 1, Direction: PromptAuditDirectionOutput, Output: "historical reply"})
 	require.NoError(t, err)
 	sink.records = map[string]CorpusRecord{"damaged": {
-		Request: PromptAuditRequest{Protocol: "claude"},
-		Record:  corpuspack.CorpusRecord{RawRequestBody: rawBody, AuditPayload: damaged, Response: corpuspack.Response{Content: "historical reply"}},
+		Record: corpuspack.CorpusRecord{
+			Protocol: "claude", RawRequestBody: rawBody, AuditPayload: damaged,
+			Response: corpuspack.Response{Content: "historical reply"},
+		},
 	}}
 	for _, stage := range []model.PromptAuditContentStage{
 		model.PromptAuditContentStageUser,
@@ -1225,8 +1233,8 @@ func TestPromptAuditCorpusRestoresSegmentsFromDamagedHistoricalPayload(t *testin
 		})
 	}
 	sink.records["damaged-messages"] = CorpusRecord{
-		Request: PromptAuditRequest{Protocol: "unrecognized"},
 		Record: corpuspack.CorpusRecord{
+			Protocol:     "unrecognized",
 			AuditPayload: damaged,
 			Messages: []map[string]any{
 				{"role": "system", "content": "message-derived context"},
@@ -1239,6 +1247,31 @@ func TestPromptAuditCorpusRestoresSegmentsFromDamagedHistoricalPayload(t *testin
 	require.NoError(t, ResolvePromptAuditCorpusContent(fallback, model.PromptAuditContentStageBody))
 	assert.Contains(t, string(fallback.FullPrompt), "message-derived context")
 	assert.Contains(t, string(fallback.FullPrompt), "message-derived user prompt")
+}
+
+func TestPromptAuditCorpusCompactionKeepsUnmatchedAndMediaText(t *testing.T) {
+	segments := []dto.PromptAuditSegment{
+		{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: "shared prompt"},
+		{Role: "assistant", Scope: dto.PromptScopeAssistant, Text: "audit-only transformed context"},
+		{Role: "user", Scope: dto.PromptScopeUser, User: true, Text: "data:image/png;base64,opaque"},
+	}
+	payload, err := common.Marshal(promptAuditPayload{Version: 1, Direction: PromptAuditDirectionInput, Segments: segments})
+	require.NoError(t, err)
+	messages := []map[string]any{{"role": "user", "content": "shared prompt"}}
+	compacted := compactPromptAuditCorpusPayload(payload, messages)
+	var stored promptAuditPayload
+	require.NoError(t, common.Unmarshal(compacted, &stored))
+	assert.Equal(t, []int{0, -1, -1}, stored.SegmentMessageRefs)
+	assert.Empty(t, stored.Segments[0].Text)
+	assert.Equal(t, "audit-only transformed context", stored.Segments[1].Text)
+	assert.Equal(t, "data:image/png;base64,opaque", stored.Segments[2].Text)
+
+	var restored promptAuditPayload
+	require.NoError(t, common.Unmarshal(promptAuditCorpusPayload(corpuspack.CorpusRecord{
+		Messages: messages, AuditPayload: compacted,
+	}), &restored))
+	assert.Equal(t, segments, restored.Segments)
+	assert.Empty(t, restored.SegmentMessageRefs)
 }
 
 func TestPromptAuditCorpusAdapterBatchRefsOnSQLDialects(t *testing.T) {

@@ -130,6 +130,47 @@ func TestBeginUserRequestRateLimitTracksPersonalConcurrencyWithoutALimit(t *test
 	assert.Zero(t, active)
 }
 
+func TestUserRequestRateLimitTracksGlobalConcurrencyAcrossConcurrentUsers(t *testing.T) {
+	useUserRateLimitMiniRedis(t)
+	const requestCount = 32
+	start := make(chan struct{})
+	guards := make(chan *UserRequestRateGuard, requestCount)
+	errs := make(chan error, requestCount)
+	var workers sync.WaitGroup
+	for userID := range requestCount {
+		workers.Go(func() {
+			<-start
+			guard, apiErr := BeginUserRequestRateLimit(
+				newUserRateLimitTestContext(t.Context()),
+				UserRateLimitPolicy{UserID: userID + 1000}, "model", UserConcurrencyWaitOptions{},
+			)
+			if apiErr != nil {
+				errs <- apiErr
+				return
+			}
+			guards <- guard
+		})
+	}
+	close(start)
+	workers.Wait()
+	close(guards)
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.Len(t, guards, requestCount)
+
+	active, err := GetGlobalActiveConcurrency()
+	require.NoError(t, err)
+	assert.EqualValues(t, requestCount, active)
+	for guard := range guards {
+		guard.Release()
+	}
+	active, err = GetGlobalActiveConcurrency()
+	require.NoError(t, err)
+	assert.Zero(t, active)
+}
+
 func TestUserRateLimitPolicyUsesTokenGroupAndIndependentSwitches(t *testing.T) {
 	useGroupRateLimitSetting(t, group_rate_limit_setting.Setting{
 		MemberEnabled:     true,
@@ -432,6 +473,23 @@ func TestUserConcurrencyWaitingPoolLimitAndTimeout(t *testing.T) {
 	assert.EqualValues(t, 0, waitingCount)
 }
 
+func TestRemoveFailedConcurrencyAttemptClearsAllLeaseKeys(t *testing.T) {
+	env := useUserRateLimitMiniRedis(t)
+	policy := UserRateLimitPolicy{UserID: 27, Group: "vip", ConcurrencyLimit: 1, SharedConcurrencyLimit: 1}
+	now, err := env.client.Time(t.Context()).Result()
+	require.NoError(t, err)
+	for _, key := range concurrencyKeys(policy) {
+		require.NoError(t, env.client.ZAdd(t.Context(), key, &redis.Z{Score: float64(now.UnixMilli()), Member: "ambiguous-attempt"}).Err())
+	}
+
+	removeConcurrencyAttempt(policy, "ambiguous-attempt")
+	for _, key := range concurrencyKeys(policy) {
+		count, countErr := env.client.ZCard(t.Context(), key).Result()
+		require.NoError(t, countErr)
+		assert.Zero(t, count, key)
+	}
+}
+
 func TestUserConcurrencyReclaimsExpiredLeaseAndRenewsActiveLease(t *testing.T) {
 	env := useUserRateLimitMiniRedis(t)
 	now, err := env.client.Time(t.Context()).Result()
@@ -544,7 +602,7 @@ func TestGroupConcurrencyLeaseIsAtomicAcrossUsersAndReleasesBothLayers(t *testin
 
 func TestUserAndGroupConcurrencyKeysShareRedisClusterHashTag(t *testing.T) {
 	keys := concurrencyKeys(UserRateLimitPolicy{UserID: 201, Group: "vip"})
-	require.Len(t, keys, 4)
+	require.Len(t, keys, 5)
 
 	hashTag := func(key string) string {
 		start := strings.IndexByte(key, '{')

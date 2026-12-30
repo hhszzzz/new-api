@@ -164,6 +164,27 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 
 func verifyLogStatsUserScope(t *testing.T) {
 	const username = "usage%"
+	previousRedis, previousClient := common.RedisEnabled, common.RDB
+	redisServer := miniredis.RunT(t)
+	redisClient := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	common.RedisEnabled, common.RDB = true, redisClient
+	t.Cleanup(func() {
+		common.RedisEnabled, common.RDB = previousRedis, previousClient
+		assert.NoError(t, redisClient.Close())
+	})
+	activeRequest := func(userID int, requestID string) *service.UserRequestRateGuard {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		ctx.Set(common.RequestIdKey, requestID)
+		guard, apiErr := service.BeginUserRequestRateLimit(ctx, service.UserRateLimitPolicy{UserID: userID}, "model", service.UserConcurrencyWaitOptions{})
+		require.Nil(t, apiErr)
+		require.NotNil(t, guard)
+		return guard
+	}
+	firstGuard := activeRequest(41, "usage-concurrency-41")
+	secondGuard := activeRequest(42, "usage-concurrency-42")
+	t.Cleanup(firstGuard.Release)
+	t.Cleanup(secondGuard.Release)
 	now := time.Now().Unix()
 	logs := []model.Log{
 		{UserId: 41, Username: "before-rename", Type: model.LogTypeConsume, CreatedAt: now - 300, Quota: 11},
@@ -180,7 +201,7 @@ func verifyLogStatsUserScope(t *testing.T) {
 	historical := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-600, now-120)
 	own := callLogHandler(t, selfStat, 41, common.RoleCommonUser, historical)[0]
 	require.Equal(t, true, own["success"])
-	assert.Equal(t, map[string]any{"concurrency": nil, "quota": 11.0, "rpm": 1.0, "tpm": 7.0}, own["data"])
+	assert.Equal(t, map[string]any{"concurrency": 1.0, "quota": 11.0, "rpm": 1.0, "tpm": 7.0}, own["data"])
 
 	missingID := callLogHandler(t, selfStat, 0, common.RoleCommonUser, "")[0]
 	assert.Equal(t, true, missingID["success"], "authenticated routing supplies the user ID; a missing test identity has no usage rows")
@@ -188,7 +209,7 @@ func verifyLogStatsUserScope(t *testing.T) {
 
 	admin := callLogHandler(t, GetLogsStat, 3, common.RoleAdminUser, "username=usage%25")[0]
 	require.Equal(t, true, admin["success"])
-	assert.Equal(t, map[string]any{"concurrency": 0.0, "quota": 30.0, "rpm": 2.0, "tpm": 17.0}, admin["data"])
+	assert.Equal(t, map[string]any{"concurrency": 2.0, "quota": 30.0, "rpm": 2.0, "tpm": 17.0}, admin["data"])
 }
 
 // Return the same transport error a driver reports during an outage, including

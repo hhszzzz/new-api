@@ -176,12 +176,13 @@ type PromptAuditRequest struct {
 }
 
 type promptAuditPayload struct {
-	Version          int                      `json:"version"`
-	Direction        string                   `json:"direction"`
-	Segments         []dto.PromptAuditSegment `json:"segments,omitempty"`
-	Output           string                   `json:"output,omitempty"`
-	CoverageComplete bool                     `json:"coverage_complete"`
-	Images           []requestmedia.ImageRef  `json:"-"`
+	Version            int                      `json:"version"`
+	Direction          string                   `json:"direction"`
+	Segments           []dto.PromptAuditSegment `json:"segments,omitempty"`
+	SegmentMessageRefs []int                    `json:"segment_message_refs,omitempty"`
+	Output             string                   `json:"output,omitempty"`
+	CoverageComplete   bool                     `json:"coverage_complete"`
+	Images             []requestmedia.ImageRef  `json:"-"`
 }
 
 type promptAuditPolicySnapshot struct {

@@ -81,6 +81,15 @@ func GetUserActiveConcurrency(userID int) (int64, error) {
 	if userID <= 0 {
 		return 0, errors.New("invalid user id")
 	}
+	return getActiveConcurrency(userConcurrencyActiveKey(userID))
+}
+
+// GetGlobalActiveConcurrency counts current user-request leases across all nodes.
+func GetGlobalActiveConcurrency() (int64, error) {
+	return getActiveConcurrency(globalConcurrencyActiveKey())
+}
+
+func getActiveConcurrency(key string) (int64, error) {
 	client, enabled := getUserRateLimitRedisClient()
 	if !enabled {
 		return 0, errors.New("concurrency tracking is unavailable")
@@ -89,7 +98,7 @@ func GetUserActiveConcurrency(userID int) (int64, error) {
 local now = redis.call('TIME')
 local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms - tonumber(ARGV[1]))
-return redis.call('ZCARD', KEYS[1])`, []string{userConcurrencyActiveKey(userID)}, userConcurrencyLeaseTTL.Milliseconds()).Int64()
+return redis.call('ZCARD', KEYS[1])`, []string{key}, userConcurrencyLeaseTTL.Milliseconds()).Int64()
 }
 
 type UserRateLimitObservation struct {

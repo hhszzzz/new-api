@@ -77,6 +77,7 @@ func (l *UserConcurrencyLease) Release() {
 	  redis.call('ZREM', KEYS[3], ARGV[1])
 	  redis.call('ZREM', KEYS[4], ARGV[1])
 	end
+		redis.call('ZREM', KEYS[5], ARGV[1])
 	return 1`, concurrencyKeys(l.policy), l.leaseID, boolInt(l.policy.ConcurrencyLimit > 0), boolInt(l.policy.SharedConcurrencyLimit > 0)).Err(); err != nil {
 			common.SysError(fmt.Sprintf("failed to release concurrency lease: user=%d group=%s request=%s error=%s", l.policy.UserID, l.policy.Group, l.requestID, err.Error()))
 		}
@@ -98,6 +99,7 @@ func (l *UserConcurrencyLease) startRenewal(c *gin.Context, observation *UserRat
 		result, err := client.Eval(ctx, `
 		if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 0 end
 	if tonumber(ARGV[4]) == 1 and not redis.call('ZSCORE', KEYS[3], ARGV[1]) then return 0 end
+		if not redis.call('ZSCORE', KEYS[5], ARGV[1]) then return 0 end
 	local now = redis.call('TIME')
 	local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
 		redis.call('ZADD', KEYS[1], now_ms, ARGV[1])
@@ -106,6 +108,8 @@ func (l *UserConcurrencyLease) startRenewal(c *gin.Context, observation *UserRat
 	  redis.call('ZADD', KEYS[3], now_ms, ARGV[1])
 	  redis.call('PEXPIRE', KEYS[3], ARGV[2])
 	end
+		redis.call('ZADD', KEYS[5], now_ms, ARGV[1])
+		redis.call('PEXPIRE', KEYS[5], ARGV[2])
 	return 1`, concurrencyKeys(l.policy), l.leaseID, l.leaseTTL.Milliseconds()*2,
 			boolInt(l.policy.ConcurrencyLimit > 0), boolInt(l.policy.SharedConcurrencyLimit > 0)).Int()
 		cancel()
@@ -332,6 +336,10 @@ func groupConcurrencyActiveKey(group string) string {
 	return "group_rate_limit:concurrency:" + userGroupConcurrencyHashTag + ":active:" + groupRateLimitKeyID(group)
 }
 
+func globalConcurrencyActiveKey() string {
+	return "user_rate_limit:concurrency:" + userGroupConcurrencyHashTag + ":active:all"
+}
+
 func groupConcurrencyWaitingKey(group string) string {
 	return "group_rate_limit:concurrency:" + userGroupConcurrencyHashTag + ":waiting:" + groupRateLimitKeyID(group)
 }
@@ -346,6 +354,7 @@ func concurrencyKeys(policy UserRateLimitPolicy) []string {
 		userConcurrencyWaitingKey(policy.UserID),
 		groupConcurrencyActiveKey(policy.Group),
 		groupConcurrencyWaitingKey(policy.Group),
+		globalConcurrencyActiveKey(),
 	}
 }
 
@@ -383,7 +392,7 @@ func acquireRequestConcurrency(c *gin.Context, policy UserRateLimitPolicy, optio
 	}
 	for {
 		if queued && !time.Now().Before(deadline) {
-			removeConcurrencyWaiter(policy, leaseID)
+			removeConcurrencyAttempt(policy, leaseID)
 			noteConcurrencyQueueWait(observation, start, waitedOnUser, waitedOnGroup)
 			observation.noteRejectedLayer(concurrencyRejectedLayer(waitedOnUser, waitedOnGroup))
 			return nil, newConcurrencyLimitError(c)
@@ -405,7 +414,11 @@ func acquireRequestConcurrency(c *gin.Context, policy UserRateLimitPolicy, optio
 	end
 	local user_active = redis.call('ZSCORE', KEYS[1], ARGV[1])
 	local group_active = (not group_enabled) or redis.call('ZSCORE', KEYS[3], ARGV[1])
-	if user_active and group_active then return {1, 0, 0} end
+		if user_active and group_active then
+		  redis.call('ZADD', KEYS[5], now_ms, ARGV[1])
+		  redis.call('PEXPIRE', KEYS[5], lease_ttl * 2)
+		  return {1, 0, 0}
+		end
 	if user_enabled and user_active then redis.call('ZREM', KEYS[1], ARGV[1]) end
 	if group_enabled and group_active then redis.call('ZREM', KEYS[3], ARGV[1]) end
 	local user_blocked = user_enabled and redis.call('ZCARD', KEYS[1]) >= user_limit
@@ -414,6 +427,8 @@ func acquireRequestConcurrency(c *gin.Context, policy UserRateLimitPolicy, optio
 	  redis.call('ZADD', KEYS[1], now_ms, ARGV[1])
 	  if user_enabled then redis.call('ZREM', KEYS[2], ARGV[1]) end
 	  redis.call('PEXPIRE', KEYS[1], lease_ttl * 2)
+		  redis.call('ZADD', KEYS[5], now_ms, ARGV[1])
+		  redis.call('PEXPIRE', KEYS[5], lease_ttl * 2)
 	  if group_enabled then
 	    redis.call('ZADD', KEYS[3], now_ms, ARGV[1])
 	    redis.call('ZREM', KEYS[4], ARGV[1])
@@ -439,17 +454,17 @@ func acquireRequestConcurrency(c *gin.Context, policy UserRateLimitPolicy, optio
 			leaseID, policy.ConcurrencyLimit, policy.SharedConcurrencyLimit, config.leaseTTL.Milliseconds(), config.waitTimeout.Milliseconds(), config.waitingLimit, config.groupWaitingLimit).Int64Slice()
 		if err != nil {
 			if c.Request.Context().Err() != nil {
-				removeConcurrencyWaiter(policy, leaseID)
+				removeConcurrencyAttempt(policy, leaseID)
 				return nil, hosttypes.NewError(c.Request.Context().Err(), hosttypes.ErrorCodeClientDisconnected, hosttypes.ErrOptionWithSkipRetry())
 			}
 			observation.noteRedisFailOpen("concurrency")
-			removeConcurrencyWaiter(policy, leaseID)
+			removeConcurrencyAttempt(policy, leaseID)
 			logger.LogWarn(c, fmt.Sprintf("concurrency limiter failed open: user=%d group=%s request=%s error=%s", policy.UserID, policy.Group, requestID, err.Error()))
 			return nil, nil
 		}
 		if len(result) != 3 {
 			observation.noteRedisFailOpen("concurrency")
-			removeConcurrencyWaiter(policy, leaseID)
+			removeConcurrencyAttempt(policy, leaseID)
 			logger.LogWarn(c, fmt.Sprintf("concurrency limiter failed open: user=%d group=%s request=%s invalid Redis response", policy.UserID, policy.Group, requestID))
 			return nil, nil
 		}
@@ -468,7 +483,7 @@ func acquireRequestConcurrency(c *gin.Context, policy UserRateLimitPolicy, optio
 			lease.startRenewal(c, observation)
 			return lease, nil
 		case -1:
-			removeConcurrencyWaiter(policy, leaseID)
+			removeConcurrencyAttempt(policy, leaseID)
 			observation.noteRejectedLayer(concurrencyRejectedLayer(result[1] == 1, result[2] == 1))
 			return nil, newConcurrencyLimitError(c)
 		}
@@ -476,7 +491,7 @@ func acquireRequestConcurrency(c *gin.Context, policy UserRateLimitPolicy, optio
 
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			removeConcurrencyWaiter(policy, leaseID)
+			removeConcurrencyAttempt(policy, leaseID)
 			noteConcurrencyQueueWait(observation, start, waitedOnUser, waitedOnGroup)
 			observation.noteRejectedLayer(concurrencyRejectedLayer(waitedOnUser, waitedOnGroup))
 			return nil, newConcurrencyLimitError(c)
@@ -499,14 +514,14 @@ func acquireRequestConcurrency(c *gin.Context, policy UserRateLimitPolicy, optio
 				<-timer.C
 			}
 			if err := options.Heartbeat(); err != nil {
-				removeConcurrencyWaiter(policy, leaseID)
+				removeConcurrencyAttempt(policy, leaseID)
 				return nil, hosttypes.NewError(err, hosttypes.ErrorCodeClientDisconnected, hosttypes.ErrOptionWithSkipRetry())
 			}
 		case <-c.Request.Context().Done():
 			if !timer.Stop() {
 				<-timer.C
 			}
-			removeConcurrencyWaiter(policy, leaseID)
+			removeConcurrencyAttempt(policy, leaseID)
 			return nil, hosttypes.NewError(c.Request.Context().Err(), hosttypes.ErrorCodeClientDisconnected, hosttypes.ErrOptionWithSkipRetry())
 		}
 	}
@@ -537,10 +552,12 @@ func concurrencyRejectedLayer(user, group bool) string {
 }
 
 func removeUserConcurrencyWaiter(userID int, leaseID string) {
-	removeConcurrencyWaiter(UserRateLimitPolicy{UserID: userID, ConcurrencyLimit: 1}, leaseID)
+	removeConcurrencyAttempt(UserRateLimitPolicy{UserID: userID, ConcurrencyLimit: 1}, leaseID)
 }
 
-func removeConcurrencyWaiter(policy UserRateLimitPolicy, leaseID string) {
+// removeConcurrencyAttempt clears queued state and any lease a Redis command
+// may have committed before its response was lost.
+func removeConcurrencyAttempt(policy UserRateLimitPolicy, leaseID string) {
 	client, enabled := getUserRateLimitRedisClient()
 	if !enabled || leaseID == "" {
 		return
@@ -548,11 +565,15 @@ func removeConcurrencyWaiter(policy UserRateLimitPolicy, leaseID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := client.Eval(ctx, `
-	if tonumber(ARGV[2]) == 1 then redis.call('ZREM', KEYS[1], ARGV[1]) end
-	if tonumber(ARGV[3]) == 1 then redis.call('ZREM', KEYS[2], ARGV[1]) end
-	return 1`, []string{userConcurrencyWaitingKey(policy.UserID), groupConcurrencyWaitingKey(policy.Group)},
-		leaseID, boolInt(policy.ConcurrencyLimit > 0), boolInt(policy.SharedConcurrencyLimit > 0)).Err(); err != nil {
-		common.SysError(fmt.Sprintf("failed to remove concurrency waiter: user=%d group=%s error=%s", policy.UserID, policy.Group, err.Error()))
+	redis.call('ZREM', KEYS[1], ARGV[1])
+	if tonumber(ARGV[2]) == 1 then redis.call('ZREM', KEYS[2], ARGV[1]) end
+	if tonumber(ARGV[3]) == 1 then
+	  redis.call('ZREM', KEYS[3], ARGV[1])
+	  redis.call('ZREM', KEYS[4], ARGV[1])
+	end
+	redis.call('ZREM', KEYS[5], ARGV[1])
+	return 1`, concurrencyKeys(policy), leaseID, boolInt(policy.ConcurrencyLimit > 0), boolInt(policy.SharedConcurrencyLimit > 0)).Err(); err != nil {
+		common.SysError(fmt.Sprintf("failed to remove concurrency attempt: user=%d group=%s error=%s", policy.UserID, policy.Group, err.Error()))
 	}
 }
 

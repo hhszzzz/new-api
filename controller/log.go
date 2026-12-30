@@ -6,7 +6,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
-	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -250,6 +249,11 @@ func GetLogsStat(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	activeRequests, concurrencyErr := service.GetGlobalActiveConcurrency()
+	var concurrency any
+	if concurrencyErr == nil {
+		concurrency = activeRequests
+	}
 	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, "")
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -258,7 +262,7 @@ func GetLogsStat(c *gin.Context) {
 			"quota":       stat.Quota,
 			"rpm":         stat.Rpm,
 			"tpm":         stat.Tpm,
-			"concurrency": middleware.GetStats().ActiveConnections,
+			"concurrency": concurrency,
 		},
 	})
 	return
