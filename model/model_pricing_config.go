@@ -316,7 +316,11 @@ func modelPricingEntry(values map[string]map[string]any, g *jsplugin.RoutingGene
 		if price.Source == billing_setting.TaskSourceModel && price.Model != name {
 			variant.Multiplier = effectivePluginMultiplier(configuredMultipliers, key, effectiveModelPricing(values, price.Model), false)
 		} else if price.Source == billing_setting.TaskSourcePlugin {
-			variant.Multiplier = effectivePluginMultiplier(configuredMultipliers, key, effective, true)
+			pluginMultipliers := configuredMultipliers
+			if price.Model != name {
+				pluginMultipliers, _ = modelPricingValues(values, price.Model)[billing_setting.PluginBillingMultiplierOption].(map[string]any)
+			}
+			variant.Multiplier = effectivePluginMultiplier(pluginMultipliers, key, effective, true)
 		}
 		entry.PluginVariants = append(entry.PluginVariants, variant)
 	}

@@ -326,6 +326,7 @@ export function useModelPricingEditor(
     form.formState.isDirty ||
     pricingMode !== initialPricingMode ||
     billingExpr !== initialBillingExpr ||
+    modelMultiplier !== initialModelMultiplier ||
     requestRuleExpr !== (editData?.requestRuleExpr ?? '') ||
     ordinaryPricingModel === watchedValues.name
   const hasModelPrice = Boolean(

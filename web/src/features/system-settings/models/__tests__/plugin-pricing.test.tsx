@@ -386,6 +386,53 @@ it('keeps the ordinary expression clean and saves its multiplier as a setting', 
   })
 })
 
+it('saves a scoped model multiplier without changing its provider multiplier', async () => {
+  const modelExpression = 'tier("base", u("seconds") * 0.4)'
+  const providerExpression = 'tier("base", u("seconds") * 0.7)'
+  const { ref } = renderEditor(
+    {
+      name: 'scoped-task',
+      billingMode: 'tiered_expr',
+      billingExpr: modelExpression,
+      modelMultiplier: 1,
+      pluginBillingExpr: { alpha: providerExpression },
+      pluginBillingMultiplier: { alpha: 3 },
+    },
+    [
+      {
+        plugin_key: 'alpha',
+        plugin_name: 'Alpha',
+        channel_ids: [11],
+        usage_schema: { seconds: { type: 'number', unit: 'second' } },
+        configured: providerExpression,
+        effective: providerExpression,
+        compatible: true,
+        price_source: 'plugin',
+        price_model: 'scoped-task',
+      },
+    ],
+    vi.fn(),
+    [22]
+  )
+  const user = userEvent.setup()
+  await user.click(screen.getAllByRole('tab', { name: 'Ordinary price' })[0])
+
+  const multiplier = screen.getByRole('spinbutton', {
+    name: 'Model multiplier',
+  })
+  await user.clear(multiplier)
+  await user.type(multiplier, '2.5')
+  await user.click(screen.getByRole('button', { name: 'Set multiplier' }))
+
+  const draft = await ref.current?.commitDraft()
+  expect(draft?.providerPricesOnly).not.toBe(true)
+  expect(draft).toMatchObject({
+    modelMultiplier: 2.5,
+    pluginBillingExpr: { alpha: providerExpression },
+    pluginBillingMultiplier: { alpha: 3 },
+  })
+})
+
 it('gives a new provider override its own multiplier setting', async () => {
   const expression = 'tier("base", u("seconds") * 0.4)'
   const { ref } = renderEditor(

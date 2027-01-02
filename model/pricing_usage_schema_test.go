@@ -143,6 +143,93 @@ func TestPricingAliasCarriesPluginUsageSchemaAndTailExpr(t *testing.T) {
 	assert.Equal(t, "second", refreshed["alias-own-expr"].BillingUsageSchema["seconds"].Unit)
 }
 
+func TestPricingAliasProviderOverrideUsesMappedModelMultiplier(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	const pluginKey = "pricing-usage-probe"
+	const alias = "alias-model"
+	const target = "pricing-usage-model"
+	const providerExpression = `tier("provider", u("seconds") * 0.7)`
+	source := pricingUsagePluginSource("1.0.0", `{seconds:{type:"number",unit:"second"}}`)
+	_, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(pluginKey) })
+
+	channel := &Channel{
+		Id:           912,
+		Type:         constant.ChannelTypeTaskPlugin,
+		Key:          "key-912",
+		Status:       common.ChannelStatusEnabled,
+		Name:         "channel-912",
+		Models:       alias + "," + target,
+		ModelMapping: common.GetPointer(`{"alias-model":"pricing-usage-model"}`),
+	}
+	channel.SetSetting(hostdto.ChannelSettings{TaskPluginKey: pluginKey})
+	require.NoError(t, DB.Create(channel).Error)
+	insertPricingEndpointAbility(t, 912, alias)
+	insertPricingEndpointAbility(t, 912, target)
+	InitChannelCache()
+
+	require.NoError(t, DB.AutoMigrate(&Option{}))
+	common.OptionMapRWMutex.Lock()
+	previousOptionMap := common.OptionMap
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptionMap
+		common.OptionMapRWMutex.Unlock()
+	})
+	var previousOptions []Option
+	require.NoError(t, DB.Where(commonKeyCol+" IN ?", modelPricingOptionKeys).Find(&previousOptions).Error)
+	savedConfig := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() {
+		require.NoError(t, DB.Where(commonKeyCol+" IN ?", modelPricingOptionKeys).Delete(&Option{}).Error)
+		if len(previousOptions) > 0 {
+			require.NoError(t, DB.Create(&previousOptions).Error)
+		}
+		require.NoError(t, config.GlobalConfig.LoadFromDB(savedConfig))
+		RefreshPricing()
+	})
+
+	for _, multiplier := range []float64{0, 2.5} {
+		t.Run(fmt.Sprintf("multiplier=%v", multiplier), func(t *testing.T) {
+			initial, err := GetModelPricingSnapshot([]string{target})
+			require.NoError(t, err)
+			require.Len(t, initial.Entries, 1)
+			require.NoError(t, UpdateModelPricing([]ModelPricingChange{{
+				ModelName:       target,
+				ExpectedVersion: initial.Entries[0].Version,
+				Pricing: PricingValues{
+					"billing_setting.billing_mode":                "tiered_expr",
+					"billing_setting.billing_expr":                `tier("base", u("seconds") * 0.4)`,
+					billing_setting.PluginBillingExprOption:       map[string]any{pluginKey: providerExpression},
+					billing_setting.PluginBillingMultiplierOption: map[string]any{pluginKey: multiplier},
+				},
+			}}))
+
+			assertAliasMultiplier := func(entry *ModelPricingEntry) {
+				require.NotNil(t, entry)
+				require.Len(t, entry.PluginVariants, 1)
+				variant := entry.PluginVariants[0]
+				assert.Equal(t, billing_setting.TaskSourcePlugin, variant.PriceSource)
+				assert.Equal(t, target, variant.PriceModel)
+				assert.Equal(t, multiplier, variant.Multiplier)
+			}
+
+			aliasSnapshot, err := GetModelPricingSnapshot([]string{alias})
+			require.NoError(t, err)
+			require.Len(t, aliasSnapshot.Entries, 1)
+			assertAliasMultiplier(&aliasSnapshot.Entries[0])
+
+			preview, err := PreviewModelPricingEntry(alias, aliasSnapshot.Entries[0].Configured)
+			require.NoError(t, err)
+			assertAliasMultiplier(preview)
+		})
+	}
+}
+
 func pricingByModel(pricings []Pricing) map[string]Pricing {
 	result := make(map[string]Pricing, len(pricings))
 	for _, pricing := range pricings {
