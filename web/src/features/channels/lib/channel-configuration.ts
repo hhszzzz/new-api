@@ -32,7 +32,11 @@ import {
   OPENAI_FIELD_PASSTHROUGH_TYPES,
 } from '../constants'
 import { CHANNEL_TYPE_ADVANCED_CUSTOM } from './advanced-custom'
-import { channelFormSchema, type ChannelFormInput } from './channel-form'
+import {
+  channelFormOptionalModelsSchema,
+  channelFormSchema,
+  type ChannelFormInput,
+} from './channel-form'
 import { supportsResponsesWebSocket } from './responses-websocket'
 
 export type ChannelProviderTarget =
@@ -169,7 +173,8 @@ export function getChannelConfigurationState(
   values: ChannelFormInput,
   errors: FieldErrors<ChannelFormInput>,
   keyOptional: boolean,
-  plugin?: Pick<TaskPluginOption, 'provider' | 'responsesWebsocket'>
+  plugin?: Pick<TaskPluginOption, 'provider' | 'responsesWebsocket'>,
+  modelsOptional = false
 ) {
   const pluginChannel = values.type === CHANNEL_TYPE_TASK_PLUGIN
   const relays = !pluginChannel || plugin?.provider === true
@@ -273,7 +278,9 @@ export function getChannelConfigurationState(
   }
 
   // Reuse provider-specific validation without displaying errors before submit.
-  const validation = channelFormSchema.safeParse(values)
+  const validation = (
+    modelsOptional ? channelFormOptionalModelsSchema : channelFormSchema
+  ).safeParse(values)
   const connectionInvalid =
     !validation.success &&
     validation.error.issues.some(
@@ -284,7 +291,7 @@ export function getChannelConfigurationState(
     !connectionInvalid &&
     values.name.trim() &&
     values.type > 0 &&
-    values.models.trim() &&
+    (modelsOptional || values.models.trim()) &&
     (keyOptional || values.key?.trim())
   ) {
     sections.connection = 'ready'

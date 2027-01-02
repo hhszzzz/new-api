@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react'
-import { useForm } from 'react-hook-form'
+import { type Resolver, useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -66,6 +66,8 @@ import {
 } from '../../hooks/use-redirect-panel-placement'
 import {
   CHANNEL_FORM_DEFAULT_VALUES,
+  allowsEmptyLoginPluginModels,
+  channelFormOptionalModelsSchema,
   channelFormSchema,
   routingFormSchema,
   channelsQueryKeys,
@@ -321,11 +323,51 @@ export function useChannelEditorBaseState(props: {
   const isMultiKeyChannel =
     isEditing && channelData?.data?.channel_info?.is_multi_key === true
 
+  const taskPluginOptionsQuery = useQuery({
+    queryKey: ['task-plugin-options'],
+    queryFn: async () => requireServerSuccess(await getTaskPluginOptions()),
+    enabled: open && canBindTaskPlugin,
+    meta: { errorToast: false },
+  })
+
+  const formResolver = useCallback<
+    Resolver<ChannelFormInput, unknown, ChannelFormValues>
+  >(
+    (values, context, options) => {
+      const plugin = taskPluginOptionsQuery.data?.find(
+        (item) => item.key === values.task_plugin_key
+      )
+      const modelsOptional = allowsEmptyLoginPluginModels(
+        values,
+        plugin?.login === true,
+        isEditing,
+        channelData?.data?.status,
+        channelData?.data?.models
+      )
+      if (sensitiveLocked) {
+        return zodResolver(routingFormSchema)(values, context, options)
+      }
+      if (modelsOptional) {
+        return zodResolver(channelFormOptionalModelsSchema)(
+          values,
+          context,
+          options
+        )
+      }
+      return zodResolver(channelFormSchema)(values, context, options)
+    },
+    [
+      taskPluginOptionsQuery.data,
+      isEditing,
+      channelData?.data?.status,
+      channelData?.data?.models,
+      sensitiveLocked,
+    ]
+  )
+
   // Form setup
   const form = useForm<ChannelFormInput, unknown, ChannelFormValues>({
-    resolver: zodResolver(
-      sensitiveLocked ? routingFormSchema : channelFormSchema
-    ),
+    resolver: formResolver,
     defaultValues: CHANNEL_FORM_DEFAULT_VALUES,
   })
 
@@ -548,12 +590,6 @@ export function useChannelEditorBaseState(props: {
         ?.label || `#${currentType}`,
     [currentType]
   )
-  const taskPluginOptionsQuery = useQuery({
-    queryKey: ['task-plugin-options'],
-    queryFn: async () => requireServerSuccess(await getTaskPluginOptions()),
-    enabled: open && canBindTaskPlugin,
-    meta: { errorToast: false },
-  })
   const canHavePluginExtensions = supportsChannelPluginExtensions(currentType)
   const pluginExtensions = useMemo(() => {
     if (!canBindTaskPlugin || !taskPluginOptionsQuery.isSuccess) return []

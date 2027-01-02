@@ -967,6 +967,20 @@ func UpdateTaskPluginMarketplaceSources(c *gin.Context) {
 	common.ApiSuccess(c, sources)
 }
 
+// imageGenerationModels lists the models a manual test can submit via
+// the synchronous host protocol, independently of the ordinary relay paths.
+func imageGenerationModels(meta jsplugin.Meta) []string {
+	for _, claim := range meta.Protocols {
+		if claim.Name == jsplugin.ProtocolOpenAIImage {
+			if len(claim.Models) == 0 {
+				return meta.Models
+			}
+			return claim.Models
+		}
+	}
+	return nil
+}
+
 // relayPaths lists the incoming paths of a plugin's relay routes, each once.
 func relayPaths(meta jsplugin.Meta) []string {
 	paths := make([]string, 0, len(meta.Relay))
@@ -1064,13 +1078,14 @@ func GetTaskPluginOptions(c *gin.Context) {
 				"refresh":         parts.Refresh,
 
 				// The channel form of a provider or task channel.
-				"channelConfig":      loaded.Meta.ChannelConfig,
-				"keyHint":            nil,
-				"checkKey":           loaded.HasProviderHook("checkKey"),
-				"balance":            loaded.HasProviderHook("buildBalanceRequest") && loaded.HasProviderHook("parseBalance"),
-				"relayPaths":         relayPaths(loaded.Meta),
-				"relayRoutes":        relayRouteOptions(loaded.Meta),
-				"responsesWebsocket": loaded.Meta.ServesResponsesWebSocket(""),
+				"channelConfig":         loaded.Meta.ChannelConfig,
+				"keyHint":               nil,
+				"checkKey":              loaded.HasProviderHook("checkKey"),
+				"balance":               loaded.HasProviderHook("buildBalanceRequest") && loaded.HasProviderHook("parseBalance"),
+				"relayPaths":            relayPaths(loaded.Meta),
+				"imageGenerationModels": imageGenerationModels(loaded.Meta),
+				"relayRoutes":           relayRouteOptions(loaded.Meta),
+				"responsesWebsocket":    loaded.Meta.ServesResponsesWebSocket(""),
 			}
 			if loaded.IsNative() {
 				if nativeSettings, exists := plugins.NativeRequestPluginSettingsFor(meta.Key); exists {

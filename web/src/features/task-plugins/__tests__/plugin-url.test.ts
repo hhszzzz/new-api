@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
+import { ReadableStream } from 'node:stream/web'
 
 import { describe, test } from 'vitest'
 
@@ -185,7 +186,7 @@ describe('browser plugin source fetch', () => {
               },
             },
             { highWaterMark: 0 }
-          ),
+          ) as unknown as BodyInit,
           { headers }
         )
       }),
@@ -240,7 +241,7 @@ describe('browser plugin source fetch', () => {
     await assert.rejects(
       fetchPluginSourceText(
         'https://example.com/streaming-huge.js',
-        async () => new Response(body)
+        async () => new Response(body as unknown as BodyInit)
       ),
       (error: unknown) => {
         assert.ok(error instanceof PluginSourceFetchError)

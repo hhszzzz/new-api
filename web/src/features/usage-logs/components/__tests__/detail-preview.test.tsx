@@ -691,3 +691,38 @@ test.each(['missing schema', 'unsupported expression', 'unknown tier'])(
     )
   }
 )
+
+test('admin task details show the active price source and plugin usage source', async () => {
+  const user = userEvent.setup()
+  const preview = renderPreview({
+    is_task: true,
+    model_price: 0.25,
+    admin_info: {
+      task_price_source: 'plugin',
+      task_price_model: 'Wan task rate',
+      task_plugin: plugin,
+      usage_billing_path: 'local',
+    },
+  })
+  await user.click(preview)
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.getByText('Price source')).toBeVisible()
+  expect(dialog.getByText('Incho · Wan task rate')).toBeVisible()
+  expect(dialog.getByText('Usage source')).toBeVisible()
+  expect(dialog.getAllByText('Task Plugin')).toHaveLength(2)
+  await closeDetailsDialog(user)
+})
+
+test('channel test details identify estimates without account deductions', async () => {
+  const user = userEvent.setup()
+  const preview = renderPreview({
+    model_price: 0.25,
+    is_channel_test: true,
+  })
+  await user.click(preview)
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.getByRole('note')).toHaveTextContent(
+    'Channel test estimate. No account balance was deducted.'
+  )
+  await closeDetailsDialog(user)
+})

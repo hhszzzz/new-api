@@ -72,7 +72,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *host
 	}
 	validateQuantity := false
 
-	if info.ShouldPassThroughBody() {
+	if info.UsePassThroughBody() {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return hosttypes.NewErrorWithStatusCode(err, hosttypes.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, hosttypes.ErrOptionWithSkipRetry())

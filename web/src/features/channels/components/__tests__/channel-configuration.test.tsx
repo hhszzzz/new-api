@@ -3585,6 +3585,56 @@ test('saving a changed login-plugin binding starts login on the existing channel
   )
 })
 
+test('a login plugin without static models clears stale models and saves before login', async () => {
+  const dynamicLoginPlugin: TaskPluginOption = {
+    ...loginPlugin,
+    key: 'acct-dynamic',
+    name: 'Dynamic Account Plugin',
+    models: [],
+  }
+  pluginOptions = [...plugins, loginPlugin, dynamicLoginPlugin]
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url, data) => {
+    if (url === '/api/verify') return verificationProofResponse(data)
+    if (url === '/api/channel') {
+      return { data: { success: true, message: '', data: { ids: [88] } } }
+    }
+    if (url === '/api/channel/88/plugin_login') return redirectStart
+    throw new Error(`Unexpected POST ${url}`)
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+  await user.click(
+    await screen.findByRole('option', { name: /^Account Plugin Plugin/ })
+  )
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  await user.click(
+    await screen.findByRole('option', {
+      name: /^Dynamic Account Plugin Plugin/,
+    })
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Save and log in' }))
+  await verifyProviderLogin(user)
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Log in to Dynamic Account Plugin',
+  })
+  expect(post).toHaveBeenNthCalledWith(
+    1,
+    '/api/channel',
+    expect.objectContaining({
+      mode: 'single',
+      channel: expect.objectContaining({ type: 61, key: null, models: null }),
+    }),
+    expect.anything()
+  )
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/88/plugin_login',
+    { key_index: null },
+    expect.anything()
+  )
+  expect(dialog).toBeVisible()
+})
+
 test('editing a login plugin channel lists its credentials and logs in again on one line', async () => {
   pluginOptions = [...plugins, loginPlugin]
   editingChannel = {

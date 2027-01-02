@@ -17,7 +17,7 @@ type HTTPTransportPolicy struct {
 	Protocol              string // hostdto.HTTPProtocolAuto or hostdto.HTTPProtocolHTTP1
 	Shards                int    // 1..hostdto.MaxHTTP2ConnectionShards
 	TLSInsecureSkipVerify bool
-	ForceTLSVerification  bool
+	ForceVerifyTLS        bool
 }
 
 var httpTransportPolicyWarnings sync.Map
@@ -33,7 +33,6 @@ func defaultHTTPTransportPolicy() HTTPTransportPolicy {
 // Invalid stored values never panic; they clamp to defaults and warn once per bad value.
 func NormalizeHTTPTransportPolicy(settings hostdto.ChannelSettings) HTTPTransportPolicy {
 	policy := defaultHTTPTransportPolicy()
-	policy.TLSInsecureSkipVerify = settings.TLSInsecureSkipVerify
 	policy.TLSInsecureSkipVerify = settings.TLSInsecureSkipVerify
 
 	protocol := strings.ToLower(strings.TrimSpace(settings.HTTPProtocol))
@@ -88,7 +87,10 @@ func warnHTTPTransportPolicyOnce(field, value string) {
 }
 
 func (p HTTPTransportPolicy) cacheKeyPart() string {
-	return fmt.Sprintf("%s|%d|%t|%t", p.Protocol, p.Shards, p.TLSInsecureSkipVerify, p.ForceTLSVerification)
+	if p.ForceVerifyTLS {
+		return fmt.Sprintf("%s|%d|verify", p.Protocol, p.Shards)
+	}
+	return fmt.Sprintf("%s|%d|%t", p.Protocol, p.Shards, p.TLSInsecureSkipVerify)
 }
 
 func (p HTTPTransportPolicy) String() string {

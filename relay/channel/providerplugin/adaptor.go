@@ -31,6 +31,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 
@@ -265,6 +266,10 @@ func (a *Adaptor) doRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	formOrFile := false
 	if pluginRoute {
 		if first, err = a.plugin.CallConvertRequest(ctx, a.hookContext(c, info), input); err != nil {
+			var upstreamErr *jsplugin.UpstreamError
+			if errors.As(err, &upstreamErr) {
+				return nil, convertRequestError(upstreamErr, info.RelayFormat)
+			}
 			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		if first.WebSocket != nil {
@@ -850,6 +855,31 @@ func firstValues(header http.Header) map[string]string {
 		values[name] = header.Get(name)
 	}
 	return values
+}
+
+func convertRequestError(upstreamErr *jsplugin.UpstreamError, format relaytypes.RelayFormat) *types.NewAPIError {
+	status := cmp.Or(upstreamErr.Status, http.StatusBadRequest)
+	errType := cmp.Or(upstreamErr.Type, "invalid_request_error")
+	detail := relaytypes.OpenAIError{
+		Message: upstreamErr.Message,
+		Type:    errType,
+	}
+	if format == relaytypes.RelayFormatClaude {
+		// ToClaudeError serializes OpenAIError.Code as the Claude error type;
+		// preserve the requested error type (or default invalid_request_error).
+		detail.Code = errType
+	} else if upstreamErr.Code != "" {
+		detail.Code = upstreamErr.Code
+	}
+	// Keep the plugin's text solely in clientDetail so host billing/policy
+	// classifiers (such as violation-fee markers) never act on local rejections.
+	return types.FromRelayKitError(relaytypes.NewErrorWithStatusCode(
+		errors.New("request rejected by provider plugin"),
+		relaytypes.ErrorCodeInvalidRequest,
+		status,
+		relaytypes.ErrOptionWithSkipRetry(),
+		relaytypes.ErrOptionWithClientDetail(detail),
+	))
 }
 
 // upstreamErrorResponse is the error a converter hook returned, as an

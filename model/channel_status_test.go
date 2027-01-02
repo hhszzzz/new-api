@@ -755,3 +755,24 @@ func TestBatchSetChannelTagDatabaseMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoverAutoDisabledChannelKeepsConcurrentManualDisable(t *testing.T) {
+	setupChannelStatusTest(t)
+	common.MemoryCacheEnabled = true
+	channel := Channel{Name: "recovery", Key: "fixture-key", Status: common.ChannelStatusAutoDisabled, Models: "test-model", Group: "default"}
+	require.NoError(t, channel.Insert())
+	InitChannelCache()
+	// Another node changes just the status between the probe's read and write.
+	_, err := UpdateChannelOtherInfo(channel.Id, func(_ *gorm.DB, stored *Channel) (map[string]any, error) {
+		stored.Status = common.ChannelStatusManuallyDisabled
+		return map[string]any{"status": common.ChannelStatusManuallyDisabled}, nil
+	})
+	require.NoError(t, err)
+	assert.False(t, RecoverAutoDisabledChannel(channel.Id, "fixture-key"))
+	stored, err := GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status)
+	cached, err := CacheGetChannel(channel.Id)
+	require.NoError(t, err)
+	assert.NotEqual(t, common.ChannelStatusEnabled, cached.Status)
+}

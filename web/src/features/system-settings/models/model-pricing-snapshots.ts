@@ -68,9 +68,16 @@ export type ModelRow = ModelPricingSnapshot & {
 export const hasPricingValue = (value?: string) =>
   value !== undefined && value !== ''
 
+export const hasOnlyProviderPrices = (row: ModelPricingSnapshot) =>
+  row.billingMode !== 'tiered_expr' &&
+  !hasPricingValue(row.price) &&
+  !hasPricingValue(row.ratio) &&
+  Object.keys(row.pluginBillingExpr ?? {}).length > 0
+
 export const isBasePricingUnset = (snapshot?: ModelPricingSnapshot) =>
   !snapshot ||
-  (snapshot.billingMode !== 'tiered_expr' &&
+  (!hasOnlyProviderPrices(snapshot) &&
+    snapshot.billingMode !== 'tiered_expr' &&
     !hasPricingValue(snapshot.price) &&
     !hasPricingValue(snapshot.ratio))
 
@@ -108,6 +115,7 @@ export const getPriceSummary = (
   row: ModelPricingSnapshot,
   t: (key: string) => string
 ) => {
+  if (hasOnlyProviderPrices(row)) return t('Usage prices')
   if (row.billingMode === 'tiered_expr') {
     return getExpressionSummary(row, t)
   }
@@ -125,6 +133,9 @@ export const getPriceDetail = (
   row: ModelPricingSnapshot,
   t: (key: string) => string
 ) => {
+  if (hasOnlyProviderPrices(row)) {
+    return Object.keys(row.pluginBillingExpr ?? {}).join(', ')
+  }
   if (row.billingMode === 'tiered_expr') {
     const details = [
       row.requestRuleExpr ? t('Includes request rules') : t('Expression based'),

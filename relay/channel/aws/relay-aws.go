@@ -162,7 +162,7 @@ func buildAwsRequestHeader(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 
 // buildAwsRequestBody prepares the payload for AWS requests, applying passthrough rules when enabled.
 func buildAwsRequestBody(c *gin.Context, info *relaycommon.RelayInfo, awsClaudeReq any) ([]byte, error) {
-	if info.ShouldPassThroughBody() {
+	if info.UsePassThroughBody() {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return nil, errors.Wrap(err, "get request body for pass-through fail")

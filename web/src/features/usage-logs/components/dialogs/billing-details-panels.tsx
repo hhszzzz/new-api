@@ -262,10 +262,29 @@ export function BillingBreakdown(props: {
   }
 
   if (isAdmin && other.admin_info) {
-    rows.push({
-      label: t('Billing Path'),
-      value: getUsageBillingPathLabel(t, other.admin_info),
-    })
+    const admin = other.admin_info
+    if (admin.task_price_source) {
+      const sources = {
+        plugin: admin.task_plugin?.name || t('Task Plugin'),
+        model: t('Shared price'),
+        per_call: t('Per request'),
+        ratio: t('Ratio'),
+      }
+      rows.push({
+        label: t('Price source'),
+        value: [sources[admin.task_price_source], admin.task_price_model]
+          .filter(Boolean)
+          .join(' · '),
+      })
+    }
+    if (other.is_task && admin.task_plugin) {
+      rows.push({ label: t('Usage source'), value: t('Task Plugin') })
+    } else if (!other.is_task || admin.usage_billing_path) {
+      rows.push({
+        label: t('Usage source'),
+        value: getUsageBillingPathLabel(t, admin),
+      })
+    }
   }
 
   const usageFacts =

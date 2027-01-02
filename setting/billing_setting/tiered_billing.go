@@ -24,6 +24,12 @@ const (
 	ModelMultiplierOption         = "billing_setting.model_multiplier"
 	PluginBillingExprOption       = "billing_setting.plugin_billing_expr"
 	PluginBillingMultiplierOption = "billing_setting.plugin_billing_multiplier"
+	TaskSourcePlugin              = "plugin"
+	TaskSourceModel               = "model"
+	TaskSourcePerCall             = "per_call"
+	TaskSourceRatio               = "ratio"
+	TaskPriceMissing              = "unconfigured"
+	TaskPriceIncompatible         = "incompatible"
 	maxTaskExprSmokeTests         = 64
 )
 
@@ -160,6 +166,93 @@ func ResolveTaskBillingConfig(pluginKey, model, mappedModel string) (expression 
 		return expression, GetModelMultiplier(mappedModel), false, mappedModel, ok && strings.TrimSpace(expression) != ""
 	}
 	return "", 1, false, "", false
+}
+
+// PriceConfig is the effective pricing state of one model for one provider.
+// A present zero price is distinct from an absent rate. Drafts and live settings
+// use the same selection rules without publishing a draft to the relay.
+type PriceConfig struct {
+	Model                              string
+	Override, Expression               string
+	HasOverride, Tiered, HasExpression bool
+	PerCall, Ratio                     bool
+}
+
+func CurrentPrice(model, pluginKey string) PriceConfig {
+	price := PriceConfig{Model: model, Tiered: GetBillingMode(model) == BillingModeTieredExpr}
+	if pluginKey != "" {
+		price.Override, price.HasOverride = GetPluginBillingExpr(pluginKey, model)
+	}
+	if price.Tiered {
+		price.Expression, price.HasExpression = GetBillingExpr(model)
+	} else {
+		_, price.PerCall = ratio_setting.GetModelPrice(model, false)
+		_, price.Ratio, _ = ratio_setting.GetModelRatio(model)
+	}
+	return price
+}
+
+func (p PriceConfig) Ordinary() bool {
+	if !p.Tiered {
+		return p.PerCall || p.Ratio
+	}
+	return p.HasExpression && strings.TrimSpace(p.Expression) != "" && !billingexpr.UsedVars(p.Expression)["u"]
+}
+
+type TaskPrice struct {
+	Model, Source, Expression string
+	HasExpression, Tiered     bool
+}
+
+// TaskPrice selects the executing provider's price first, including a mapped
+// target's override before the public name's model price. An explicit tiered
+// mode on the public name blocks fallback even if its expression is missing.
+func (p PriceConfig) TaskPrice(mapped PriceConfig, relaysModel bool) TaskPrice {
+	for _, config := range [...]PriceConfig{p, mapped} {
+		if config.HasOverride {
+			return TaskPrice{Model: config.Model, Source: TaskSourcePlugin, Tiered: true, HasExpression: true, Expression: config.Override}
+		}
+	}
+	if p.Tiered {
+		return TaskPrice{Model: p.Model, Source: TaskSourceModel, Tiered: true, HasExpression: p.HasExpression, Expression: p.Expression}
+	}
+	if mapped.Tiered && mapped.HasExpression && strings.TrimSpace(mapped.Expression) != "" {
+		return TaskPrice{Model: mapped.Model, Source: TaskSourceModel, Tiered: true, HasExpression: true, Expression: mapped.Expression}
+	}
+	price := TaskPrice{Model: p.Model}
+	if _, fallback := ratio_setting.GetDefaultModelPriceMap()[p.Model]; p.PerCall || fallback {
+		price.Source = TaskSourcePerCall
+	} else if p.Ratio && !relaysModel {
+		price.Source = TaskSourceRatio
+	}
+	return price
+}
+
+func ResolveTaskPrice(pluginKey, model, mappedModel string, relaysModel bool) TaskPrice {
+	price := CurrentPrice(model, pluginKey)
+	var mapped PriceConfig
+	if !price.HasOverride && mappedModel != "" && mappedModel != model {
+		mapped = CurrentPrice(mappedModel, pluginKey)
+	}
+	return price.TaskPrice(mapped, relaysModel)
+}
+
+// Issue distinguishes a missing task price from a price that names fields
+// unavailable to this provider. A legacy price without u() needs no schema.
+func (price TaskPrice) Issue(relaysModel bool, schema map[string]jsplugin.UsageFieldSchema) string {
+	if price.Source == "" {
+		return TaskPriceMissing
+	}
+	if !price.Tiered {
+		return ""
+	}
+	if !price.HasExpression || !TaskPriceExpr(price.Expression, price.Source == TaskSourcePlugin, relaysModel) || billingexpr.UsesFixedPricing(price.Expression) {
+		return TaskPriceMissing
+	}
+	if !TaskExprCompatible(price.Expression, schema) {
+		return TaskPriceIncompatible
+	}
+	return ""
 }
 
 // TaskExprCompatible checks the schema contract even for usage references in

@@ -168,6 +168,10 @@ func isEmbeddingRequest(info *relaycommon.RelayInfo) bool {
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	info.UpstreamModelName = normalizeGeminiModelID(info.UpstreamModelName)
+	encodedModel, ok := common.EncodeModelPath(info.UpstreamModelName)
+	if !ok {
+		return "", errors.New("invalid upstream model name")
+	}
 	version := model_setting.GetGeminiVersionSetting(info.UpstreamModelName)
 
 	if isEmbeddingRequest(info) || strings.HasPrefix(info.UpstreamModelName, "text-embedding") ||
@@ -177,12 +181,12 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		if info.IsGeminiBatchEmbedding {
 			action = "batchEmbedContents"
 		}
-		endpoint := fmt.Sprintf("/%s/models/%s:%s", version, info.UpstreamModelName, action)
+		endpoint := fmt.Sprintf("/%s/models/%s:%s", version, encodedModel, action)
 		return resolveGeminiNativeURL(info.ChannelBaseUrl, endpoint), nil
 	}
 
 	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
-		endpoint := fmt.Sprintf("/%s/models/%s:predict", version, info.UpstreamModelName)
+		endpoint := fmt.Sprintf("/%s/models/%s:predict", version, encodedModel)
 		return resolveGeminiNativeURL(info.ChannelBaseUrl, endpoint), nil
 	}
 
@@ -193,7 +197,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			info.DisablePing = true
 		}
 	}
-	endpoint := fmt.Sprintf("/%s/models/%s:%s", version, info.UpstreamModelName, action)
+	endpoint := fmt.Sprintf("/%s/models/%s:%s", version, encodedModel, action)
 	return resolveGeminiNativeURL(info.ChannelBaseUrl, endpoint), nil
 }
 

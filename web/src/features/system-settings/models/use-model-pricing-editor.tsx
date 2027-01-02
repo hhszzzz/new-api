@@ -34,6 +34,7 @@ import { useTranslation } from 'react-i18next'
 import {
   previewModelPricing,
   previewModelPricingConversion,
+  type ModelPricingEntry,
   type ModelPricingPluginVariant,
 } from '@/features/model-pricing/api'
 import {
@@ -92,6 +93,7 @@ export type ModelPricingEditorHookOptions = {
   isSaving?: boolean
   usageSchema?: BillingUsageSchema
   pluginVariants?: ModelPricingPluginVariant[]
+  pricingEntry?: ModelPricingEntry
   onDirtyChange?: (dirty: boolean) => void
   embedded?: boolean
 }
@@ -141,7 +143,13 @@ export function useModelPricingEditor(
   options: ModelPricingEditorHookOptions,
   ref: ForwardedRef<ModelPricingEditorPanelHandle>
 ) {
-  const { editData, usageSchema, pluginVariants, onDirtyChange } = options
+  const {
+    editData,
+    usageSchema,
+    pluginVariants,
+    pricingEntry,
+    onDirtyChange,
+  } = options
   const { t } = useTranslation()
   const DEFAULT_TOKEN_BILLING_EXPR = 'tier("base", p * 0 + c * 0)'
 
@@ -224,6 +232,8 @@ export function useModelPricingEditor(
   const [ordinaryPricingModel, setOrdinaryPricingModel] = useState<
     string | null
   >(null)
+  const [showLegacy, setShowLegacy] = useState(false)
+  const [needsOrdinaryRate, setNeedsOrdinaryRate] = useState(false)
   const autoSwitchedForRef = useRef<string | null>(null)
   const isEditMode = !!editData
   const hasLegacyPricing =
@@ -285,15 +295,111 @@ export function useModelPricingEditor(
     control: form.control,
     defaultValue: form.getValues(),
   }) as ModelPricingFormValues
+  const modelsByName = useMemo(
+    () => new Map(pricingModels.map((model) => [model.model_name, model])),
+    [pricingModels]
+  )
+  const pricingModel = modelsByName.get(watchedValues.name.trim())
+  const scoped =
+    pricingEntry?.ordinary_channel_ids !== undefined && !!pluginVariants?.length
+  const primary =
+    pluginVariants?.find(
+      (variant) =>
+        !variant.stale &&
+        variant.channel_ids?.length &&
+        !Object.hasOwn(editData?.pluginBillingExpr ?? {}, variant.plugin_key)
+    ) ??
+    pluginVariants?.find(
+      (variant) => !variant.stale && variant.channel_ids?.length
+    )
+  const taskUsageSchema =
+    scoped
+      ? primary?.usage_schema
+      : (usageSchema ??
+        pluginVariants?.find((variant) => !variant.stale)?.usage_schema ??
+        pricingModel?.billing_usage_schema)
+  const taskUsageExamples =
+    primary?.usage_examples ??
+    pricingModel?.billing_usage_examples ??
+    pluginVariants?.find((variant) => !variant.stale)?.usage_examples
+  const modelEdited =
+    form.formState.isDirty ||
+    pricingMode !== initialPricingMode ||
+    billingExpr !== initialBillingExpr ||
+    requestRuleExpr !== (editData?.requestRuleExpr ?? '') ||
+    ordinaryPricingModel === watchedValues.name
+  const hasModelPrice = Boolean(
+    editData?.billingExpr ||
+    hasValue(editData?.price) ||
+    hasValue(editData?.ratio) ||
+    modelEdited
+  )
+  const usesTaskPricing =
+    ordinaryPricingModel !== watchedValues.name &&
+    (!scoped || (hasModelPrice && !!editData?.billingExpr)) &&
+    usesTaskModelPricing(editData, taskUsageSchema, pluginVariants)
+  const defaultTaskBillingExpr = taskUsageSchema
+    ? generateTaskExprFromConfig(
+        createDefaultTaskVisualConfig(taskUsageSchema),
+        taskUsageSchema
+      )
+    : ''
+  const resolvedBillingExpr =
+    usesTaskPricing &&
+    taskUsageSchema &&
+    (!billingExpr || billingExpr === DEFAULT_TOKEN_BILLING_EXPR)
+      ? defaultTaskBillingExpr
+      : billingExpr
+
+  const editDataName = editData?.name
+  const hasSavedPluginBillingExpr = Boolean(editData?.pluginBillingExpr)
+  const hasSavedPluginBillingMultiplier = Boolean(
+    editData?.pluginBillingMultiplier
+  )
+  const buildSubmitData = (values: ModelPricingFormValues) => {
+    if (
+      (scoped || (hasSavedPluginBillingExpr && !hasModelPrice)) &&
+      !modelEdited &&
+      editDataName !== undefined
+    ) {
+      return {
+        name: editDataName,
+        providerPricesOnly: true,
+        pluginBillingExpr: pluginExpressions,
+        pluginBillingMultiplier: pluginMultipliers,
+      }
+    }
+    return buildModelPricingSubmitData(values, {
+      pricingMode,
+      requestRuleExpr,
+      billingExpr: resolvedBillingExpr,
+      pluginBillingExpr: pluginExpressions,
+      pluginBillingMultiplier: pluginMultipliers,
+      modelMultiplier,
+      includePluginBillingExpr: Boolean(
+        hasSavedPluginBillingExpr ||
+        pluginVariants?.length ||
+        Object.keys(pluginExpressions).length ||
+        Object.keys(pluginMultipliers).length
+      ),
+      includePluginBillingMultiplier: Boolean(
+        hasSavedPluginBillingMultiplier ||
+        pluginVariants?.length ||
+        Object.keys(pluginExpressions).length ||
+        Object.keys(pluginMultipliers).length
+      ),
+    })
+  }
+
   let previewRequest = ''
-  if (pricingMode === 'per-token' && watchedValues.name.trim()) {
+  if ((pricingMode === 'per-token' || scoped) && watchedValues.name.trim()) {
     try {
       previewRequest = JSON.stringify({
         model_name: watchedValues.name.trim(),
-        pricing: pricingFromDraft({
-          ...watchedValues,
-          billingMode: 'per-token',
-        }),
+        pricing: pricingFromDraft(
+          buildSubmitData(watchedValues),
+          pricingEntry?.configured
+        ),
       })
     } catch {
       // Incomplete numeric input is validated by the editor before saving.
@@ -312,33 +418,6 @@ export function useModelPricingEditor(
   })
   const effectivePreview =
     previewRequest === debouncedPreviewRequest ? pricePreview.data : undefined
-  const modelsByName = useMemo(
-    () => new Map(pricingModels.map((model) => [model.model_name, model])),
-    [pricingModels]
-  )
-  const pricingModel = modelsByName.get(watchedValues.name.trim())
-  const taskUsageSchema =
-    usageSchema ??
-    pluginVariants?.find((variant) => !variant.stale)?.usage_schema ??
-    pricingModel?.billing_usage_schema
-  const taskUsageExamples =
-    pricingModel?.billing_usage_examples ??
-    pluginVariants?.find((variant) => !variant.stale)?.usage_examples
-  const usesTaskPricing =
-    ordinaryPricingModel !== watchedValues.name &&
-    usesTaskModelPricing(editData, taskUsageSchema, pluginVariants)
-  const defaultTaskBillingExpr = taskUsageSchema
-    ? generateTaskExprFromConfig(
-        createDefaultTaskVisualConfig(taskUsageSchema),
-        taskUsageSchema
-      )
-    : ''
-  const resolvedBillingExpr =
-    usesTaskPricing &&
-    taskUsageSchema &&
-    (!billingExpr || billingExpr === DEFAULT_TOKEN_BILLING_EXPR)
-      ? defaultTaskBillingExpr
-      : billingExpr
 
   useEffect(() => {
     conversionGeneration.current += 1
@@ -352,6 +431,8 @@ export function useModelPricingEditor(
     setPluginMultipliers(pluginPricing.multipliers)
     setModelMultiplier(initialModelMultiplier)
     setOrdinaryPricingModel(null)
+    setShowLegacy(false)
+    setNeedsOrdinaryRate(false)
     setWasConverted(false)
     setConversionPreview(null)
     const nextLaneState = createInitialLaneState(editData)
@@ -404,7 +485,7 @@ export function useModelPricingEditor(
   ])
 
   useEffect(() => {
-    if (!editData) return
+    if (!editData || scoped) return
     if (editData.billingMode === 'tiered_expr') return
     if (editData.price || editData.ratio) return
 
@@ -414,7 +495,7 @@ export function useModelPricingEditor(
 
     setPricingMode('tiered_expr')
     autoSwitchedForRef.current = editData.name
-  }, [editData, taskUsageSchema])
+  }, [editData, scoped, taskUsageSchema])
 
   useEffect(() => {
     onDirtyChange?.(
@@ -427,7 +508,9 @@ export function useModelPricingEditor(
           pluginExpressions,
           initialPluginPricing.expressions
         ) ||
-        !equalNumberMaps(pluginMultipliers, initialPluginPricing.multipliers)
+        !equalNumberMaps(pluginMultipliers, initialPluginPricing.multipliers) ||
+        needsOrdinaryRate ||
+        ordinaryPricingModel === watchedValues.name
     )
   }, [
     onDirtyChange,
@@ -443,6 +526,9 @@ export function useModelPricingEditor(
     initialPluginPricing,
     pluginExpressions,
     pluginMultipliers,
+    needsOrdinaryRate,
+    ordinaryPricingModel,
+    watchedValues.name,
   ])
 
   const setFormValue = (field: keyof ModelPricingFormValues, value: string) => {
@@ -673,28 +759,6 @@ export function useModelPricingEditor(
     return true
   }, [form, laneEnabled, lanePrices, pricingMode, promptPrice, t])
 
-  const buildSubmitData = (values: ModelPricingFormValues) =>
-    buildModelPricingSubmitData(values, {
-      pricingMode,
-      requestRuleExpr,
-      billingExpr: resolvedBillingExpr,
-      pluginBillingExpr: pluginExpressions,
-      pluginBillingMultiplier: pluginMultipliers,
-      modelMultiplier,
-      includePluginBillingExpr: Boolean(
-        editData?.pluginBillingExpr ||
-        pluginVariants?.length ||
-        Object.keys(pluginExpressions).length ||
-        Object.keys(pluginMultipliers).length
-      ),
-      includePluginBillingMultiplier: Boolean(
-        editData?.pluginBillingMultiplier ||
-        pluginVariants?.length ||
-        Object.keys(pluginExpressions).length ||
-        Object.keys(pluginMultipliers).length
-      ),
-    })
-
   const convertPricing = async () => {
     if (
       conversion.isPending ||
@@ -775,6 +839,7 @@ export function useModelPricingEditor(
     ref,
     () => ({
       commitDraft: async () => {
+        if (needsOrdinaryRate && pricingMode === 'tiered_expr') return null
         if (
           formElementRef.current?.querySelector('[data-billing-invalid="true"]')
         ) {
@@ -789,41 +854,9 @@ export function useModelPricingEditor(
         }
         const isValid = await form.trigger()
         if (!isValid || !validatePricingValues()) return null
-        return buildModelPricingSubmitData(form.getValues(), {
-          pricingMode,
-          requestRuleExpr,
-          billingExpr: resolvedBillingExpr,
-          pluginBillingExpr: pluginExpressions,
-          pluginBillingMultiplier: pluginMultipliers,
-          modelMultiplier,
-          includePluginBillingExpr: Boolean(
-            editData?.pluginBillingExpr ||
-            pluginVariants?.length ||
-            Object.keys(pluginExpressions).length ||
-            Object.keys(pluginMultipliers).length
-          ),
-          includePluginBillingMultiplier: Boolean(
-            editData?.pluginBillingMultiplier ||
-            pluginVariants?.length ||
-            Object.keys(pluginExpressions).length ||
-            Object.keys(pluginMultipliers).length
-          ),
-        })
+        return buildSubmitData(form.getValues())
       },
-    }),
-    [
-      form,
-      validatePricingValues,
-      pricingMode,
-      requestRuleExpr,
-      resolvedBillingExpr,
-      pluginExpressions,
-      pluginMultipliers,
-      modelMultiplier,
-      editData?.pluginBillingExpr,
-      editData?.pluginBillingMultiplier,
-      pluginVariants?.length,
-    ]
+    })
   )
 
   const configureOrdinaryPricing = () => {
@@ -841,6 +874,8 @@ export function useModelPricingEditor(
       return next
     })
     setOrdinaryPricingModel(watchedValues.name)
+    setNeedsOrdinaryRate(scoped)
+    setShowLegacy(false)
     setPricingMode('tiered_expr')
     setBillingExpr(
       taskUsageSchema?.image_count?.unit === 'count'
@@ -862,7 +897,10 @@ export function useModelPricingEditor(
         usageSchema={taskUsageSchema}
         usageExamples={taskUsageExamples}
         onModelMultiplierChange={setModelMultiplier}
-        onBillingExprChange={setBillingExpr}
+        onBillingExprChange={(next) => {
+          setNeedsOrdinaryRate(false)
+          setBillingExpr(next)
+        }}
         onRequestRuleExprChange={setRequestRuleExpr}
       />
     ) : (
@@ -882,7 +920,10 @@ export function useModelPricingEditor(
           requestRuleExpr={requestRuleExpr}
           modelMultiplier={modelMultiplier}
           onModelMultiplierChange={setModelMultiplier}
-          onBillingExprChange={setBillingExpr}
+          onBillingExprChange={(next) => {
+            setNeedsOrdinaryRate(false)
+            setBillingExpr(next)
+          }}
           onRequestRuleExprChange={setRequestRuleExpr}
         />
       </div>
@@ -895,6 +936,14 @@ export function useModelPricingEditor(
     currency,
     siteCurrency,
     pricingMode,
+    scoped,
+    pricingEntry,
+    pricePreview,
+    hasModelPrice,
+    showLegacy,
+    setShowLegacy,
+    needsOrdinaryRate,
+    configuringOrdinary: ordinaryPricingModel === watchedValues.name,
     promptPrice,
     lanePrices,
     laneEnabled,
@@ -915,7 +964,6 @@ export function useModelPricingEditor(
     form,
     watchedValues,
     effectivePreview,
-    pricePreview,
     taskUsageSchema,
     usesTaskPricing,
     resolvedBillingExpr,

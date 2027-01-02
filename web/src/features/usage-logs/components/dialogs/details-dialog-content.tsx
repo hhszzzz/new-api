@@ -368,6 +368,12 @@ export function DetailsDialog(props: DetailsDialogProps) {
       scrollResetKey={props.log.id}
     >
       <div className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 sm:space-y-3'>
+        {(other?.is_channel_test ||
+          (props.log.token_id === 0 && props.log.token_name === 'Model test')) && (
+          <p role='note' className='bg-muted rounded-md px-3 py-2 text-sm'>
+            {t('Channel test estimate. No account balance was deducted.')}
+          </p>
+        )}
         {/* Overview section - key identifiers */}
         <RequestMetadataPanel
           log={props.log}
@@ -629,7 +635,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
           props.log.type !== 6 &&
           other?.admin_info && (
             <DetailRow
-              label={t('Billing Path')}
+              label={t('Usage source')}
               value={
                 <span className='flex items-center gap-1'>
                   {isUsageBillingPathLocal(other.admin_info) ? (

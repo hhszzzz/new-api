@@ -68,6 +68,13 @@ export function ModelPricingEditorForm(props: ModelPricingEditorFormProps) {
     currency,
     siteCurrency,
     pricingMode,
+    scoped,
+    pricingEntry,
+    hasModelPrice,
+    showLegacy,
+    setShowLegacy,
+    needsOrdinaryRate,
+    configuringOrdinary,
     promptPrice,
     lanePrices,
     laneEnabled,
@@ -143,7 +150,13 @@ export function ModelPricingEditorForm(props: ModelPricingEditorFormProps) {
             {scrollHeader && (
               <div className='mb-4 space-y-3'>{scrollHeader}</div>
             )}
-            <div className='grid min-w-0 items-start gap-4 @min-[960px]/pricing-editor:grid-cols-[minmax(0,1fr)_260px]'>
+            <div
+              className={cn(
+                'grid min-w-0 items-start gap-4',
+                !scoped &&
+                  '@min-[960px]/pricing-editor:grid-cols-[minmax(0,1fr)_260px]'
+              )}
+            >
               <FieldGroup className='min-w-0'>
                 {warnings.length > 0 && (
                   <Alert variant='destructive'>
@@ -158,7 +171,12 @@ export function ModelPricingEditorForm(props: ModelPricingEditorFormProps) {
                   </Alert>
                 )}
 
-                {!embedded && (
+                {scoped && isEditMode && !embedded && (
+                  <span className='text-sm font-medium break-all'>
+                    {watchedValues.name}
+                  </span>
+                )}
+                {!embedded && (!scoped || !isEditMode) && (
                   <FormField
                     control={form.control}
                     name='name'
@@ -185,6 +203,25 @@ export function ModelPricingEditorForm(props: ModelPricingEditorFormProps) {
 
                 <PricingCurrencySelector siteCurrency={siteCurrency} />
 
+                {scoped &&
+                  pricePreview.isError &&
+                  pricePreview.data === undefined && (
+                    <Alert variant='destructive'>
+                      <AlertDescription>
+                        {t('Failed to load model pricing')}
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                {needsOrdinaryRate && pricingMode === 'tiered_expr' && (
+                  <Alert>
+                    <AlertDescription>
+                      {t(
+                        'Enter an ordinary price before saving. The existing task prices will be kept.'
+                      )}
+                    </AlertDescription>
+                  </Alert>
+                )}
+
                 <TaskPluginPricingEditor
                   key={`${editorReloadToken}:${watchedValues.name}`}
                   variants={pluginVariants ?? []}
@@ -192,10 +229,23 @@ export function ModelPricingEditorForm(props: ModelPricingEditorFormProps) {
                   onChange={setPluginExpressions}
                   multipliers={pluginMultipliers}
                   onMultiplierChange={setPluginMultipliers}
-                  modelExpression={combineBillingExpr(
-                    resolvedBillingExpr,
-                    requestRuleExpr
-                  )}
+                  modelName={watchedValues.name}
+                  ordinaryChannelIds={pricingEntry?.ordinary_channel_ids}
+                  ordinaryPriced={
+                    effectivePreview?.ordinaryPriced ??
+                    pricingEntry?.ordinary_priced
+                  }
+                  draftVariants={effectivePreview?.variants}
+                  configuringOrdinary={configuringOrdinary}
+                  hasModelPrice={hasModelPrice}
+                  modelExpression={
+                    scoped && !hasModelPrice
+                      ? ''
+                      : combineBillingExpr(
+                          resolvedBillingExpr,
+                          requestRuleExpr
+                        )
+                  }
                   modelMultiplier={modelMultiplier}
                   modelBillingMode={
                     pricingMode === 'tiered_expr' ? 'tiered_expr' : 'ratio'
@@ -211,17 +261,21 @@ export function ModelPricingEditorForm(props: ModelPricingEditorFormProps) {
                     onValueChange={handleModeChange}
                     className='gap-4'
                   >
-                    <TabsList className='w-full flex-wrap group-data-horizontal/tabs:h-auto'>
-                      <TabsTrigger value='tiered_expr'>
-                        {t('Expression')}
-                      </TabsTrigger>
-                      <TabsTrigger value='per-token'>
-                        {t('Per-token (deprecated)')}
-                      </TabsTrigger>
-                      <TabsTrigger value='per-request'>
-                        {t('Per-request (deprecated)')}
-                      </TabsTrigger>
-                    </TabsList>
+                    {(pricingEntry?.ordinary_channel_ids === undefined ||
+                      pricingMode !== 'tiered_expr' ||
+                      showLegacy) && (
+                      <TabsList className='w-full flex-wrap group-data-horizontal/tabs:h-auto'>
+                        <TabsTrigger value='tiered_expr'>
+                          {t('Expression')}
+                        </TabsTrigger>
+                        <TabsTrigger value='per-token'>
+                          {t('Per-token (deprecated)')}
+                        </TabsTrigger>
+                        <TabsTrigger value='per-request'>
+                          {t('Per-request (deprecated)')}
+                        </TabsTrigger>
+                      </TabsList>
+                    )}
 
                     {pricingMode !== 'tiered_expr' && (
                       <Alert className='border-amber-500/40 bg-amber-500/10 p-4 text-amber-900 dark:text-amber-100'>
@@ -423,13 +477,27 @@ export function ModelPricingEditorForm(props: ModelPricingEditorFormProps) {
                       </FieldGroup>
                     </TabsContent>
                   </Tabs>
+                  {pricingEntry?.ordinary_channel_ids !== undefined &&
+                    pricingMode === 'tiered_expr' &&
+                    !usesTaskPricing && (
+                      <Button
+                        type='button'
+                        variant='ghost'
+                        size='sm'
+                        aria-expanded={showLegacy}
+                        onClick={() => setShowLegacy(!showLegacy)}
+                      >
+                        {t('Legacy pricing modes')}
+                      </Button>
+                    )}
                 </TaskPluginPricingEditor>
               </FieldGroup>
 
-              <aside
-                aria-label={t('Preview')}
-                className='bg-muted/20 min-w-0 rounded-lg border @min-[960px]/pricing-editor:sticky @min-[960px]/pricing-editor:top-0'
-              >
+              {!scoped && (
+                <aside
+                  aria-label={t('Preview')}
+                  className='bg-muted/20 min-w-0 rounded-lg border @min-[960px]/pricing-editor:sticky @min-[960px]/pricing-editor:top-0'
+                >
                 <div className='border-b px-3 py-2'>
                   <div className='text-sm font-medium'>
                     {!usesTaskPricing && pluginVariants?.length ? (
@@ -468,7 +536,8 @@ export function ModelPricingEditorForm(props: ModelPricingEditorFormProps) {
                       </div>
                     ))}
                 </div>
-              </aside>
+                </aside>
+              )}
             </div>
           </div>
           {showActions && (
@@ -478,7 +547,10 @@ export function ModelPricingEditorForm(props: ModelPricingEditorFormProps) {
                   <Button
                     type='button'
                     onClick={onSave}
-                    disabled={isSaving}
+                    disabled={
+                      isSaving ||
+                      (needsOrdinaryRate && pricingMode === 'tiered_expr')
+                    }
                     className='w-full sm:w-auto'
                   >
                     <Save data-icon='inline-start' />

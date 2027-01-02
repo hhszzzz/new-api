@@ -440,6 +440,10 @@ export interface ChannelOtherSettings {
   upstream_model_update_last_check_time?: number
   upstream_model_update_last_detected_models?: string[]
   advanced_custom?: AdvancedCustomConfig
+  /** The values of the bound plugin's channel settings (type 61). */
+  plugin_config?: Record<string, unknown>
+  /** Per-channel enablement overrides for the plugin's relay routes. */
+  plugin_routes?: Record<string, boolean>
   protocol_capabilities?: ProtocolCapabilities
   protocol_policy?: ProtocolPolicy
   admission_control?: ChannelAdmissionControlSettings

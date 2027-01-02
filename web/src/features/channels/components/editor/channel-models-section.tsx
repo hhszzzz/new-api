@@ -105,7 +105,9 @@ export function ChannelModelsEditorSection(props: ChannelEditorSectionProps) {
                 >
                   <div className='flex items-start justify-between gap-3'>
                     <div className='min-w-0 space-y-1'>
-                      <FormLabel required>{props.t('Models')}</FormLabel>
+                      <FormLabel required={!props.modelsOptional}>
+                        {props.t('Models')}
+                      </FormLabel>
                       <FormDescription>
                         {props.t(FIELD_DESCRIPTIONS.MODELS)}
                       </FormDescription>

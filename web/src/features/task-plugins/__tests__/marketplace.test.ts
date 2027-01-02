@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
+import { ReadableStream } from 'node:stream/web'
 
 import { describe, test, vi } from 'vitest'
 
@@ -483,7 +484,7 @@ describe('marketplace index download', () => {
     )
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
-      .mockResolvedValue(new Response(body))
+      .mockResolvedValue(new Response(body as unknown as BodyInit))
 
     try {
       await assert.rejects(

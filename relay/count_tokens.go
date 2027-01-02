@@ -125,7 +125,7 @@ func CountTokensHelper(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.N
 		if err != nil {
 			return hosttypes.NewError(err, hosttypes.ErrorCodeConvertRequestFailed, hosttypes.ErrOptionWithSkipRetry())
 		}
-		requestData, err = relaycommon.RemoveDisabledFields(requestData, info.ChannelOtherSettings, info.ShouldPassThroughBody())
+		requestData, err = relaycommon.RemoveDisabledFieldsForAttempt(requestData, info)
 		if err != nil {
 			return hosttypes.NewError(err, hosttypes.ErrorCodeConvertRequestFailed, hosttypes.ErrOptionWithSkipRetry())
 		}

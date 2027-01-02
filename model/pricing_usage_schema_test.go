@@ -437,6 +437,10 @@ func TestPluginTaskPricesBesideAChatPrice(t *testing.T) {
 		t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(key) })
 	}
 	insertPricingEndpointChannel(t, 940, constant.ChannelTypeTaskPlugin, hostdto.ChannelOtherSettings{})
+	var bound Channel
+	require.NoError(t, DB.First(&bound, 940).Error)
+	bound.SetSetting(hostdto.ChannelSettings{TaskPluginKey: "pricing-dual", TaskExtendPluginKeys: []string{"pricing-task"}})
+	require.NoError(t, DB.Save(&bound).Error)
 	// A legacy channel type pricing-task claims, and an ordinary channel.
 	insertPricingEndpointChannel(t, 941, 9400, hostdto.ChannelOtherSettings{})
 	insertPricingEndpointChannel(t, 942, constant.ChannelTypeOpenAI, hostdto.ChannelOtherSettings{})
@@ -609,6 +613,7 @@ func TestModelPricingIssuesFollowPluginChanges(t *testing.T) {
 	require.NoError(t, DB.Create(&Channel{
 		Id: 940, Type: constant.ChannelTypeTaskPlugin, Key: "key-940", Status: common.ChannelStatusEnabled, Name: "channel-940",
 		Models: "ordinary-alias", ModelMapping: &mapping,
+		Setting: common.GetPointer(`{"task_plugin_key":"issue-alpha"}`),
 	}).Error)
 	for _, name := range []string{"issue-priced", "issue-per-call", "Issue-Unpriced", "ordinary-alias", "issue-shared"} {
 		insertPricingEndpointAbility(t, 940, name)
@@ -625,6 +630,14 @@ func TestModelPricingIssuesFollowPluginChanges(t *testing.T) {
 	_, err = jsplugin.DefaultRegistry.Register(pluginSource("issue-beta", "Beta", "1.0.0", `["issue-shared","issue-dropped"]`, `{credits:{type:"number",unit:"credit"}}`), jsplugin.Options{})
 	require.NoError(t, err)
 	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister("issue-beta") })
+	unbound, err := GetModelPricingIssues("issue-beta")
+	require.NoError(t, err)
+	assert.Empty(t, unbound, "a declaration alone does not require a price")
+	var beta Channel
+	beta.Id, beta.Status, beta.Type, beta.Name = 941, common.ChannelStatusEnabled, constant.ChannelTypeTaskPlugin, "channel-941"
+	beta.SetSetting(hostdto.ChannelSettings{TaskPluginKey: "issue-beta"})
+	require.NoError(t, DB.Create(&beta).Error)
+	insertPricingEndpointAbility(t, 941, "issue-shared")
 	incompatible := ModelPricingIssue{ModelName: "issue-shared", PluginKey: "issue-beta", PluginName: "Beta", Reason: ModelPricingIssueIncompatible}
 
 	assert.Equal(t, []ModelPricingIssue{
@@ -659,6 +672,7 @@ func TestModelPricingSnapshotListsUsedBuiltinPrices(t *testing.T) {
 	clearPricing()
 	t.Cleanup(clearPricing)
 	require.NoError(t, DB.Create(&Option{Key: "billing_setting.billing_mode", Value: `{"deepseek-v4-pro":"tiered_expr"}`}).Error)
+	insertPricingEndpointChannel(t, 950, constant.ChannelTypeOpenAI, hostdto.ChannelOtherSettings{})
 	insertPricingEndpointAbility(t, 950, "gpt-image-2")
 	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "gpt-image-2.5-flare", ChannelId: 950, Enabled: false}).Error)
 

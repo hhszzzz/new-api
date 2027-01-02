@@ -30,7 +30,10 @@ import {
   DataTableView,
 } from '@/components/data-table'
 import { Button } from '@/components/ui/button'
-import type { ModelPricingPluginVariant } from '@/features/model-pricing/api'
+import type {
+  ModelPricingEntry,
+  ModelPricingPluginVariant,
+} from '@/features/model-pricing/api'
 import type { BillingUsageSchema } from '@/features/pricing/types'
 
 import type {
@@ -62,6 +65,7 @@ export type ModelRatioTableEditorProps = {
   editData: ModelRatioData | null
   editorPanelRef: RefObject<ModelPricingEditorPanelHandle | null>
   scrollHeader?: ReactNode
+  pricingEntry?: ModelPricingEntry
   pluginVariants?: ModelPricingPluginVariant[]
   usageSchema?: BillingUsageSchema
   onSave?: () => void | Promise<void>
@@ -92,6 +96,7 @@ export function ModelRatioTableEditor(props: ModelRatioTableEditorProps) {
     editData,
     editorPanelRef,
     scrollHeader,
+    pricingEntry,
     pluginVariants,
     usageSchema,
     onSave,
@@ -242,6 +247,7 @@ export function ModelRatioTableEditor(props: ModelRatioTableEditorProps) {
               editData={editData}
               scrollHeader={scrollHeader}
               onDirtyChange={onEditorDirtyChange}
+              pricingEntry={pricingEntry}
               pluginVariants={pluginVariants}
               usageSchema={usageSchema}
               onSave={onSave}
@@ -286,6 +292,7 @@ export function ModelRatioTableEditor(props: ModelRatioTableEditorProps) {
           editData={editData}
           scrollHeader={scrollHeader}
           onDirtyChange={onEditorDirtyChange}
+          pricingEntry={pricingEntry}
           pluginVariants={pluginVariants}
           usageSchema={usageSchema}
           onSave={onSave}

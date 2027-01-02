@@ -87,3 +87,22 @@ func TestGeminiChatGenerationConfigPreservesExplicitZeroValuesSnakeCase(t *testi
 	assert.Equal(t, float64(0), generationConfig["seed"])
 	assert.Equal(t, false, generationConfig["responseLogprobs"])
 }
+
+func TestGeminiChatRequestPreservesTopLevelCacheControlInBothSpellings(t *testing.T) {
+	for _, field := range []string{"cacheControl", "cache_control"} {
+		t.Run(field, func(t *testing.T) {
+			raw := []byte(`{"contents":[],"` + field + `":{"mode":"OFF"}}`)
+			var req GeminiChatRequest
+			require.NoError(t, kitutil.Unmarshal(raw, &req))
+			require.NotNil(t, req.CacheControl)
+			assert.Equal(t, "OFF", req.CacheControl.Mode)
+
+			encoded, err := kitutil.Marshal(req)
+			require.NoError(t, err)
+			var out map[string]any
+			require.NoError(t, kitutil.Unmarshal(encoded, &out))
+			assert.Contains(t, out, "cacheControl")
+			assert.NotContains(t, out, "cache_control")
+		})
+	}
+}

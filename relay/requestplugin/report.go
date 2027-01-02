@@ -326,6 +326,7 @@ func Report(c *gin.Context, format relaytypes.RelayFormat, info *relaycommon.Rel
 
 // newReportError is the error a client received, as the record shows it.
 func newReportError(format relaytypes.RelayFormat, apiErr *types.NewAPIError, upstreamURLs []string) *reportError {
+	apiErr = apiErr.ForClient()
 	reported := &reportError{Status: apiErr.StatusCode, Code: apiErr.GetErrorCode()}
 	if format == relaytypes.RelayFormatClaude {
 		claudeErr := apiErr.ToClaudeError(upstreamURLs...)

@@ -61,7 +61,7 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		}
 	}
 	applyResponsesInstructionsIfNeeded(c, info, request)
-	if info.ShouldPassThroughBody() && !protocolstate.Active(c) && !protocolstate.ResponsesRequestNormalized(c) && (!hasPlan || !protocolPlanRequiresConversion(plan)) {
+	if info.UsePassThroughBody() && !protocolstate.Active(c) && !protocolstate.ResponsesRequestNormalized(c) && (!hasPlan || !protocolPlanRequiresConversion(plan)) {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
@@ -106,7 +106,7 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ShouldPassThroughBody())
+	jsonData, err = relaycommon.RemoveDisabledFieldsForAttempt(jsonData, info)
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}

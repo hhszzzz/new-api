@@ -26,6 +26,7 @@ import { refreshCodexCredential } from '../../api'
 import { CHANNEL_TYPE_OPTIONS, CHANNEL_TYPE_TASK_PLUGIN } from '../../constants'
 import {
   CHANNEL_FORM_DEFAULT_VALUES,
+  allowsEmptyLoginPluginModels,
   channelsQueryKeys,
   transformChannelToFormDefaults,
   deduplicateKeys,
@@ -144,6 +145,13 @@ export function useChannelEditorComputedState(base: ChannelEditorBaseState) {
           form.setValue('models', formatModelsArray(plugin.models), {
             shouldDirty: true,
           })
+        } else if (
+          previousPlugin &&
+          previousPlugin.key !== plugin.key &&
+          previousPlugin.models.length > 0 &&
+          form.getValues('models') === formatModelsArray(previousPlugin.models)
+        ) {
+          form.setValue('models', '', { shouldDirty: true })
         }
         const baseUrl = nextTaskPluginBaseUrl(
           form.getValues('base_url'),
@@ -195,12 +203,20 @@ export function useChannelEditorComputedState(base: ChannelEditorBaseState) {
       ? assessBaseUrlTrust(currentBaseUrl)
       : null
 
+  const modelsOptional = allowsEmptyLoginPluginModels(
+    formValues,
+    pluginLogin,
+    isEditing,
+    channelData?.data?.status,
+    channelData?.data?.models
+  )
   const formErrors = form.formState.errors
   const configuration = getChannelConfigurationState(
     formValues,
     formErrors,
     isEditing || pluginLogin,
-    boundTaskPlugin
+    boundTaskPlugin,
+    modelsOptional
   )
 
   // Extract redirect models from model_mapping (target values)
@@ -598,6 +614,7 @@ export function useChannelEditorComputedState(base: ChannelEditorBaseState) {
     mappingCount,
     mappingPreviewPairs,
     modelMappingGuardrail,
+    modelsOptional,
     modelOptions,
     redirectModelKeyList,
     redirectModelList,

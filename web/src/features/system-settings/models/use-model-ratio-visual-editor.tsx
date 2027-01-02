@@ -61,6 +61,7 @@ import { ModelPricingIssueDetails } from './model-pricing-issue-alerts'
 import {
   type ModelRow,
   buildModelRow,
+  hasOnlyProviderPrices,
   isBasePricingUnset,
 } from './model-pricing-snapshots'
 import {
@@ -180,6 +181,9 @@ export function useModelRatioVisualEditor(
   const pricingConfig = useModelPricing(
     editData?.name ? [editData.name] : [],
     Boolean(editData?.name)
+  )
+  const pricingEntry = pricingConfig.data?.entries.find(
+    (entry) => entry.model_name === editData?.name
   )
   const [sorting, setSorting] = usePersistedTableSorting(
     MODEL_RATIO_TABLE_STATE_STORAGE_KEY,
@@ -357,7 +361,8 @@ export function useModelRatioVisualEditor(
         .filter(
           (row) =>
             filterMode !== 'unset' ||
-            (!row.isDraftDeleted && isBasePricingUnset(row.saved))
+            (!row.isDraftDeleted &&
+              (isBasePricingUnset(row.saved) || pricingIssues.has(row.name)))
         )
         .sort((a, b) => a.name.localeCompare(b.name))
     )
@@ -377,6 +382,10 @@ export function useModelRatioVisualEditor(
       [TASK_PRICING_MODE_FILTER]: 0,
     }
     for (const model of models) {
+      if (hasOnlyProviderPrices(model)) {
+        counts[TASK_PRICING_MODE_FILTER] += 1
+        continue
+      }
       const mode =
         model.billingMode === 'per-request' ||
         model.billingMode === 'tiered_expr'
@@ -449,7 +458,9 @@ export function useModelRatioVisualEditor(
           audioCompletionRatio: editableModel.audioCompletionRatio,
           billingMode: editBillingMode,
           billingExpr: editableModel.billingExpr,
+          modelMultiplier: editableModel.modelMultiplier,
           pluginBillingExpr: editableModel.pluginBillingExpr,
+          pluginBillingMultiplier: editableModel.pluginBillingMultiplier,
           requestRuleExpr: editableModel.requestRuleExpr,
         },
         panelDirty: false,
@@ -705,7 +716,9 @@ export function useModelRatioVisualEditor(
             audioCompletionRatio: editableModel.audioCompletionRatio,
             billingMode,
             billingExpr: editableModel.billingExpr,
+            modelMultiplier: editableModel.modelMultiplier,
             pluginBillingExpr: editableModel.pluginBillingExpr,
+            pluginBillingMultiplier: editableModel.pluginBillingMultiplier,
             requestRuleExpr: editableModel.requestRuleExpr,
           },
           panelDirty: false,
@@ -795,6 +808,16 @@ export function useModelRatioVisualEditor(
       if (!committed) return
       sourceData = committed
       setEditorState((previous) => ({ ...previous, editData: committed }))
+    }
+
+    if (
+      sourceData.providerPricesOnly &&
+      !sourceData.billingExpr &&
+      !sourceData.price &&
+      !sourceData.ratio
+    ) {
+      toast.error(t('Only model prices can be copied to other models.'))
+      return
     }
 
     const targetNames = table
@@ -899,12 +922,9 @@ export function useModelRatioVisualEditor(
     editData,
     editorPanelRef,
     scrollHeader,
-    pluginVariants: pricingConfig.data?.entries.find(
-      (entry) => entry.model_name === editData?.name
-    )?.plugin_variants,
-    usageSchema: pricingConfig.data?.entries.find(
-      (entry) => entry.model_name === editData?.name
-    )?.usage_schema,
+    pricingEntry,
+    pluginVariants: pricingEntry?.plugin_variants,
+    usageSchema: pricingEntry?.usage_schema,
     onSave,
     isSaving,
     onEditorDirtyChange: handleEditorDirtyChange,

@@ -28,7 +28,10 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
-import type { ModelPricingPluginVariant } from '@/features/model-pricing/api'
+import type {
+  ModelPricingEntry,
+  ModelPricingPluginVariant,
+} from '@/features/model-pricing/api'
 import type { BillingUsageSchema } from '@/features/pricing/types'
 
 import type {
@@ -51,6 +54,7 @@ type ModelPricingSheetProps = {
   isSaving?: boolean
   usageSchema?: BillingUsageSchema
   pluginVariants?: ModelPricingPluginVariant[]
+  pricingEntry?: ModelPricingEntry
   onDirtyChange?: (dirty: boolean) => void
   scrollHeader?: ReactNode
 }
@@ -75,6 +79,7 @@ export const ModelPricingSheet = forwardRef<
     isSaving,
     usageSchema,
     pluginVariants,
+    pricingEntry,
     onDirtyChange,
     scrollHeader,
   },
@@ -99,6 +104,7 @@ export const ModelPricingSheet = forwardRef<
           editData={editData}
           usageSchema={usageSchema}
           pluginVariants={pluginVariants}
+          pricingEntry={pricingEntry}
           onDirtyChange={onDirtyChange}
           scrollHeader={scrollHeader}
           onSave={onSave}
@@ -121,6 +127,7 @@ export const ModelPricingEditorPanel = forwardRef<
     isSaving,
     usageSchema,
     pluginVariants,
+    pricingEntry,
     onDirtyChange,
     embedded = false,
     scrollHeader,
@@ -134,6 +141,7 @@ export const ModelPricingEditorPanel = forwardRef<
       isSaving,
       usageSchema,
       pluginVariants,
+      pricingEntry,
       onDirtyChange,
       embedded,
     },

@@ -154,7 +154,7 @@ func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPI
 			}
 		}
 	}
-	if !model_setting.GetGlobalSettings().PassThroughRequestEnabled && !info.ShouldPassThroughBody() {
+	if !info.UsePassThroughBody() {
 		switch request := req.(type) {
 		case *dto.GeminiEmbeddingRequest:
 			if err := normalizeGeminiParts(request.Content.Parts); err != nil {

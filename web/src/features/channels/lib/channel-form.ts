@@ -264,8 +264,7 @@ function addRequiredIssue(
   })
 }
 
-export const channelFormSchema = z
-  .object({
+const channelFormShape = {
     name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
     type: z.number().min(0, ERROR_MESSAGES.REQUIRED_TYPE),
     base_url: z.string().optional(),
@@ -469,8 +468,14 @@ export const channelFormSchema = z
       .record(z.string(), z.unknown())
       .nullable()
       .optional(),
-  })
-  .superRefine((data, ctx) => {
+}
+
+const channelFormBaseSchema = z.object(channelFormShape)
+
+function validateChannelFormRules(
+  data: z.infer<typeof channelFormBaseSchema>,
+  ctx: z.RefinementCtx
+) {
     if (data.quota_cooldown_enabled) {
       if (
         data.quota_cooldown_mode === 'daily_reset' &&
@@ -696,14 +701,40 @@ export const channelFormSchema = z
         ERROR_MESSAGES.INVALID_HTTP1_WITH_SHARDS
       )
     }
-  })
+}
+
+export const channelFormSchema = channelFormBaseSchema.superRefine(
+  validateChannelFormRules
+)
+
+// Login-plugin channels without static models can be created disabled so the
+// operator can sign in and fetch account-specific models.
+export const channelFormOptionalModelsSchema = z
+  .object({ ...channelFormShape, models: z.string() })
+  .superRefine(validateChannelFormRules)
 
 // Routing-only edits omit provider configuration. Keep the individual field
 // constraints without validating a set of routes the operator cannot read.
-export const routingFormSchema = z.object(channelFormSchema.shape)
+export const routingFormSchema = z.object(channelFormShape)
 
 export type ChannelFormInput = z.input<typeof channelFormSchema>
 export type ChannelFormValues = z.output<typeof channelFormSchema>
+
+export function allowsEmptyLoginPluginModels(
+  values: Pick<ChannelFormInput, 'type' | 'task_plugin_key' | 'status'>,
+  pluginIsLogin: boolean,
+  isEditing: boolean,
+  savedStatus?: number,
+  savedModels?: string
+): boolean {
+  if (values.type !== CHANNEL_TYPE_TASK_PLUGIN || !pluginIsLogin) return false
+  if (!isEditing) return true
+  return (
+    values.status !== CHANNEL_STATUS.ENABLED &&
+    savedStatus !== CHANNEL_STATUS.ENABLED &&
+    !savedModels?.trim()
+  )
+}
 
 // ============================================================================
 // Default Form Values

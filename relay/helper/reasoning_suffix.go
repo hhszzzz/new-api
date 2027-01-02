@@ -28,7 +28,7 @@ func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outb
 	if info == nil {
 		return nil
 	}
-	if info.ShouldPassThroughBody() {
+	if info.UsePassThroughBody() {
 		return nil
 	}
 

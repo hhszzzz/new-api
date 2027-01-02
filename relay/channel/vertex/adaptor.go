@@ -143,6 +143,13 @@ func (a *Adaptor) getRequestUrl(info *relaycommon.RelayInfo, modelName, suffix s
 		regionModel = info.UpstreamModelName
 	}
 	region := GetModelRegion(info.ApiVersion, regionModel)
+	if a.RequestMode == RequestModeGemini || a.RequestMode == RequestModeClaude {
+		encodedModel, ok := common.EncodeModelPath(modelName)
+		if !ok {
+			return "", errors.New("invalid upstream model name")
+		}
+		modelName = encodedModel
+	}
 	googleAPIVersion := DefaultAPIVersion
 	if info.ChannelOtherSettings.VertexAPIVersion != "" {
 		googleAPIVersion = info.ChannelOtherSettings.VertexAPIVersion

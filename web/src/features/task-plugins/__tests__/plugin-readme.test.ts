@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { webcrypto } from 'node:crypto'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { PluginDocumentDownloadError } from '../lib/plugin-document'
@@ -242,6 +243,7 @@ describe('usage guide downloads', () => {
   })
 
   test('checks the exact downloaded bytes against the index digest', async () => {
+    vi.stubGlobal('crypto', webcrypto)
     const digest = await computeSourceSha256(english)
     expect(digest).toMatch(/^[0-9a-f]{64}$/)
     const readme = plugin.versions[0]?.readme

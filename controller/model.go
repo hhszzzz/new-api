@@ -261,11 +261,11 @@ func requestModelListPolicy(c *gin.Context) modelListPolicy {
 	}
 }
 
-func (p modelListPolicy) allows(name string) bool {
+func (p modelListPolicy) allows(name string, priced bool) bool {
 	if p.limited && !p.models[name] && !p.models[ratio_setting.RoutingMatchModelName(name)] {
 		return false
 	}
-	return p.acceptUnsetPrice || helper.HasModelBillingConfig(name)
+	return p.acceptUnsetPrice || priced
 }
 
 func getAllowedModelNames(c *gin.Context, acceptUnsetRatioModel bool) ([]string, []string, error) {
@@ -285,9 +285,6 @@ func getAllowedModelNames(c *gin.Context, acceptUnsetRatioModel bool) ([]string,
 		}
 		for _, modelName := range routeSources {
 			if _, exists := seen[modelName]; exists {
-				continue
-			}
-			if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
 				continue
 			}
 			models = append(models, modelName)
@@ -315,9 +312,6 @@ func getAllowedModelNames(c *gin.Context, acceptUnsetRatioModel bool) ([]string,
 			if modelName == "" {
 				continue
 			}
-			if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
-				continue
-			}
 			if _, exists := seen[modelName]; exists {
 				continue
 			}
@@ -327,9 +321,18 @@ func getAllowedModelNames(c *gin.Context, acceptUnsetRatioModel bool) ([]string,
 		sort.Strings(models)
 	}
 
+	taskPrices := map[string]bool{}
+	if !acceptUnsetRatioModel {
+		pin, _, _ := service.GetChannelConstraints(c).ResolvedPin()
+		var pricingErr error
+		taskPrices, pricingErr = model.PricedTaskModels(models, groups.ownerGroups, pin.ChannelId)
+		if pricingErr != nil {
+			return nil, nil, pricingErr
+		}
+	}
 	allowed := make([]string, 0, len(models))
 	for _, modelName := range models {
-		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
+		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) && !taskPrices[modelName] {
 			continue
 		}
 		matchName := ratio_setting.FormatMatchingModelName(modelName)
@@ -394,6 +397,26 @@ func ListModels(c *gin.Context, modelType int) {
 			"message": common.TranslateMessage(c, i18n.MsgModelGetUserGroupFailed),
 		})
 		return
+	}
+	policy := requestModelListPolicy(c)
+	if !policy.acceptUnsetPrice {
+		pin, _, _ := service.GetChannelConstraints(c).ResolvedPin()
+		prices, priceErr := model.PricedTaskModels(userModelNames, ownerGroups, pin.ChannelId)
+		if priceErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "get model pricing failed"})
+			return
+		}
+		pricedNames := make([]string, 0, len(userModelNames))
+		for _, modelName := range userModelNames {
+			priced, scoped := prices[modelName]
+			if !scoped {
+				priced = helper.HasModelBillingConfig(modelName)
+			}
+			if policy.allows(modelName, priced) {
+				pricedNames = append(pricedNames, modelName)
+			}
+		}
+		userModelNames = pricedNames
 	}
 	ownerByModel := map[string]string{}
 	if len(ownerGroups) > 0 {

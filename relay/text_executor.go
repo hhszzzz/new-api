@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	hostdto "github.com/QuantumNous/new-api/dto"
@@ -70,6 +71,15 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 	if err != nil {
 		return newConvertRequestFailedError(c, info, err)
 	}
+	requestForPlan, err := relaycommon.RemoveDisabledFieldsForAttempt(before, info)
+	if err != nil {
+		return newConvertRequestFailedError(c, info, err)
+	}
+	if !bytes.Equal(requestForPlan, before) {
+		if err := common.Unmarshal(requestForPlan, request); err != nil {
+			return newConvertRequestFailedError(c, info, err)
+		}
+	}
 	if err := helper.ModelMappedHelper(c, info, request); err != nil {
 		return hosttypes.NewError(err, hosttypes.ErrorCodeChannelModelMappedError, hosttypes.ErrOptionWithSkipRetry())
 	}
@@ -84,7 +94,7 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 			// Responses request body and shares that protocol's converters.
 			requestProtocol = relayconvert.ProtocolResponses
 		}
-		features, featureErr := channelcompat.ExtractRequestFeatureSet(requestProtocol, before)
+		features, featureErr := channelcompat.ExtractRequestFeatureSet(requestProtocol, requestForPlan)
 		if featureErr != nil {
 			return newConvertRequestFailedError(c, info, featureErr)
 		}
@@ -202,7 +212,7 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 		if err != nil {
 			return newConvertRequestFailedError(c, info, err)
 		}
-		chatJSON, err = relaycommon.RemoveDisabledFields(chatJSON, info.ChannelOtherSettings, info.ShouldPassThroughBody())
+		chatJSON, err = relaycommon.RemoveDisabledFieldsForAttempt(chatJSON, info)
 		if err != nil {
 			return newConvertRequestFailedError(c, info, err)
 		}
@@ -223,7 +233,7 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 		defer restorePlan()
 	}
 	var body io.Reader
-	passthrough := !summaryCompact && info.ShouldPassThroughBody() && !protocolPlanRequiresConversion(plan) && !protocolPlanRequiresStructuredRequest(info, plan) && !protocolstate.Active(c) && !protocolstate.ResponsesRequestNormalized(c)
+	passthrough := !summaryCompact && info.UsePassThroughBody() && !protocolPlanRequiresConversion(plan) && !protocolPlanRequiresStructuredRequest(info, plan) && !protocolstate.Active(c) && !protocolstate.ResponsesRequestNormalized(c)
 	if !passthrough {
 		if geminiRequest, ok := request.(*dto.GeminiChatRequest); ok {
 			if err := normalizeGeminiInlineData(geminiRequest); err != nil {
@@ -271,10 +281,22 @@ func executeText(c *gin.Context, info *relaycommon.RelayInfo) *hosttypes.NewAPIE
 					if err != nil {
 						return newConvertRequestFailedError(c, info, err)
 					}
+					if plan.UpstreamProtocol == channelcompat.ProtocolGemini {
+						if geminiRequest, ok := converted.(*dto.GeminiChatRequest); ok && geminiRequest.CacheControl != nil {
+							doc := ojson.NewDoc(jsonBody)
+							if err := relaycommon.DeleteJSONMember(doc, "cache_control"); err != nil {
+								return newConvertRequestFailedError(c, info, err)
+							}
+							if err := relaycommon.SetJSONMember(doc, "", "cacheControl", geminiRequest.CacheControl); err != nil {
+								return newConvertRequestFailedError(c, info, err)
+							}
+							jsonBody = doc.Bytes()
+						}
+					}
 				}
 			}
 		}
-		jsonBody, err = relaycommon.RemoveDisabledFields(jsonBody, info.ChannelOtherSettings, info.ShouldPassThroughBody())
+		jsonBody, err = relaycommon.RemoveDisabledFieldsForAttempt(jsonBody, info)
 		if err != nil {
 			return newConvertRequestFailedError(c, info, err)
 		}

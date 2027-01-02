@@ -20,6 +20,7 @@ type GeminiChatRequest struct {
 	ToolConfig         *ToolConfig                `json:"toolConfig,omitempty"`
 	SystemInstructions *GeminiChatContent         `json:"systemInstruction,omitempty"`
 	CachedContent      string                     `json:"cachedContent,omitempty"`
+	CacheControl       *GeminiCacheControl        `json:"cacheControl,omitempty"`
 	ContinuationToken  json.RawMessage            `json:"continuationToken,omitempty"`
 }
 
@@ -28,10 +29,11 @@ func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 	type Alias GeminiChatRequest
 	var aux struct {
 		Alias
-		SystemInstructionSnake *GeminiChatContent `json:"system_instruction,omitempty"`
+		SystemInstructionSnake *GeminiChatContent         `json:"system_instruction,omitempty"`
+		CacheControlSnake      *GeminiCacheControl        `json:"cache_control,omitempty"`
 		SafetySettingsSnake    []GeminiChatSafetySettings `json:"safety_settings,omitempty"`
 		CachedContentSnake     string                     `json:"cached_content,omitempty"`
-		ContinuationTokenSnake json.RawMessage    `json:"continuation_token,omitempty"`
+		ContinuationTokenSnake json.RawMessage            `json:"continuation_token,omitempty"`
 	}
 
 	if err := kitutil.Unmarshal(data, &aux); err != nil {
@@ -49,11 +51,18 @@ func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 	if aux.CachedContentSnake != "" {
 		r.CachedContent = aux.CachedContentSnake
 	}
+	if aux.CacheControlSnake != nil {
+		r.CacheControl = aux.CacheControlSnake
+	}
 	if aux.ContinuationTokenSnake != nil {
 		r.ContinuationToken = aux.ContinuationTokenSnake
 	}
 
 	return nil
+}
+
+type GeminiCacheControl struct {
+	Mode string `json:"mode"`
 }
 
 type ToolConfig struct {
@@ -455,7 +464,7 @@ type GeminiChatGenerationConfig struct {
 	ThinkingConfig             *GeminiThinkingConfig `json:"thinkingConfig,omitempty"`
 	SpeechConfig               json.RawMessage       `json:"speechConfig,omitempty"` // RawMessage to allow flexible speech config
 	ImageConfig                json.RawMessage       `json:"imageConfig,omitempty"`  // RawMessage to allow flexible image config
-	unknownFields               map[string]json.RawMessage
+	unknownFields              map[string]json.RawMessage
 }
 
 // MarshalJSON keeps newer Gemini generationConfig fields intact when an older
